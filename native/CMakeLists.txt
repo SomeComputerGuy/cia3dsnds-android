@@ -236,10 +236,11 @@ target_compile_options(ndstool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 #-----------------------------------------------------------------------------
 # zstd (facebook/zstd v1.5.7, BSD-3-Clause; see NOTICE) and ZArchive
 # (Exzap/ZArchive, MIT-0; see NOTICE), vendored unmodified under
-# third_party/. ZArchive needs both its writer (the WUA export path)
-# and reader; both are built here so the shared library carries the
-# reader for future WUA input support. The standalone tool's main()
-# is not built.
+# third_party/. The Android library builds only the ZArchive writer
+# (the WUA export path) plus sha_256: nothing on device reads a WUA
+# back, and the reader's std::filesystem surface is dead weight in
+# the .so. Host tests link the reader separately. The standalone
+# tool's main() is not built.
 #-----------------------------------------------------------------------------
 set(ZSTD_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib)
 file(GLOB ZSTD_SOURCES
@@ -263,7 +264,6 @@ target_compile_definitions(zstd_static PRIVATE ZSTD_DISABLE_ASM=1)
 set(ZARCHIVE_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive)
 add_library(zarchive_static STATIC
     ${ZARCHIVE_ROOT}/src/zarchivewriter.cpp
-    ${ZARCHIVE_ROOT}/src/zarchivereader.cpp
     ${ZARCHIVE_ROOT}/src/sha_256.c
 )
 target_include_directories(zarchive_static PUBLIC ${ZARCHIVE_ROOT}/include)

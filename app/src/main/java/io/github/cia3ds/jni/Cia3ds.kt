@@ -69,14 +69,15 @@ class Cia3ds private constructor(private val appCtx: Context) {
     private external fun nativeWiiuProbe(
         inFd: Int,
         candidateKeys: Array<ByteArray>,
+        candidateTitleIds: LongArray,
     ): WiiuProbeResult?
 
     private external fun nativeWiiuProcess(
         inFd: Int,
         outFd: Int,
         op: Int,
-        discKey: ByteArray?,
-        commonKey: ByteArray?,
+        candidateKeys: Array<ByteArray>,
+        candidateTitleIds: LongArray,
         progress: NativeProgressCallback?,
         log: NativeLogCallback?,
     ): Int
@@ -285,14 +286,20 @@ class Cia3ds private constructor(private val appCtx: Context) {
         processNds(input, output, ops, originalName, progressEmit, logEmit)
     }
 
-    // Tiered Wii U probe (RESEARCH.md 5): with no candidates it
-    // settles at tier 0 (container, sizes, product code); each
-    // candidate is then tried as the disc key and as the common
-    // key, and the matching indices come back in the info. A
-    // settled probe is always Parsed -- "not a Wii U image" and
-    // "no key matches" are info states, not failures; Failed is
-    // only a probe that could not settle (unreadable input).
-    suspend fun wiiuProbe(input: Uri, candidates: List<ByteArray>): WiiuProbe =
+    // Tiered Wii U probe (RESEARCH.md 5+9): with no candidates it
+    // settles at tier 0 (container, sizes, product code); native
+    // then matches the disc key and each GM title's key from the
+    // candidates (titleIds[i] is candidate i's stored title ID, or
+    // 0 when it has none), and the matching indices come back in
+    // the info. A settled probe is always Parsed -- "not a Wii U
+    // image" and "no key matches" are info states, not failures;
+    // Failed is only a probe that could not settle (unreadable
+    // input).
+    suspend fun wiiuProbe(
+        input: Uri,
+        candidates: List<ByteArray>,
+        titleIds: LongArray,
+    ): WiiuProbe =
         withContext(Dispatchers.IO) {
             try {
                 val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
@@ -314,6 +321,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     val result = nativeWiiuProbe(
                         pfd.fd,
                         candidates.toTypedArray(),
+                        titleIds,
                     ) ?: return@use WiiuProbe.Failed("native Wii U probe failed")
                     if (result.failed) {
                         return@use WiiuProbe.Failed("native Wii U probe failed")
@@ -333,8 +341,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
         input: Uri,
         output: Uri,
         op: WiiuOp,
-        discKey: ByteArray?,
-        commonKey: ByteArray?,
+        candidates: List<ByteArray>,
+        titleIds: LongArray,
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
     ): DecryptResult = runNative(
@@ -348,8 +356,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 inFd,
                 outFd,
                 op.code,
-                discKey,
-                commonKey,
+                candidates.toTypedArray(),
+                titleIds,
                 pcb,
                 lcb,
             )
@@ -360,7 +368,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
             13 -> DecryptResult.Cancelled
             30 -> DecryptResult.Failure("Not a Wii U disc image, or this output does not apply to this input")
             31 -> DecryptResult.Failure("Disc key missing or does not match this disc")
-            32 -> DecryptResult.Failure("Wii U common key missing or incorrect")
+            32 -> DecryptResult.Failure("No title key matches this disc: add the game's title key or the Wii U common key (otp.bin) in Settings")
             33 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
             34 -> DecryptResult.Failure("Disc data is corrupt (hash or structure check failed)")
             35 -> DecryptResult.Failure("Output file does not support seeking, which WUX writing needs")
@@ -372,10 +380,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
         input: Uri,
         output: Uri,
         op: WiiuOp,
-        discKey: ByteArray?,
-        commonKey: ByteArray?,
+        candidates: List<ByteArray>,
+        titleIds: LongArray,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
-        processWiiu(input, output, op, discKey, commonKey, progressEmit, logEmit)
+        processWiiu(input, output, op, candidates, titleIds, progressEmit, logEmit)
     }
 
     // Runs one blocking native job on an IO thread. Cancelling the
@@ -919,7 +927,7 @@ enum class WiiuOp(val code: Int, val extension: String) {
 }
 
 // The result of Cia3ds.wiiuProbe: a settled probe (whose info.state
-// says how far key matching got: notwiiu, nodisckey, nocommonkey,
+// says how far key matching got: notwiiu, nodisckey, notitlekey,
 // ready, or corrupt), or a probe that could not settle at all.
 sealed interface WiiuProbe {
     data class Failed(val reason: String) : WiiuProbe
@@ -929,6 +937,11 @@ sealed interface WiiuProbe {
 data class WiiuTitle(
     val titleId: String = "",
     val version: Int = 0,
+    // "titlekey" (a TID-matched candidate used directly), "common"
+    // (a candidate unwrapping the ticket), or "none"; keyIndex is
+    // the matched candidate, -1 when keySource is "none".
+    val keySource: String = "none",
+    val keyIndex: Int = -1,
     val name: String = "",
     val shortName: String = "",
     val publisher: String = "",
@@ -945,7 +958,6 @@ data class WiiuInfo(
     val regionHint: String = "",
     val state: String = "",
     val discKeyIndex: Int = -1,
-    val commonKeyIndex: Int = -1,
     val partitions: List<String> = emptyList(),
     val titles: List<WiiuTitle> = emptyList(),
     val dataBytes: Long = 0,
@@ -973,6 +985,8 @@ data class WiiuInfo(
                 titles += WiiuTitle(
                     titleId = titleId,
                     version = kv["title.$i.version"]?.toIntOrNull() ?: 0,
+                    keySource = kv["title.$i.keySource"] ?: "none",
+                    keyIndex = kv["title.$i.keyIndex"]?.toIntOrNull() ?: -1,
                     name = kv["title.$i.name"] ?: "",
                     shortName = kv["title.$i.shortName"] ?: "",
                     publisher = kv["title.$i.publisher"] ?: "",
@@ -990,7 +1004,6 @@ data class WiiuInfo(
                 regionHint = kv["regionHint"] ?: "",
                 state = state,
                 discKeyIndex = kv["discKeyIndex"]?.toIntOrNull() ?: -1,
-                commonKeyIndex = kv["commonKeyIndex"]?.toIntOrNull() ?: -1,
                 partitions = kv["partitions"]
                     ?.split(',')?.filter { it.isNotEmpty() } ?: emptyList(),
                 titles = titles,
@@ -1008,7 +1021,6 @@ data class WiiuInfo(
             imageSize == other.imageSize && sectorSize == other.sectorSize &&
             productCode == other.productCode && regionHint == other.regionHint &&
             state == other.state && discKeyIndex == other.discKeyIndex &&
-            commonKeyIndex == other.commonKeyIndex &&
             partitions == other.partitions && titles == other.titles &&
             dataBytes == other.dataBytes &&
             (iconBytes?.contentEquals(other.iconBytes) ?: (other.iconBytes == null))
@@ -1023,7 +1035,6 @@ data class WiiuInfo(
         r = 31 * r + regionHint.hashCode()
         r = 31 * r + state.hashCode()
         r = 31 * r + discKeyIndex
-        r = 31 * r + commonKeyIndex
         r = 31 * r + partitions.hashCode()
         r = 31 * r + titles.hashCode()
         r = 31 * r + dataBytes.hashCode()

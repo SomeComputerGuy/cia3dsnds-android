@@ -15,11 +15,11 @@
  *
  * Return codes from this layer are the process return codes of
  * RESEARCH.md 6.1 (13 cancelled, 30 not a Wii U image, 31 disc key,
- * 32 common key, 33 I/O, 34 corrupt), plus two internal values the
+ * 32 no title key, 33 I/O, 34 corrupt), plus two internal values the
  * probe maps onto them: a disc key that decrypts the partition table
  * head correctly but whose table is malformed is 34, and an FST
  * whose magic does not decrypt is reported as its own value so the
- * common-key trial can tell "wrong key" (32) from structural damage
+ * title-key trial can tell "wrong key" (32) from structural damage
  * past a proven key (34). */
 
 using WiiuKey = std::array<uint8_t, 16>;
@@ -166,6 +166,17 @@ WiiuDetect wiiuDetect(WudImage &image, std::string &productCode,
  * is right but the table is malformed, 33 on I/O failure. */
 int wiiuTryDiscKey(WudImage &image, const WiiuKey &candidate,
                    std::vector<WiiuPartition> *partitionsOut);
+
+/* Cheap one-block key tests for the candidate trial (RESEARCH.md
+ * section 9: ~5400 candidates must stay cheap, so the caller reads
+ * the encrypted block once and tests every candidate against that
+ * copy). `cipherBlock` is 16 ciphertext bytes; each decrypts just
+ * those bytes (IV 0) and checks the proof words. A false pass is
+ * cryptographically negligible, and the winner is always re-proven
+ * by the full parse (wiiuTryDiscKey / wiiuLoadFst) before use. */
+bool wiiuDiscKeyMatches(const uint8_t cipherBlock[16],
+                        const WiiuKey &candidate);
+bool wiiuFstMagicMatches(const uint8_t cipherBlock[16], const WiiuKey &key);
 
 int wiiuReadPartitionHeader(WudImage &image, const WiiuPartition &part,
                             WiiuPartitionHeader &out);
