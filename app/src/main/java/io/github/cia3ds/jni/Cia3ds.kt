@@ -66,6 +66,21 @@ class Cia3ds private constructor(private val appCtx: Context) {
         log: NativeLogCallback?,
     ): Int
 
+    private external fun nativeWiiuProbe(
+        inFd: Int,
+        candidateKeys: Array<ByteArray>,
+    ): WiiuProbeResult?
+
+    private external fun nativeWiiuProcess(
+        inFd: Int,
+        outFd: Int,
+        op: Int,
+        discKey: ByteArray?,
+        commonKey: ByteArray?,
+        progress: NativeProgressCallback?,
+        log: NativeLogCallback?,
+    ): Int
+
     private external fun nativeCancel()
 
     private external fun nativeClearCancel()
@@ -268,6 +283,99 @@ class Cia3ds private constructor(private val appCtx: Context) {
         originalName: String,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         processNds(input, output, ops, originalName, progressEmit, logEmit)
+    }
+
+    // Tiered Wii U probe (RESEARCH.md 5): with no candidates it
+    // settles at tier 0 (container, sizes, product code); each
+    // candidate is then tried as the disc key and as the common
+    // key, and the matching indices come back in the info. A
+    // settled probe is always Parsed -- "not a Wii U image" and
+    // "no key matches" are info states, not failures; Failed is
+    // only a probe that could not settle (unreadable input).
+    suspend fun wiiuProbe(input: Uri, candidates: List<ByteArray>): WiiuProbe =
+        withContext(Dispatchers.IO) {
+            try {
+                val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
+                    ?: return@withContext WiiuProbe.Failed("cannot open input")
+                pfd.use { pfd ->
+                    // Drop any stale cancel flag before the native
+                    // call, under nativeJobMutex and with the
+                    // isCancelled check after it, exactly as ndsInfo
+                    // does: nativeWiiuProbe never clears it itself.
+                    nativeJobMutex.lock()
+                    try {
+                        runCatching { nativeClearCancel() }
+                        if (currentCoroutineContext().job.isCancelled) {
+                            throw CancellationException()
+                        }
+                    } finally {
+                        nativeJobMutex.unlock()
+                    }
+                    val result = nativeWiiuProbe(
+                        pfd.fd,
+                        candidates.toTypedArray(),
+                    ) ?: return@use WiiuProbe.Failed("native Wii U probe failed")
+                    if (result.failed) {
+                        return@use WiiuProbe.Failed("native Wii U probe failed")
+                    }
+                    val info = WiiuInfo.fromNative(result.text, result.icon)
+                        ?: return@use WiiuProbe.Failed("native Wii U probe returned no info")
+                    WiiuProbe.Parsed(info)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                WiiuProbe.Failed(t.message ?: "Wii U probe failed")
+            }
+        }
+
+    private suspend fun processWiiu(
+        input: Uri,
+        output: Uri,
+        op: WiiuOp,
+        discKey: ByteArray?,
+        commonKey: ByteArray?,
+        progressEmit: (Int, String) -> Unit,
+        logEmit: (String) -> Unit = {},
+    ): DecryptResult = runNative(
+        input = input,
+        output = output,
+        errorLabel = "Native Wii U process threw",
+        progressEmit = progressEmit,
+        logEmit = logEmit,
+        nativeCall = { inFd, outFd, pcb, lcb ->
+            nativeWiiuProcess(
+                inFd,
+                outFd,
+                op.code,
+                discKey,
+                commonKey,
+                pcb,
+                lcb,
+            )
+        },
+    ) { rc ->
+        when (rc) {
+            0 -> DecryptResult.Success
+            13 -> DecryptResult.Cancelled
+            30 -> DecryptResult.Failure("Not a Wii U disc image, or this output does not apply to this input")
+            31 -> DecryptResult.Failure("Disc key missing or does not match this disc")
+            32 -> DecryptResult.Failure("Wii U common key missing or incorrect")
+            33 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
+            34 -> DecryptResult.Failure("Disc data is corrupt (hash or structure check failed)")
+            35 -> DecryptResult.Failure("Output file does not support seeking, which WUX writing needs")
+            else -> DecryptResult.Failure("Engine error code $rc")
+        }
+    }
+
+    fun wiiuProcessAsFlow(
+        input: Uri,
+        output: Uri,
+        op: WiiuOp,
+        discKey: ByteArray?,
+        commonKey: ByteArray?,
+    ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
+        processWiiu(input, output, op, discKey, commonKey, progressEmit, logEmit)
     }
 
     // Runs one blocking native job on an IO thread. Cancelling the
@@ -493,6 +601,15 @@ class Cia3ds private constructor(private val appCtx: Context) {
         @JvmField var icon: IntArray? = null
         // Set by the native side when the sniff itself failed (as
         // opposed to settling "not NDS", which returns null).
+        @JvmField var failed: Boolean = false
+    }
+
+    class WiiuProbeResult {
+        @JvmField var text: String = ""
+        @JvmField var icon: ByteArray? = null
+        // Set by the native side when the probe itself failed
+        // (unreadable input, or cancelled), as opposed to a settled
+        // probe that merely found no matching key.
         @JvmField var failed: Boolean = false
     }
 
@@ -792,5 +909,125 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
         val decryptOps = opsFor(info) and
             (Cia3ds.NDS_OP_SECURE_DECRYPT or Cia3ds.NDS_OP_MODCRYPT_DECRYPT)
         return decryptOps == 0 && (!trimmed || !info.trimAvailable)
+    }
+}
+
+enum class WiiuOp(val code: Int, val extension: String) {
+    Wua(1, "wua"),
+    Wux(2, "wux"),
+    Wud(3, "wud"),
+}
+
+// The result of Cia3ds.wiiuProbe: a settled probe (whose info.state
+// says how far key matching got: notwiiu, nodisckey, nocommonkey,
+// ready, or corrupt), or a probe that could not settle at all.
+sealed interface WiiuProbe {
+    data class Failed(val reason: String) : WiiuProbe
+    data class Parsed(val info: WiiuInfo) : WiiuProbe
+}
+
+data class WiiuTitle(
+    val titleId: String = "",
+    val version: Int = 0,
+    val name: String = "",
+    val shortName: String = "",
+    val publisher: String = "",
+    val dataBytes: Long = 0,
+    val fileCount: Int = 0,
+)
+
+data class WiiuInfo(
+    val container: String = "",
+    val fileSize: Long = 0,
+    val imageSize: Long = 0,
+    val sectorSize: Int = 0,
+    val productCode: String = "",
+    val regionHint: String = "",
+    val state: String = "",
+    val discKeyIndex: Int = -1,
+    val commonKeyIndex: Int = -1,
+    val partitions: List<String> = emptyList(),
+    val titles: List<WiiuTitle> = emptyList(),
+    val dataBytes: Long = 0,
+    // Raw bytes of the first GM title's meta/iconTex.tga (tier 2
+    // only); decoding it is the caller's job.
+    val iconBytes: ByteArray? = null,
+) {
+    val isWiiu: Boolean get() = container.isNotEmpty()
+    val ready: Boolean get() = state == "ready"
+
+    companion object {
+        fun fromNative(raw: String?, iconBytes: ByteArray? = null): WiiuInfo? {
+            if (raw.isNullOrBlank()) return null
+            val kv = mutableMapOf<String, String>()
+            for (line in raw.lines()) {
+                val cut = line.indexOf('=')
+                if (cut <= 0) continue
+                kv[line.substring(0, cut).trim()] = line.substring(cut + 1).trim()
+            }
+            val state = kv["state"] ?: return null
+            val titles = mutableListOf<WiiuTitle>()
+            var i = 0
+            while (true) {
+                val titleId = kv["title.$i.titleId"] ?: break
+                titles += WiiuTitle(
+                    titleId = titleId,
+                    version = kv["title.$i.version"]?.toIntOrNull() ?: 0,
+                    name = kv["title.$i.name"] ?: "",
+                    shortName = kv["title.$i.shortName"] ?: "",
+                    publisher = kv["title.$i.publisher"] ?: "",
+                    dataBytes = kv["title.$i.dataBytes"]?.toLongOrNull() ?: 0,
+                    fileCount = kv["title.$i.fileCount"]?.toIntOrNull() ?: 0,
+                )
+                i++
+            }
+            return WiiuInfo(
+                container = kv["container"] ?: "",
+                fileSize = kv["fileSize"]?.toLongOrNull() ?: 0,
+                imageSize = kv["imageSize"]?.toLongOrNull() ?: 0,
+                sectorSize = kv["sectorSize"]?.toIntOrNull() ?: 0,
+                productCode = kv["productCode"] ?: "",
+                regionHint = kv["regionHint"] ?: "",
+                state = state,
+                discKeyIndex = kv["discKeyIndex"]?.toIntOrNull() ?: -1,
+                commonKeyIndex = kv["commonKeyIndex"]?.toIntOrNull() ?: -1,
+                partitions = kv["partitions"]
+                    ?.split(',')?.filter { it.isNotEmpty() } ?: emptyList(),
+                titles = titles,
+                dataBytes = kv["dataBytes"]?.toLongOrNull() ?: 0,
+                iconBytes = iconBytes,
+            )
+        }
+    }
+
+    // ByteArray field: keep generated equals/hashCode out of it.
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is WiiuInfo) return false
+        return container == other.container && fileSize == other.fileSize &&
+            imageSize == other.imageSize && sectorSize == other.sectorSize &&
+            productCode == other.productCode && regionHint == other.regionHint &&
+            state == other.state && discKeyIndex == other.discKeyIndex &&
+            commonKeyIndex == other.commonKeyIndex &&
+            partitions == other.partitions && titles == other.titles &&
+            dataBytes == other.dataBytes &&
+            (iconBytes?.contentEquals(other.iconBytes) ?: (other.iconBytes == null))
+    }
+
+    override fun hashCode(): Int {
+        var r = container.hashCode()
+        r = 31 * r + fileSize.hashCode()
+        r = 31 * r + imageSize.hashCode()
+        r = 31 * r + sectorSize
+        r = 31 * r + productCode.hashCode()
+        r = 31 * r + regionHint.hashCode()
+        r = 31 * r + state.hashCode()
+        r = 31 * r + discKeyIndex
+        r = 31 * r + commonKeyIndex
+        r = 31 * r + partitions.hashCode()
+        r = 31 * r + titles.hashCode()
+        r = 31 * r + dataBytes.hashCode()
+        r = 31 * r + (iconBytes?.contentHashCode() ?: 0)
+        return r
     }
 }

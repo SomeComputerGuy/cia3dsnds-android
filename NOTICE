@@ -17,6 +17,13 @@ This product includes software developed by:
   by Rafael Vuijk (DarkFader) and devkitPro contributors (vendored under
   native/third_party/ndstool/; the vendored files carry no copyright
   line, crc.cpp/crc.h name Rafael Vuijk as author)
+- zstd (https://github.com/facebook/zstd, release v1.5.7), BSD 3-Clause
+  license (the BSD-3 part of its dual BSD-3/GPL-2 licensing; vendored
+  under native/third_party/zstd/, lib/ only, unmodified)
+- ZArchive (https://github.com/Exzap/ZArchive, commit
+  965b66c8d67b6b7e30fd63b3b75aa91a99ff303b), MIT No Attribution license
+  (vendored under native/third_party/zarchive/, unmodified; its
+  sha_256.c is public domain)
 
 The bundled seeddb.bin is a data file of encryption seeds (title ID / seed
 pairs) generated from console system data with d0k3's SEEDconv

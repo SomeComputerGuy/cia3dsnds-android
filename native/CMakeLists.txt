@@ -232,6 +232,44 @@ add_library(ndstool_static STATIC
 target_include_directories(ndstool_static PUBLIC ${NDSTOOL_ROOT}/source)
 target_compile_options(ndstool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 
+
+#-----------------------------------------------------------------------------
+# zstd (facebook/zstd v1.5.7, BSD-3-Clause; see NOTICE) and ZArchive
+# (Exzap/ZArchive, MIT-0; see NOTICE), vendored unmodified under
+# third_party/. ZArchive needs both its writer (the WUA export path)
+# and reader; both are built here so the shared library carries the
+# reader for future WUA input support. The standalone tool's main()
+# is not built.
+#-----------------------------------------------------------------------------
+set(ZSTD_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib)
+file(GLOB ZSTD_SOURCES
+    "${ZSTD_ROOT}/common/*.c"
+    "${ZSTD_ROOT}/compress/*.c"
+    "${ZSTD_ROOT}/decompress/*.c"
+    "${ZSTD_ROOT}/dictBuilder/*.c"
+)
+add_library(zstd_static STATIC ${ZSTD_SOURCES})
+target_include_directories(zstd_static PUBLIC
+    ${ZSTD_ROOT}
+    ${ZSTD_ROOT}/common
+    ${ZSTD_ROOT}/compress
+    ${ZSTD_ROOT}/decompress
+    ${ZSTD_ROOT}/dictBuilder
+)
+target_compile_options(zstd_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
+# The x86_64 BMI2 assembly fast loop is not built; the C loop is.
+target_compile_definitions(zstd_static PRIVATE ZSTD_DISABLE_ASM=1)
+
+set(ZARCHIVE_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive)
+add_library(zarchive_static STATIC
+    ${ZARCHIVE_ROOT}/src/zarchivewriter.cpp
+    ${ZARCHIVE_ROOT}/src/zarchivereader.cpp
+    ${ZARCHIVE_ROOT}/src/sha_256.c
+)
+target_include_directories(zarchive_static PUBLIC ${ZARCHIVE_ROOT}/include)
+target_compile_options(zarchive_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
+target_link_libraries(zarchive_static PUBLIC zstd_static)
+
 #-----------------------------------------------------------------------------
 # Our code: NCCH-flags patcher, NDS core (secure-area via the vendored
 # ndstool_static above, DSi modcrypt in patch/nds_modcrypt.c) and the
@@ -240,6 +278,10 @@ target_compile_options(ndstool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 add_library(cia3ds SHARED
     jni/cia3ds_jni.cpp
     jni/nds_jni.cpp
+    jni/wiiu_jni.cpp
+    wiiu/wud_image.cpp
+    wiiu/wiiu_disc.cpp
+    wiiu/wiiu_ops.cpp
     jni/metadata_sniff.cpp
     jni/twl_cia.cpp
     patch/ncch_flags.c
@@ -257,6 +299,8 @@ target_link_libraries(cia3ds PRIVATE
     makerom_static
     mbedtls_static
     ndstool_static
+    zstd_static
+    zarchive_static
     cia3ds_hw_aes_static
     log
     android

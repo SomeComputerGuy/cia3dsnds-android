@@ -1,0 +1,216 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "../jni/log.h"
+#include "wud_image.h"
+
+/* Disc parsing for WUD/WUX images, written from the format spec
+ * (RESEARCH.md section 1; verified against Cemu's FST.cpp/ncrypto.cpp
+ * and JNUSLib). Cemu is MPL-2.0 and its code is reference only here.
+ *
+ * Return codes from this layer are the process return codes of
+ * RESEARCH.md 6.1 (13 cancelled, 30 not a Wii U image, 31 disc key,
+ * 32 common key, 33 I/O, 34 corrupt), plus two internal values the
+ * probe maps onto them: a disc key that decrypts the partition table
+ * head correctly but whose table is malformed is 34, and an FST
+ * whose magic does not decrypt is reported as its own value so the
+ * common-key trial can tell "wrong key" (32) from structural damage
+ * past a proven key (34). */
+
+using WiiuKey = std::array<uint8_t, 16>;
+
+inline void wiiuZeroize(void *p, size_t n) {
+    volatile uint8_t *v = static_cast<volatile uint8_t *>(p);
+    for (size_t i = 0; i < n; i++) v[i] = 0;
+}
+inline void wiiuZeroize(WiiuKey &k) { wiiuZeroize(k.data(), k.size()); }
+
+/* Internal-only result: the FST header magic did not decrypt to
+ * "FST\0" under the key that was tried. */
+constexpr int kWiiuBadFstMagic = 36;
+
+struct WiiuEnv {
+    const Log *log = nullptr;
+    std::function<bool()> cancelled;
+    /* done/total are byte counts of the work the caller is doing. */
+    std::function<void(uint64_t done, uint64_t total, const std::string &msg)> progress;
+
+    bool isCancelled() const { return cancelled && cancelled(); }
+    void post(uint64_t done, uint64_t total, const std::string &msg) const {
+        if (progress) progress(done, total, msg);
+    }
+};
+
+struct WiiuPartition {
+    std::string name; /* up to first NUL in the 31-byte field */
+    uint32_t sector = 0; /* start in 0x8000 sectors from image start */
+    uint64_t byteOffset = 0;
+};
+
+struct WiiuPartitionHeader {
+    uint32_t magic = 0;
+    uint32_t sectorSize = 0;
+    uint32_t h3HashNum = 0;
+    uint32_t fstSize = 0;
+    uint32_t fstSector = 0; /* relative to partition start, 0x8000 units */
+    uint8_t fstHashType = 0;
+    uint8_t fstEncryptionType = 0;
+    uint64_t partitionByteOffset = 0;
+};
+
+struct WiiuTicket {
+    uint64_t titleId = 0;
+    uint16_t version = 0;
+    uint32_t deviceId = 0;
+    bool personalized = false;
+    uint8_t encryptedTitleKey[16] = {};
+};
+
+struct WiiuTmd {
+    uint64_t titleId = 0;
+    uint16_t version = 0;
+    uint16_t contentCount = 0;
+};
+
+struct WiiuCluster {
+    uint32_t offsetSectors = 0; /* relative to partition start */
+    uint32_t size = 0;          /* bytes on disc */
+    uint64_t ownerTitleId = 0;
+    uint32_t groupId = 0;
+    uint8_t hashMode = 0; /* 0 raw, 1 raw stream, 2 hashed interleaved */
+};
+
+struct WiiuFileEntry {
+    uint32_t index = 0;
+    bool isDir = false;
+    bool isLink = false;
+    std::string name;
+    std::string path; /* full path from the root, dirs without trailing '/' */
+    uint32_t offset = 0; /* files: in offsetFactor units; dirs: parent index */
+    uint32_t size = 0;   /* files: bytes; dirs: end index */
+    uint16_t clusterIndex = 0;
+};
+
+struct WiiuFst {
+    uint32_t offsetFactor = 0;
+    bool hashDisabled = false;
+    uint64_t partitionByteOffset = 0;
+    std::vector<WiiuCluster> clusters;
+    std::vector<WiiuFileEntry> entries;
+    /* The partition key this volume was opened with. Wiped by the
+     * destructor; moved-from volumes are wiped too (std::array move
+     * copies, the source copy is then zeroed, the destination keeps
+     * its own). */
+    WiiuKey key{};
+    bool hasKey = false;
+
+    WiiuFst() = default;
+    WiiuFst(const WiiuFst &) = delete;
+    WiiuFst &operator=(const WiiuFst &) = delete;
+    WiiuFst(WiiuFst &&other) noexcept { moveFrom(other); }
+    WiiuFst &operator=(WiiuFst &&other) noexcept {
+        if (this != &other) {
+            wipe();
+            moveFrom(other);
+        }
+        return *this;
+    }
+    ~WiiuFst() { wipe(); }
+
+    void wipe() {
+        if (hasKey) wiiuZeroize(key);
+        hasKey = false;
+    }
+
+    const WiiuFileEntry *find(const std::string &path) const {
+        for (const auto &e : entries) {
+            if (!e.isDir && e.path == path) return &e;
+        }
+        return nullptr;
+    }
+
+private:
+    void moveFrom(WiiuFst &other) {
+        offsetFactor = other.offsetFactor;
+        hashDisabled = other.hashDisabled;
+        partitionByteOffset = other.partitionByteOffset;
+        clusters = std::move(other.clusters);
+        entries = std::move(other.entries);
+        key = other.key;
+        hasKey = other.hasKey;
+        other.wipe();
+    }
+};
+
+enum class WiiuDetect {
+    NotWiiu,
+    Wiiu,
+    Corrupt,
+};
+
+/* Tier-0 detection: header B magic at 0x10000 through the image
+ * reader (so a .wux is read via its index). Fills the plaintext
+ * product code and its region hint when a Wii U image is found. */
+WiiuDetect wiiuDetect(WudImage &image, std::string &productCode,
+                      std::string &regionHint);
+
+/* Try one disc-key candidate: decrypt the first partition-table
+ * block (IV 0) and require the table magic + block size, then parse
+ * the whole decrypted sector. Returns 0 when the key is proven
+ * (partitions filled), 31 when it is simply wrong, 34 when the key
+ * is right but the table is malformed, 33 on I/O failure. */
+int wiiuTryDiscKey(WudImage &image, const WiiuKey &candidate,
+                   std::vector<WiiuPartition> *partitionsOut);
+
+int wiiuReadPartitionHeader(WudImage &image, const WiiuPartition &part,
+                            WiiuPartitionHeader &out);
+
+/* Read, decrypt (IV 0) and parse one partition's FST under `key`.
+ * Returns 0, 33 (I/O), 34 (malformed past the header), or
+ * kWiiuBadFstMagic when the FST magic did not decrypt. */
+int wiiuLoadFst(WudImage &image, const WiiuPartitionHeader &header,
+                const WiiuKey &key, WiiuFst &out);
+
+bool wiiuParseTicket(const uint8_t *data, size_t len, WiiuTicket &out);
+bool wiiuParseTmd(const uint8_t *data, size_t len, WiiuTmd &out);
+
+/* AES-128-CBC unwrap of a ticket's title key under a common-key
+ * candidate (IV = title ID big-endian + 8 zero bytes). */
+void wiiuUnwrapTitleKey(const WiiuTicket &ticket, const WiiuKey &commonKey,
+                        WiiuKey &titleKeyOut);
+
+/* Read [offset, offset+len) of one file (len already clamped to the
+ * file size by the caller), decrypting raw or hashed clusters and
+ * verifying each hashed block's H0 (SHA-1) as it is read: a mismatch
+ * is corrupt data (34), never silently returned plaintext. */
+int wiiuReadFileAt(WudImage &image, const WiiuFst &fst,
+                   const WiiuFileEntry &entry, uint64_t offset,
+                   uint8_t *buf, size_t len);
+
+/* Stream one whole file in <=64 KiB plaintext chunks, polling the
+ * cancel flag between chunks. The sink returns false to abort on a
+ * write failure (reported as 33). */
+int wiiuStreamFile(WudImage &image, const WiiuFst &fst,
+                   const WiiuFileEntry &entry, const WiiuEnv &env,
+                   const std::function<bool(const uint8_t *, size_t)> &sink);
+
+/* Read a whole (small) file into memory. found=false when the path
+ * is absent; otherwise rc is 0/13/33/34 from the read itself. */
+int wiiuExtractFile(WudImage &image, const WiiuFst &fst,
+                    const std::string &path, size_t maxBytes,
+                    const WiiuEnv &env, std::vector<uint8_t> &out,
+                    bool &found);
+
+/* "<name>".." </name>" content of the first occurrence, for the flat
+ * meta.xml/app.xml documents Cemu parses with an XML parser. Values
+ * are taken verbatim (no entity decoding beyond the five standard
+ * ones); false when the tag is absent or unterminated. */
+bool wiiuXmlTag(const std::string &xml, const char *tag, std::string &out);
+
+/* Hex parse for app.xml title_id/title_version (both hex there). */
+bool wiiuParseHexU64(const std::string &text, uint64_t &out);

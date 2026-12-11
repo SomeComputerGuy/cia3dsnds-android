@@ -1,0 +1,859 @@
+/* Wii U probe and process ops: WUA export through ZArchive, and the
+ * WUD <-> WUX container conversions. Formats per RESEARCH.md
+ * sections 1.4/1.5/5/6.1, verified against Cemu's wud.cpp/FST.cpp,
+ * JNUSLib's WUDService (WUX writing order) and ZArchive's writer API.
+ *
+ * Page-cache hygiene follows copy_file.h: every 64 MiB written to the
+ * output is synced and dropped behind the writer, and the image
+ * reader drops consumed input windows the same way. The cancel flag
+ * is polled at least once per MiB everywhere (per 32 KiB sector or
+ * 64 KiB chunk in practice). Key material lives in WiiuKey copies
+ * that are wiped on every exit path and never reaches a log line. */
+
+#include "wiiu_ops.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdarg>
+#include <cstring>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <utility>
+
+#include <mbedtls/sha256.h>
+#include <zarchive/zarchivewriter.h>
+
+#include "../jni/copy_file.h"
+
+namespace {
+
+constexpr uint64_t kCacheWindow = 64ull * 1024 * 1024;
+constexpr uint32_t kWuxSectorSize = 0x8000;
+
+void logf(const WiiuEnv &env, const char *fmt, ...) {
+    if (!env.log) return;
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    env.log->emit(buf);
+}
+
+bool writeAllFd(int fd, const uint8_t *buf, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, buf + done, len - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        done += (size_t)n;
+    }
+    return true;
+}
+
+bool pwriteAllFd(int fd, const uint8_t *buf, size_t len, uint64_t off) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pwrite(fd, buf + done, len - done, (off_t)(off + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        done += (size_t)n;
+    }
+    return true;
+}
+
+bool preadAllFd(int fd, uint8_t *buf, size_t len, uint64_t off) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, buf + done, len - done, (off_t)(off + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        done += (size_t)n;
+    }
+    return true;
+}
+
+/* Regular outputs get an fdatasync so delayed writeback errors
+ * (out of space, size limits) surface as failures here; the synced
+ * pages are then dropped from the cache. Pipes have nothing to sync. */
+bool flushFd(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return true; /* nothing meaningful to sync */
+    if (!S_ISREG(st.st_mode)) return true;
+    while (fdatasync(fd) != 0) {
+        if (errno == EINTR) continue;
+        if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS) return true;
+        return false;
+    }
+    copy_file_detail::drop_cache_behind(fd, 0, 0);
+    return true;
+}
+
+std::string sanitizeValue(const std::string &value) {
+    std::string out = value;
+    for (char &c : out) {
+        unsigned char u = (unsigned char)c;
+        if (u < 0x20 || u == 0x7F) c = ' ';
+    }
+    return out;
+}
+
+bool startsWith(const std::string &s, const char *prefix) {
+    size_t n = std::strlen(prefix);
+    return s.size() >= n && s.compare(0, n, prefix) == 0;
+}
+
+std::string siPath(int partitionIndex, const char *file) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%02x/%s", partitionIndex, file);
+    return buf;
+}
+
+/* One GM partition fully opened for the keyed paths. The FST owns a
+ * copy of the title key and wipes it; `ticketKey` scratch copies are
+ * wiped by the opener right after each load. */
+struct GmVolume {
+    int partitionIndex = -1;
+    std::string partitionName;
+    WiiuPartitionHeader header;
+    WiiuTicket ticket;
+    WiiuTmd tmd;
+    bool hasTmd = false;
+    WiiuFst fst;
+};
+
+struct OpenDisc {
+    WudImage image;
+    std::string productCode;
+    std::string regionHint;
+    std::vector<WiiuPartition> partitions;
+    int siIndex = -1;
+    WiiuFst siFst;
+    std::vector<GmVolume> gms;
+    WiiuKey discKey{};
+    bool hasDiscKey = false;
+
+    ~OpenDisc() {
+        if (hasDiscKey) wiiuZeroize(discKey);
+    }
+};
+
+/* Common steps for every keyed open after detection: prove the disc
+ * key, load the SI volume, and collect each GM partition's ticket
+ * (the title key itself is unwrapped by the caller: the probe trials
+ * several common-key candidates, the process ops use the one given).
+ * Returns 0/31/33/34. */
+int openDiscBase(WudImage &image, const WiiuKey &discKey, const WiiuEnv &env,
+                 OpenDisc &disc) {
+    WiiuDetect det = wiiuDetect(image, disc.productCode, disc.regionHint);
+    if (det == WiiuDetect::NotWiiu) return kWiiuNotWiiu;
+    if (det == WiiuDetect::Corrupt) return kWiiuCorrupt;
+
+    int rc = wiiuTryDiscKey(image, discKey, &disc.partitions);
+    if (rc != 0) return rc; /* 31 wrong key, 34 proven-but-malformed */
+
+    disc.discKey = discKey;
+    disc.hasDiscKey = true;
+
+    for (size_t i = 0; i < disc.partitions.size(); i++) {
+        if (startsWith(disc.partitions[i].name, "SI")) {
+            if (disc.siIndex >= 0) return kWiiuCorrupt; /* two SI partitions */
+            disc.siIndex = (int)i;
+        }
+    }
+    bool anyGm = false;
+    for (const auto &p : disc.partitions) {
+        if (startsWith(p.name, "GM")) anyGm = true;
+    }
+    if (disc.siIndex < 0 || !anyGm) return kWiiuCorrupt;
+
+    WiiuPartitionHeader siHeader;
+    rc = wiiuReadPartitionHeader(image, disc.partitions[disc.siIndex], siHeader);
+    if (rc != 0) return rc;
+    rc = wiiuLoadFst(image, siHeader, discKey, disc.siFst);
+    if (rc == kWiiuBadFstMagic) return kWiiuCorrupt;
+    if (rc != 0) return rc;
+
+    for (size_t i = 0; i < disc.partitions.size(); i++) {
+        const WiiuPartition &part = disc.partitions[i];
+        if (!startsWith(part.name, "GM")) continue;
+        GmVolume gm;
+        gm.partitionIndex = (int)i;
+        gm.partitionName = part.name;
+        rc = wiiuReadPartitionHeader(image, part, gm.header);
+        if (rc != 0) return rc;
+
+        std::vector<uint8_t> ticketData;
+        bool found = false;
+        rc = wiiuExtractFile(image, disc.siFst, siPath((int)i, "title.tik"),
+                             1024 * 1024, env, ticketData, found);
+        if (rc != 0) return rc;
+        if (!found || !wiiuParseTicket(ticketData.data(), ticketData.size(),
+                                       gm.ticket)) {
+            return kWiiuCorrupt;
+        }
+        wiiuZeroize(ticketData.data(), ticketData.size());
+        if (gm.ticket.personalized) {
+            logf(env, "wiiu: ticket for partition %s is personalized to a console; not supported",
+                 part.name.c_str());
+            return kWiiuCorrupt;
+        }
+        std::vector<uint8_t> tmdData;
+        rc = wiiuExtractFile(image, disc.siFst, siPath((int)i, "title.tmd"),
+                             1024 * 1024, env, tmdData, found);
+        if (rc == 0 && found &&
+            wiiuParseTmd(tmdData.data(), tmdData.size(), gm.tmd)) {
+            gm.hasTmd = true;
+        }
+        disc.gms.push_back(std::move(gm));
+    }
+    return 0;
+}
+
+/* Load one GM volume's FST under the common key. A badmagic result
+ * (title key wrong, so the common key is wrong) is reported as 32;
+ * the caller decides whether a later partition failing that way is
+ * still a key problem or corruption. */
+int loadGmFst(OpenDisc &disc, GmVolume &gm, const WiiuKey &commonKey) {
+    WiiuKey titleKey{};
+    wiiuUnwrapTitleKey(gm.ticket, commonKey, titleKey);
+    int rc = wiiuLoadFst(disc.image, gm.header, titleKey, gm.fst);
+    wiiuZeroize(titleKey);
+    if (rc == kWiiuBadFstMagic) return kWiiuCommonKey;
+    return rc;
+}
+
+uint64_t gmDataBytes(const WiiuFst &fst, uint32_t *fileCountOut) {
+    uint64_t total = 0;
+    uint32_t count = 0;
+    for (const auto &e : fst.entries) {
+        if (!e.isDir && !e.isLink) {
+            total += e.size;
+            count++;
+        }
+    }
+    if (fileCountOut) *fileCountOut = count;
+    return total;
+}
+
+std::string metaField(const std::vector<uint8_t> &xmlData, const char *tag) {
+    if (xmlData.empty()) return "";
+    std::string xml((const char *)xmlData.data(), xmlData.size());
+    std::string value;
+    if (!wiiuXmlTag(xml, tag, value)) return "";
+    for (char &c : value) {
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+    }
+    return value;
+}
+
+/* ---------------- probe ---------------- */
+
+int probeImpl(int fd, const std::vector<WiiuKey> &candidates,
+              const WiiuEnv &env, WiiuProbeInfo &out) {
+    out = WiiuProbeInfo{};
+    WudImage image;
+    WiiuReadStatus st = image.open(fd);
+    out.fileSize = image.fileSize();
+    out.imageSize = image.imageSize();
+    out.sectorSize = image.sectorSize();
+    out.isWux = image.isWux();
+    if (st == WiiuReadStatus::IoError) {
+        out.probeFailed = true;
+        return kWiiuIo;
+    }
+    if (st == WiiuReadStatus::Corrupt) {
+        out.state = "corrupt";
+        return 0;
+    }
+
+    std::string product, hint;
+    WiiuDetect det = wiiuDetect(image, product, hint);
+    out.productCode = product;
+    out.regionHint = hint;
+    if (det == WiiuDetect::NotWiiu) {
+        out.state = "notwiiu";
+        return 0;
+    }
+    if (det == WiiuDetect::Corrupt) {
+        out.state = "corrupt";
+        return 0;
+    }
+    out.isWiiu = true;
+
+    /* Tier 1: prove a disc key candidate against the partition table. */
+    std::vector<WiiuPartition> partitions;
+    int discIdx = -1;
+    for (size_t i = 0; i < candidates.size(); i++) {
+        if (env.isCancelled()) {
+            out.probeFailed = true;
+            return kWiiuCancelled;
+        }
+        std::vector<WiiuPartition> trial;
+        int rc = wiiuTryDiscKey(image, candidates[i], &trial);
+        if (rc == 0) {
+            discIdx = (int)i;
+            partitions = std::move(trial);
+            break;
+        }
+        if (rc == kWiiuCorrupt) {
+            out.discKeyIndex = (int)i;
+            out.state = "corrupt";
+            return 0;
+        }
+        if (rc == kWiiuIo) {
+            out.probeFailed = true;
+            return kWiiuIo;
+        }
+    }
+    if (discIdx < 0) {
+        out.state = "nodisckey";
+        return 0;
+    }
+    out.discKeyIndex = discIdx;
+    for (const auto &p : partitions) out.partitions.push_back(p.name);
+
+    /* OpenDiscBase re-proves the same key and loads SI + tickets; its
+     * failures at this point are corruption, not key problems. */
+    /* Reopen through the disc object: openDiscBase and the GM loads
+     * read through disc.image, while the trial above used its own. */
+    OpenDisc disc;
+    WiiuReadStatus rst = disc.image.open(fd);
+    if (rst != WiiuReadStatus::Ok) {
+        out.state = "corrupt";
+        return 0;
+    }
+    int rc = openDiscBase(disc.image, candidates[discIdx], env, disc);
+    if (rc != 0) {
+        out.state = "corrupt";
+        return 0;
+    }
+    out.productCode = disc.productCode;
+    out.regionHint = disc.regionHint;
+    out.fileSize = disc.image.fileSize();
+    out.imageSize = disc.image.imageSize();
+    out.sectorSize = disc.image.sectorSize();
+    out.isWux = disc.image.isWux();
+
+    for (const auto &gm : disc.gms) {
+        WiiuTitleProbe t;
+        t.titleId = gm.hasTmd ? gm.tmd.titleId : gm.ticket.titleId;
+        t.version = gm.hasTmd ? gm.tmd.version : gm.ticket.version;
+        out.titles.push_back(std::move(t));
+    }
+    if (disc.gms.empty()) {
+        out.state = "corrupt";
+        return 0;
+    }
+
+    /* Tier 2: prove a common-key candidate by decrypting the first
+     * GM partition's FST (its "FST\0" magic is the proof). */
+    int commonIdx = -1;
+    for (size_t i = 0; i < candidates.size() && disc.gms[0].fst.entries.empty(); i++) {
+        if (env.isCancelled()) {
+            out.probeFailed = true;
+            return kWiiuCancelled;
+        }
+        int lrc = loadGmFst(disc, disc.gms[0], candidates[i]);
+        if (lrc == 0) {
+            commonIdx = (int)i;
+            break;
+        }
+        disc.gms[0].fst.wipe();
+        if (lrc != kWiiuCommonKey && lrc != kWiiuCorrupt && lrc != kWiiuIo) {
+            /* unreachable today; keep the trial going on any failure */
+        }
+    }
+    if (commonIdx < 0) {
+        out.state = "nocommonkey";
+        return 0;
+    }
+    out.commonKeyIndex = commonIdx;
+
+    for (size_t gi = 1; gi < disc.gms.size(); gi++) {
+        int lrc = loadGmFst(disc, disc.gms[gi], candidates[commonIdx]);
+        if (lrc != 0) {
+            out.state = "corrupt";
+            return 0;
+        }
+    }
+
+    uint64_t totalData = 0;
+    for (size_t gi = 0; gi < disc.gms.size(); gi++) {
+        GmVolume &gm = disc.gms[gi];
+        uint32_t count = 0;
+        uint64_t bytes = gmDataBytes(gm.fst, &count);
+        out.titles[gi].dataBytes = bytes;
+        out.titles[gi].fileCount = count;
+        totalData += bytes;
+
+        std::vector<uint8_t> metaData;
+        bool found = false;
+        int erc = wiiuExtractFile(disc.image, gm.fst, "meta/meta.xml",
+                                  256 * 1024, env, metaData, found);
+        if (erc == 0 && found) {
+            out.titles[gi].name = metaField(metaData, "longname_en");
+            out.titles[gi].shortName = metaField(metaData, "shortname_en");
+            out.titles[gi].publisher = metaField(metaData, "publisher_en");
+            if (out.titles[gi].name.empty()) {
+                out.titles[gi].name = out.titles[gi].shortName;
+            }
+        }
+        if (gi == 0) {
+            std::vector<uint8_t> iconData;
+            erc = wiiuExtractFile(disc.image, gm.fst, "meta/iconTex.tga",
+                                  4 * 1024 * 1024, env, iconData, found);
+            if (erc == 0 && found) out.icon = std::move(iconData);
+        }
+    }
+    out.dataBytes = totalData;
+    out.state = "ready";
+    return 0;
+}
+
+/* ---------------- WUA export ---------------- */
+
+struct WuaCtx {
+    int fd = -1;
+    bool error = false;
+    uint64_t windowStart = 0;
+    uint64_t windowLen = 0;
+};
+
+void wuaNewFile(int32_t partIndex, void *ctx) {
+    /* The writer only ever asks for part -1 (the single output). */
+    if (partIndex != -1) static_cast<WuaCtx *>(ctx)->error = true;
+}
+
+void wuaWrite(const void *data, size_t length, void *ctxPtr) {
+    WuaCtx *ctx = static_cast<WuaCtx *>(ctxPtr);
+    if (ctx->error) return;
+    if (!writeAllFd(ctx->fd, (const uint8_t *)data, length)) {
+        ctx->error = true;
+        return;
+    }
+    ctx->windowLen += length;
+    if (ctx->windowLen >= kCacheWindow) {
+        copy_file_detail::drop_cache_behind(ctx->fd, ctx->windowStart,
+                                            kCacheWindow);
+        ctx->windowStart += kCacheWindow;
+        ctx->windowLen -= kCacheWindow;
+    }
+}
+
+int processWua(int inFd, int outFd, const WiiuKey *discKey,
+               const WiiuKey *commonKey, const WiiuEnv &env) {
+    if (!discKey) return kWiiuDiscKey;
+    if (!commonKey) return kWiiuCommonKey;
+
+    OpenDisc disc;
+    WiiuReadStatus st = disc.image.open(inFd);
+    if (st == WiiuReadStatus::IoError) return kWiiuIo;
+    if (st == WiiuReadStatus::Corrupt) return kWiiuCorrupt;
+    int rc = openDiscBase(disc.image, *discKey, env, disc);
+    if (rc != 0) return rc;
+    for (size_t gi = 0; gi < disc.gms.size(); gi++) {
+        int lrc = loadGmFst(disc, disc.gms[gi], *commonKey);
+        if (lrc != 0) {
+            /* The first GM partition failing its FST magic means the
+             * common key is wrong; later ones are corrupt data. */
+            if (lrc == kWiiuCommonKey && gi == 0) return kWiiuCommonKey;
+            if (lrc == kWiiuCommonKey) return kWiiuCorrupt;
+            return lrc;
+        }
+    }
+
+    uint64_t totalData = 0;
+    for (const auto &gm : disc.gms) totalData += gmDataBytes(gm.fst, nullptr);
+
+    WuaCtx ctx;
+    ctx.fd = outFd;
+    ZArchiveWriter writer(wuaNewFile, wuaWrite, &ctx);
+
+    uint64_t doneBytes = 0;
+    int lastPercent = -1;
+    std::string lastMsg;
+    auto postProgress = [&](const std::string &msg) {
+        int pct = totalData ? (int)(doneBytes * 100 / totalData) : 100;
+        if (pct != lastPercent || msg != lastMsg) {
+            lastPercent = pct;
+            lastMsg = msg;
+            env.post(doneBytes, totalData, msg);
+        }
+    };
+
+    for (auto &gm : disc.gms) {
+        if (env.isCancelled()) return kWiiuCancelled;
+        /* Folder name from code/app.xml (title_id/title_version as
+         * hex, Cemu TitleInfo.cpp), falling back to TMD then ticket. */
+        uint64_t folderId = gm.hasTmd ? gm.tmd.titleId : gm.ticket.titleId;
+        uint32_t folderVer = gm.hasTmd ? gm.tmd.version : gm.ticket.version;
+        std::vector<uint8_t> appData;
+        bool found = false;
+        int erc = wiiuExtractFile(disc.image, gm.fst, "code/app.xml",
+                                  256 * 1024, env, appData, found);
+        if (erc == kWiiuCancelled) return kWiiuCancelled;
+        if (erc == 0 && found) {
+            std::string xml((const char *)appData.data(), appData.size());
+            std::string idText, verText;
+            uint64_t parsedId = 0, parsedVer = 0;
+            if (wiiuXmlTag(xml, "title_id", idText) &&
+                wiiuParseHexU64(idText, parsedId) && parsedId != 0) {
+                folderId = parsedId;
+            }
+            if (wiiuXmlTag(xml, "title_version", verText) &&
+                wiiuParseHexU64(verText, parsedVer)) {
+                folderVer = (uint32_t)(parsedVer & 0xFFFF);
+            }
+        }
+        char folderBuf[64];
+        std::snprintf(folderBuf, sizeof(folderBuf), "%016llx_v%u",
+                      (unsigned long long)folderId, folderVer);
+        std::string folder(folderBuf);
+        if (!writer.MakeDir(folder.c_str(), true)) return kWiiuIo;
+
+        std::vector<const WiiuFileEntry *> files;
+        for (const auto &e : gm.fst.entries) {
+            if (!e.isDir && !e.isLink) files.push_back(&e);
+        }
+        /* Disc order: reads stay sequential down the clusters. */
+        std::sort(files.begin(), files.end(),
+                  [](const WiiuFileEntry *a, const WiiuFileEntry *b) {
+                      if (a->clusterIndex != b->clusterIndex) {
+                          return a->clusterIndex < b->clusterIndex;
+                      }
+                      if (a->offset != b->offset) return a->offset < b->offset;
+                      return a->index < b->index;
+                  });
+
+        for (const WiiuFileEntry *entry : files) {
+            if (env.isCancelled()) return kWiiuCancelled;
+            std::string archivePath = folder + "/" + entry->path;
+            size_t slash = archivePath.rfind('/');
+            if (slash != std::string::npos) {
+                std::string parent = archivePath.substr(0, slash);
+                if (!writer.MakeDir(parent.c_str(), true)) return kWiiuIo;
+            }
+            if (!writer.StartNewFile(archivePath.c_str())) return kWiiuIo;
+            postProgress(archivePath);
+            int src = wiiuStreamFile(
+                disc.image, gm.fst, *entry, env,
+                [&](const uint8_t *data, size_t len) {
+                    writer.AppendData(data, len);
+                    if (ctx.error) return false;
+                    doneBytes += len;
+                    postProgress(archivePath);
+                    return true;
+                });
+            if (src == kWiiuCancelled) return kWiiuCancelled;
+            if (src != 0) return src;
+        }
+    }
+
+    writer.Finalize();
+    if (ctx.error) return kWiiuIo;
+    if (!flushFd(outFd)) return kWiiuIo;
+    env.post(totalData, totalData, "Done");
+    logf(env, "wiiu: WUA archive written (%llu bytes)",
+         (unsigned long long)totalData);
+    return 0;
+}
+
+/* ---------------- WUD -> WUX ---------------- */
+
+struct Sha256Key {
+    uint8_t digest[32];
+    bool operator==(const Sha256Key &o) const {
+        return std::memcmp(digest, o.digest, 32) == 0;
+    }
+};
+
+struct Sha256KeyHash {
+    size_t operator()(const Sha256Key &k) const {
+        uint64_t h = 1469598103934665603ull;
+        for (int i = 0; i < 32; i++) {
+            h = (h ^ k.digest[i]) * 1099511628211ull;
+        }
+        return (size_t)h;
+    }
+};
+
+void storeU32Le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+void storeU64Le(uint8_t *p, uint64_t v) {
+    storeU32Le(p, (uint32_t)v);
+    storeU32Le(p + 4, (uint32_t)(v >> 32));
+}
+
+int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
+    WudImage image;
+    WiiuReadStatus st = image.open(inFd);
+    if (st == WiiuReadStatus::IoError) return kWiiuIo;
+    if (st == WiiuReadStatus::Corrupt) return kWiiuCorrupt;
+    std::string product, hint;
+    WiiuDetect det = wiiuDetect(image, product, hint);
+    if (det == WiiuDetect::NotWiiu) return kWiiuNotWiiu;
+    if (det == WiiuDetect::Corrupt) return kWiiuCorrupt;
+    if (image.isWux()) return kWiiuNotWiiu;
+
+    /* Writing the index table seeks back over the sector array, so
+     * the output must be seekable (a pipe-backed SAF fd is not). */
+    errno = 0;
+    if (lseek(outFd, 0, SEEK_CUR) < 0) return kWiiuNotSeekable;
+
+    const uint32_t sectorSize = kWuxSectorSize;
+    const uint64_t imageSize = image.imageSize();
+    const uint64_t count = (imageSize + sectorSize - 1) / sectorSize;
+    const uint64_t indexBytes = count * 4;
+    const uint64_t rawArrayStart = 0x20 + indexBytes;
+    const uint64_t arrayStart =
+        (rawArrayStart + sectorSize - 1) / sectorSize * sectorSize;
+
+    uint8_t header[0x20] = {};
+    storeU32Le(header + 0, 0x30585557u); /* "WUX0" */
+    storeU32Le(header + 4, 0x1099d02eu);
+    storeU32Le(header + 8, sectorSize);
+    storeU64Le(header + 16, imageSize);
+    if (!pwriteAllFd(outFd, header, sizeof(header), 0)) {
+        return (errno == ESPIPE) ? kWiiuNotSeekable : kWiiuIo;
+    }
+    /* Zeroed index placeholder (JNUSLib writes the same, then seeks
+     * back); the gap up to the sector array reads as zeros. */
+    {
+        std::vector<uint8_t> zeros(1024 * 1024, 0);
+        uint64_t at = 0x20;
+        uint64_t left = indexBytes;
+        if (lseek(outFd, (off_t)at, SEEK_SET) < 0) return kWiiuNotSeekable;
+        while (left > 0) {
+            if (env.isCancelled()) return kWiiuCancelled;
+            size_t chunk = (size_t)std::min<uint64_t>(left, zeros.size());
+            if (!writeAllFd(outFd, zeros.data(), chunk)) return kWiiuIo;
+            at += chunk;
+            left -= chunk;
+        }
+        if (arrayStart > at) {
+            if (lseek(outFd, (off_t)arrayStart, SEEK_SET) < 0) {
+                return kWiiuNotSeekable;
+            }
+        }
+    }
+
+    std::unordered_map<Sha256Key, std::vector<uint32_t>, Sha256KeyHash> seen;
+    seen.reserve((size_t)std::min<uint64_t>(count, 1ull << 20));
+    std::vector<uint32_t> index((size_t)count, 0);
+    std::vector<uint8_t> sector(sectorSize);
+    std::vector<uint8_t> stored(sectorSize);
+    uint64_t appended = 0;
+    uint64_t outWindowStart = arrayStart;
+    uint64_t outWindowLen = 0;
+    int lastPercent = -1;
+
+    for (uint64_t i = 0; i < count; i++) {
+        if (env.isCancelled()) return kWiiuCancelled;
+        uint64_t logicalAt = i * sectorSize;
+        size_t logicalLen =
+            (size_t)std::min<uint64_t>(sectorSize, imageSize - logicalAt);
+        std::memset(sector.data(), 0, sectorSize);
+        WiiuReadStatus rst = image.readAt(logicalAt, sector.data(), logicalLen);
+        if (rst == WiiuReadStatus::IoError) return kWiiuIo;
+        if (rst != WiiuReadStatus::Ok) return kWiiuCorrupt;
+
+        Sha256Key hash{};
+        mbedtls_sha256(sector.data(), sectorSize, hash.digest, 0);
+        uint32_t physIdx = UINT32_MAX;
+        auto it = seen.find(hash);
+        if (it != seen.end()) {
+            for (uint32_t cand : it->second) {
+                uint64_t at = arrayStart + (uint64_t)cand * sectorSize;
+                if (!preadAllFd(outFd, stored.data(), sectorSize, at)) {
+                    return kWiiuIo;
+                }
+                if (std::memcmp(stored.data(), sector.data(), sectorSize) == 0) {
+                    physIdx = cand;
+                    break;
+                }
+            }
+        }
+        if (physIdx == UINT32_MAX) {
+            if (appended > 0xFFFFFFFFull) return kWiiuCorrupt;
+            if (!writeAllFd(outFd, sector.data(), sectorSize)) return kWiiuIo;
+            physIdx = (uint32_t)appended++;
+            seen[hash].push_back(physIdx);
+            outWindowLen += sectorSize;
+            if (outWindowLen >= kCacheWindow) {
+                copy_file_detail::drop_cache_behind(outFd, outWindowStart,
+                                                    kCacheWindow);
+                outWindowStart += kCacheWindow;
+                outWindowLen -= kCacheWindow;
+            }
+        }
+        index[(size_t)i] = physIdx;
+
+        uint64_t done = (i + 1) * sectorSize;
+        if (done > imageSize) done = imageSize;
+        int pct = imageSize ? (int)(done * 100 / imageSize) : 100;
+        if (pct != lastPercent) {
+            lastPercent = pct;
+            env.post(done, imageSize, "WUX");
+        }
+    }
+
+    /* Seek back and write the real index table. */
+    {
+        std::vector<uint8_t> buf(8192 * 4);
+        uint64_t entriesDone = 0;
+        while (entriesDone < count) {
+            if (env.isCancelled()) return kWiiuCancelled;
+            size_t n = (size_t)std::min<uint64_t>(count - entriesDone, 8192);
+            for (size_t k = 0; k < n; k++) {
+                storeU32Le(buf.data() + k * 4, index[(size_t)entriesDone + k]);
+            }
+            if (!pwriteAllFd(outFd, buf.data(), n * 4, 0x20 + entriesDone * 4)) {
+                return (errno == ESPIPE) ? kWiiuNotSeekable : kWiiuIo;
+            }
+            entriesDone += n;
+        }
+    }
+    if (!flushFd(outFd)) return kWiiuIo;
+    env.post(imageSize, imageSize, "Done");
+    logf(env, "wiiu: WUX written (%llu unique sectors of %llu)",
+         (unsigned long long)appended, (unsigned long long)count);
+    return 0;
+}
+
+/* ---------------- WUX -> WUD ---------------- */
+
+int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
+    WudImage image;
+    WiiuReadStatus st = image.open(inFd);
+    if (st == WiiuReadStatus::IoError) return kWiiuIo;
+    if (st == WiiuReadStatus::Corrupt) return kWiiuCorrupt;
+    if (!image.isWux()) return kWiiuNotWiiu;
+    std::string product, hint;
+    WiiuDetect det = wiiuDetect(image, product, hint);
+    if (det == WiiuDetect::NotWiiu) return kWiiuNotWiiu;
+    if (det == WiiuDetect::Corrupt) return kWiiuCorrupt;
+
+    const uint64_t imageSize = image.imageSize();
+    std::vector<uint8_t> buf(1024 * 1024);
+    uint64_t written = 0;
+    uint64_t outWindowStart = 0;
+    uint64_t outWindowLen = 0;
+    int lastPercent = -1;
+    while (written < imageSize) {
+        if (env.isCancelled()) return kWiiuCancelled;
+        size_t want = (size_t)std::min<uint64_t>(buf.size(), imageSize - written);
+        WiiuReadStatus rst = image.readAt(written, buf.data(), want);
+        if (rst == WiiuReadStatus::IoError) return kWiiuIo;
+        if (rst != WiiuReadStatus::Ok) return kWiiuCorrupt;
+        if (!writeAllFd(outFd, buf.data(), want)) return kWiiuIo;
+        written += want;
+        outWindowLen += want;
+        if (outWindowLen >= kCacheWindow) {
+            copy_file_detail::drop_cache_behind(outFd, outWindowStart,
+                                                kCacheWindow);
+            outWindowStart += kCacheWindow;
+            outWindowLen -= kCacheWindow;
+        }
+        int pct = imageSize ? (int)(written * 100 / imageSize) : 100;
+        if (pct != lastPercent) {
+            lastPercent = pct;
+            env.post(written, imageSize, "WUD");
+        }
+    }
+    if (!flushFd(outFd)) return kWiiuIo;
+    env.post(imageSize, imageSize, "Done");
+    logf(env, "wiiu: WUD written (%llu bytes)", (unsigned long long)imageSize);
+    return 0;
+}
+
+} // namespace
+
+int wiiuProbe(int fd, const std::vector<WiiuKey> &candidates,
+              const WiiuEnv &env, WiiuProbeInfo &out) {
+    return probeImpl(fd, candidates, env, out);
+}
+
+std::string wiiuProbeText(const WiiuProbeInfo &info) {
+    std::string s;
+    auto line = [&](const std::string &k, const std::string &v) {
+        s += k;
+        s += '=';
+        s += sanitizeValue(v);
+        s += '\n';
+    };
+    line("container", info.isWux ? "wux" : (info.isWiiu ? "wud" : ""));
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%llu",
+                      (unsigned long long)info.fileSize);
+        line("fileSize", buf);
+        std::snprintf(buf, sizeof(buf), "%llu",
+                      (unsigned long long)info.imageSize);
+        line("imageSize", buf);
+        std::snprintf(buf, sizeof(buf), "%u", info.sectorSize);
+        line("sectorSize", buf);
+    }
+    line("productCode", info.productCode);
+    line("regionHint", info.regionHint);
+    line("state", info.state);
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%d", info.discKeyIndex);
+        line("discKeyIndex", buf);
+        std::snprintf(buf, sizeof(buf), "%d", info.commonKeyIndex);
+        line("commonKeyIndex", buf);
+    }
+    {
+        std::string joined;
+        for (size_t i = 0; i < info.partitions.size(); i++) {
+            if (i) joined += ',';
+            joined += info.partitions[i];
+        }
+        line("partitions", joined);
+    }
+    for (size_t i = 0; i < info.titles.size(); i++) {
+        const WiiuTitleProbe &t = info.titles[i];
+        std::string base = "title." + std::to_string(i);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%016llx",
+                      (unsigned long long)t.titleId);
+        line(base + ".titleId", buf);
+        std::snprintf(buf, sizeof(buf), "%u", t.version);
+        line(base + ".version", buf);
+        if (info.state == "ready") {
+            line(base + ".name", t.name);
+            line(base + ".shortName", t.shortName);
+            line(base + ".publisher", t.publisher);
+            std::snprintf(buf, sizeof(buf), "%llu",
+                          (unsigned long long)t.dataBytes);
+            line(base + ".dataBytes", buf);
+            std::snprintf(buf, sizeof(buf), "%u", t.fileCount);
+            line(base + ".fileCount", buf);
+        }
+    }
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%llu",
+                      (unsigned long long)info.dataBytes);
+        line("dataBytes", buf);
+    }
+    if (!s.empty() && s.back() == '\n') s.pop_back();
+    return s;
+}
+
+int wiiuProcess(int inFd, int outFd, int op, const WiiuKey *discKey,
+                const WiiuKey *commonKey, const WiiuEnv &env) {
+    switch (op) {
+        case 1: return processWua(inFd, outFd, discKey, commonKey, env);
+        case 2: return processWudToWux(inFd, outFd, env);
+        case 3: return processWuxToWud(inFd, outFd, env);
+        default: return kWiiuNotWiiu;
+    }
+}

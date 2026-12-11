@@ -17,3 +17,7 @@
 # NdsInfoResult is likewise constructed and filled from native code
 # (nativeNdsInfo: FindClass + no-arg ctor + GetFieldID text/icon/failed).
 -keep class io.github.cia3ds.jni.Cia3ds$NdsInfoResult { *; }
+
+# WiiuProbeResult is likewise constructed and filled from native code
+# (nativeWiiuProbe: FindClass + no-arg ctor + GetFieldID text/icon/failed).
+-keep class io.github.cia3ds.jni.Cia3ds$WiiuProbeResult { *; }
