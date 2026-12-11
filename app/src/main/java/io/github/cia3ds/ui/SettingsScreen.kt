@@ -140,6 +140,16 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
         }
     }
 
+    // Parsing a several-thousand-line key file takes long enough to
+    // jank the UI, so it runs on IO; store.add still does a single
+    // write and a single revision bump for the whole batch.
+    fun addKeysFromText(text: String, source: String) {
+        scope.launch {
+            val parsed = withContext(Dispatchers.IO) { WiiuKeyParser.parseText(text) }
+            addParsedKeys(parsed, source)
+        }
+    }
+
     val consoleLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -196,7 +206,9 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
                     )
                     else -> {
                         val name = withContext(Dispatchers.IO) { displayName(ctx, uri) }
-                        val parsed = WiiuKeyParser.parseFile(bytes, name)
+                        val parsed = withContext(Dispatchers.IO) {
+                            WiiuKeyParser.parseFile(bytes, name)
+                        }
                         if (parsed.looksLikeOtp) {
                             showResult(
                                 ctx.getString(R.string.wiiu_looks_like_otp),
@@ -421,10 +433,10 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        val parsed = WiiuKeyParser.parseText(pasteText)
+                        val text = pasteText
                         pasteText = ""
                         showPaste = false
-                        addParsedKeys(parsed, ctx.getString(R.string.wiiu_source_pasted))
+                        addKeysFromText(text, ctx.getString(R.string.wiiu_source_pasted))
                     },
                 ) {
                     Text(stringResource(R.string.wiiu_add))
@@ -571,7 +583,7 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
                             clearUrlDialog()
                             result.fold(
                                 onSuccess = { text ->
-                                    addParsedKeys(WiiuKeyParser.parseText(text), host)
+                                    addKeysFromText(text, host)
                                 },
                                 onFailure = {
                                     showResult(

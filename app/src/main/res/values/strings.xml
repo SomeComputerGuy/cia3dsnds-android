@@ -206,8 +206,12 @@
     <string name="wiiu_delete">Delete</string>
     <string name="wiiu_no_label">No label</string>
     <string name="wiiu_match_disc">Disc key</string>
+    <string name="wiiu_match_title">Title key</string>
     <string name="wiiu_match_common">Wii U common key</string>
     <string name="wiiu_not_matched">Not matched yet</string>
+    <string name="wiiu_keys_search">Search label, title ID, product code or name</string>
+    <string name="wiiu_keys_shown">Shown: %1$d/%2$d · Selected: %3$d</string>
+    <string name="wiiu_keys_no_match">No keys match your search.</string>
     <string name="wiiu_keys_empty">No keys stored yet.</string>
     <string name="wiiu_keys_empty_hint">Add keys in Settings under Decryption settings.</string>
 </resources>
