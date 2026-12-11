@@ -10,7 +10,7 @@
     <string name="settings_title">Settings</string>
     <string name="settings_output_naming_title">Output filename</string>
     <string name="settings_output_naming_template_label">Template</string>
-    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-trim/dsi/dsi-trim for NDS/DSi). The extension is added automatically.</string>
+    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-trim/dsi/dsi-trim for NDS/DSi; wua/wux/wud for Wii U). The extension is added automatically.</string>
     <string name="settings_output_naming_example">Example: %1$s</string>
     <string name="settings_output_naming_reset">Reset to default</string>
 
@@ -20,13 +20,13 @@
     <string name="space_low_continue">Continue</string>
     <string name="space_low_cancel">Cancel</string>
 
-    <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip.</string>
+    <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl/.wud/.wux or .zip.</string>
 
     <string name="single_pick">Choose a file</string>
     <string name="action_clear">Clear</string>
     <string name="action_back">Back</string>
-    <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file, several files at once, or a .zip containing them.</string>
-    <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip file.</string>
+    <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl/.wud/.wux file, several files at once, or a .zip containing them.</string>
+    <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl/.wud/.wux or .zip file.</string>
     <string name="single_save_as">Decrypt and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
     <string name="single_done">Done. Decrypted file ready.</string>
@@ -39,12 +39,16 @@
 
     <string name="format_label_3ds">3DS Output Format</string>
     <string name="format_label_nds">NDS Output Format</string>
+    <string name="format_label_wiiu">Wii U Output Format</string>
     <string name="format_desc_cia">.cia: original CIA package, decrypted in place. Safest for emulator install.</string>
     <string name="format_desc_cci">.cci: raw NCSD cartridge image. Smaller file; only valid for game CIAs.</string>
     <string name="format_desc_3ds">.3ds: same NCSD bytes as .cci, with the extension some emulators expect.</string>
     <string name="format_desc_nds_decrypted">.%1$s: secure area and DSi modcrypt decrypted where present. For emulators and editing.</string>
     <string name="nds_trimmed">Trimmed</string>
     <string name="format_desc_nds_trimmed_help">Trimmed: decrypted as above, then cut down to the used size (works with .nds or .dsi).</string>
+    <string name="format_desc_wua">.wua: decrypted disc contents in a compressed archive for Cemu. Needs the disc key and each title\'s title key (or the Wii U common key from otp.bin).</string>
+    <string name="format_desc_wux">.wux: the encrypted disc image compressed by storing each distinct sector once. No keys needed.</string>
+    <string name="format_desc_wud">.wud: the raw disc image, decompressed from the .wux. No keys needed.</string>
     <string name="format_help">What do these formats mean?</string>
     <string name="nds_preview_unknown_title">Unknown title</string>
 
@@ -70,12 +74,21 @@
     <string name="multi_pick_no_convertible">None of the picked files can be converted.</string>
     <string name="multi_pick_skipped_zip_reason">Skipped — pick a .zip on its own instead.</string>
     <string name="multi_pick_skipped_unsupported_reason">Skipped — isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl file.</string>
+    <string name="wiiu_skipped_reason">Wii U images: pick one at a time</string>
+    <string name="wiiu_cant_decrypt">Can\'t decrypt: check Wii U key setup</string>
+    <string name="wiiu_still_no_key">Still no matching key</string>
+    <string name="wiiu_no_disc_key">No key in the key database matches disc %1$s</string>
+    <string name="wiiu_no_title_key">No title key or Wii U common key matches title %1$s yet; if the disc data is corrupt, no key will match</string>
+    <string name="wiiu_key_status_ready">Keys match this disc</string>
+    <string name="wiiu_format_wux">WUX · %1$s of the disc image size</string>
+    <string name="wiiu_image_size">Image size: %1$s</string>
+    <string name="wiiu_probe_failed">Could not read this file as a Wii U disc image.</string>
     <string name="multi_pick_verdict_unsettled">Not identified yet</string>
     <string name="multi_pick_unsettled_all">Could not tell what type any picked file is, so decrypting is not available.</string>
 
     <string name="about_title">About</string>
     <string name="about_version">Version %1$s</string>
-    <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds/.cci and Nintendo DS/DSi .nds/.dsi/.srl files.</string>
+    <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds/.cci, Nintendo DS/DSi .nds/.dsi/.srl and Wii U .wud/.wux files.</string>
     <string name="about_attribution">Built on ctrtool and makerom by 3DSGuy/Project_CTR (MIT). seeddb.bin generated with SEEDconv by d0k3. Original Windows tool by matiffeder; redux by xxmichibxx.</string>
     <string name="about_license_title">License</string>
     <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0 and the vendored libblz code is GPL-3.0-or-later. cia3ds-android\'s own code remains under the MIT License. Both full texts are shown below.</string>
