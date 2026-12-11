@@ -24,8 +24,12 @@ enum class ConsoleFile(val fileName: String, val expectedSize: Int) {
 }
 
 // Which job a stored key turned out to do, once a probe matched it.
+// A title key is a ticket's title key already unwrapped, matched to
+// a disc title by titleId; a disc key matches by trial decryption;
+// a common key unwraps tickets.
 enum class KeyRole(val jsonName: String) {
     Disc("disc"),
+    Title("title"),
     Common("common"),
 }
 
@@ -34,6 +38,7 @@ data class WiiuKey(
     val label: String,
     val source: String,
     val addedAt: Long,
+    val titleId: String? = null,
     val role: KeyRole? = null,
     val matchedProduct: String? = null,
     val matchedName: String? = null,
@@ -61,11 +66,18 @@ sealed interface KeyOrigin {
     data class Db(val key: String) : KeyOrigin
 }
 
+// Candidate keys for a probe, in trial order: the otp.bin common
+// key first when stored, then every database key. titleIds is
+// parallel to keys: the title ID a key belongs to, or 0 when it has
+// none (the otp.bin common key's entry is 0). origins[i] says where
+// keys[i] came from, so a probe hit at index i maps back.
 class KeyCandidates(
     val keys: List<ByteArray>,
+    val titleIds: LongArray,
     val origins: List<KeyOrigin>,
 ) {
     fun originAt(index: Int): KeyOrigin? = origins.getOrNull(index)
+    fun titleIdAt(index: Int): Long = titleIds.getOrElse(index) { 0L }
 }
 
 // The user's Wii U keys and console files, in filesDir/wiiu/:
@@ -75,7 +87,12 @@ class KeyCandidates(
 // runs off the main thread under one mutex, and `revision` bumps on
 // every change so screens can re-read. wiiu/ is excluded from cloud
 // backup and device transfer (see the backup rules): these are
-// console-unique secrets. Key values are never logged.
+// console-unique secrets. Key values are never logged. The key
+// database is loaded from keys.json once per process and then kept
+// as an immutable snapshot in memory, replaced wholesale on every
+// change, so keys()/candidates() never re-read the file: with
+// several thousand stored keys, re-reading per probe would cost far
+// more than the probe itself.
 class WiiuKeyStore private constructor(ctx: Context) {
 
     private val appContext: Context = ctx.applicationContext
@@ -86,42 +103,62 @@ class WiiuKeyStore private constructor(ctx: Context) {
     private val _revision = MutableStateFlow(0L)
     val revision: StateFlow<Long> = _revision.asStateFlow()
 
+    // The in-memory snapshot of keys.json: loaded on first use under
+    // the mutex, then replaced (never mutated) on every change, so
+    // the list handed out by keys() stays valid afterwards.
+    @Volatile
+    private var cachedKeys: List<WiiuKey>? = null
+
     suspend fun keys(): List<WiiuKey> = withContext(Dispatchers.IO) {
-        mutex.withLock { readKeysLocked() }
+        mutex.withLock { keysLocked() }
     }
 
     // Re-importing a stored key counts as already stored and keeps
-    // the existing row, filling its label when it has none.
+    // the existing row, filling its label and titleId when they are
+    // empty. The whole batch is one file write and one revision bump.
     suspend fun add(parsed: List<ParsedKey>, source: String): AddResult =
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                val rows = readKeysLocked().toMutableList()
+                val rows = keysLocked().toMutableList()
+                val indexByKey = HashMap<String, Int>(rows.size * 2)
+                rows.forEachIndexed { index, row ->
+                    if (row.key !in indexByKey) indexByKey[row.key] = index
+                }
                 var added = 0
                 var alreadyStored = 0
                 var changed = false
                 for (candidate in parsed) {
                     val hex = candidate.key.lowercase()
-                    val index = rows.indexOfFirst { it.key == hex }
-                    if (index >= 0) {
+                    val index = indexByKey[hex]
+                    if (index != null) {
                         alreadyStored++
                         val existing = rows[index]
-                        if (existing.label.isEmpty() && candidate.label.isNotEmpty()) {
-                            rows[index] = existing.copy(label = candidate.label)
+                        var updated = existing
+                        if (updated.label.isEmpty() && candidate.label.isNotEmpty()) {
+                            updated = updated.copy(label = candidate.label)
+                        }
+                        if (updated.titleId == null && candidate.titleId != null) {
+                            updated = updated.copy(titleId = candidate.titleId.lowercase())
+                        }
+                        if (updated !== existing) {
+                            rows[index] = updated
                             changed = true
                         }
                     } else {
+                        indexByKey[hex] = rows.size
                         rows += WiiuKey(
                             key = hex,
                             label = candidate.label,
                             source = source,
                             addedAt = System.currentTimeMillis(),
+                            titleId = candidate.titleId?.lowercase(),
                         )
                         added++
                         changed = true
                     }
                 }
                 if (changed) {
-                    writeKeysLocked(rows)
+                    persistLocked(rows)
                     bump()
                 }
                 AddResult(added, alreadyStored)
@@ -132,10 +169,10 @@ class WiiuKeyStore private constructor(ctx: Context) {
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 val drop = keys.mapTo(HashSet()) { it.lowercase() }
-                val rows = readKeysLocked()
+                val rows = keysLocked()
                 val kept = rows.filterNot { it.key in drop }
                 if (kept.size != rows.size) {
-                    writeKeysLocked(kept)
+                    persistLocked(kept)
                     bump()
                 }
             }
@@ -145,7 +182,7 @@ class WiiuKeyStore private constructor(ctx: Context) {
     suspend fun recordMatch(key: String, role: KeyRole, product: String?, name: String?) {
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                val rows = readKeysLocked().toMutableList()
+                val rows = keysLocked().toMutableList()
                 val index = rows.indexOfFirst { it.key == key.lowercase() }
                 if (index < 0) return@withLock
                 val existing = rows[index]
@@ -155,7 +192,7 @@ class WiiuKeyStore private constructor(ctx: Context) {
                     matchedName = name ?: existing.matchedName,
                     matchedAt = System.currentTimeMillis(),
                 )
-                writeKeysLocked(rows)
+                persistLocked(rows)
                 bump()
             }
         }
@@ -223,27 +260,50 @@ class WiiuKeyStore private constructor(ctx: Context) {
         return ConsoleFileInfo(size = file.length().toInt(), importedAt = file.lastModified())
     }
 
-    // otp.bin's common key first (bytes 0x0E0..0x0EF), then every
-    // database key; origins[i] says where keys[i] came from.
+    // otp.bin's common key first (bytes 0x0E0..0x0EF, titleId 0),
+    // then every database key with its stored titleId (0 when none);
+    // titleIds[i] and origins[i] are parallel to keys[i].
     suspend fun candidates(): KeyCandidates = withContext(Dispatchers.IO) {
         mutex.withLock {
             val keys = ArrayList<ByteArray>()
+            val titleIds = ArrayList<Long>()
             val origins = ArrayList<KeyOrigin>()
             val otp = File(dir, ConsoleFile.Otp.fileName)
             if (otp.isFile && otp.length() == ConsoleFile.Otp.expectedSize.toLong()) {
                 val bytes = otp.readBytes()
                 if (bytes.size == ConsoleFile.Otp.expectedSize) {
                     keys += bytes.copyOfRange(COMMON_KEY_OFFSET, COMMON_KEY_OFFSET + KEY_BYTES)
+                    titleIds += 0L
                     origins += KeyOrigin.Otp
                 }
             }
-            for (row in readKeysLocked()) {
+            for (row in keysLocked()) {
                 val bytes = row.key.toKeyBytesOrNull() ?: continue
                 keys += bytes
+                titleIds += row.titleId?.let { titleId ->
+                    runCatching { titleId.toULong(16).toLong() }.getOrDefault(0L)
+                } ?: 0L
                 origins += KeyOrigin.Db(row.key)
             }
-            KeyCandidates(keys, origins)
+            KeyCandidates(keys, titleIds.toLongArray(), origins)
         }
+    }
+
+    // Callers hold the mutex. The snapshot is loaded from keys.json
+    // on first use only; after that it is replaced by persistLocked.
+    private fun keysLocked(): List<WiiuKey> {
+        cachedKeys?.let { return it }
+        val rows = readKeysLocked()
+        cachedKeys = rows
+        return rows
+    }
+
+    // Callers hold the mutex. Writes the whole database in one
+    // AtomicFile write, then swaps the in-memory snapshot; a failed
+    // write throws before the swap, so memory and file agree.
+    private fun persistLocked(rows: List<WiiuKey>) {
+        writeKeysLocked(rows)
+        cachedKeys = rows.toList()
     }
 
     // Callers hold the mutex.
@@ -259,13 +319,16 @@ class WiiuKeyStore private constructor(ctx: Context) {
             val obj = array.optJSONObject(i) ?: continue
             val hex = obj.optString("key").lowercase()
             if (hex.length != 32 || hex.any { it !in HEX }) continue
+            val titleId = obj.optString("titleId").lowercase()
             rows += WiiuKey(
                 key = hex,
                 label = obj.optString("label"),
                 source = obj.optString("source"),
                 addedAt = obj.optLong("addedAt"),
+                titleId = if (titleId.length == 16 && titleId.all { it in HEX }) titleId else null,
                 role = when (obj.optString("role")) {
                     KeyRole.Disc.jsonName -> KeyRole.Disc
+                    KeyRole.Title.jsonName -> KeyRole.Title
                     KeyRole.Common.jsonName -> KeyRole.Common
                     else -> null
                 },
@@ -291,6 +354,7 @@ class WiiuKeyStore private constructor(ctx: Context) {
             obj.put("label", row.label)
             obj.put("source", row.source)
             obj.put("addedAt", row.addedAt)
+            if (row.titleId != null) obj.put("titleId", row.titleId)
             if (row.role != null) obj.put("role", row.role.jsonName)
             if (row.matchedProduct != null) obj.put("matchedProduct", row.matchedProduct)
             if (row.matchedName != null) obj.put("matchedName", row.matchedName)

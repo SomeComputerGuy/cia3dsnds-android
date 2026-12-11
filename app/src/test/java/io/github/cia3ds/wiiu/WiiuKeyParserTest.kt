@@ -50,6 +50,35 @@ class WiiuKeyParserTest {
     }
 
     @Test
+    fun tabTitleIdAndKeyWithHashCommentNoSpace() {
+        // The shape real-world title-key lists use: tab between
+        // title ID and key, comment glued to the key with '#'.
+        val result = WiiuKeyParser.parseText("0005000010101C00\t$keyA#Mario Kart 8")
+        assertEquals(keyA, result.keys[0].key)
+        assertEquals("0005000010101c00", result.keys[0].titleId)
+        assertEquals("Mario Kart 8", result.keys[0].label)
+        assertEquals(0, result.ignoredLines)
+    }
+
+    @Test
+    fun leadingSpaceKeyOnlyLine() {
+        val result = WiiuKeyParser.parseText(" $keyA # Mario Kart 8")
+        assertEquals(keyA, result.keys[0].key)
+        assertNull(result.keys[0].titleId)
+        assertEquals("Mario Kart 8", result.keys[0].label)
+        assertEquals(0, result.ignoredLines)
+    }
+
+    @Test
+    fun spaceSeparatedTitleIdLine() {
+        val result = WiiuKeyParser.parseText("0005000010101C00 $keyA # Mario Kart 8")
+        assertEquals(keyA, result.keys[0].key)
+        assertEquals("0005000010101c00", result.keys[0].titleId)
+        assertEquals("Mario Kart 8", result.keys[0].label)
+        assertEquals(0, result.ignoredLines)
+    }
+
+    @Test
     fun productCodeLine() {
         val result = WiiuKeyParser.parseText("WUP-P-ARPP $keyB")
         assertEquals(keyB, result.keys[0].key)

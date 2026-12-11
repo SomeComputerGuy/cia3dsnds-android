@@ -17,6 +17,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -37,9 +38,7 @@ import io.github.cia3ds.R
 import io.github.cia3ds.wiiu.KeyRole
 import io.github.cia3ds.wiiu.WiiuKey
 import io.github.cia3ds.wiiu.WiiuKeyStore
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -55,28 +54,58 @@ fun KeysScreen() {
     var keys by remember { mutableStateOf<List<WiiuKey>>(emptyList()) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
 
     LaunchedEffect(revision) {
-        keys = withContext(Dispatchers.IO) { store.keys() }
+        keys = store.keys()
         selected = selected.intersect(keys.mapTo(HashSet()) { it.key })
     }
 
+    // Filtering runs over the whole stored list (which can be
+    // several thousand rows), so it is remembered on the keys and
+    // the trimmed query instead of redoing the scan per recompose.
+    val trimmedQuery = query.trim()
+    val filtered = remember(keys, trimmedQuery) {
+        if (trimmedQuery.isEmpty()) {
+            keys
+        } else {
+            keys.filter { row ->
+                row.label.contains(trimmedQuery, ignoreCase = true) ||
+                    row.titleId?.contains(trimmedQuery, ignoreCase = true) == true ||
+                    row.matchedProduct?.contains(trimmedQuery, ignoreCase = true) == true ||
+                    row.matchedName?.contains(trimmedQuery, ignoreCase = true) == true
+            }
+        }
+    }
+    val filteredKeys = remember(filtered) { filtered.mapTo(HashSet()) { it.key } }
+
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        if (keys.isNotEmpty()) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                label = { Text(stringResource(R.string.wiiu_keys_search)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            )
+        }
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // Select all/none act on the rows the filter currently
+            // shows, so a search can pick out one game's keys.
             TextButton(
-                onClick = { selected = keys.mapTo(HashSet()) { it.key } },
-                enabled = keys.isNotEmpty(),
+                onClick = { selected = selected + filteredKeys },
+                enabled = filtered.isNotEmpty(),
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Text(stringResource(R.string.wiiu_select_all))
             }
             TextButton(
-                onClick = { selected = emptySet() },
-                enabled = selected.isNotEmpty(),
+                onClick = { selected = selected - filteredKeys },
+                enabled = selected.any { it in filteredKeys },
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Text(stringResource(R.string.wiiu_select_none))
@@ -97,6 +126,15 @@ fun KeysScreen() {
             }
         }
 
+        if (keys.isNotEmpty()) {
+            Text(
+                text = stringResource(R.string.wiiu_keys_shown, filtered.size, keys.size, selected.size),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp, bottom = 8.dp),
+            )
+        }
+
         if (keys.isEmpty()) {
             Column(
                 modifier = Modifier.fillMaxSize().padding(top = 24.dp),
@@ -109,12 +147,18 @@ fun KeysScreen() {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+        } else if (filtered.isEmpty()) {
+            Text(
+                stringResource(R.string.wiiu_keys_no_match),
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.padding(top = 24.dp),
+            )
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(keys, key = { it.key }) { row ->
+                items(filtered, key = { it.key }) { row ->
                     val checked = row.key in selected
                     fun toggle() {
                         selected = if (checked) selected - row.key else selected + row.key
@@ -150,6 +194,15 @@ fun KeysScreen() {
                                     ),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                row.titleId?.let { titleId ->
+                                    Text(
+                                        text = titleId,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                                 Text(
                                     text = matchLine(row),
                                     style = MaterialTheme.typography.bodySmall,
@@ -210,19 +263,27 @@ fun KeysScreen() {
 private fun matchLine(row: WiiuKey): String {
     val roleText = when (row.role) {
         KeyRole.Disc -> stringResource(R.string.wiiu_match_disc)
+        KeyRole.Title -> stringResource(R.string.wiiu_match_title)
         KeyRole.Common -> stringResource(R.string.wiiu_match_common)
         null -> return stringResource(R.string.wiiu_not_matched)
     }
-    val suffix = listOfNotNull(row.matchedProduct, row.matchedName).joinToString(" ")
+    // A title key is identified by the title it unlocked: its name
+    // when the probe learned one, else the title ID it is stored with.
+    val suffix = when (row.role) {
+        KeyRole.Title -> row.matchedName ?: row.titleId ?: ""
+        else -> listOfNotNull(row.matchedProduct, row.matchedName).joinToString(" ")
+    }
     return if (suffix.isEmpty()) roleText else "$roleText · $suffix"
 }
 
 @Composable
 private fun sourceLine(row: WiiuKey): String {
-    val date = if (row.addedAt > 0) {
-        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(row.addedAt))
-    } else {
-        ""
+    val date = remember(row.addedAt) {
+        if (row.addedAt > 0) {
+            SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(row.addedAt))
+        } else {
+            ""
+        }
     }
     return listOf(row.source, date).filter { it.isNotEmpty() }.joinToString(" · ")
 }
