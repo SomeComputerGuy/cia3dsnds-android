@@ -142,9 +142,8 @@ struct OpenDisc {
 
 /* Common steps for every keyed open after detection: prove the disc
  * key, load the SI volume, and collect each GM partition's ticket
- * (the title key itself is unwrapped by the caller: the probe trials
- * several common-key candidates, the process ops use the one given).
- * Returns 0/31/33/34. */
+ * (and TMD when present). The title key itself is matched by the
+ * caller through matchGmTitle below, shared by probe and process. */
 int openDiscBase(WudImage &image, const WiiuKey &discKey, const WiiuEnv &env,
                  OpenDisc &disc) {
     WiiuDetect det = wiiuDetect(image, disc.productCode, disc.regionHint);
@@ -212,16 +211,133 @@ int openDiscBase(WudImage &image, const WiiuKey &discKey, const WiiuEnv &env,
     return 0;
 }
 
-/* Load one GM volume's FST under the common key. A badmagic result
- * (title key wrong, so the common key is wrong) is reported as 32;
- * the caller decides whether a later partition failing that way is
- * still a key problem or corruption. */
-int loadGmFst(OpenDisc &disc, GmVolume &gm, const WiiuKey &commonKey) {
+/* ---------------- candidate key matching ----------------
+ * The one matching path shared by probe and process (RESEARCH.md
+ * section 9), so the two can never disagree about which key a disc
+ * or title uses. Trials run against single blocks read once: the
+ * partition table's first block for the disc key, and each GM
+ * title's first FST block for its title key. The winning candidate
+ * is always re-proven by the full parse before use. */
+
+/* The GM title ID a candidate's stored TID is matched against: the
+ * ticket's title ID, plus the TMD's when one was read (on a real
+ * disc the two agree; accepting either only widens the direct
+ * trial, and the FST magic still decides). */
+bool candidateMatchesGm(const WiiuCandidate &candidate,
+                        const GmVolume &gm) {
+    if (candidate.titleId == 0) return false;
+    if (candidate.titleId == gm.ticket.titleId) return true;
+    return gm.hasTmd && candidate.titleId == gm.tmd.titleId;
+}
+
+/* One GM title's matched key. `titleKey` is a scratch copy owned by
+ * the match; the FST made from it keeps its own (wiped) copy, and
+ * this one is wiped when the match goes out of scope. */
+struct GmKeyMatch {
+    int keyIndex = -1;
+    const char *source = "none"; /* "titlekey" | "common" */
     WiiuKey titleKey{};
-    wiiuUnwrapTitleKey(gm.ticket, commonKey, titleKey);
+    bool hasTitleKey = false;
+
+    ~GmKeyMatch() { wipe(); }
+    void wipe() {
+        if (hasTitleKey) wiiuZeroize(titleKey);
+        hasTitleKey = false;
+    }
+};
+
+/* Find the disc key among the candidates. The partition table's
+ * first encrypted block is read once and every candidate is tested
+ * on that copy (one AES block each); only a cheap pass goes through
+ * the full table parse. Returns 0 (index+partitions filled), 31 no
+ * candidate matched, 34 a candidate decrypted the head but the
+ * table is malformed (index filled), 33 on I/O, 13 when cancelled. */
+int findDiscKey(WudImage &image,
+                const std::vector<WiiuCandidate> &candidates,
+                const WiiuEnv &env, int &indexOut,
+                std::vector<WiiuPartition> *partitionsOut) {
+    indexOut = -1;
+    if (partitionsOut) partitionsOut->clear();
+    if (image.imageSize() < 0x18000 + 16) return kWiiuCorrupt;
+
+    uint8_t first[16];
+    WiiuReadStatus st = image.readAt(0x18000, first, 16);
+    if (st == WiiuReadStatus::IoError) return kWiiuIo;
+    if (st != WiiuReadStatus::Ok) return kWiiuCorrupt;
+
+    for (size_t i = 0; i < candidates.size(); i++) {
+        if (env.isCancelled()) return kWiiuCancelled;
+        if (!wiiuDiscKeyMatches(first, candidates[i].key)) continue;
+        std::vector<WiiuPartition> trial;
+        int rc = wiiuTryDiscKey(image, candidates[i].key, &trial);
+        if (rc == 0) {
+            indexOut = (int)i;
+            if (partitionsOut) *partitionsOut = std::move(trial);
+            return 0;
+        }
+        if (rc == kWiiuCorrupt) {
+            indexOut = (int)i;
+            return rc;
+        }
+        if (rc == kWiiuIo) return rc;
+        /* 31 here cannot happen (the cheap test passed on the same
+         * bytes); keep trying the remaining candidates regardless. */
+    }
+    return kWiiuDiscKey;
+}
+
+/* Match one GM title's key (RESEARCH.md section 9 order): first the
+ * candidates whose stored TID equals this title's ID, used directly
+ * as the already-decrypted title key; then every candidate as the
+ * common key unwrapping the ticket. Each attempt is tested on the
+ * FST's first encrypted block, read once for the whole trial.
+ * Returns 0 with `out` filled, 32 when no candidate matches, or
+ * 13/33/34 from reading the block / cancellation. */
+int matchGmTitle(OpenDisc &disc, const GmVolume &gm,
+                 const std::vector<WiiuCandidate> &candidates,
+                 const WiiuEnv &env, GmKeyMatch &out) {
+    uint64_t fstAt = gm.header.partitionByteOffset +
+                     (uint64_t)gm.header.fstSector * kWuxSectorSize;
+    uint8_t first[16];
+    WiiuReadStatus st = disc.image.readAt(fstAt, first, 16);
+    if (st == WiiuReadStatus::IoError) return kWiiuIo;
+    if (st != WiiuReadStatus::Ok) return kWiiuCorrupt;
+
+    for (size_t i = 0; i < candidates.size(); i++) {
+        if (!candidateMatchesGm(candidates[i], gm)) continue;
+        if (env.isCancelled()) return kWiiuCancelled;
+        if (!wiiuFstMagicMatches(first, candidates[i].key)) continue;
+        out.keyIndex = (int)i;
+        out.source = "titlekey";
+        out.titleKey = candidates[i].key;
+        out.hasTitleKey = true;
+        return 0;
+    }
+    for (size_t i = 0; i < candidates.size(); i++) {
+        if (env.isCancelled()) return kWiiuCancelled;
+        WiiuKey titleKey{};
+        wiiuUnwrapTitleKey(gm.ticket, candidates[i].key, titleKey);
+        if (!wiiuFstMagicMatches(first, titleKey)) {
+            wiiuZeroize(titleKey);
+            continue;
+        }
+        out.keyIndex = (int)i;
+        out.source = "common";
+        out.titleKey = titleKey;
+        out.hasTitleKey = true;
+        wiiuZeroize(titleKey);
+        return 0;
+    }
+    return kWiiuNoTitleKey;
+}
+
+/* Load a GM volume's FST under its matched title key. The trial
+ * already proved the FST magic under this key, so a bad-magic here
+ * is unreachable and mapped to 32 defensively; a structural failure
+ * past the proven magic is corrupt data (34). */
+int loadMatchedGm(OpenDisc &disc, GmVolume &gm, const WiiuKey &titleKey) {
     int rc = wiiuLoadFst(disc.image, gm.header, titleKey, gm.fst);
-    wiiuZeroize(titleKey);
-    if (rc == kWiiuBadFstMagic) return kWiiuCommonKey;
+    if (rc == kWiiuBadFstMagic) return kWiiuNoTitleKey;
     return rc;
 }
 
@@ -251,7 +367,7 @@ std::string metaField(const std::vector<uint8_t> &xmlData, const char *tag) {
 
 /* ---------------- probe ---------------- */
 
-int probeImpl(int fd, const std::vector<WiiuKey> &candidates,
+int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
               const WiiuEnv &env, WiiuProbeInfo &out) {
     out = WiiuProbeInfo{};
     WudImage image;
@@ -283,32 +399,26 @@ int probeImpl(int fd, const std::vector<WiiuKey> &candidates,
     }
     out.isWiiu = true;
 
-    /* Tier 1: prove a disc key candidate against the partition table. */
+    /* Tier 1: prove a disc key candidate against the partition
+     * table (the table's first block is read once for the whole
+     * trial; see findDiscKey). */
     std::vector<WiiuPartition> partitions;
     int discIdx = -1;
-    for (size_t i = 0; i < candidates.size(); i++) {
-        if (env.isCancelled()) {
-            out.probeFailed = true;
-            return kWiiuCancelled;
-        }
-        std::vector<WiiuPartition> trial;
-        int rc = wiiuTryDiscKey(image, candidates[i], &trial);
-        if (rc == 0) {
-            discIdx = (int)i;
-            partitions = std::move(trial);
-            break;
-        }
-        if (rc == kWiiuCorrupt) {
-            out.discKeyIndex = (int)i;
-            out.state = "corrupt";
-            return 0;
-        }
-        if (rc == kWiiuIo) {
-            out.probeFailed = true;
-            return kWiiuIo;
-        }
+    int drc = findDiscKey(image, candidates, env, discIdx, &partitions);
+    if (drc == kWiiuCancelled) {
+        out.probeFailed = true;
+        return kWiiuCancelled;
     }
-    if (discIdx < 0) {
+    if (drc == kWiiuIo) {
+        out.probeFailed = true;
+        return kWiiuIo;
+    }
+    if (drc == kWiiuCorrupt) {
+        out.discKeyIndex = discIdx;
+        out.state = "corrupt";
+        return 0;
+    }
+    if (drc != 0) { /* kWiiuDiscKey: no candidate matched */
         out.state = "nodisckey";
         return 0;
     }
@@ -325,7 +435,7 @@ int probeImpl(int fd, const std::vector<WiiuKey> &candidates,
         out.state = "corrupt";
         return 0;
     }
-    int rc = openDiscBase(disc.image, candidates[discIdx], env, disc);
+    int rc = openDiscBase(disc.image, candidates[discIdx].key, env, disc);
     if (rc != 0) {
         out.state = "corrupt";
         return 0;
@@ -348,36 +458,49 @@ int probeImpl(int fd, const std::vector<WiiuKey> &candidates,
         return 0;
     }
 
-    /* Tier 2: prove a common-key candidate by decrypting the first
-     * GM partition's FST (its "FST\0" magic is the proof). */
-    int commonIdx = -1;
-    for (size_t i = 0; i < candidates.size() && disc.gms[0].fst.entries.empty(); i++) {
-        if (env.isCancelled()) {
+    /* Tier 2: match a title key for every GM title (TID-matched
+     * title key first, then any candidate as the common key; each
+     * proven by the GM FST magic -- see matchGmTitle). A title with
+     * no matching candidate makes the disc notitlekey; a structural
+     * FST failure past a proven key is corrupt. */
+    bool anyMissing = false;
+    for (size_t gi = 0; gi < disc.gms.size(); gi++) {
+        GmVolume &gm = disc.gms[gi];
+        GmKeyMatch match;
+        int mrc = matchGmTitle(disc, gm, candidates, env, match);
+        if (mrc == kWiiuCancelled) {
             out.probeFailed = true;
             return kWiiuCancelled;
         }
-        int lrc = loadGmFst(disc, disc.gms[0], candidates[i]);
-        if (lrc == 0) {
-            commonIdx = (int)i;
-            break;
+        if (mrc == kWiiuIo) {
+            out.probeFailed = true;
+            return kWiiuIo;
         }
-        disc.gms[0].fst.wipe();
-        if (lrc != kWiiuCommonKey && lrc != kWiiuCorrupt && lrc != kWiiuIo) {
-            /* unreachable today; keep the trial going on any failure */
+        if (mrc == kWiiuCorrupt) {
+            out.state = "corrupt";
+            return 0;
         }
-    }
-    if (commonIdx < 0) {
-        out.state = "nocommonkey";
-        return 0;
-    }
-    out.commonKeyIndex = commonIdx;
-
-    for (size_t gi = 1; gi < disc.gms.size(); gi++) {
-        int lrc = loadGmFst(disc, disc.gms[gi], candidates[commonIdx]);
+        if (mrc != 0) { /* kWiiuNoTitleKey */
+            anyMissing = true;
+            out.titles[gi].keySource = "none";
+            out.titles[gi].keyIndex = -1;
+            continue;
+        }
+        out.titles[gi].keySource = match.source;
+        out.titles[gi].keyIndex = match.keyIndex;
+        int lrc = loadMatchedGm(disc, gm, match.titleKey);
+        if (lrc == kWiiuIo) {
+            out.probeFailed = true;
+            return kWiiuIo;
+        }
         if (lrc != 0) {
             out.state = "corrupt";
             return 0;
         }
+    }
+    if (anyMissing) {
+        out.state = "notitlekey";
+        return 0;
     }
 
     uint64_t totalData = 0;
@@ -443,26 +566,36 @@ void wuaWrite(const void *data, size_t length, void *ctxPtr) {
     }
 }
 
-int processWua(int inFd, int outFd, const WiiuKey *discKey,
-               const WiiuKey *commonKey, const WiiuEnv &env) {
-    if (!discKey) return kWiiuDiscKey;
-    if (!commonKey) return kWiiuCommonKey;
-
+int processWua(int inFd, int outFd,
+               const std::vector<WiiuCandidate> &candidates,
+               const WiiuEnv &env) {
     OpenDisc disc;
     WiiuReadStatus st = disc.image.open(inFd);
     if (st == WiiuReadStatus::IoError) return kWiiuIo;
     if (st == WiiuReadStatus::Corrupt) return kWiiuCorrupt;
-    int rc = openDiscBase(disc.image, *discKey, env, disc);
+
+    /* Detect first, so a non-Wii U input is 30 here just as it is in
+     * the probe (openDiscBase re-checks). Then match keys exactly as
+     * the probe does: disc key from the candidates, and a title key
+     * for every GM title (32 when any title has none). */
+    std::string product, hint;
+    WiiuDetect det = wiiuDetect(disc.image, product, hint);
+    if (det == WiiuDetect::NotWiiu) return kWiiuNotWiiu;
+    if (det == WiiuDetect::Corrupt) return kWiiuCorrupt;
+
+    int discIdx = -1;
+    int rc = findDiscKey(disc.image, candidates, env, discIdx, nullptr);
+    if (rc != 0) return rc; /* 31 no disc key, 34 proven-but-malformed */
+
+    rc = openDiscBase(disc.image, candidates[discIdx].key, env, disc);
     if (rc != 0) return rc;
     for (size_t gi = 0; gi < disc.gms.size(); gi++) {
-        int lrc = loadGmFst(disc, disc.gms[gi], *commonKey);
-        if (lrc != 0) {
-            /* The first GM partition failing its FST magic means the
-             * common key is wrong; later ones are corrupt data. */
-            if (lrc == kWiiuCommonKey && gi == 0) return kWiiuCommonKey;
-            if (lrc == kWiiuCommonKey) return kWiiuCorrupt;
-            return lrc;
-        }
+        GmVolume &gm = disc.gms[gi];
+        GmKeyMatch match;
+        int mrc = matchGmTitle(disc, gm, candidates, env, match);
+        if (mrc != 0) return mrc; /* 32 no key for this title, 13/33/34 */
+        int lrc = loadMatchedGm(disc, gm, match.titleKey);
+        if (lrc != 0) return lrc;
     }
 
     uint64_t totalData = 0;
@@ -775,7 +908,7 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
 
 } // namespace
 
-int wiiuProbe(int fd, const std::vector<WiiuKey> &candidates,
+int wiiuProbe(int fd, const std::vector<WiiuCandidate> &candidates,
               const WiiuEnv &env, WiiuProbeInfo &out) {
     return probeImpl(fd, candidates, env, out);
 }
@@ -807,8 +940,6 @@ std::string wiiuProbeText(const WiiuProbeInfo &info) {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "%d", info.discKeyIndex);
         line("discKeyIndex", buf);
-        std::snprintf(buf, sizeof(buf), "%d", info.commonKeyIndex);
-        line("commonKeyIndex", buf);
     }
     {
         std::string joined;
@@ -827,6 +958,9 @@ std::string wiiuProbeText(const WiiuProbeInfo &info) {
         line(base + ".titleId", buf);
         std::snprintf(buf, sizeof(buf), "%u", t.version);
         line(base + ".version", buf);
+        line(base + ".keySource", t.keySource.empty() ? "none" : t.keySource);
+        std::snprintf(buf, sizeof(buf), "%d", t.keyIndex);
+        line(base + ".keyIndex", buf);
         if (info.state == "ready") {
             line(base + ".name", t.name);
             line(base + ".shortName", t.shortName);
@@ -848,10 +982,11 @@ std::string wiiuProbeText(const WiiuProbeInfo &info) {
     return s;
 }
 
-int wiiuProcess(int inFd, int outFd, int op, const WiiuKey *discKey,
-                const WiiuKey *commonKey, const WiiuEnv &env) {
+int wiiuProcess(int inFd, int outFd, int op,
+                const std::vector<WiiuCandidate> &candidates,
+                const WiiuEnv &env) {
     switch (op) {
-        case 1: return processWua(inFd, outFd, discKey, commonKey, env);
+        case 1: return processWua(inFd, outFd, candidates, env);
         case 2: return processWudToWux(inFd, outFd, env);
         case 3: return processWuxToWud(inFd, outFd, env);
         default: return kWiiuNotWiiu;

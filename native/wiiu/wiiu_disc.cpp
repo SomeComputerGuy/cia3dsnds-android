@@ -260,6 +260,24 @@ int wiiuTryDiscKey(WudImage &image, const WiiuKey &candidate,
     return 0;
 }
 
+bool wiiuDiscKeyMatches(const uint8_t cipherBlock[16],
+                        const WiiuKey &candidate) {
+    uint8_t zeroIv[16] = {};
+    uint8_t plain[16];
+    if (!aesCbcDecrypt(cipherBlock, plain, 16, candidate, zeroIv)) {
+        return false;
+    }
+    return be32(plain) == kPartitionTableMagic &&
+           be32(plain + 4) == kDiscSectorSize;
+}
+
+bool wiiuFstMagicMatches(const uint8_t cipherBlock[16], const WiiuKey &key) {
+    uint8_t zeroIv[16] = {};
+    uint8_t plain[16];
+    if (!aesCbcDecrypt(cipherBlock, plain, 16, key, zeroIv)) return false;
+    return be32(plain) == kFstMagic;
+}
+
 int wiiuReadPartitionHeader(WudImage &image, const WiiuPartition &part,
                             WiiuPartitionHeader &out) {
     out = WiiuPartitionHeader{};
