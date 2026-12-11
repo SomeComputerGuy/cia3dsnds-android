@@ -32,6 +32,8 @@ import androidx.compose.ui.unit.dp
 // trailingHint is a short fixed tail (the running pill's "Tap to
 // stop"): it keeps its own width while the label gives way to
 // ellipsis, instead of the hint being cut off the label's end.
+// dimmed draws a button in the disabled grey but keeps it tappable
+// (the Wii U "can't decrypt yet" pill: the tap still does something).
 class ProgressPillState(
     val fill: Float,
     val fillColor: Color,
@@ -40,6 +42,7 @@ class ProgressPillState(
     val onClickLabel: String? = null,
     val isButton: Boolean = false,
     val trailingHint: String? = null,
+    val dimmed: Boolean = false,
 )
 
 @Composable
@@ -50,7 +53,7 @@ fun ProgressPill(state: ProgressPillState, modifier: Modifier = Modifier) {
         label = "progressFill",
     )
     val scheme = MaterialTheme.colorScheme
-    val enabledButton = state.isButton && state.onClick != null
+    val enabledButton = state.isButton && state.onClick != null && !state.dimmed
     val track = when {
         enabledButton -> scheme.primary
         state.isButton -> scheme.onSurface.copy(alpha = 0.12f)

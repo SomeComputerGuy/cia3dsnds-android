@@ -19,11 +19,14 @@ import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.DecryptMetadata
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.DecryptUpdate
+import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.NdsSniffResult
+import io.github.cia3ds.jni.WiiuOp
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.ui.MainActivity
+import io.github.cia3ds.wiiu.WiiuKeyStore
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
@@ -43,6 +46,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -386,6 +390,77 @@ class DecryptionService : Service() {
                     }
 
                     var tempFile: java.io.File? = null
+
+                    // Collects one engine flow (the 3DS/NDS engines
+                    // and the Wii U engine alike) into this item's
+                    // result: progress and log lines publish as they
+                    // arrive, metadata lands on the item, and the
+                    // Finished update is the result. sniffedInfo is
+                    // the NDS dispatch's sniffed info (null for the
+                    // 3DS and Wii U engines): it only feeds the
+                    // already-decrypted conversion line below.
+                    suspend fun collectEngineUpdates(
+                        updates: Flow<DecryptUpdate>,
+                        sniffedInfo: NdsInfo?,
+                    ): DecryptResult {
+                        var result: DecryptResult? = null
+                        updates.collect { upd ->
+                            when (upd) {
+                                is DecryptUpdate.Progress -> {
+                                    // The native side posts per
+                                    // chunk (~256 KiB); only a
+                                    // percent or message change
+                                    // is worth a state publish.
+                                    // The notification below
+                                    // already gated on percent.
+                                    val changed = upd.percent != currentPercent ||
+                                        (upd.message.isNotEmpty() && upd.message != currentStatus)
+                                    currentPercent = upd.percent
+                                    if (upd.message.isNotEmpty()) currentStatus = upd.message
+                                    if (changed) publish()
+                                    if (upd.percent != lastNotifiedPercent) {
+                                        lastNotifiedPercent = upd.percent
+                                        updateNotification(items.size, index, failed, upd.percent)
+                                    }
+                                }
+                                is DecryptUpdate.Log -> {
+                                    addLog(upd.line)
+                                    if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeFirst()
+                                    publish()
+                                }
+                                is DecryptUpdate.Metadata -> {
+                                    currentMetadata = upd.metadata
+                                    publish()
+                                }
+                                is DecryptUpdate.Finished -> result = upd.result
+                            }
+                        }
+                        if (result is DecryptResult.Success &&
+                            (sniffedInfo?.alreadyDecrypted == true ||
+                                currentMetadata.alreadyDecrypted)
+                        ) {
+                            // Only converted an already-decrypted
+                            // input: say so per item, with the
+                            // format actually written.
+                            if (sniffedInfo != null) {
+                                currentMetadata =
+                                    currentMetadata.copy(alreadyDecrypted = true)
+                            }
+                            val ext = if (sniffedInfo != null) {
+                                ndsFormat.extension
+                            } else if (currentMetadata.actualFormat == ActualFormat.Cia) {
+                                "cia"
+                            } else {
+                                format.extension
+                            }
+                            val line = "Already decrypted; converted to .$ext."
+                            addLog(line)
+                            LogStream.append(line)
+                            publish()
+                        }
+                        return result ?: DecryptResult.Failure("engine finished without a result")
+                    }
+
                     // One item, producing its result: every early exit
                     // (pre-extract space, extract failure) returns a
                     // result here and falls through to the shared
@@ -449,6 +524,62 @@ class DecryptionService : Service() {
                                 // re-resolved with it, one StatFs).
                                 spaceVolumes = null
                                 Uri.fromFile(tmp)
+                            }
+                        }
+                        // A Wii U item: no NDS sniff, no 3DS engine.
+                        // The space charge is the estimated output
+                        // alone (a Wii U job stages nothing in
+                        // cache; see wiiuSpaceDestBytes -- the
+                        // estimate rode in on the item from the
+                        // UI's probe), then the key candidates are
+                        // read from the key store at run time --
+                        // never stored on the item, never logged --
+                        // and the native engine matches the disc
+                        // and title keys itself. Return codes 30-35
+                        // come back as engine Failures like every
+                        // other engine's.
+                        val wiiuOp = item.wiiuOp
+                        if (wiiuOp != null) {
+                            val destBytes = item.wiiuOutputBytes
+                                .takeIf { it > 0L } ?: item.inputSizeBytes
+                            when (val space = checkSpace(0L, destBytes)) {
+                                is SpaceCheckResult.Low -> return lowSpaceFailure(
+                                    space.needed,
+                                    space.available,
+                                )
+                                is SpaceCheckResult.Ok -> {
+                                    val msg = lowSpaceLogLine(
+                                        item.inputSizeBytes, space.needed, space.available,
+                                    ).replace("failed", "ok")
+                                    android.util.Log.i(TAG, msg)
+                                    addLog(msg)
+                                    LogStream.append(msg)
+                                }
+                                SpaceCheckResult.Unknown -> {
+                                    val msg =
+                                        "space preflight unknown: inputBytes=${item.inputSizeBytes}"
+                                    android.util.Log.w(TAG, msg)
+                                    addLog(msg)
+                                    LogStream.append(msg)
+                                }
+                            }
+                            return try {
+                                val candidates = WiiuKeyStore
+                                    .get(this@DecryptionService).candidates()
+                                collectEngineUpdates(
+                                    engine.wiiuProcessAsFlow(
+                                        input = inputUri,
+                                        output = item.output,
+                                        op = wiiuOp,
+                                        candidates = candidates.keys,
+                                        titleIds = candidates.titleIds,
+                                    ),
+                                    sniffedInfo = null,
+                                )
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (t: Throwable) {
+                                DecryptResult.Failure(t.message ?: "crash")
                             }
                         }
                         // An item whose verdict already carries the
@@ -515,62 +646,7 @@ class DecryptionService : Service() {
                                     originalName = item.displayName,
                                 )
                             }
-                            var result: DecryptResult? = null
-                            updates.collect { upd ->
-                                when (upd) {
-                                    is DecryptUpdate.Progress -> {
-                                        // The native side posts per
-                                        // chunk (~256 KiB); only a
-                                        // percent or message change
-                                        // is worth a state publish.
-                                        // The notification below
-                                        // already gated on percent.
-                                        val changed = upd.percent != currentPercent ||
-                                            (upd.message.isNotEmpty() && upd.message != currentStatus)
-                                        currentPercent = upd.percent
-                                        if (upd.message.isNotEmpty()) currentStatus = upd.message
-                                        if (changed) publish()
-                                        if (upd.percent != lastNotifiedPercent) {
-                                            lastNotifiedPercent = upd.percent
-                                            updateNotification(items.size, index, failed, upd.percent)
-                                        }
-                                    }
-                                    is DecryptUpdate.Log -> {
-                                        addLog(upd.line)
-                                        if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeFirst()
-                                        publish()
-                                    }
-                                    is DecryptUpdate.Metadata -> {
-                                        currentMetadata = upd.metadata
-                                        publish()
-                                    }
-                                    is DecryptUpdate.Finished -> result = upd.result
-                                }
-                            }
-                            if (result is DecryptResult.Success &&
-                                (sniffedInfo?.alreadyDecrypted == true ||
-                                    currentMetadata.alreadyDecrypted)
-                            ) {
-                                // Only converted an already-decrypted
-                                // input: say so per item, with the
-                                // format actually written.
-                                if (sniffedInfo != null) {
-                                    currentMetadata =
-                                        currentMetadata.copy(alreadyDecrypted = true)
-                                }
-                                val ext = if (sniffedInfo != null) {
-                                    ndsFormat.extension
-                                } else if (currentMetadata.actualFormat == ActualFormat.Cia) {
-                                    "cia"
-                                } else {
-                                    format.extension
-                                }
-                                val line = "Already decrypted; converted to .$ext."
-                                addLog(line)
-                                LogStream.append(line)
-                                publish()
-                            }
-                            return result ?: DecryptResult.Failure("engine finished without a result")
+                            return collectEngineUpdates(updates, sniffedInfo)
                         }
                         // runCatching for the engine call: a
                         // CancellationException propagates so a cancelled
@@ -980,6 +1056,16 @@ data class BatchItem(
     // displayName, which is only a human-readable label.
     val isCia: Boolean = false,
     val isThreeDsRom: Boolean = false,
+    // The Wii U job for a single Wii U image item, null for every
+    // 3DS/NDS item: the service dispatches on it instead of the
+    // sniff verdict, reads the key candidates from the Wii U key
+    // store at run time and hands them to the native engine, which
+    // matches the disc and title keys itself. Key values are never
+    // stored here (or logged): only the op and the estimated output
+    // size the space preflight charges (wiiuSpaceDestBytes at the
+    // UI's probe), 0 when no probe estimated one.
+    val wiiuOp: WiiuOp? = null,
+    val wiiuOutputBytes: Long = 0L,
 )
 
 sealed interface BatchSource {

@@ -3,10 +3,10 @@ package io.github.cia3ds.util
 import java.util.Locale
 
 // File-name policy for picked inputs (single files, zip entries and
-// incoming intents): which names are 3DS ROMs, plain NDS/DSi ROMs or
-// CIA files. Lives beside ZipEntries, the main consumer, so the
-// extension list exists exactly once. Every helper accepts a plain
-// file name or a zip entry path ("folder/game.cci").
+// incoming intents): which names are 3DS ROMs, plain NDS/DSi ROMs,
+// CIA files or Wii U disc images. Lives beside ZipEntries, the main
+// consumer, so the extension list exists exactly once. Every helper
+// accepts a plain file name or a zip entry path ("folder/game.cci").
 
 // A ".cci" is the same NCSD cartridge image as a ".3ds", just under the
 // other usual name, so input-name checks treat the two alike.
@@ -27,10 +27,19 @@ fun String.isCiaName(): Boolean {
     return lower.endsWith(".cia")
 }
 
+// Wii U disc image names. A Wii U image is a single-file input only:
+// a multi-pick or a zip lists it as skipped (see multiPickSplit and
+// the zip scan's split in DecryptScreen) instead of batching it.
+fun String.isWiiuImageName(): Boolean {
+    val lower = substringAfterLast('/').lowercase(Locale.ROOT)
+    return lower.endsWith(".wud") || lower.endsWith(".wux")
+}
+
 // Every file name the single-file picker and incoming intents accept.
 fun String.isSupportedInputName(): Boolean {
     val lower = substringAfterLast('/').lowercase(Locale.ROOT)
-    return lower.isCiaName() || lower.isThreeDsRomName() || lower.isNdsRomName()
+    return lower.isCiaName() || lower.isThreeDsRomName() || lower.isNdsRomName() ||
+        lower.isWiiuImageName()
 }
 
 fun String.isZipName(): Boolean {
@@ -40,39 +49,46 @@ fun String.isZipName(): Boolean {
 
 // How one picked file is treated: a .zip becomes the zip input (or,
 // inside a multi-pick, a skipped entry -- a multi-pick never expands
-// an archive), a supported name becomes a direct input, anything
-// else is rejected (single pick / incoming) or skipped (multi-pick).
-enum class PickFileKind { Zip, Supported, Unsupported }
+// an archive), a supported name becomes a direct input, a Wii U
+// image becomes the single-file Wii U input (inside a multi-pick it
+// is skipped instead: one disc image at a time), anything else is
+// rejected (single pick / incoming) or skipped (multi-pick).
+enum class PickFileKind { Zip, Supported, Unsupported, WiiuImage }
 
 fun classifyPickedName(name: String?): PickFileKind = when {
     name == null -> PickFileKind.Unsupported
     name.isZipName() -> PickFileKind.Zip
+    name.isWiiuImageName() -> PickFileKind.WiiuImage
     name.isSupportedInputName() -> PickFileKind.Supported
     else -> PickFileKind.Unsupported
 }
 
 // The split of one multi-pick by classifyPickedName, as indices into
 // the picked list (in pick order): the supported files that become
-// batch items, and the skipped .zip / unsupported files, listed as
-// skipped instead of expanded or rejected as a whole.
+// batch items, and the skipped .zip / unsupported / Wii U image
+// files, listed as skipped instead of expanded, batched or rejected
+// as a whole.
 data class MultiPickSplit(
     val supportedIndices: List<Int>,
     val skippedZipIndices: List<Int>,
     val skippedUnsupportedIndices: List<Int>,
+    val skippedWiiuIndices: List<Int> = emptyList(),
 )
 
 fun multiPickSplit(names: List<String?>): MultiPickSplit {
     val supported = mutableListOf<Int>()
     val skippedZip = mutableListOf<Int>()
     val skippedUnsupported = mutableListOf<Int>()
+    val skippedWiiu = mutableListOf<Int>()
     names.forEachIndexed { index, name ->
         when (classifyPickedName(name)) {
             PickFileKind.Supported -> supported += index
             PickFileKind.Zip -> skippedZip += index
+            PickFileKind.WiiuImage -> skippedWiiu += index
             PickFileKind.Unsupported -> skippedUnsupported += index
         }
     }
-    return MultiPickSplit(supported, skippedZip, skippedUnsupported)
+    return MultiPickSplit(supported, skippedZip, skippedUnsupported, skippedWiiu)
 }
 
 // The extension of a picked file name, a zip entry path, or a

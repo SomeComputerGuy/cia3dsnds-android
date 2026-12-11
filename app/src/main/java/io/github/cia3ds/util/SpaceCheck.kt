@@ -8,6 +8,7 @@ import android.system.Os
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import io.github.cia3ds.jni.NdsVerdict
+import io.github.cia3ds.jni.WiiuOp
 
 sealed interface SpaceCheckResult {
     data class Ok(val available: Long, val needed: Long) : SpaceCheckResult
@@ -81,6 +82,22 @@ fun spaceFlagsForVerdict(verdict: NdsVerdict, isCiaName: Boolean): Pair<Boolean,
 
 fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
     (inputSizeBytes * headroomMultiplier).toLong()
+
+// The destination-side charge of one Wii U job, the Wii U twin of
+// spaceChargeBytes: a Wii U job stages nothing in cache (no temp
+// copies -- the engine streams through pread), so its whole charge
+// is the output file. A WUA holds the decrypted GM file bytes
+// (dataBytes, the probe's total) plus 1% for archive metadata; a
+// WUX can approach the uncompressed image size in the worst case
+// (sector dedup only shrinks it) and a WUD is exactly the
+// uncompressed image size, so both charge imageSizeBytes (the
+// probe's uncompressed size, not the picked file's size -- a .wux
+// input file is smaller than the .wud it expands to).
+fun wiiuSpaceDestBytes(op: WiiuOp, dataBytes: Long, imageSizeBytes: Long): Long =
+    when (op) {
+        WiiuOp.Wua -> dataBytes.coerceAtLeast(0L) + dataBytes.coerceAtLeast(0L) / 100
+        WiiuOp.Wux, WiiuOp.Wud -> imageSizeBytes.coerceAtLeast(0L)
+    }
 
 // The one per-volume charge, beside the total it splits: returns
 // the (cacheBytes, destinationBytes) pair SpaceVolumes gates on.

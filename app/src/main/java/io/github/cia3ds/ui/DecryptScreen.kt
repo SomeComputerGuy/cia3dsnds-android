@@ -85,6 +85,13 @@ import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
+import io.github.cia3ds.jni.WiiuInfo
+import io.github.cia3ds.jni.WiiuOp
+import io.github.cia3ds.jni.WiiuProbe
+import io.github.cia3ds.wiiu.KeyCandidates
+import io.github.cia3ds.wiiu.KeyOrigin
+import io.github.cia3ds.wiiu.KeyRole
+import io.github.cia3ds.wiiu.WiiuKeyStore
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.service.BatchItem
 import io.github.cia3ds.service.BatchStart
@@ -105,12 +112,14 @@ import io.github.cia3ds.util.formatBytes
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isThreeDsRomName
+import io.github.cia3ds.util.isWiiuImageName
 import io.github.cia3ds.util.multiPickSplit
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.scanSettledZip
 import io.github.cia3ds.util.settleZipEntryVerdict
 import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.spaceChargeBytes
+import io.github.cia3ds.util.wiiuSpaceDestBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -121,15 +130,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 enum class InputMode { None, SingleFile, Zip, MultiPick }
 
 // One file a multi-pick did not take as a batch item, listed as
 // skipped in the tile's file list: a .zip (never expanded inside a
-// multi-pick) or an unsupported name.
+// multi-pick), a Wii U image (picked one at a time instead) or an
+// unsupported name.
 data class MultiPickSkippedInfo(
     val name: String,
     val isZip: Boolean,
+    val isWiiu: Boolean = false,
 )
 
 // The current input's sniff verdict is held on DecryptUiState as
@@ -175,6 +187,26 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     private val multiPickPreviewSemaphore = Semaphore(3)
     var format by mutableStateOf(OutputFormat.Cia)
     var ndsFormat by mutableStateOf(NdsOutputFormat.Nds)
+    // The chosen Wii U output for a Wii U single file. WUA is the
+    // default for both containers; the other chip is the container
+    // conversion (WUX for a .wud input, WUD for a .wux one).
+    var wiiuFormat by mutableStateOf(WiiuOp.Wua)
+    // The settled Wii U probe for the current single file (a .wud/
+    // .wux pick): null until a probe settles one, and again when a
+    // probe fails, finds no Wii U image, or reports the disc corrupt
+    // -- those land in wiiuProbeFailed and show the same unsettled/
+    // failed treatment as a failed NDS sniff (verdict stays Unknown,
+    // the retry re-probes). Never carries key material: indices into
+    // the key store's candidates only.
+    var wiiuInfo by mutableStateOf<WiiuInfo?>(null)
+    var wiiuProbeFailed by mutableStateOf(false)
+    // "Still no matching key" after a tap on the greyed Wii U run
+    // button re-probed without a match (see onWiiuBlockedTap).
+    var wiiuKeyFeedback by mutableStateOf<String?>(null)
+    // Names of .wud/.wux entries skipped out of a picked zip (a zip
+    // never batches a Wii U image; pick it on its own instead).
+    var zipSkippedWiiuNames by mutableStateOf<List<String>>(emptyList())
+    private var wiiuRevisionJob: Job? = null
     // The 3DS format the current/last job was launched with:
     // completion rendering (the format-fallback warning) reads
     // this, never the live chip above. The launched NDS format
@@ -266,6 +298,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         inputGeneration++
         singleSniffJob?.cancel()
         singleSniffJob = null
+        wiiuRevisionJob?.cancel()
+        wiiuRevisionJob = null
+        wiiuInfo = null
+        wiiuProbeFailed = false
+        wiiuKeyFeedback = null
+        wiiuFormat = WiiuOp.Wua
+        zipSkippedWiiuNames = emptyList()
         singleFileUri = null
         singleFileName = null
         singleFileSize = 0L
@@ -334,6 +373,40 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     fun isNds(): Boolean = effectiveNdsVerdict() is NdsVerdict.Nds
 
+    // The current input is a single Wii U image whose probe has
+    // settled: the Wii U card and format row show, the 3DS/NDS rows
+    // and the unsettled treatment do not.
+    fun isWiiuSingle(): Boolean =
+        inputMode == InputMode.SingleFile &&
+            singleFileName?.isWiiuImageName() == true &&
+            wiiuInfo != null
+
+    // The estimated output size of the chosen Wii U job, from the
+    // settled probe (see wiiuSpaceDestBytes): the space preflight's
+    // destination charge, carried on the BatchItem to the service.
+    fun wiiuOutputBytesEstimate(): Long {
+        val info = wiiuInfo ?: return 0L
+        return wiiuSpaceDestBytes(wiiuFormat, info.dataBytes, info.imageSize)
+    }
+
+    // The {name} for a Wii U output: the first title's name (else its
+    // short name, else the product code), sanitised for a file name,
+    // falling back to the input file's stem when the probe knows
+    // neither.
+    fun wiiuOutputBaseName(): String {
+        val info = wiiuInfo
+        val fromTitle = info?.titles?.firstOrNull()
+            ?.let { it.name.ifBlank { it.shortName } }
+            ?.trim()
+            ?.filterNot { it == '/' || it == '\\' || it.isISOControl() }
+            ?.trim()
+            .orEmpty()
+        if (fromTitle.isNotBlank()) return fromTitle
+        val product = info?.productCode?.trim().orEmpty()
+        if (product.isNotBlank()) return product
+        return singleFileName?.substringBeforeLast('.') ?: "decrypted"
+    }
+
     // A single decrypt is a one-item job handed to the foreground
     // service, like a batch: the service owns the extraction (for
     // a single zip entry), any sniff the verdict still needs, the
@@ -376,6 +449,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     verdict = ndsVerdict,
                     isCia = name.isCiaName(),
                     isThreeDsRom = name.isThreeDsRomName(),
+                    // A settled Wii U single: the service dispatches
+                    // on the op and re-reads the key candidates at
+                    // run time (keys never ride on the item).
+                    wiiuOp = wiiuFormat.takeIf { isWiiuSingle() },
+                    wiiuOutputBytes = wiiuOutputBytesEstimate().takeIf { isWiiuSingle() } ?: 0L,
                 )
             }
             InputMode.Zip -> {
@@ -504,7 +582,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     pickedZipName = name
                     startZipScan(uri)
                 }
-                PickFileKind.Supported -> {
+                PickFileKind.Supported, PickFileKind.WiiuImage -> {
                     resetForNewInput()
                     inputMode = InputMode.SingleFile
                     singleFileUri = uri
@@ -538,6 +616,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun startSingleSniff() {
         val uri = singleFileUri ?: return
         val sniffGeneration = inputGeneration
+        // A Wii U image gets the Wii U probe instead of the NDS
+        // sniff and the 3DS preview (its own card, row and run
+        // button), plus the key-store revision watch that re-probes
+        // it when the stored keys change.
+        if (singleFileName?.isWiiuImageName() == true) {
+            ensureWiiuRevisionWatch()
+            startWiiuProbe()
+            return
+        }
         val carriedVerdict = ndsVerdict
         if (carriedVerdict is NdsVerdict.Nds) {
             previewLoading = false
@@ -575,6 +662,199 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // One Wii U probe of the current single file, applied to the
+    // state: returns the settled info, or null when the probe
+    // failed, found no Wii U image, or reported the disc corrupt
+    // (those set wiiuProbeFailed and clear wiiuInfo, so the screen
+    // shows the failed/unsettled treatment and the retry re-probes).
+    // Generation-guarded like the sniff: a result landing after an
+    // input change is dropped. A matched key is recorded (see
+    // recordWiiuMatches) before the info lands, so the card never
+    // shows a match the store has not heard of. The store and the
+    // probe each switch to IO themselves; this runs in
+    // viewModelScope. CancellationException propagates.
+    private suspend fun probeWiiuAndApply(generation: Int): WiiuInfo? {
+        val uri = singleFileUri ?: return null
+        val store = WiiuKeyStore.get(appContext)
+        val candidates = store.candidates()
+        val probe = Cia3ds.get(appContext).wiiuProbe(uri, candidates.keys, candidates.titleIds)
+        if (inputGeneration != generation) return null
+        return when (probe) {
+            is WiiuProbe.Failed -> {
+                Log.e(TAG, "ERR: Wii U probe failed: ${probe.reason}")
+                wiiuInfo = null
+                wiiuProbeFailed = true
+                null
+            }
+            is WiiuProbe.Parsed -> {
+                val info = probe.info
+                if (!info.isWiiu || info.state == "corrupt") {
+                    Log.e(TAG, "ERR: Wii U probe did not settle a disc: state=${info.state}")
+                    wiiuInfo = null
+                    wiiuProbeFailed = true
+                    null
+                } else {
+                    recordWiiuMatches(store, candidates, info)
+                    if (inputGeneration != generation) return null
+                    wiiuInfo = info
+                    wiiuProbeFailed = false
+                    if (info.ready) wiiuKeyFeedback = null
+                    info
+                }
+            }
+        }
+    }
+
+    // Probe the current Wii U single file in the sniff job slot: at
+    // pick time, on the failed-probe retry, on a key-store revision
+    // change (ensureWiiuRevisionWatch) and on a tap of the greyed
+    // run button (onWiiuBlockedTap shares probeWiiuAndApply). The
+    // previous settled info stays on screen while a re-probe runs;
+    // previewLoading gates the start button meanwhile.
+    fun startWiiuProbe() {
+        if (singleFileUri == null) return
+        val probeGeneration = inputGeneration
+        previewLoading = true
+        singleSniffJob?.cancel()
+        singleSniffJob = viewModelScope.launch {
+            try {
+                probeWiiuAndApply(probeGeneration)
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                // The engine load (Cia3ds.get) or the candidate read
+                // failing before the probe could run: the same
+                // failed treatment as a failed probe.
+                if (inputGeneration == probeGeneration) {
+                    Log.e(TAG, "ERR: Wii U probe failed", t)
+                    wiiuInfo = null
+                    wiiuProbeFailed = true
+                }
+            } finally {
+                if (inputGeneration == probeGeneration) {
+                    previewLoading = false
+                }
+            }
+        }
+    }
+
+    // Record the keys a settled probe matched: the disc key by trial
+    // decryption, each title's key by TID (titlekey) or as the common
+    // key unwrapping its ticket. The otp.bin common key records
+    // nothing (it is not a database row). A row already carrying the
+    // same role/product/name is left alone: recordMatch bumps the
+    // store revision, and the revision watch re-probes on that bump,
+    // so re-recording an unchanged match would loop probe after
+    // probe (and rewrite keys.json each time) for no change.
+    private suspend fun recordWiiuMatches(
+        store: WiiuKeyStore,
+        candidates: KeyCandidates,
+        info: WiiuInfo,
+    ) {
+        val product = info.productCode.ifBlank { null }
+        val firstTitleName = info.titles.firstOrNull()
+            ?.let { it.name.ifBlank { it.shortName } }
+            ?.ifBlank { null }
+        data class Match(val index: Int, val role: KeyRole, val name: String?)
+        val matches = buildList {
+            if (info.discKeyIndex >= 0) {
+                add(Match(info.discKeyIndex, KeyRole.Disc, firstTitleName))
+            }
+            info.titles.forEach { title ->
+                if (title.keyIndex >= 0 && title.keySource != "none") {
+                    val role = if (title.keySource == "titlekey") {
+                        KeyRole.Title
+                    } else {
+                        KeyRole.Common
+                    }
+                    add(
+                        Match(
+                            title.keyIndex,
+                            role,
+                            title.name.ifBlank { title.shortName }.ifBlank { null },
+                        )
+                    )
+                }
+            }
+        }
+        if (matches.isEmpty()) return
+        val rowsByKey = store.keys().associateBy { it.key }
+        for (match in matches) {
+            val origin = candidates.originAt(match.index) as? KeyOrigin.Db ?: continue
+            val row = rowsByKey[origin.key] ?: continue
+            val unchanged = row.role == match.role &&
+                (product == null || row.matchedProduct == product) &&
+                (match.name == null || row.matchedName == match.name) &&
+                row.matchedAt != null
+            if (!unchanged) {
+                store.recordMatch(origin.key, match.role, product, match.name)
+            }
+        }
+    }
+
+    // Re-probe the current Wii U single whenever the key store
+    // changes (keys added or removed, otp.bin imported, a match
+    // recorded): a disc that could not decrypt a moment ago may
+    // match now, without the user re-picking it. Collected in the
+    // ViewModel while a Wii U file is selected; resetForNewInput
+    // cancels it on every input change, and each probe is
+    // generation-guarded like the sniff. The first collected value
+    // is the revision at watch start (StateFlow replays it) and is
+    // not a change.
+    private fun ensureWiiuRevisionWatch() {
+        if (wiiuRevisionJob?.isActive == true) return
+        val watchGeneration = inputGeneration
+        val store = WiiuKeyStore.get(appContext)
+        wiiuRevisionJob = viewModelScope.launch {
+            var first = true
+            store.revision.collect {
+                if (first) {
+                    first = false
+                    return@collect
+                }
+                if (inputGeneration != watchGeneration) return@collect
+                startWiiuProbe()
+            }
+        }
+    }
+
+    // A tap on the greyed Wii U run button (WUA chosen, no key
+    // match yet): re-probe with the current keys; a now-ready disc
+    // continues into the normal output-picker flow (onReady), a
+    // still-unmatched one leaves "Still no matching key" under the
+    // button. Runs in the sniff job slot, like startWiiuProbe.
+    fun onWiiuBlockedTap(onReady: () -> Unit) {
+        if (singleFileUri == null) return
+        val tapGeneration = inputGeneration
+        wiiuKeyFeedback = null
+        previewLoading = true
+        singleSniffJob?.cancel()
+        singleSniffJob = viewModelScope.launch {
+            val info = try {
+                probeWiiuAndApply(tapGeneration)
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                if (inputGeneration == tapGeneration) {
+                    Log.e(TAG, "ERR: Wii U probe failed", t)
+                    wiiuInfo = null
+                    wiiuProbeFailed = true
+                }
+                null
+            } finally {
+                if (inputGeneration == tapGeneration) {
+                    previewLoading = false
+                }
+            }
+            if (inputGeneration != tapGeneration) return@launch
+            if (info?.ready == true) {
+                onReady()
+            } else {
+                wiiuKeyFeedback = appContext.getString(R.string.wiiu_still_no_key)
+            }
+        }
+    }
+
     // The single-output picker callback, forwarded from the
     // composable: the write grant and the space preflight
     // (resolveSpaceVolumes -- StatFs, provider queries, an fd
@@ -603,6 +883,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val fromZip = inputMode == InputMode.Zip
         val threeDsRomName = spaceName.isThreeDsRomName()
         val useNcsdRebuild = format.useNcsdRebuild
+        // A Wii U single charges the estimated output alone (no
+        // cache staging; see wiiuSpaceDestBytes), snapshotted at
+        // the tap like the verdict flags above.
+        val wiiuDestBytes = wiiuOutputBytesEstimate().takeIf { isWiiuSingle() }
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
                 runCatching {
@@ -610,14 +894,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         outUri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                     )
                 }
-                val (spaceCacheBytes, spaceDestBytes) = spaceChargeBytes(
-                    inputBytes,
-                    isNds = spaceIsNds,
-                    isTwlCia = spaceIsTwlCia,
-                    fromZip = fromZip,
-                    threeDsRomName = threeDsRomName,
-                    useNcsdRebuild = useNcsdRebuild,
-                )
+                val (spaceCacheBytes, spaceDestBytes) = if (wiiuDestBytes != null) {
+                    0L to wiiuDestBytes
+                } else {
+                    spaceChargeBytes(
+                        inputBytes,
+                        isNds = spaceIsNds,
+                        isTwlCia = spaceIsTwlCia,
+                        fromZip = fromZip,
+                        threeDsRomName = threeDsRomName,
+                        useNcsdRebuild = useNcsdRebuild,
+                    )
+                }
                 resolveSpaceVolumes(appContext, outUri)
                     .checkFreeSpace(spaceCacheBytes, spaceDestBytes)
             }
@@ -716,7 +1004,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             try {
                 val entries = withContext(Dispatchers.IO) { scanSettledZip(appContext, uri) }
                 if (inputGeneration == scanGeneration) {
-                    zipEntries = entries
+                    // Wii U images inside a zip are skipped, listed
+                    // under the zip tile (one at a time, like a
+                    // multi-pick): the zip batch keeps only the
+                    // 3DS/NDS entries, their scan indices intact.
+                    zipSkippedWiiuNames =
+                        entries.filter { it.name.isWiiuImageName() }.map { it.name }
+                    zipEntries = entries.filterNot { it.name.isWiiuImageName() }
                 }
             } catch (t: CancellationException) {
                 throw t
@@ -777,6 +1071,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             MultiPickSkippedInfo(
                                 picked[index].second,
                                 isZip = index in split.skippedZipIndices.toSet(),
+                                isWiiu = index in split.skippedWiiuIndices.toSet(),
                             )
                         }
                     supported to skippedList
@@ -1119,8 +1414,10 @@ fun DecryptScreen(state: DecryptUiState) {
 
     var format by state::format
     var ndsFormat by state::ndsFormat
+    var wiiuFormat by state::wiiuFormat
     var requestedFormat by state::requestedFormat
     var zipGrouped by state::zipGrouped
+    var zipSkippedWiiuNames by state::zipSkippedWiiuNames
 
     var isRunning by state::isRunning
     var runningJob by state::runningJob
@@ -1377,10 +1674,22 @@ fun DecryptScreen(state: DecryptUiState) {
             InputMode.Zip -> zipEntryCount == 1
             InputMode.MultiPick -> false
             InputMode.None -> false
-        } && state.effectiveNdsVerdict() == NdsVerdict.Unknown
+        } && state.effectiveNdsVerdict() == NdsVerdict.Unknown && state.wiiuInfo == null
         val singleDetecting = singleUnsettled && (previewLoading || zipScanning)
+        // A settled Wii U single: its own card and row, neither the
+        // 3DS nor the NDS one (its verdict stays Unknown -- it is
+        // a third family the NDS verdict does not describe).
+        val showWiiuRow = state.isWiiuSingle()
+        val wiiuInfo = state.wiiuInfo
         val showNdsRow = if (isBatch) batchHasNds else state.isNds()
-        val showThreeDsRow = if (isBatch) batchHas3ds else !showNdsRow && !singleUnsettled
+        val showThreeDsRow = if (isBatch) {
+            batchHas3ds
+        } else {
+            // A zip whose entries were all skipped (e.g. only Wii U
+            // images inside) has nothing to batch: no format row.
+            !showNdsRow && !singleUnsettled && !showWiiuRow &&
+                !(inputMode == InputMode.Zip && zipEntryCount == 0)
+        }
         val useNdsForAction = !isBatch && showNdsRow
         // Every job needs the bound service; single jobs
         // run through it too. previewLoading gates the
@@ -1417,10 +1726,14 @@ fun DecryptScreen(state: DecryptUiState) {
                         InputMode.Zip -> zipEntries.firstOrNull()?.name?.substringAfterLast('/')?.substringBeforeLast('.')
                         else -> null
                     } ?: "decrypted"
-                    val suggestedName = if (state.isNds()) {
-                        applyTemplate(outputTemplateState.value, baseName, ndsFormat)
-                    } else {
-                        applyTemplate(outputTemplateState.value, baseName, format)
+                    val suggestedName = when {
+                        state.isWiiuSingle() -> applyTemplate(
+                            outputTemplateState.value,
+                            state.wiiuOutputBaseName(),
+                            wiiuFormat,
+                        )
+                        state.isNds() -> applyTemplate(outputTemplateState.value, baseName, ndsFormat)
+                        else -> applyTemplate(outputTemplateState.value, baseName, format)
                     }
                     pickOutputFile.launch(suggestedName)
                 }
@@ -1460,7 +1773,7 @@ fun DecryptScreen(state: DecryptUiState) {
                 if (zipScanning) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
-                if (!zipScanning && zipEntries.isEmpty()) {
+                if (!zipScanning && zipEntries.isEmpty() && zipSkippedWiiuNames.isEmpty()) {
                     Text(
                         stringResource(R.string.batch_zip_no_files),
                         style = MaterialTheme.typography.bodySmall,
@@ -1492,7 +1805,16 @@ fun DecryptScreen(state: DecryptUiState) {
             // The loaded input's tile takes the pick button's place;
             // its X unloads the input and brings the button back.
             val clear = ClearAction(onClick = clearInput, enabled = !inputSwitchDisabled)
-            if (inputMode == InputMode.SingleFile) {
+            if (inputMode == InputMode.SingleFile &&
+                singleFileName?.isWiiuImageName() == true
+            ) {
+                WiiuPreviewCard(
+                    info = state.wiiuInfo,
+                    failed = state.wiiuProbeFailed,
+                    fileName = singleFileName ?: "?",
+                    clear = clear,
+                )
+            } else if (inputMode == InputMode.SingleFile) {
                 if (info != null) {
                     NdsPreviewCard(info, clear)
                 } else {
@@ -1515,6 +1837,16 @@ fun DecryptScreen(state: DecryptUiState) {
                     clear = clear,
                 )
                 MetadataLine(metadata)
+                // Wii U images inside the zip, skipped one at a
+                // time like a multi-pick's (see startZipScan).
+                zipSkippedWiiuNames.forEach { skippedName ->
+                    PreviewCard(
+                        title = skippedName,
+                        subtitle = stringResource(R.string.wiiu_skipped_reason),
+                        icon = null,
+                        reserveIconSlot = false,
+                    )
+                }
             } else if (inputMode == InputMode.MultiPick) {
                 // Every picked file gets its own tile, grouped by
                 // family like the single-file screen: the 3DS
@@ -1601,10 +1933,10 @@ fun DecryptScreen(state: DecryptUiState) {
                     PreviewCard(
                         title = skipped.name,
                         subtitle = stringResource(
-                            if (skipped.isZip) {
-                                R.string.multi_pick_skipped_zip_reason
-                            } else {
-                                R.string.multi_pick_skipped_unsupported_reason
+                            when {
+                                skipped.isWiiu -> R.string.wiiu_skipped_reason
+                                skipped.isZip -> R.string.multi_pick_skipped_zip_reason
+                                else -> R.string.multi_pick_skipped_unsupported_reason
                             }
                         ),
                         icon = null,
@@ -1687,6 +2019,22 @@ fun DecryptScreen(state: DecryptUiState) {
                         label = stringResource(R.string.format_label_nds),
                         ndsFormat = ndsFormat,
                         onFormatChange = { ndsFormat = it },
+                        enabled = !inputSwitchDisabled,
+                    )
+                }
+                if (showWiiuRow && wiiuInfo != null) {
+                    WiiuFormatRow(
+                        label = stringResource(R.string.format_label_wiiu),
+                        op = wiiuFormat,
+                        otherOp = if (wiiuInfo.container == "wux") {
+                            WiiuOp.Wud
+                        } else {
+                            WiiuOp.Wux
+                        },
+                        onOpChange = {
+                            wiiuFormat = it
+                            state.wiiuKeyFeedback = null
+                        },
                         enabled = !inputSwitchDisabled,
                     )
                 }
@@ -1809,6 +2157,13 @@ fun DecryptScreen(state: DecryptUiState) {
             val scheme = MaterialTheme.colorScheme
             val stopLabel = stringResource(R.string.stop_decrypting)
             val tapToStop = stringResource(R.string.tap_to_stop)
+            // WUA chosen but the probe found no disc/title key
+            // match: the pill goes greyed with the setup label and
+            // the specific reason under it, yet stays tappable --
+            // a tap re-probes and runs the normal flow once the
+            // keys match (see onWiiuBlockedTap).
+            val wiiuBlocked = showWiiuRow && wiiuFormat == WiiuOp.Wua &&
+                wiiuInfo?.ready != true
             val pill: ProgressPillState = when {
                 bs is BatchState.Running -> ProgressPillState(
                     fill = ((bs.index + bs.currentPercent.coerceIn(0, 100) / 100f) / bs.total.coerceAtLeast(1)),
@@ -1878,15 +2233,37 @@ fun DecryptScreen(state: DecryptUiState) {
                     fill = 0f,
                     fillColor = scheme.primary,
                     label = when {
+                        wiiuBlocked -> stringResource(R.string.wiiu_cant_decrypt)
                         singleDetecting -> stringResource(R.string.nds_format_detecting)
                         singleUnsettled -> stringResource(R.string.nds_format_unsettled)
                         else -> actionLabel
                     },
-                    onClick = startAction.takeIf { canStart },
+                    onClick = when {
+                        wiiuBlocked -> ({ state.onWiiuBlockedTap { startAction() } })
+                            .takeIf { !previewLoading }
+                        else -> startAction.takeIf { canStart }
+                    },
                     isButton = true,
+                    dimmed = wiiuBlocked,
                 )
             }
-            ProgressPill(pill, modifier = Modifier.fillMaxWidth())
+            Column(modifier = Modifier.fillMaxWidth()) {
+                ProgressPill(pill, modifier = Modifier.fillMaxWidth())
+                if (wiiuBlocked && wiiuInfo != null) {
+                    Text(
+                        text = wiiuBlockReason(wiiuInfo),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                state.wiiuKeyFeedback?.let { feedback ->
+                    Text(
+                        text = feedback,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
+            }
         }
         val controlsCard: @Composable (Modifier) -> Unit = { modifier ->
             Card(
@@ -2197,6 +2574,213 @@ private fun NdsPreviewCard(info: NdsInfo, clear: ClearAction) {
     )
 }
 
+// The specific "why not" line for a Wii U probe with no key match,
+// shared by the card's key-status line and the greyed run button's
+// reason line. The title-key wording does not claim the keys are
+// wrong for sure: a corrupt GM partition fails the same trial, so
+// no key would match it either.
+@Composable
+private fun wiiuBlockReason(info: WiiuInfo): String = when {
+    info.ready -> stringResource(R.string.wiiu_key_status_ready)
+    info.discKeyIndex < 0 -> stringResource(
+        R.string.wiiu_no_disc_key,
+        info.productCode.ifBlank { "?" },
+    )
+    else -> stringResource(
+        R.string.wiiu_no_title_key,
+        info.titles.firstOrNull { it.keySource == "none" }?.titleId
+            ?.ifBlank { null }
+            ?: info.productCode.ifBlank { "?" },
+    )
+}
+
+// The Wii U twin of the preview cards: the same surface-variant
+// card, with the disc icon (when the probe could read one), the
+// title name or product code as its heading, and one line per fact
+// the probe settled without keys (tier 0) or with them (tiers 1-2).
+// A failed probe shows the file name and the failure line; the
+// unsettled/retry treatment below the card is that failure's too.
+@Composable
+private fun WiiuPreviewCard(
+    info: WiiuInfo?,
+    failed: Boolean,
+    fileName: String,
+    clear: ClearAction,
+) {
+    val icon = remember(info?.iconBytes) { info?.iconBytes?.let { decodeWiiuIcon(it) } }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+        ),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (icon != null) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = icon.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                val heading = info?.titles?.firstOrNull()
+                    ?.let { it.name.ifBlank { it.shortName } }
+                    ?.ifBlank { null }
+                    ?: info?.productCode?.ifBlank { null }
+                    ?: fileName
+                Text(
+                    text = heading,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (info == null) {
+                    if (failed) {
+                        Text(
+                            text = stringResource(R.string.wiiu_probe_failed),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    val formatLine = if (info.container == "wux") {
+                        val pct = if (info.imageSize > 0) {
+                            info.fileSize * 1000 / info.imageSize
+                        } else {
+                            0L
+                        }
+                        stringResource(
+                            R.string.wiiu_format_wux,
+                            String.format(Locale.ROOT, "%d.%d%%", pct / 10, pct % 10),
+                        )
+                    } else {
+                        info.container.uppercase()
+                    }
+                    Text(
+                        text = formatLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (info.imageSize > 0) {
+                        Text(
+                            text = stringResource(
+                                R.string.wiiu_image_size,
+                                formatBytes(info.imageSize),
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val productLine = buildList {
+                        info.productCode.ifBlank { null }?.let { add(it) }
+                        info.regionHint.ifBlank { null }?.let { add(it) }
+                    }.joinToString("  ·  ")
+                    if (productLine.isNotEmpty()) {
+                        Text(
+                            text = productLine,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    info.titles.forEach { title ->
+                        if (title.titleId.isNotBlank()) {
+                            Text(
+                                text = "${title.titleId} · v${title.version}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Text(
+                        text = wiiuBlockReason(info),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (info.ready) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            IconButton(onClick = clear.onClick, enabled = clear.enabled) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = stringResource(R.string.action_clear),
+                )
+            }
+        }
+    }
+}
+
+// Decode a meta/iconTex.tga (128x128 32-bit uncompressed true-color
+// on a real disc) defensively: a type-2 TGA at 24 or 32 bpp, sized
+// exactly to its header, or null -- the card simply shows no icon
+// for anything else. Pixel rows follow the descriptor's origin bit
+// (bit 5 set: top row first; TGA's default bottom-first rows are
+// flipped here).
+private fun decodeWiiuIcon(bytes: ByteArray): Bitmap? {
+    if (bytes.size < 18) return null
+    fun u16le(off: Int) =
+        (bytes[off].toInt() and 0xFF) or ((bytes[off + 1].toInt() and 0xFF) shl 8)
+    val idLength = bytes[0].toInt() and 0xFF
+    val colorMapType = bytes[1].toInt() and 0xFF
+    val imageType = bytes[2].toInt() and 0xFF
+    val width = u16le(12)
+    val height = u16le(14)
+    val depth = bytes[16].toInt() and 0xFF
+    val descriptor = bytes[17].toInt() and 0xFF
+    if (colorMapType != 0 || imageType != 2) return null
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return null
+    if (depth != 24 && depth != 32) return null
+    val bytesPerPixel = depth / 8
+    val pixelBytes = width * height * bytesPerPixel
+    if (bytes.size < 18 + idLength + pixelBytes) return null
+    val topOrigin = descriptor and 0x20 != 0
+    val pixels = IntArray(width * height)
+    var src = 18 + idLength
+    for (row in 0 until height) {
+        val destRow = if (topOrigin) row else height - 1 - row
+        for (col in 0 until width) {
+            val blue = bytes[src].toInt() and 0xFF
+            val green = bytes[src + 1].toInt() and 0xFF
+            val red = bytes[src + 2].toInt() and 0xFF
+            val alpha = if (bytesPerPixel == 4) {
+                bytes[src + 3].toInt() and 0xFF
+            } else {
+                0xFF
+            }
+            pixels[destRow * width + col] =
+                (alpha shl 24) or (red shl 16) or (green shl 8) or blue
+            src += bytesPerPixel
+        }
+    }
+    return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        .also { bitmap -> bitmap.setPixels(pixels, 0, width, 0, 0, width, height) }
+}
+
 // The X on a loaded input's tile.
 private class ClearAction(val onClick: () -> Unit, val enabled: Boolean)
 
@@ -2401,6 +2985,49 @@ private fun NdsFormatRow(
             onClick = { onFormatChange(ndsFormat.withTrimmed(!ndsFormat.trimmed)) },
             enabled = enabled,
             label = { Text(stringResource(R.string.nds_trimmed)) },
+        )
+    }
+}
+
+// The one Wii U output selector, the Wii U twin of ThreeDsFormatRow:
+// WUA (the decrypted Cemu archive, the default) beside the other
+// container -- WUX for a .wud input, WUD for a .wux one.
+@Composable
+private fun WiiuFormatRow(
+    label: String,
+    op: WiiuOp,
+    otherOp: WiiuOp,
+    onOpChange: (WiiuOp) -> Unit,
+    enabled: Boolean,
+) {
+    FormatHeader(
+        label = label,
+        help = listOf(
+            stringResource(R.string.format_desc_wua),
+            stringResource(
+                if (otherOp == WiiuOp.Wux) {
+                    R.string.format_desc_wux
+                } else {
+                    R.string.format_desc_wud
+                }
+            ),
+        ),
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+    ) {
+        FilterChip(
+            selected = op == WiiuOp.Wua,
+            onClick = { onOpChange(WiiuOp.Wua) },
+            enabled = enabled,
+            label = { Text(".${WiiuOp.Wua.extension}") },
+        )
+        FilterChip(
+            selected = op == otherOp,
+            onClick = { onOpChange(otherOp) },
+            enabled = enabled,
+            label = { Text(".${otherOp.extension}") },
         )
     }
 }
