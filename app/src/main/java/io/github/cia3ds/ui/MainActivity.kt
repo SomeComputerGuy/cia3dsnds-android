@@ -119,7 +119,7 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
             var screen by rememberSaveable { mutableStateOf(Screen.Decrypt) }
             val decryptState = viewModel<DecryptUiState>()
             BackHandler(enabled = screen != Screen.Decrypt) {
-                screen = Screen.Decrypt
+                screen = if (screen == Screen.Keys) Screen.Settings else Screen.Decrypt
             }
             Scaffold(
                 containerColor = MaterialTheme.colorScheme.background,
@@ -132,6 +132,10 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
                         Screen.Settings -> SubScreenTopBar(
                             titleRes = R.string.settings_title,
                             onBack = { screen = Screen.Decrypt },
+                        )
+                        Screen.Keys -> SubScreenTopBar(
+                            titleRes = R.string.wiiu_keys_screen_title,
+                            onBack = { screen = Screen.Settings },
                         )
                         Screen.About -> SubScreenTopBar(
                             titleRes = R.string.about_title,
@@ -148,7 +152,8 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
                 ) {
                     when (screen) {
                         Screen.Decrypt -> DecryptScreen(decryptState)
-                        Screen.Settings -> SettingsScreen()
+                        Screen.Settings -> SettingsScreen(onManageKeys = { screen = Screen.Keys })
+                        Screen.Keys -> KeysScreen()
                         Screen.About -> AboutScreen()
                     }
                 }
@@ -157,7 +162,7 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
     }
 }
 
-private enum class Screen { Decrypt, Settings, About }
+private enum class Screen { Decrypt, Settings, Keys, About }
 
 // Clipboard payloads travel through a binder transaction (about 1 MiB
 // in total), so a long log is copied from its tail.
