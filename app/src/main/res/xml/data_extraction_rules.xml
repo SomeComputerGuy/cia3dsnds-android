@@ -2,8 +2,10 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="cache" />
+        <exclude domain="file" path="wiiu/" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="cache" />
+        <exclude domain="file" path="wiiu/" />
     </device-transfer>
 </data-extraction-rules>

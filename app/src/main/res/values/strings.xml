@@ -130,4 +130,84 @@
     <string name="stop_decrypting">Stop decrypting</string>
     <string name="stop_action">Stop</string>
     <string name="keep_going">Keep going</string>
+
+    <string name="settings_decryption_title">Decryption settings</string>
+    <string name="wiiu_section_title">Wii U</string>
+    <string name="wiiu_console_files_title">Console files</string>
+    <string name="wiiu_console_stored">Stored, imported %1$s</string>
+    <string name="wiiu_console_not_set">Not set</string>
+    <string name="wiiu_console_help">otp.bin gives the Wii U common key. seeprom.bin is not needed for disc images.</string>
+    <string name="wiiu_import">Import</string>
+    <string name="wiiu_replace">Replace</string>
+    <string name="wiiu_remove">Remove</string>
+    <string name="wiiu_remove_console_title">Remove %1$s?</string>
+    <string name="wiiu_remove_console_message">%1$s will be deleted from the app. You can import it again later.</string>
+    <string name="wiiu_keys_label">Keys</string>
+    <plurals name="wiiu_keys_stored_count">
+        <item quantity="one">%1$d key stored</item>
+        <item quantity="other">%1$d keys stored</item>
+    </plurals>
+    <string name="wiiu_manage_keys">Manage keys</string>
+    <string name="wiiu_paste_keys">Paste keys</string>
+    <string name="wiiu_import_key_file">Import key file</string>
+    <string name="wiiu_import_url">Import from URL</string>
+    <string name="wiiu_paste_label">Keys, one per line</string>
+    <string name="wiiu_add">Add</string>
+    <string name="wiiu_action_cancel">Cancel</string>
+    <string name="wiiu_download">Download</string>
+    <string name="wiiu_url_label">Key file URL</string>
+    <string name="wiiu_url_https_only">Only https:// URLs can be used, so credentials are never sent in clear.</string>
+    <string name="wiiu_auth_none">None</string>
+    <string name="wiiu_auth_basic">Basic (username and password)</string>
+    <string name="wiiu_auth_bearer">Bearer token</string>
+    <string name="wiiu_username">Username</string>
+    <string name="wiiu_password">Password</string>
+    <string name="wiiu_token">Token</string>
+    <string name="wiiu_downloading">Downloading…</string>
+    <string name="wiiu_no_keys_found">No keys found in that text.</string>
+    <plurals name="wiiu_result_added">
+        <item quantity="one">Added %1$d key</item>
+        <item quantity="other">Added %1$d keys</item>
+    </plurals>
+    <plurals name="wiiu_result_stored">
+        <item quantity="one">%1$d already stored</item>
+        <item quantity="other">%1$d already stored</item>
+    </plurals>
+    <plurals name="wiiu_result_ignored">
+        <item quantity="one">%1$d line ignored</item>
+        <item quantity="other">%1$d lines ignored</item>
+    </plurals>
+    <string name="wiiu_console_imported">Imported %1$s.</string>
+    <plurals name="wiiu_console_wrong_size">
+        <item quantity="one">%1$s must be exactly %2$d bytes (this file is %3$d byte).</item>
+        <item quantity="other">%1$s must be exactly %2$d bytes (this file is %3$d bytes).</item>
+    </plurals>
+    <plurals name="wiiu_console_too_large">
+        <item quantity="one">%1$s is too large: it must be exactly %2$d byte.</item>
+        <item quantity="other">%1$s is too large: it must be exactly %2$d bytes.</item>
+    </plurals>
+    <string name="wiiu_store_failed">Could not save the keys. Storage may be full.</string>
+    <string name="wiiu_console_import_failed">Could not import %1$s.</string>
+    <string name="wiiu_key_file_too_large">That file is too large to be a key file.</string>
+    <string name="wiiu_key_file_read_failed">Could not read that file.</string>
+    <string name="wiiu_download_failed">Download failed. Check the URL and your connection, then try again.</string>
+    <string name="wiiu_looks_like_otp">This looks like otp.bin; import it under Console files.</string>
+    <string name="wiiu_source_pasted">Pasted</string>
+    <string name="wiiu_source_url">URL</string>
+    <string name="wiiu_keys_screen_title">Wii U keys</string>
+    <string name="wiiu_select_all">Select all</string>
+    <string name="wiiu_select_none">Select none</string>
+    <string name="wiiu_delete_selected">Delete selected (%1$d)</string>
+    <string name="wiiu_delete_keys_title">Delete keys?</string>
+    <plurals name="wiiu_delete_keys_message">
+        <item quantity="one">Delete the selected key?</item>
+        <item quantity="other">Delete the %1$d selected keys?</item>
+    </plurals>
+    <string name="wiiu_delete">Delete</string>
+    <string name="wiiu_no_label">No label</string>
+    <string name="wiiu_match_disc">Disc key</string>
+    <string name="wiiu_match_common">Wii U common key</string>
+    <string name="wiiu_not_matched">Not matched yet</string>
+    <string name="wiiu_keys_empty">No keys stored yet.</string>
+    <string name="wiiu_keys_empty_hint">Add keys in Settings under Decryption settings.</string>
 </resources>
