@@ -146,7 +146,10 @@ class PackUiLogicTest {
         )
         // A Decrypt job's log never qualifies, ownership or
         // Running or identity notwithstanding (the Running
-        // window before the pack job's own tagged log lands).
+        // window before the pack job's own tagged log lands:
+        // startPackJob publishes Running before the lazy body
+        // creates its tagged log, so the previous Decrypt log
+        // can be sitting in the slot then).
         assertFalse(mayCatchUpPackLog(running, decryptLog, seen, false))
         assertFalse(mayCatchUpPackLog(done, decryptLog, decryptLog, true))
     }
