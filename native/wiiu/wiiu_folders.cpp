@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 /* Title-folder inputs for WUA export (RESEARCH.md section 10):
  * encrypted NUS folders and installed (decrypted) folders. The
  * NUS path reuses the disc FST/cluster code through
@@ -11,6 +13,8 @@
 #include "wiiu_folders.h"
 
 #include "wiiu_wua.h"
+
+#include "../jni/copy_file.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -41,6 +45,23 @@ struct FdGuard {
     FdGuard &operator=(const FdGuard &) = delete;
 };
 
+/* Poll fd readable-with-cancel before one sequential read, so a
+ * stalled pipe-backed SAF fd cannot park the read past Stop (the
+ * between-chunk cancel check is only reached once a read returns).
+ * No-op when the env carries no cancel callback. Returns 0, 13 when
+ * cancelled while waiting, 33 on a poll failure. */
+int waitReadable(int fd, const WiiuEnv &env) {
+    if (!env.cancelled) return 0;
+    CopyOptions opts;
+    opts.cancelled = [&env]() { return env.isCancelled(); };
+    CopyOutcome out;
+    if (!copy_file_detail::wait_ready(fd, POLLIN, opts, out,
+                                      CopyPhase::Read)) {
+        return out.cancelled ? kWiiuCancelled : kWiiuIo;
+    }
+    return 0;
+}
+
 /* Sequential whole-file read of one opened fd into memory, bounded
  * by maxBytes: 34 past the bound, 33 on a read error, 13 when
  * cancelled between chunks. */
@@ -50,6 +71,8 @@ int readFdWhole(int fd, size_t maxBytes, const WiiuEnv &env,
     uint8_t buf[64 * 1024];
     while (true) {
         if (env.isCancelled()) return kWiiuCancelled;
+        int wrc = waitReadable(fd, env);
+        if (wrc != 0) return wrc;
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return kWiiuIo;
@@ -897,6 +920,8 @@ int streamPlainFile(const WiiuPlainTitle &title, size_t index,
         if (known) {
             want = (size_t)std::min<uint64_t>(want, file.size - done);
         }
+        int wrc = waitReadable(guard.fd, env);
+        if (wrc != 0) return wrc;
         ssize_t n = read(guard.fd, buf, want);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return kWiiuIo;
@@ -986,19 +1011,21 @@ int prepareFolderTitles(const std::vector<WiiuFolderTitle> &titles,
         preparedTitle.folderId = folderId;
         preparedTitle.folderVersion = folderVersion;
         preparedTitle.dirs = plain.dirs;
-        /* The plain title is captured by value: its file list and
-         * opener outlive the caller's variant for this write. Each
-         * file's stream binds its enumerated index here; the
-         * writer never searches the list by path. */
+        /* One shared copy of the plain title serves every file's
+         * stream (capturing it by value per file would copy the
+         * whole file list once per file). Each stream binds its
+         * enumerated index here; the writer never searches the
+         * list by path. */
+        auto plainPtr = std::make_shared<WiiuPlainTitle>(plain);
         for (size_t i = 0; i < plain.files.size(); i++) {
             const WiiuPlainFile &f = plain.files[i];
             if (f.size != UINT64_MAX) preparedTitle.dataBytes += f.size;
             WiiuPreparedFile file;
             file.path = f.path;
-            file.stream = [plain, i](const WiiuEnv &streamEnv,
-                                     const std::function<bool(
-                                         const uint8_t *, size_t)> &sink) {
-                return streamPlainFile(plain, i, streamEnv, sink);
+            file.stream = [plainPtr, i](const WiiuEnv &streamEnv,
+                                        const std::function<bool(
+                                            const uint8_t *, size_t)> &sink) {
+                return streamPlainFile(*plainPtr, i, streamEnv, sink);
             };
             preparedTitle.files.push_back(std::move(file));
         }

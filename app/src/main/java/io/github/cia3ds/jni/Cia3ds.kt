@@ -834,11 +834,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     ?: return@withContext WiiuProbe.Failed("cannot open input")
                 pfd.use { pfd ->
                     clearStaleCancel()
-                    val result = nativeWiiuProbe(
-                        pfd.fd,
-                        flattenKeys(candidates),
-                        titleIds,
-                    ) ?: return@use WiiuProbe.Failed("native Wii U probe failed")
+                    val result = withFlattenedKeys(candidates) { flat ->
+                        nativeWiiuProbe(pfd.fd, flat, titleIds)
+                    } ?: return@use WiiuProbe.Failed("native Wii U probe failed")
                     if (result.failed) {
                         return@use WiiuProbe.Failed("native Wii U probe failed")
                     }
@@ -864,6 +862,23 @@ class Cia3ds private constructor(private val appCtx: Context) {
             if (key.size == 16) key.copyInto(out, i * 16)
         }
         return out
+    }
+
+    // Runs `block` with the flattened candidate keys and zeroes
+    // the flat copy as soon as the native call returns: the copy
+    // is cleartext key material and must not linger in the Java
+    // heap waiting for GC. Every native call site goes through
+    // here so a new entry point cannot forget the wipe.
+    private inline fun <T> withFlattenedKeys(
+        candidates: List<ByteArray>,
+        block: (ByteArray) -> T,
+    ): T {
+        val flat = flattenKeys(candidates)
+        try {
+            return block(flat)
+        } finally {
+            flat.fill(0)
+        }
     }
 
     // Drop any stale cancel flag before a bypassing native call
@@ -919,15 +934,17 @@ class Cia3ds private constructor(private val appCtx: Context) {
         progressEmit = progressEmit,
         logEmit = logEmit,
         nativeCall = { inFd, outFd, pcb, lcb ->
-            nativeWiiuProcess(
-                inFd,
-                outFd,
-                op.code,
-                flattenKeys(candidates),
-                titleIds,
-                pcb,
-                lcb,
-            )
+            withFlattenedKeys(candidates) { flat ->
+                nativeWiiuProcess(
+                    inFd,
+                    outFd,
+                    op.code,
+                    flat,
+                    titleIds,
+                    pcb,
+                    lcb,
+                )
+            }
         },
     ) { rc -> wiiuResultFor(rc) }
 
@@ -971,11 +988,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
         withContext(Dispatchers.IO) {
             try {
                 clearStaleCancel()
-                val result = nativeWiiuProbeFolder(
-                    title,
-                    flattenKeys(candidates),
-                    titleIds,
-                ) ?: return@withContext WiiuProbe.Failed("native Wii U folder probe failed")
+                val result = withFlattenedKeys(candidates) { flat ->
+                    nativeWiiuProbeFolder(title, flat, titleIds)
+                } ?: return@withContext WiiuProbe.Failed("native Wii U folder probe failed")
                 if (result.failed) {
                     return@withContext WiiuProbe.Failed("native Wii U folder probe failed")
                 }
@@ -1009,14 +1024,16 @@ class Cia3ds private constructor(private val appCtx: Context) {
         progressEmit = progressEmit,
         logEmit = logEmit,
         nativeCall = { _, outFd, pcb, lcb ->
-            nativeWiiuFoldersToWua(
-                outFd,
-                titles.toTypedArray(),
-                flattenKeys(candidates),
-                titleIds,
-                pcb,
-                lcb,
-            )
+            withFlattenedKeys(candidates) { flat ->
+                nativeWiiuFoldersToWua(
+                    outFd,
+                    titles.toTypedArray(),
+                    flat,
+                    titleIds,
+                    pcb,
+                    lcb,
+                )
+            }
         },
     ) { rc -> wiiuResultFor(rc) }
 
@@ -1074,14 +1091,16 @@ class Cia3ds private constructor(private val appCtx: Context) {
         progressEmit = progressEmit,
         logEmit = logEmit,
         nativeCall = { _, outFd, pcb, lcb ->
-            nativeWiiuBundleToWua(
-                outFd,
-                sources.toTypedArray(),
-                flattenKeys(candidates),
-                titleIds,
-                pcb,
-                lcb,
-            )
+            withFlattenedKeys(candidates) { flat ->
+                nativeWiiuBundleToWua(
+                    outFd,
+                    sources.toTypedArray(),
+                    flat,
+                    titleIds,
+                    pcb,
+                    lcb,
+                )
+            }
         },
     ) { rc -> wiiuResultFor(rc) }
 
@@ -2386,9 +2405,7 @@ class WiiuTreeFolderAccess(
         if (rootFailed) {
             throw WiiuFolderAccessException("cannot list title folder")
         }
-        val lower = "%08x".format(Locale.ROOT, contentId)
-        val upper = "%08X".format(Locale.ROOT, contentId)
-        val docId = map[lower] ?: map[upper.lowercase(Locale.ROOT)]
+        val docId = map["%08x.app".format(Locale.ROOT, contentId)]
             ?: return -1
         return openDocument(docId)
     }
@@ -2553,29 +2570,40 @@ data class WuaTitleInfo(
 /* WiiuFolderAccess over a plain directory (a title folder staged
  * into app cache from an archive): content and .h3 files by
  * their `%08x` names in the directory root, installed files by a
- * recursive walk of code/ content/ meta/. Openers return
+ * recursive walk of code/ content/ meta/. Root children are
+ * enumerated once into a lowercase-name map (dumpers disagree on
+ * hex case, and the common mixed form "0000000C.app" must match),
+ * and the plain walk matches its subdirectories case-insensitively
+ * while preserving their actual names in relative paths -- the
+ * same filename semantics as the tree access above. Openers return
  * detached mid-file descriptors (FileInputStream's fd, detached
  * exactly as the tree access detaches provider fds). */
 class WiiuFileFolderAccess(private val root: java.io.File) : WiiuFolderAccess {
     private data class PlainEntry(val path: String, val file: java.io.File)
 
     private val lock = Any()
+    private var rootByLowerName: Map<String, java.io.File>? = null
     private var plainEntries: List<PlainEntry>? = null
     private var plainDirs: List<String> = emptyList()
     private var plainFailed = false
 
-    private fun openNamed(lowerName: String): Int {
-        val direct = java.io.File(root, lowerName)
-        val target = when {
-            direct.isFile -> direct
-            else -> {
-                val upper = java.io.File(
-                    root,
-                    lowerName.uppercase(Locale.ROOT),
-                )
-                if (upper.isFile) upper else return -1
+    private fun ensureRootMap(): Map<String, java.io.File> {
+        rootByLowerName?.let { return it }
+        return synchronized(lock) {
+            rootByLowerName?.let { return@synchronized it }
+            val children = root.listFiles()
+                ?: throw WiiuFolderAccessException("cannot list staged folder")
+            val map = children.associateBy {
+                it.name.lowercase(Locale.ROOT)
             }
+            rootByLowerName = map
+            map
         }
+    }
+
+    private fun openNamed(lowerName: String): Int {
+        val target = ensureRootMap()[lowerName] ?: return -1
+        if (!target.isFile) return -1
         return try {
             ParcelFileDescriptor.open(
                 target, ParcelFileDescriptor.MODE_READ_ONLY,
@@ -2617,10 +2645,18 @@ class WiiuFileFolderAccess(private val root: java.io.File) : WiiuFolderAccess {
                         if (failed) return
                     }
                 }
-                for (name in listOf("code", "content", "meta")) {
-                    val sub = java.io.File(root, name)
-                    if (sub.isDirectory) walk(sub, name)
-                    if (failed) break
+                val children = root.listFiles()
+                if (children == null) {
+                    failed = true
+                } else {
+                    for (child in children) {
+                        val lower = child.name.lowercase(Locale.ROOT)
+                        if (child.isDirectory && (lower == "code" ||
+                                lower == "content" || lower == "meta")) {
+                            walk(child, child.name)
+                            if (failed) break
+                        }
+                    }
                 }
             }
             plainFailed = failed

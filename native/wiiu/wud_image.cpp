@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 /* WUD/WUX random-access reader. Format facts (verified in Cemu
  * Cafe/Filesystem/WUD/wud.cpp and JNUSLib WUDImageCompressedInfo):
  * the .wux header is 0x20 little-endian bytes ("WUX0", 0x1099d02e,

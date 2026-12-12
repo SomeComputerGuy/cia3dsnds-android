@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 /* JNI surface for Wii U disc images. The transforms live in
  * native/wiiu/; this file is the staging/progress/log plumbing
  * around them, mirroring nds_jni.cpp. Return codes are
@@ -75,6 +77,7 @@ std::vector<WiiuCandidate> readCandidates(JNIEnv *env,
         env->GetByteArrayRegion(flatKeys, 0, flatLen, (jbyte *)blob.data());
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
+            wiiuZeroize(blob.data(), blob.size());
             return candidates;
         }
     }
