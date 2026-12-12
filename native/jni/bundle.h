@@ -34,10 +34,15 @@
  * with one deliberate widening: only typeflag '0' entries whose
  * name does not start with '.' are listed, and a bad checksum, an
  * out-of-bounds entry or a duplicate listed name rejects the whole
- * bundle -- but every such entry is listed, not just Azahar's first
- * 50 (Azahar stops there when booting; unpacking wants them all).
+ * bundle -- but such entries are listed up to the stop below,
+ * not just Azahar's first 50 (Azahar stops there when booting;
+ * unpacking wants them all).
  * The walk therefore also reports whether there were more than 50
- * Azahar-visible entries. The writer keeps bundles within what
+ * Azahar-visible entries, and stops as soon as the 51st is listed:
+ * retaining a crafted bundle's every entry (plus its duplicate-name
+ * set) would grow without bound on a few hundred megabytes of
+ * zero-size headers, for a verdict the caller only ever reads as
+ * "more than 50". The writer keeps bundles within what
  * Azahar's reader lists -- at most 49 entries plus the metadata
  * entry, where the reader stops at 50 -- so bundles this app
  * writes stay within what Azahar reads.
@@ -339,6 +344,14 @@ inline bool bundle_parse_header(const uint8_t raw[512],
     }
     uint64_t size = 0;
     if (raw[124] & 0x80) {
+        /* The 12-byte field holds 95 value bits (7 + 11x8); a
+         * uint64_t keeps the low 64, so any value bit above them
+         * (the first four field bytes) is unparseable rather than
+         * silently wrapping, mirroring bundle_parse_octal. */
+        if ((raw[124] & 0x7F) != 0 || raw[125] != 0 || raw[126] != 0
+            || raw[127] != 0) {
+            return false;
+        }
         size = raw[124] & 0x7F;
         for (int i = 1; i < 12; ++i) {
             size = (size << 8) | raw[124 + i];
@@ -365,7 +378,12 @@ inline bool bundle_parse_header(const uint8_t raw[512],
  * entries not starting with '.' are listed (skipped entries still
  * advance the walk), and every one of them is listed; on success
  * *more_than_50 reports whether there were more than 50 of them
- * (the number Azahar would stop at). The walk ends OK only at a
+ * (the number Azahar would stop at). The walk stops the moment
+ * the 51st entry is listed (more_than_50 set, BUNDLE_OK with
+ * those 51): past that verdict nothing else about the tail --
+ * corrupt or merely long -- can change the caller's answer, and
+ * retaining it unbounded is the memory hazard the cap exists
+ * against. The walk ends OK only at a
  * checksum-NUL end record (microtar's ENULLRECORD: any block whose
  * checksum field starts with NUL, whatever the other bytes): EOF
  * (or a short trailing fragment) before one is a failed header
@@ -443,6 +461,13 @@ inline int bundle_list_fd(int fd, uint64_t file_size,
             }
             entry.offset = data_start;
             listed.push_back(entry);
+            if (listed.size() > 50) {
+                /* The 51st listed entry settles more_than_50;
+                 * stop here (see the contract above) instead of
+                 * retaining the rest of a crafted bundle. */
+                more_than_50 = true;
+                return BUNDLE_OK;
+            }
         }
         uint64_t padded = 0;
         if (!bundle_detail::bundle_roundup512_checked(entry.size, padded)) {

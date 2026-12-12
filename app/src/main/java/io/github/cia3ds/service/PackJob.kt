@@ -48,6 +48,14 @@ data class PackPartRequest(
     val decryptFormat: OutputFormat?,
     val entryName: String,
     val producedExtension: String,
+    // A pipe-backed Direct input (measured at pick time, on IO):
+    // the job's Kotlin staging is skipped for a known-size part,
+    // so the native engine stages the pipe input itself beside
+    // its decrypt work dir -- a standing 1.0x copy the space
+    // charges must carry for such a part (see packPartCachePeak).
+    // False for archive parts (their extract temp is the charged
+    // source temp) and for regular-file Direct parts.
+    val inputNeedsStaging: Boolean = false,
 )
 
 data class UnpackEntryRequest(
@@ -149,14 +157,20 @@ fun bundleArchiveSize(sizes: List<Long>, metadataSize: Int): Long {
 // the growing temp on the other) -- plus its source temp when the
 // input itself must stand in cache beside the decrypt (an archive
 // extract; a pipe-backed direct input the native engine stages
-// whole itself, which needsEngineStaging at the charge callers
-// below identifies -- a Kotlin staged copy of an unknown-size part
-// is charged the same way once its size resolves, by the caller
-// passing sourceTemp for the in-flight part only before its temp
-// exists -- in practice the service rechecks after staging, when
-// the temp is already out of the free total, and passes false
-// there). A part that needs no decrypt and no source temp charges
-// nothing.
+// whole itself, identified at the charge callers below by
+// needsEngineStaging or carried on the part as
+// inputNeedsStaging (measured at pick time) -- a Kotlin staged
+// copy of an unknown-size part is charged the same way once
+// its size resolves, by the caller passing sourceTemp for the
+// in-flight part only before its temp exists -- in practice
+// the service rechecks after staging, when the temp is already
+// out of the free total, and passes false there). A known-size
+// pipe-backed Direct part passes sourceTemp too, for the copy
+// the native engine stages itself beside the decrypt work dir
+// (the job's own staging is skipped at a known size): its temp
+// does not exist at either charge, in-flight or not, so the
+// in-flight exception below never drops it. A part that needs
+// no decrypt and no source temp charges nothing.
 private fun packPartCachePeak(
     size: Long,
     needsDecrypt: Boolean,
@@ -199,7 +213,8 @@ fun packSpaceCharges(
                 size,
                 part.needsDecrypt,
                 part.source is BatchSource.ArchiveEntry ||
-                    needsEngineStaging(part),
+                    needsEngineStaging(part) ||
+                    (part.inputNeedsStaging && part.sizeBytes >= 0L),
             ),
         )
     }
@@ -240,11 +255,14 @@ fun packSpaceCharges(
 // the real size instead of its -1 estimate, before the decrypt
 // starts; its source temp, if any (archive extract or staged
 // copy), is already written and so already out of the free
-// total, and charges nothing -- except a pipe-backed direct part
-// the native engine stages itself (needsEngineStaging): that
-// copy is written by the decrypt this recheck precedes, so it
-// charges here like any future part's. A negative inFlightSize
-// (the default) prices it by estimate as before.
+// total, and charges nothing -- except a known-size
+// pipe-backed direct part the native engine stages itself
+// (needsEngineStaging at the callers, or the part's
+// inputNeedsStaging flag): that copy is written by the
+// decrypt this recheck precedes, so it has yet to be staged
+// and charges its standing 1.0x here like any future part's.
+// A negative inFlightSize (the default) prices it by estimate
+// as before.
 fun packRemainingSpaceCharges(
     parts: List<PackPartRequest>,
     resolvedSizes: List<Long>,
@@ -277,8 +295,13 @@ fun packRemainingSpaceCharges(
                 // itself is charged even in flight: that staging
                 // happens inside the decrypt this recheck precedes,
                 // so its bytes are not out of the free total yet.
+                // needsEngineStaging (probed at the callers) and
+                // inputNeedsStaging (measured at pick time) name
+                // that same copy; either alone charges it, once,
+                // through this one boolean.
                 (!inFlight && part.source is BatchSource.ArchiveEntry) ||
-                    needsEngineStaging(part),
+                    needsEngineStaging(part) ||
+                    (part.inputNeedsStaging && part.sizeBytes >= 0L),
             ),
         )
     }

@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import io.github.cia3ds.BuildConfig
 import io.github.cia3ds.seed.SeedFetcher
@@ -535,11 +537,21 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     null
                 } ?: return@withContext null
                 pfd.use { opened ->
-                    // The /proc/self/fd probe ZipEntries uses: a
-                    // pipe-backed fd cannot be walked without
-                    // staging a full copy first, which pack mode
-                    // refuses outright (one rule, zero copies).
-                    if (!File("/proc/self/fd/${opened.fd}").isFile) {
+                    // The held fd's own stat decides regular-ness
+                    // (Os.fstat + S_ISREG, the inputNeedsStaging
+                    // pattern): a /proc/self/fd path probe fails on
+                    // an unlinked provider temp ("... (deleted)") or
+                    // an untraversable directory even though the fd
+                    // preads fine -- and this very list accepts the
+                    // same file through the unpack door. The native
+                    // fstat backstops it. A pipe-backed fd cannot be
+                    // walked without staging a full copy first, which
+                    // pack mode refuses outright (one rule, zero
+                    // copies).
+                    val stat = runCatching {
+                        Os.fstat(opened.fileDescriptor)
+                    }.getOrNull()
+                    if (stat == null || !OsConstants.S_ISREG(stat.st_mode)) {
                         BundleList(emptyList(), BUNDLE_LIST_NOT_REGULAR_ERROR)
                     } else {
                         val r = nativeListBundle(opened.fd)

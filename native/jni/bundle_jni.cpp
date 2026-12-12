@@ -411,10 +411,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeBundleFinish(
     return BUNDLE_OK;
 }
 
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeListBundle(JNIEnv *env,
-                                                  jobject /*thiz*/,
-                                                  jint inFd) {
+namespace {
+
+jobject list_bundle_result(JNIEnv *env, jint inFd) {
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
     if (inFd < 0) return nullptr;
@@ -554,6 +553,36 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeListBundle(JNIEnv *env,
         return nullptr;
     }
     return result;
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeListBundle(JNIEnv *env,
+                                                  jobject /*thiz*/,
+                                                  jint inFd) {
+    /* A bad_alloc escaping across JNI aborts the process: the
+     * lister's allocations (entries, names, the JNI arrays) are
+     * the ones a crafted bundle can inflate, so the walk runs
+     * under catch(...) and settles as the IO error it is (the
+     * caller renders a null result the same way). */
+    try {
+        return list_bundle_result(env, inFd);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        jclass cls = nullptr;
+        jobject result = make_bundle_result(
+            env, "io/github/cia3ds/jni/Cia3ds$BundleListResult", cls);
+        if (!result) return nullptr;
+        if (!set_bundle_int_field(env, cls, result, "error", "I",
+                                  BUNDLE_IO_ERROR)) {
+            env->DeleteLocalRef(cls);
+            env->DeleteLocalRef(result);
+            return nullptr;
+        }
+        env->DeleteLocalRef(cls);
+        return result;
+    }
 }
 
 /* First-header bundle test on a file prefix (see
