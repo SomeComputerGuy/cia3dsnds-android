@@ -8,9 +8,11 @@ import io.github.cia3ds.jni.WiiuProbeState
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.ui.InputMode
 import io.github.cia3ds.ui.WiiuFailureKind
+import io.github.cia3ds.ui.WiiuFailureText
 import io.github.cia3ds.ui.WiiuProbeFailure
 import io.github.cia3ds.ui.wiiuCandidatesFingerprint
 import io.github.cia3ds.ui.wiiuFailureKindOf
+import io.github.cia3ds.ui.wiiuFailureTextOf
 import io.github.cia3ds.ui.wiiuProbeFailureFor
 import io.github.cia3ds.ui.wiiuSettleKeyIndependent
 import io.github.cia3ds.ui.wiiuUnsupportedMarkOf
@@ -54,6 +56,13 @@ class WiiuFlowTest {
         assertEquals(
             65727L + 2 * 273L,
             wiiuSpaceDestBytes(WiiuOp.Wua, 1000L, 25_000L, fileCount = 2),
+        )
+        // An installed title folder's few thousand files: the
+        // allowance the run-time build's enumerated fileCount
+        // charges (see WiiuFolderPrep.Title.fileCount).
+        assertEquals(
+            65727L + 3000 * 273L,
+            wiiuSpaceDestBytes(WiiuOp.Wua, 1000L, 25_000L, fileCount = 3000),
         )
         assertEquals(0L, wiiuSpaceDestBytes(WiiuOp.Wua, 0L, 25_000L))
         // WUX: header+index aligned up to the 0x8000 sector array
@@ -240,39 +249,108 @@ class WiiuFlowTest {
 
     @Test
     fun wiiuUnsupportedMarkDerivation() {
-        // NotDisc always marks; a folder settle with no probe
-        // failure marks; an unreadable/corrupt disc and a
-        // settled info do not.
+        // NotDisc always marks; a folder that settled as no title
+        // (its folderError is set) marks; a pending folder or disc
+        // (no failure, no folder error yet) never marks -- still
+        // probing is not settled-not-a-title; an unreadable/
+        // corrupt disc or folder and a settled info do not.
         assertTrue(
             wiiuUnsupportedMarkOf(
-                InputMode.SingleFile, null, WiiuProbeFailure.NotDisc,
+                InputMode.SingleFile, null, WiiuProbeFailure.NotDisc, null,
             ),
         )
         assertTrue(
-            wiiuUnsupportedMarkOf(InputMode.WiiuFolder, null, null),
+            wiiuUnsupportedMarkOf(
+                InputMode.WiiuFolder, null, null, "Not a Wii U title folder",
+            ),
+        )
+        assertFalse(
+            wiiuUnsupportedMarkOf(InputMode.WiiuFolder, null, null, null),
+        )
+        assertFalse(
+            wiiuUnsupportedMarkOf(InputMode.SingleFile, null, null, null),
         )
         assertFalse(
             wiiuUnsupportedMarkOf(
-                InputMode.SingleFile, null, WiiuProbeFailure.Engine,
+                InputMode.SingleFile, null, WiiuProbeFailure.Engine, null,
             ),
         )
         assertFalse(
             wiiuUnsupportedMarkOf(
-                InputMode.SingleFile, null, WiiuProbeFailure.Corrupt,
+                InputMode.SingleFile, null, WiiuProbeFailure.Corrupt, null,
             ),
         )
         assertFalse(
             wiiuUnsupportedMarkOf(
-                InputMode.WiiuFolder, null, WiiuProbeFailure.Engine,
+                InputMode.WiiuFolder, null, WiiuProbeFailure.Engine, null,
+            ),
+        )
+        assertFalse(
+            wiiuUnsupportedMarkOf(
+                InputMode.WiiuFolder, null, WiiuProbeFailure.Corrupt, null,
             ),
         )
         assertFalse(
             wiiuUnsupportedMarkOf(
                 InputMode.WiiuFolder,
                 WiiuInfo(container = WiiuContainer.Folder, state = WiiuProbeState.Ready),
-                null,
+                null, "Not a Wii U title folder",
             ),
         )
+    }
+
+    @Test
+    fun wiiuFailureTextDerivation() {
+        // One mapping for card and pill: a corrupt settle keeps its
+        // own line per input kind, an unreadable settle keeps its
+        // own, NotDisc is the unsupported line, and a folder's own
+        // settle message wins over the probe failure kinds.
+        assertEquals(
+            WiiuFailureText.DiscCorrupt,
+            wiiuFailureTextOf(WiiuFailureKind.Disc, WiiuProbeFailure.Corrupt, null),
+        )
+        assertEquals(
+            WiiuFailureText.FolderCorrupt,
+            wiiuFailureTextOf(WiiuFailureKind.Folder, WiiuProbeFailure.Corrupt, null),
+        )
+        assertEquals(
+            WiiuFailureText.DiscProbeFailed,
+            wiiuFailureTextOf(WiiuFailureKind.Disc, WiiuProbeFailure.Engine, null),
+        )
+        assertEquals(
+            WiiuFailureText.FolderProbeFailed,
+            wiiuFailureTextOf(WiiuFailureKind.Folder, WiiuProbeFailure.Engine, null),
+        )
+        assertEquals(
+            WiiuFailureText.NotSupported,
+            wiiuFailureTextOf(WiiuFailureKind.Disc, WiiuProbeFailure.NotDisc, null),
+        )
+        assertEquals(
+            WiiuFailureText.FolderMessage,
+            wiiuFailureTextOf(
+                WiiuFailureKind.Folder, null, "Not a Wii U title folder",
+            ),
+        )
+        // Pending and settled inputs derive no failure line.
+        assertEquals(null, wiiuFailureTextOf(null, null, null))
+        assertEquals(
+            null,
+            wiiuFailureTextOf(null, WiiuProbeFailure.Corrupt, null),
+        )
+    }
+
+    @Test
+    fun wiiuSpaceGateHonoursLowSpaceContinue() {
+        val low = SpaceCheckResult.Low(available = 10L, needed = 100L)
+        // A low-space Continue already warned at the UI preflight:
+        // the service gate must not refuse the same job again.
+        assertEquals(null, wiiuSpaceRefusal(true, low))
+        assertEquals(low, wiiuSpaceRefusal(false, low))
+        // Ok and Unknown never refuse, Continue or not.
+        val ok = SpaceCheckResult.Ok(available = 100L, needed = 10L)
+        assertEquals(null, wiiuSpaceRefusal(false, ok))
+        assertEquals(null, wiiuSpaceRefusal(true, ok))
+        assertEquals(null, wiiuSpaceRefusal(false, SpaceCheckResult.Unknown))
     }
 
     @Test

@@ -192,6 +192,18 @@ private const val WUX_SECTOR_BYTES = 0x8000L
 fun wiiuChargedDestBytes(estimateBytes: Long, inputSizeBytes: Long): Long =
     if (estimateBytes > 0L) estimateBytes else inputSizeBytes.coerceAtLeast(0L)
 
+// The one Wii U service-side space gate's refusal: a low-space
+// Continue (ignoreLowSpace) already warned the user about this
+// charge at the UI preflight, so the service must not refuse the
+// same job again -- the check's Low stands only without it. Ok
+// and Unknown never refuse (Unknown proceeds, as every other
+// check here does).
+fun wiiuSpaceRefusal(
+    ignoreLowSpace: Boolean,
+    result: SpaceCheckResult,
+): SpaceCheckResult.Low? =
+    if (ignoreLowSpace) null else result as? SpaceCheckResult.Low
+
 // The one per-volume charge, beside the total it splits: returns
 // the (cacheBytes, destinationBytes) pair SpaceVolumes gates on.
 // The destination side is one input-sized output file -- a trimmed

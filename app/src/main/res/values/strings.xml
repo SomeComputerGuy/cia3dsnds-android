@@ -332,6 +332,7 @@
     <string name="wiiu_folder_no_keys_needed">No keys needed</string>
     <string name="wiiu_folder_help_corrupt">• If the folder data is corrupt, no key will match.</string>
     <string name="wiiu_disc_corrupt">This disc image is corrupt.</string>
+    <string name="wiiu_folder_corrupt">This folder is corrupt.</string>
     <string name="settings_decryption_title">Decryption settings</string>
     <string name="wiiu_section_title">Wii U</string>
     <string name="wiiu_keys_label">Keys</string>

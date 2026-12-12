@@ -228,16 +228,49 @@ internal fun wiiuFailureKindOf(
 }
 
 // The preview card's red-X mark, from the same state: a disc
-// that is not a Wii U image at all, or a folder settle with no
-// probe failure (its failedMessage is always present then --
-// the folder error, or the generic could-not-read line).
+// that is not a Wii U image at all (NotDisc), or a folder that
+// settled as no title (its folderError is set; a folder still
+// probing has neither a failure nor an error, so it never marks
+// -- pending is not settled-not-a-title).
 internal fun wiiuUnsupportedMarkOf(
     inputMode: InputMode,
     info: WiiuInfo?,
     failure: WiiuProbeFailure?,
+    folderError: String?,
 ): Boolean = info == null &&
     (failure == WiiuProbeFailure.NotDisc ||
-        (failure == null && inputMode == InputMode.WiiuFolder))
+        (inputMode == InputMode.WiiuFolder && folderError != null))
+
+// Which failure line a settled Wii U failure shows, derived once
+// from the same state wiiuFailureKindOf reads, so the preview
+// card and the bottom-bar pill read one mapping and cannot drift
+// (a corrupt folder settle and a corrupt disc settle each keep
+// their own line; an unreadable folder/disc keeps its own too).
+// FolderMessage is the settle's own folderError text (the
+// not-a-title / pick-one lines), carried separately because it is
+// already a localized string on the state.
+enum class WiiuFailureText {
+    NotSupported, DiscCorrupt, FolderCorrupt, DiscProbeFailed,
+    FolderProbeFailed, FolderMessage,
+}
+
+internal fun wiiuFailureTextOf(
+    kind: WiiuFailureKind?,
+    failure: WiiuProbeFailure?,
+    folderError: String?,
+): WiiuFailureText? = when {
+    kind == null -> null
+    folderError != null -> WiiuFailureText.FolderMessage
+    failure == WiiuProbeFailure.NotDisc -> WiiuFailureText.NotSupported
+    failure == WiiuProbeFailure.Corrupt ->
+        if (kind == WiiuFailureKind.Folder) {
+            WiiuFailureText.FolderCorrupt
+        } else {
+            WiiuFailureText.DiscCorrupt
+        }
+    kind == WiiuFailureKind.Folder -> WiiuFailureText.FolderProbeFailed
+    else -> WiiuFailureText.DiscProbeFailed
+}
 
 // Whether a key-store change cannot change this settle, so the
 // revision watch skips its re-probe (the manual retry still
@@ -1053,10 +1086,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         inputMode, singleFileName, wiiuInfo, wiiuProbeFailure, wiiuFolderError,
     )
 
+    // The settled failure's message kind (see wiiuFailureTextOf):
+    // the card and the pill both render this one derivation.
+    fun wiiuFailureText(): WiiuFailureText? = wiiuFailureTextOf(
+        wiiuFailureKind(), wiiuProbeFailure, wiiuFolderError,
+    )
+
     // Whether the preview card shows its red-X unsupported mark
     // for the current single input (see wiiuUnsupportedMarkOf).
     fun wiiuShowUnsupportedMark(): Boolean =
-        wiiuUnsupportedMarkOf(inputMode, wiiuInfo, wiiuProbeFailure)
+        wiiuUnsupportedMarkOf(inputMode, wiiuInfo, wiiuProbeFailure, wiiuFolderError)
 
     // The estimated output size of the chosen Wii U job, from the
     // settled probe (see wiiuSpaceDestBytes): the space preflight's
@@ -1159,6 +1198,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         inputBytes: Long,
         format: OutputFormat,
         ndsFormat: NdsOutputFormat,
+        // The tap-time Wii U snapshot (see PendingStart.Single):
+        // dispatch runs exactly this op and estimate, never a
+        // later chip position or a re-derived estimate.
+        wiiuOp: WiiuOp?,
+        wiiuOutputBytes: Long,
         ignoreLowSpace: Boolean = false,
     ) {
         // A decided already-decrypted no-op never starts a job:
@@ -1217,10 +1261,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     isCia = name.isCiaName(),
                     isThreeDsRom = name.isThreeDsRomName(),
                     // A settled Wii U single: the service dispatches
-                    // on the op and re-reads the key candidates at
+                    // on the tap-time snapshotted op and estimate
+                    // (never the live chip, never a re-derived
+                    // estimate) and re-reads the key candidates at
                     // run time (keys never ride on the item).
-                    wiiuOp = wiiuFormat.takeIf { isWiiuSingle() },
-                    wiiuOutputBytes = wiiuOutputBytesEstimate().takeIf { isWiiuSingle() } ?: 0L,
+                    wiiuOp = wiiuOp.takeIf { isWiiuSingle() },
+                    wiiuOutputBytes = if (isWiiuSingle()) wiiuOutputBytes else 0L,
                     // The fetched preview's profile when one
                     // exists: preview already sniffed this file,
                     // so the service decides the no-op from it
@@ -1271,11 +1317,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     output = outUri,
                     displayName = wiiuFolderName ?: "folder",
                     // The listed folder size the space preflight
-                    // charged (see wiiuOutputBytesEstimate)
-                    // when the probe reported no estimate.
+                    // charged (the tap-time snapshot, see
+                    // PendingStart.Single) when the probe reported
+                    // no estimate.
                     inputSizeBytes = inputBytes,
                     verdict = ndsVerdict,
-                    wiiuOutputBytes = wiiuOutputBytesEstimate(),
+                    wiiuOutputBytes = wiiuOutputBytes,
                 )
             }
             InputMode.MultiPick -> {
@@ -1519,11 +1566,20 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // installs as the current input, and its probe (detection,
     // title build, then the native folder probe) runs through
     // the same probe slot as a disc's. No persistable grant is
-    // taken: the read grant covers the job itself. Generation-
-    // guarded like acceptPickedUris.
+    // taken: the read grant covers the job itself. Like
+    // acceptPickedUris, the accept runs in the one acceptJob slot
+    // and a prior in-flight accept is cancelled synchronously at
+    // entry, before any IO: while its name query runs nothing is
+    // installed yet, so a later explicit pick (file or folder)
+    // must win even when the earlier pick's slow provider answers
+    // during the later pick's query -- the generation check below
+    // (and resetForNewInput's cancel of acceptJob) stays as
+    // backstop for a cross-type pick.
     fun acceptWiiuFolder(treeUri: Uri) {
+        acceptJob?.cancel()
+        acceptJob = null
         val acceptGeneration = inputGeneration
-        viewModelScope.launch {
+        acceptJob = viewModelScope.launch {
             val name = withContext(Dispatchers.IO) {
                 runCatchingCancellable {
                     wiiuTreeDisplayName(appContext, treeUri)
@@ -2141,8 +2197,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val capturedNdsFormat = ndsFormat
         // A Wii U single charges the estimated output alone (no
         // cache staging; see wiiuSpaceDestBytes), snapshotted at
-        // the tap like the verdict flags above.
+        // the tap like the verdict flags above -- the op beside
+        // its estimate, so a chip change while the check runs
+        // cannot switch the dispatched job to the other Wii U op.
         val wiiuDestBytes = wiiuOutputBytesEstimate().takeIf { isWiiuSingle() }
+        val capturedWiiuOp = wiiuFormat.takeIf { isWiiuSingle() }
         viewModelScope.launch {
             // The picker already created this output: whichever way
             // this check ends without producing a pending start or
@@ -2195,10 +2254,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     pendingLowSpace = PendingSpaceWarning.Single(
                         outUri, inputBytes, check.available, check.needed,
                         capturedFormat, capturedNdsFormat,
+                        wiiuOp = capturedWiiuOp,
+                        wiiuOutputBytes = wiiuDestBytes ?: 0L,
                     )
                 } else {
                     pendingStart = PendingStart.Single(
                         outUri, inputBytes, capturedFormat, capturedNdsFormat,
+                        wiiuOp = capturedWiiuOp,
+                        wiiuOutputBytes = wiiuDestBytes ?: 0L,
                     )
                 }
                 produced = true
@@ -3157,11 +3220,14 @@ fun DecryptScreen(
         inputBytes: Long,
         format: OutputFormat,
         ndsFormat: NdsOutputFormat,
+        wiiuOp: WiiuOp?,
+        wiiuOutputBytes: Long,
         ignoreLowSpace: Boolean = false,
     ) {
         requestNotificationsIfNeeded()
         state.startSingleAfterOutputPicked(
-            service, outUri, inputBytes, format, ndsFormat, ignoreLowSpace,
+            service, outUri, inputBytes, format, ndsFormat,
+            wiiuOp, wiiuOutputBytes, ignoreLowSpace,
         )
     }
 
@@ -3218,7 +3284,9 @@ fun DecryptScreen(
                 requestNotificationsIfNeeded()
                 state.startSingleAfterOutputPicked(
                     boundService, pending.output, pending.inputBytes,
-                    pending.format, pending.ndsFormat, pending.ignoreLowSpace,
+                    pending.format, pending.ndsFormat,
+                    pending.wiiuOp, pending.wiiuOutputBytes,
+                    pending.ignoreLowSpace,
                 )
             }
             is PendingStart.BatchTree -> {
@@ -3579,10 +3647,12 @@ fun DecryptScreen(
                     },
                     clear = clear,
                     selectedOp = wiiuFormat,
-                    failedMessage = wiiuFolderError ?: if (inputMode == InputMode.WiiuFolder) {
-                        stringResource(R.string.wiiu_folder_probe_failed)
-                    } else {
-                        null
+                    // Pending (still probing) shows the spinner and
+                    // no failure line: the mapping is null until a
+                    // settle derives one (see wiiuFailureTextOf).
+                    loading = previewLoading,
+                    failedMessage = state.wiiuFailureText()?.let {
+                        wiiuFailureTextString(it, wiiuFolderError)
                     },
                 )
             } else if (inputMode == InputMode.SingleFile) {
@@ -4191,6 +4261,7 @@ fun DecryptScreen(
                         is PendingSpaceWarning.Single ->
                             startSingleAfterOutputPicked(
                                 w.output, w.inputBytes, w.format, w.ndsFormat,
+                                w.wiiuOp, w.wiiuOutputBytes,
                                 ignoreLowSpace = true,
                             )
                         is PendingSpaceWarning.Batch ->
@@ -4598,7 +4669,7 @@ private fun JobActionBar(
     val tapToStop = stringResource(R.string.tap_to_stop)
     val wiiuBlocked = state.isWiiuSingle() && state.wiiuFormat == WiiuOp.Wua &&
         state.wiiuInfo?.ready != true
-    val wiiuFailure = state.wiiuFailureKind()
+    val wiiuFailureText = state.wiiuFailureText()
     val pill: ProgressPillState = when {
         // A stopped job whose native call is still returning is
         // still Running in the service: its bar says so, without
@@ -4749,15 +4820,12 @@ private fun JobActionBar(
                 // card's short key line and its ? pop-up, not a
                 // second line under the pill.
                 wiiuBlocked -> stringResource(R.string.wiiu_cant_decrypt)
-                wiiuFailure == WiiuFailureKind.Folder -> state.wiiuFolderError
-                    ?: stringResource(R.string.wiiu_folder_probe_failed)
-                wiiuFailure == WiiuFailureKind.Disc -> when (state.wiiuProbeFailure) {
-                    WiiuProbeFailure.Corrupt ->
-                        stringResource(R.string.wiiu_disc_corrupt)
-                    WiiuProbeFailure.NotDisc ->
-                        stringResource(R.string.wiiu_not_supported)
-                    else -> stringResource(R.string.wiiu_probe_failed)
-                }
+                // The one failure mapping the card reads too (see
+                // wiiuFailureTextOf): a folder-corrupt settle says
+                // corrupt here, not a read failure.
+                wiiuFailureText != null -> wiiuFailureTextString(
+                    wiiuFailureText, state.wiiuFolderError,
+                )
                 // The output is picked and its space preflight is
                 // still running (canStart already greys the pill
                 // out): say so instead of sitting on the start
@@ -5256,6 +5324,22 @@ private fun NdsPreviewCard(
     )
 }
 
+// The one rendering of a settled Wii U failure kind (see
+// wiiuFailureTextOf): the preview card's failed line and the
+// bottom-bar pill's label both read this, so a corrupt folder
+// settle says corrupt in both places, never a read failure.
+@Composable
+private fun wiiuFailureTextString(text: WiiuFailureText, folderError: String?): String =
+    when (text) {
+        WiiuFailureText.NotSupported -> stringResource(R.string.wiiu_not_supported)
+        WiiuFailureText.DiscCorrupt -> stringResource(R.string.wiiu_disc_corrupt)
+        WiiuFailureText.FolderCorrupt -> stringResource(R.string.wiiu_folder_corrupt)
+        WiiuFailureText.DiscProbeFailed -> stringResource(R.string.wiiu_probe_failed)
+        WiiuFailureText.FolderProbeFailed ->
+            stringResource(R.string.wiiu_folder_probe_failed)
+        WiiuFailureText.FolderMessage -> folderError ?: ""
+    }
+
 // The specific "why not" line for a Wii U probe with no key match,
 // shown short on the card; the detail behind it (which disc or
 // title, what to do) is the ? pop-up's wiiuBlockDetail below. The
@@ -5339,6 +5423,13 @@ private fun WiiuPreviewCard(
     fileName: String,
     clear: ClearAction,
     selectedOp: WiiuOp,
+    // True while the probe is still running for this input: with
+    // no settled info or failure the card shows GamePreviewCard's
+    // spinner in the icon slot and no failure line -- pending is
+    // not a settle, so no mark and no failedMessage until one
+    // lands. A settled info keeps its icon/disc art while a
+    // re-probe runs, exactly like PreviewCard's loading branch.
+    loading: Boolean = false,
     failedMessage: String? = null,
 ) {
     var showKeysHelp by remember { mutableStateOf(false) }
@@ -5372,6 +5463,8 @@ private fun WiiuPreviewCard(
                         tint = MaterialTheme.colorScheme.error,
                         modifier = Modifier.fillMaxSize(),
                     )
+                } else if (loading && info == null && failure == null) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
                 } else if (info != null || failure != null) {
                     Icon(
                         painter = painterResource(R.drawable.ic_wiiu_disc),
@@ -5396,15 +5489,9 @@ private fun WiiuPreviewCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (info == null) {
-                    if (failure != null || failedMessage != null) {
+                    if (failedMessage != null) {
                         Text(
-                            text = failedMessage ?: when (failure) {
-                                WiiuProbeFailure.Corrupt ->
-                                    stringResource(R.string.wiiu_disc_corrupt)
-                                WiiuProbeFailure.NotDisc ->
-                                    stringResource(R.string.wiiu_not_supported)
-                                else -> stringResource(R.string.wiiu_probe_failed)
-                            },
+                            text = failedMessage,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
@@ -5741,7 +5828,9 @@ sealed interface PendingSpaceWarning {
 
     // inputBytes is the size the space check already queried for
     // the input: Continue hands it to the launch instead of
-    // querying the provider again.
+    // querying the provider again. wiiuOp/wiiuOutputBytes are the
+    // same tap-time Wii U snapshot PendingStart.Single carries, so
+    // a Continue dispatches the job the warning charged for.
     data class Single(
         val output: Uri,
         val inputBytes: Long,
@@ -5749,6 +5838,8 @@ sealed interface PendingSpaceWarning {
         override val needed: Long,
         val format: OutputFormat,
         val ndsFormat: NdsOutputFormat,
+        val wiiuOp: WiiuOp? = null,
+        val wiiuOutputBytes: Long = 0L,
     ) : PendingSpaceWarning
     data class Batch(
         val tree: Uri,
@@ -5770,7 +5861,10 @@ sealed interface PendingStart {
     // inputBytes is the size the space check already charged.
     // format/ndsFormat are the tap-time snapshot the check charged
     // for (see onSingleOutputPicked): dispatch runs exactly that
-    // job, never a later chip position. ignoreLowSpace is only
+    // job, never a later chip position. wiiuOp/wiiuOutputBytes are
+    // the Wii U twin of that snapshot (a folder item carries the
+    // estimate only -- its op is always Wua): null/0 when the tap
+    // was not a Wii U single. ignoreLowSpace is only
     // set by a low-space Continue consumption, never by a check
     // that cleared.
     data class Single(
@@ -5778,6 +5872,8 @@ sealed interface PendingStart {
         val inputBytes: Long,
         val format: OutputFormat,
         val ndsFormat: NdsOutputFormat,
+        val wiiuOp: WiiuOp? = null,
+        val wiiuOutputBytes: Long = 0L,
         val ignoreLowSpace: Boolean = false,
     ) : PendingStart
     data class BatchTree(

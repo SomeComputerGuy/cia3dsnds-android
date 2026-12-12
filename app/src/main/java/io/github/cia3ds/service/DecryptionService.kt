@@ -64,6 +64,7 @@ import io.github.cia3ds.util.buildWiiuFolderTitle
 import io.github.cia3ds.util.buildWiiuFolderTitlePrep
 import io.github.cia3ds.util.WiiuFolderPrep
 import io.github.cia3ds.util.wiiuSpaceDestBytes
+import io.github.cia3ds.util.wiiuSpaceRefusal
 import io.github.cia3ds.util.scanArchive
 import java.io.File
 import java.io.IOException
@@ -702,6 +703,32 @@ class DecryptionService : Service() {
                         }
                     }
 
+                    // The one Wii U space gate, for the folder and
+                    // disc branches alike: a low-space Continue
+                    // (ignoreLowSpace) skips the check with the
+                    // same skipped line the generic path writes --
+                    // the user was already warned about this charge
+                    // at the UI preflight, so refusing it again
+                    // here would make that Continue dead. Without
+                    // it, a Low refuses through lowSpaceFailure and
+                    // Ok/Unknown log through logSpaceOutcome.
+                    // Returns the refusal, or null to run.
+                    fun wiiuSpaceGate(destBytes: Long): DecryptResult? {
+                        if (ignoreLowSpace) {
+                            val msg = "space preflight skipped: user continued past the low-space warning"
+                            android.util.Log.w(TAG, msg)
+                            addLog(msg)
+                            LogStream.append(msg)
+                            return null
+                        }
+                        val space = checkSpace(0L, destBytes)
+                        wiiuSpaceRefusal(ignoreLowSpace, space)?.let { low ->
+                            return lowSpaceFailure(low.needed, low.available)
+                        }
+                        logSpaceOutcome(space)
+                        return null
+                    }
+
                     var tempFile: java.io.File? = null
 
                     // Collects one engine flow (the 3DS/NDS engines
@@ -1074,15 +1101,12 @@ class DecryptionService : Service() {
                                         item.wiiuOutputBytes,
                                         wiiuSpaceDestBytes(
                                             WiiuOp.Wua, titlePrep.sizeBytes, 0L,
+                                            fileCount = titlePrep.fileCount,
                                         ),
                                     ),
                                     item.inputSizeBytes,
                                 )
-                                val space = checkSpace(0L, destBytes)
-                                if (space is SpaceCheckResult.Low) {
-                                    return lowSpaceFailure(space.needed, space.available)
-                                }
-                                logSpaceOutcome(space)
+                                wiiuSpaceGate(destBytes)?.let { return it }
                                 val candidates = WiiuKeyStore
                                     .get(this@DecryptionService).candidates()
                                 collectEngineUpdates(
@@ -1108,11 +1132,7 @@ class DecryptionService : Service() {
                             val destBytes = wiiuChargedDestBytes(
                                 item.wiiuOutputBytes, item.inputSizeBytes,
                             )
-                            val space = checkSpace(0L, destBytes)
-                            if (space is SpaceCheckResult.Low) {
-                                return lowSpaceFailure(space.needed, space.available)
-                            }
-                            logSpaceOutcome(space)
+                            wiiuSpaceGate(destBytes)?.let { return it }
                             return try {
                                 val candidates = WiiuKeyStore
                                     .get(this@DecryptionService).candidates()
