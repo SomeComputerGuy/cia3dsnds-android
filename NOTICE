@@ -58,5 +58,5 @@ modcrypt state detection are taken from devkitPro ndstool
 secure-area crypto above. The combined app is therefore distributed
 under GPL-3.0 (see COPYING). Upstream cia3ds-android's original code
 remains under the MIT License (see LICENSE). This fork's additions
-(the NDS/DSi code and any other code new in this fork) are under
-GPL-3.0.
+(the NDS/DSi code, the archive reading code, the Bundle code and any
+other code new in this fork) are under GPL-3.0.
