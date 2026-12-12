@@ -372,6 +372,15 @@ bool rarIsMultiVolume(const uint8_t *p, size_t n) {
             !rar_varint(p, n, pos, extraSize)) {
             return false;
         }
+        /* Data-area size follows the extra-area size (header
+         * flags 0x0002) and precedes the type-specific fields:
+         * without consuming it, the data-area varint itself is
+         * read below as the archive flags. */
+        uint64_t dataAreaSize = 0;
+        if ((headerFlags & 0x0002) != 0 &&
+            !rar_varint(p, n, pos, dataAreaSize)) {
+            return false;
+        }
         if (type != 1) return false;
         if (!rar_varint(p, n, pos, archiveFlags)) return false;
         return (archiveFlags & 0x0001) != 0;
@@ -648,8 +657,11 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
         return out;
     }
     OpenedArchive opened;
-    ArchiveGuard guard(opened);
+    /* Poller declared before the guard (destroyed last): closing
+     * the archive on an early return can still read through
+     * source.poller, which must outlive the guard. */
     Poller poller{cb};
+    ArchiveGuard guard(opened);
     if (!prepare_open(fd, fd_seekable(fd), poller, opened, out)) return out;
 
     std::vector<char> chunk(64 * 1024);
@@ -696,6 +708,36 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                 std::string name = leaf_tail_255(
                     entry_name(entry, out.format == "raw"));
                 if (!name.empty()) droppedNames.push_back(std::move(name));
+            }
+            /* A dropped entry carrying a payload the next-header
+             * advance must inflate through (a stacked filter or a
+             * non-seekable source, as for counted entries below)
+             * is read through here and charged to the same
+             * aggregate budget, chunk by chunk: entries with no
+             * payload (the ordinary link/directory shapes) read
+             * 0 at once and charge nothing. */
+            if (archive_entry_size_is_set(entry) != 0) {
+                int64_t droppedDeclared =
+                    (int64_t)archive_entry_size(entry);
+                if (droppedDeclared > 0 &&
+                    (archive_filter_count(opened.a) > 1 ||
+                     !opened.source.seekable)) {
+                    for (;;) {
+                        la_ssize_t n = archive_read_data(
+                            opened.a, chunk.data(), chunk.size());
+                        if (n < 0) { finish_into(opened, out); return out; }
+                        if (n == 0) break;
+                        if (!poller.poll()) {
+                            out.status = ArchiveStatus::CANCELLED; return out;
+                        }
+                        if ((uint64_t)n >
+                            limits.maxTotalBytes - totalCounted) {
+                            out.status = ArchiveStatus::ENTRY_TOO_LARGE;
+                            return out;
+                        }
+                        totalCounted += (uint64_t)n;
+                    }
+                }
             }
             continue;
         }
@@ -760,7 +802,16 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
          * the raw format always was. */
         bool counting = !sizeSet;
         if (wantKept > 0) info.hasPrefix = true;
-        if (wantKept > 0 || counting) {
+        /* Past the retained budget the prefix is not kept, but
+         * the ask (wantPrefix) can still settle this entry:
+         * collect it transiently in this read of the entry and
+         * offer it to the caller below (entryHead), instead of
+         * leaving the caller to re-read the archive from its
+         * start per entry for a header question. */
+        bool transientHead = wantPrefix > 0 && wantKept == 0;
+        std::vector<uint8_t> head;
+        uint64_t countedThisEntry = 0;
+        if (wantKept > 0 || counting || transientHead) {
             info.prefix.reserve(std::min<size_t>(wantKept, 1 << 20));
             uint64_t counted = 0;
             /* The tile window, asked once the retained prefix is in
@@ -801,6 +852,13 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                     const uint8_t *base = (const uint8_t *)chunk.data();
                     info.prefix.insert(info.prefix.end(), base, base + take);
                 }
+                if (transientHead &&
+                    head.size() < (size_t)wantPrefix) {
+                    size_t take = std::min<size_t>((size_t)n,
+                        (size_t)wantPrefix - head.size());
+                    const uint8_t *base = (const uint8_t *)chunk.data();
+                    head.insert(head.end(), base, base + take);
+                }
                 if (!askedWindow && wantKept > 0
                     && info.prefix.size() >= wantKept) {
                     askedWindow = true;
@@ -832,11 +890,46 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                     info.tileWindow.insert(info.tileWindow.end(), base,
                                            base + (to - from));
                 }
-                if (!counting && info.prefix.size() >= wantKept
-                    && (winOff < 0 || counted >= winEnd))
+                if (!counting && info.prefix.size() >= wantKept &&
+                    (!transientHead || head.size() >= (size_t)wantPrefix) &&
+                    (winOff < 0 || counted >= winEnd))
                     break;
             }
             if (counting) declared = (int64_t)counted;
+            countedThisEntry = counted;
+        }
+        /* Charge the part of this entry the scan skips over
+         * without reading: on a stacked filter or a
+         * non-seekable source libarchive cannot seek past a
+         * sized entry's data, so its next-header advance
+         * inflates the remainder (a tar.gz skip reads-and-
+         * discards through the gzip filter, which registers no
+         * skip/seek). Charging the declared remainder here,
+         * before that advance, bounds the inflated total by
+         * the budget exactly as the counted reads above do;
+         * the crossing entry is refused before libarchive
+         * inflates it at all. An unfiltered seekable skip is a
+         * bare seek and charges nothing, as before, and a
+         * sizeless entry was counted whole above (remainder
+         * 0). totalCounted never passes the budget (every
+         * charge refuses first), so the subtraction form
+         * cannot underflow. */
+        if (sizeSet && declared >= 0 &&
+            (archive_filter_count(opened.a) > 1 ||
+             !opened.source.seekable)) {
+            uint64_t remainder =
+                (uint64_t)declared > countedThisEntry
+                    ? (uint64_t)declared - countedThisEntry
+                    : 0;
+            if (remainder > limits.maxTotalBytes - totalCounted) {
+                out.status = ArchiveStatus::ENTRY_TOO_LARGE;
+                return out;
+            }
+            totalCounted += remainder;
+        }
+        if (transientHead) {
+            cb.entryHead(info.name, head, (int64_t)entries.size(),
+                         declared);
         }
         retainedPrefixBytes += info.prefix.size() + info.tileWindow.size();
         info.size = declared;
@@ -871,8 +964,9 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         return out;
     }
     OpenedArchive opened;
-    ArchiveGuard guard(opened);
+    /* Poller before the guard, as in the scan (see there). */
     Poller poller{cb};
+    ArchiveGuard guard(opened);
     if (!prepare_open(fd, fd_seekable(fd), poller, opened, out)) return out;
 
     int64_t index = 0;
@@ -908,6 +1002,12 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         }
         if (index++ != entryIndex) continue;
         found = true;
+        /* The entry's own name, returned so the caller can verify
+         * it against the scanned name this index was counted
+         * under (the zip readers' expectedName guard): an archive
+         * changed since the scan must not extract a different
+         * entry under the scanned one's name. */
+        out.entryName = entry_name(entry, format == "raw");
         declared = (int64_t)archive_entry_size(entry);
         declaredSet = archive_entry_size_is_set(entry) != 0 && declared >= 0;
         break;
@@ -970,7 +1070,14 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         }
         if (!copy_file_detail::write_all(outFd, chunk.data(), (size_t)take,
                                          copyOut)) {
-            out.status = ArchiveStatus::IO_ERROR; return out;
+            /* A volume filling mid-write is its own refusal
+             * (write_all leaves the errno in copyOut.error), so
+             * the caller can tell the user to free space instead
+             * of re-picking an unreadable archive. */
+            out.status = copyOut.error == ENOSPC
+                             ? ArchiveStatus::NOT_ENOUGH_SPACE
+                             : ArchiveStatus::IO_ERROR;
+            return out;
         }
         if (!poller.poll()) {
             out.status = ArchiveStatus::CANCELLED; return out;

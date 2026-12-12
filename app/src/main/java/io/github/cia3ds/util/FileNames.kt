@@ -143,7 +143,15 @@ fun String.hasBareMultiVolumeSuffix(): Boolean {
 // lone compressed ROM keeps its own suffix, "game.nds.gz" ->
 // "game.nds"). "archive" when nothing is left, or only a dot
 // segment is ("..zip" -> ".", "...zip" -> ".."): a "." / ".."
-// folder name would reach createDirectory as-is.
+// folder name would reach createDirectory as-is. The stem is then
+// handed to createDirectory verbatim, so it is made a safe single
+// folder name here, at this one place every grouped folder is
+// named: stripping a suffix can expose a trailing space or dot
+// ("game .zip" -> "game", ".. .zip" -> ".."), control characters
+// are removed (removing one can expose a trailing space again, so
+// the trim runs after the filter too), and the result is capped
+// at 255 UTF-8 bytes, whole characters only, as the entry-name
+// sanitiser below caps its leaves.
 fun archiveGroupedBaseName(archiveName: String): String {
     var base = archiveName.substringAfterLast('/').substringAfterLast('\\').trim()
     while (true) {
@@ -151,7 +159,14 @@ fun archiveGroupedBaseName(archiveName: String): String {
         val suffix = ARCHIVE_SUFFIXES.firstOrNull { lower.endsWith(it) } ?: break
         base = base.dropLast(suffix.length)
     }
-    return if (base.isBlank() || base == "." || base == "..") "archive" else base
+    val cleaned = base
+        .filter { it.code >= 0x20 && it.code != 0x7F }
+        .trim()
+        .trimEnd('.')
+        .trim()
+    if (cleaned.isBlank() || cleaned == "." || cleaned == "..") return "archive"
+    return cleaned.takeUtf8Bytes(255).trim().trimEnd('.').trim()
+        .ifBlank { "archive" }
 }
 
 // The name of the raw single entry behind a compression filter:

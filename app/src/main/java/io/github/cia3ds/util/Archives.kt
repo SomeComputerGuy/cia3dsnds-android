@@ -112,7 +112,11 @@ const val MAX_ARCHIVE_ENTRY_BYTES = 16L * 1024 * 1024 * 1024
 // single over-cap entry gets. Only the reads a scan actually
 // inflates count against it: the streaming zip scan reads every
 // entry through, and the native scan reads through each entry it
-// counts or keeps a prefix of; a seekable zip scan inflates only
+// counts or keeps a prefix (or a transient head) of -- and
+// charges the declared remainder of a sized entry whose
+// next-header advance must inflate through it on a stacked
+// filter or a non-seekable source, where libarchive cannot seek
+// past it; a seekable zip scan inflates only
 // retained prefixes, whose reads the retained-prefix budget
 // already bounds in aggregate, and extraction is a job-time read
 // under the per-entry cap, not a pick-time scan. The native
@@ -124,7 +128,9 @@ const val MAX_ARCHIVE_TOTAL_BYTES = 16L * 1024 * 1024 * 1024
 // keeps its prefix only when the full ask fits what remains of the
 // budget (no partial prefixes), so past that, later entries are
 // kept without a prefix and their verdict settles from the
-// extracted entry instead. Without it, 10,000 .cia-named entries
+// extracted entry instead -- or from the transient head the
+// sequential scans classify in their one pass (see
+// classifyArchiveEntryHead), which retains nothing. Without it, 10,000 .cia-named entries
 // would hold ~160 MiB of prefixes at pick time.
 const val MAX_RETAINED_PREFIX_BYTES = 4 * 1024 * 1024
 
@@ -522,6 +528,7 @@ internal fun refusalForArchiveStatus(status: Int): ArchiveRefusal? = when (statu
     ArchiveStatus.CORRUPT -> ArchiveRefusal.Damaged
     ArchiveStatus.TOO_MANY_ENTRIES -> ArchiveRefusal.TooManyEntries
     ArchiveStatus.ENTRY_TOO_LARGE -> ArchiveRefusal.EntryTooLarge
+    ArchiveStatus.NOT_ENOUGH_SPACE -> ArchiveRefusal.NotEnoughSpace
     else -> ArchiveRefusal.Unreadable
 }
 
@@ -709,6 +716,40 @@ suspend fun scanArchive(
     }
 }
 
+// The refusal a whole-entry extraction (or a bounded head) must
+// stop with before writing anything, when the temp volume
+// cannot hold what it is about to write: NotEnoughSpace when
+// the bytes the extract will write -- the known entry size,
+// capped at a bounded head's maxBytes; the head alone when no
+// size is known but a bound is -- exceed tmpRoot's usable
+// space, and null when they fit, when nothing can be known
+// ahead (a whole extract of unknown size: the readers' ENOSPC
+// mapping then reports the same refusal mid-write), or when
+// the volume's free space cannot be measured at all (an
+// unmeasurable volume must not refuse every extract; the
+// mid-write mapping still reports a fill). tmpRoot is created
+// so the measurement reads the volume the temp will land on.
+// Checked before the first byte is written so a pick-time or
+// job-time whole-extract that cannot fit refuses cleanly
+// instead of filling the cache volume and reading Unreadable.
+internal fun archiveExtractSpaceRefusal(
+    tmpRoot: File,
+    entrySize: Long,
+    maxBytes: Long,
+): ArchiveRefusal? {
+    val needed = when {
+        entrySize >= 0 -> minOf(entrySize, maxBytes)
+        maxBytes != Long.MAX_VALUE -> maxBytes
+        else -> return null
+    }
+    if (needed <= 0L) return null
+    runCatching { tmpRoot.mkdirs() }
+    if (!tmpRoot.isDirectory) return null
+    val usable = runCatching { tmpRoot.usableSpace }.getOrNull() ?: return null
+    if (usable <= 0L) return null
+    return if (needed > usable) ArchiveRefusal.NotEnoughSpace else null
+}
+
 // Extracts the entry at entryIndex to a fresh temp file under tmpRoot
 // (the shared cia3ds-archive-tmp cache dir by default), at most
 // maxBytes of it when the caller only needs a bounded head (the
@@ -747,6 +788,14 @@ suspend fun extractArchiveEntryToTemp(
     when (val source = session.sourceFor(ctx, archiveUri)) {
         is ArchiveSource.Staged, ArchiveSource.InPlace -> Unit
         is ArchiveSource.Refused -> return ArchiveExtract.Refused(source.reason)
+    }
+    // The temp's volume checked before a byte is written (see
+    // archiveExtractSpaceRefusal): a whole-entry extract that
+    // cannot fit refuses NotEnoughSpace here instead of filling
+    // the cache volume mid-extract. The readers check again on
+    // their own entry points, for direct callers.
+    archiveExtractSpaceRefusal(tmpRoot, entrySize, maxBytes)?.let { reason ->
+        return ArchiveExtract.Refused(reason)
     }
     val extracted = when (kind) {
         ArchiveKind.Zip -> extractZipEntryToTemp(
@@ -798,6 +847,50 @@ fun classifyArchiveEntryPrefix(ctx: Context, entry: ArchiveEntryInfo): NdsVerdic
     else -> NdsVerdict.NotNds
 }
 
+// The classification of one entry from a transient head read
+// during a sequential scan (the native scan's entryHead offer,
+// the streaming zip scan's read-through): the prefix classifier
+// above when the head settles it, and -- when the head is the
+// whole entry (entrySize == head.size, shorter than its ask) --
+// the same prefix tests applied directly to the whole bytes,
+// which is all the whole-entry sniff's short-prefix branch
+// would read, without extracting the entry a second time.
+// Anything else stays Unknown for the settling extraction.
+// entryName is the scanned (sanitised) name the head was read
+// under.
+internal fun classifyArchiveEntryHead(
+    ctx: Context,
+    entryName: String,
+    head: ByteArray,
+    entrySize: Long,
+    kind: ArchiveKind,
+    entryIndex: Int,
+): NdsVerdict {
+    val settled = classifyArchiveEntryPrefix(
+        ctx,
+        ArchiveEntryInfo(entryName, entrySize, entryIndex, prefix = head, kind = kind),
+    )
+    if (settled != NdsVerdict.Unknown) return settled
+    if (entrySize < 0 || entrySize != head.size.toLong()) {
+        return NdsVerdict.Unknown
+    }
+    return when {
+        entryName.isNdsRomName() ->
+            when (runCatching { Cia3ds.get(ctx).isNdsRomPrefix(head) }.getOrNull()) {
+                true -> NdsVerdict.Nds()
+                false -> NdsVerdict.NotNds
+                null -> NdsVerdict.Unknown
+            }
+        entryName.isCiaName() ->
+            when (runCatching { Cia3ds.get(ctx).isTwlCia(head) }.getOrNull()) {
+                1 -> NdsVerdict.Nds()
+                0 -> NdsVerdict.NotNds
+                else -> NdsVerdict.Unknown
+            }
+        else -> NdsVerdict.NotNds
+    }
+}
+
 // One entry's settle outcome: its verdict, and the extraction
 // refusal when the settling extraction itself refused (null for a
 // settled verdict and for a sniff that merely failed).
@@ -833,6 +926,15 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     entry: ArchiveEntryInfo,
     session: StagedArchiveSession,
 ): SettledArchiveEntry {
+    // A verdict a sequential scan already settled from its
+    // transient head (see classifyArchiveEntryHead) stands: its
+    // bytes were read in the scan's one pass, and re-settling here
+    // would re-read the archive from its start for this entry.
+    // An Unknown stamp is no stamp -- the retry paths re-settle
+    // those by extraction, as before.
+    if (entry.settleTried && entry.verdict != NdsVerdict.Unknown) {
+        return SettledArchiveEntry(entry.verdict, entry.settleRefused)
+    }
     val verdict = classifyArchiveEntryPrefix(ctx, entry)
     if (verdict != NdsVerdict.Unknown) return SettledArchiveEntry(verdict)
     // The full sniff of one extracted temp (the caller deletes it):
@@ -1156,10 +1258,6 @@ private object LiveStagedArchiveSessions {
 // caller reports the same unreadable archive a failed stage does
 // instead of reading a stage file close() already deleted.
 class StagedArchiveSession {
-    init {
-        LiveStagedArchiveSessions.register(this)
-    }
-
     private val byUri = ConcurrentHashMap<String, ArchiveStaging>()
 
     // Each staged file's length, recorded once when its stage is
@@ -1452,6 +1550,14 @@ class StagedArchiveSession {
     // names are UUIDs, and close() clears the set).
     private val liveTempFiles = ConcurrentHashMap.newKeySet<File>()
 
+    // Registered last, after every property above exists: a
+    // cross-tab sweep can reach this session (sparedFiles ->
+    // stagedFiles) the moment registration publishes it, and a
+    // half-built session would hand it null maps.
+    init {
+        LiveStagedArchiveSessions.register(this)
+    }
+
     internal fun trackTempFile(file: File) {
         liveTempFiles.add(file)
     }
@@ -1579,7 +1685,14 @@ internal suspend fun copyArchiveStage(
 // report no size, so the reported-size check alone would let
 // the copy fill the volume --
 // and a copy that does not fit refuses NotEnoughSpace instead of
-// reading as a generic unreadable archive. An unmeasured free
+// reading as a generic unreadable archive. When the provider
+// does report a size, the cap sits near it (the reported size
+// plus 1 MiB of slack for a report that rounds or stales a
+// little) instead of at the whole free volume: a provider
+// lying about its size -- 1 KiB reported, gigabytes streamed --
+// then refuses after ~1 MiB copied instead of filling the cache
+// volume before the cap stops it. Only an unreported size
+// (reportedSize <= 0) keeps the free-volume cap. An unmeasured free
 // space (freeBytes null) refuses the same way before the input is
 // opened -- the streamable gate above never stages unmeasured,
 // and the mandatory 7z stage must not either: with no measured
@@ -1613,7 +1726,18 @@ internal suspend fun stageArchiveToCache(
         Log.w(TAG, "archive staging refused: needs $reportedSize bytes, $freeAtStart free in cache")
         return ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
     }
-    val capBytes = freeAtStart
+    val capBytes = if (reportedSize > 0) {
+        // Near the reported size (plus slack), never the whole
+        // volume: see the doc above. Saturating so a reported
+        // size near Long.MAX_VALUE cannot overflow the add.
+        val slack = 1024L * 1024L
+        val nearReported =
+            if (reportedSize > Long.MAX_VALUE - slack) Long.MAX_VALUE
+            else reportedSize + slack
+        minOf(freeAtStart, nearReported)
+    } else {
+        freeAtStart
+    }
     val stage = File(tmpRoot, UUID.randomUUID().toString() + ".stage")
     session?.trackTempFile(stage)
     return try {

@@ -11,6 +11,7 @@ import io.github.cia3ds.jni.ArchiveExtractResult
 import io.github.cia3ds.jni.ArchiveNative
 import io.github.cia3ds.jni.ArchiveScanResult
 import io.github.cia3ds.jni.ArchiveStatus
+import io.github.cia3ds.jni.NdsVerdict
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -52,9 +53,15 @@ private fun sanitizedNativeEntryName(nameBytes: ByteArray, archiveName: String?)
 // retained prefix under the scan's tile budget (see Archives.kt);
 // keepGoing polls the calling coroutine's job, about every MiB.
 private class NativeScanCallback(
+    private val ctx: Context,
     private val job: Job?,
     private val archiveName: String?,
     private val tileBudget: TileCaptureBudget,
+    // Verdicts settled from transient heads past the retained
+    // prefix budget, by counted entry index: stamped on the scan
+    // entries by scanNativeArchive so the pick-time settle reads
+    // them instead of re-extracting each entry's head.
+    private val settledHeads: MutableMap<Int, NdsVerdict>,
 ) : ArchiveCallback {
     // The previous window ask's time: the elapsed since it (this
     // entry's window read-ahead inside the native scan, plus the
@@ -65,6 +72,17 @@ private class NativeScanCallback(
 
     override fun prefixBytesFor(name: ByteArray): Int =
         keepBytesFor(decodeNativeEntryName(name, archiveName))
+
+    override fun entryHead(
+        name: ByteArray, head: ByteArray, entryIndex: Int, entrySize: Long,
+    ): Boolean {
+        val verdict = classifyArchiveEntryHead(
+            ctx, sanitizedNativeEntryName(name, archiveName), head, entrySize,
+            ArchiveKind.Native, entryIndex,
+        )
+        if (verdict != NdsVerdict.Unknown) settledHeads[entryIndex] = verdict
+        return verdict != NdsVerdict.Unknown
+    }
 
     override fun tileWindowFor(name: ByteArray, prefix: ByteArray): IntArray? {
         val now = System.nanoTime()
@@ -105,13 +123,19 @@ internal suspend fun scanNativeArchive(
     session: StagedArchiveSession,
 ): ArchiveScan {
     val job = currentCoroutineContext()[Job]
+    // Verdicts settled from transient heads during the scan (see
+    // NativeScanCallback.entryHead), stamped on the entries below.
+    val settledHeads = mutableMapOf<Int, NdsVerdict>()
     // One tile budget per scan pass: a proxy fd takes the time
     // budget, a staged local copy never does (its reads are the
     // cache's own).
     fun scanFd(fd: Int, proxy: Boolean): ArchiveScanResult? =
         ArchiveNative.nativeScan(
             fd,
-            NativeScanCallback(job, archiveName, TileCaptureBudget(proxy = proxy)),
+            NativeScanCallback(
+                ctx, job, archiveName, TileCaptureBudget(proxy = proxy),
+                settledHeads,
+            ),
             MAX_ARCHIVE_ENTRIES.toLong(), MAX_ARCHIVE_ENTRY_BYTES,
             MAX_ARCHIVE_TOTAL_BYTES,
             MAX_RETAINED_PREFIX_BYTES.toLong(), MAX_RETAINED_NAME_BYTES.toLong(),
@@ -146,6 +170,11 @@ internal suspend fun scanNativeArchive(
         return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
     }
     val entries = result.names.mapIndexed { index, nameBytes ->
+        // A verdict settled from this entry's transient head in
+        // the scan's one pass stands on the entry (settleTried),
+        // so the pick-time settle never re-reads the archive
+        // from its start for it.
+        val headVerdict = settledHeads[index]
         ArchiveEntryInfo(
             name = sanitizedNativeEntryName(nameBytes, archiveName),
             size = result.sizes.getOrElse(index) { -1L },
@@ -153,6 +182,8 @@ internal suspend fun scanNativeArchive(
             prefix = result.prefixes.getOrNull(index),
             banner = result.windows.getOrNull(index),
             kind = ArchiveKind.Native,
+            verdict = headVerdict ?: NdsVerdict.Unknown,
+            settleTried = headVerdict != null,
         )
     }
     // The entries the native scan did not count (hardlinks,
@@ -176,7 +207,10 @@ internal suspend fun scanNativeArchive(
 // session's staged copy when sourceFor staged one.
 // expectedSize is the scanned size (-1 when unknown); the native
 // reader stops CORRUPT on data longer or shorter than a known
-// expectation. Every failure other than the caller's cancellation
+// expectation, and the extracted entry's own returned name is
+// verified against the scanned entryName here (the zip readers'
+// expectedName guard). Every failure other than the caller's
+// cancellation
 // reads as a refusal (the mapped status -- with its needed/limit
 // figures -- for a native refusal, Unreadable otherwise, NEEDS_SEEK
 // included: the session already staged or refused every seek-only
@@ -210,6 +244,13 @@ internal suspend fun extractNativeEntryToTemp(
     // spares only tracked temps -- registering on return left the
     // whole in-flight extraction deletable under its writer.
     session.trackTempFile(tmp)
+    // The temp volume checked before a byte is written (see
+    // archiveExtractSpaceRefusal): a whole-entry extract that
+    // cannot fit refuses NotEnoughSpace here instead of filling
+    // the cache volume mid-extract.
+    archiveExtractSpaceRefusal(tmpRoot, expectedSize, maxBytes)?.let { reason ->
+        return ArchiveExtract.Refused(reason)
+    }
     val result = try {
         tmpRoot.mkdirs()
         // A session that already holds the staged copy for this uri
@@ -238,7 +279,15 @@ internal suspend fun extractNativeEntryToTemp(
     } catch (t: Throwable) {
         runCatching { tmp.delete() }
         Log.w(TAG, "native archive extract failed", t)
-        return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
+        // A volume filling on a write (open/truncate here, the
+        // native write itself reports ENOSPC as its own status)
+        // is the not-enough-space refusal, not Unreadable.
+        val reason = if (isNoSpaceError(t)) {
+            ArchiveRefusal.NotEnoughSpace
+        } else {
+            ArchiveRefusal.Unreadable
+        }
+        return ArchiveExtract.Refused(reason)
     }
     // A null native result (even the IO_ERROR result could not
     // be built across JNI) is the designed Unreadable refusal,
@@ -259,6 +308,18 @@ internal suspend fun extractNativeEntryToTemp(
         runCatching { tmp.delete() }
         val reason = refusalForArchiveStatus(result.status) ?: ArchiveRefusal.Unreadable
         return ArchiveExtract.Refused(reason, result.neededBytes, result.limitBytes)
+    }
+    // The extracted entry's own name against the scanned name the
+    // index was counted under (the zip readers' expectedName
+    // guard): an archive changed since the scan -- a provider
+    // file rewritten in place -- must not deliver a different
+    // entry's bytes under the scanned one's name. The raw
+    // format's empty name derives from the archive name on both
+    // sides, as at the scan.
+    if (sanitizedNativeEntryName(result.entryName, archiveName) != entryName) {
+        Log.w(TAG, "native archive extract refused: entry name mismatch")
+        runCatching { tmp.delete() }
+        return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
     }
     return ArchiveExtract.Extracted(tmp)
 }

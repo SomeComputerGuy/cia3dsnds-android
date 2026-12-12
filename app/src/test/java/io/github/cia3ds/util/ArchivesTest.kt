@@ -924,8 +924,7 @@ class ArchivesTest {
         // Through the production open (openZipFileOrRefuse, the
         // staged and seekable SAF opens' own path): an encrypted
         // central directory refuses at ZipFile open, before any
-        // scan or prefix budget is consulted -- there is no
-        // per-entry probe left to reach.
+        // scan or prefix budget (or no-prefix probe) is consulted.
         val bytes = requireNotNull(javaClass.getResourceAsStream("/zip/encrypted.zip")) {
             "encrypted zip fixture missing"
         }.readBytes()
@@ -937,7 +936,8 @@ class ArchivesTest {
         patchZipEncryptionFlag(flagged)
         assertZipOpenRefusesEncrypted(flagged)
         // And a plain entry under a zero prefix budget still scans:
-        // with no probe, nothing reads its first byte at scan time.
+        // the no-prefix probe reads (and discards) its first byte,
+        // and the entry still indexes prefix-less.
         val plain = scanSeekable(plainZipBytes(entryName = "game.cia", dataSize = 400), prefixBudgetBytes = 0)
         assertEquals("game.cia", plain.single().name)
         assertNull(plain.single().prefix)

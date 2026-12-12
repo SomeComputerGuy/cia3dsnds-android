@@ -20,6 +20,7 @@ object ArchiveStatus {
     const val CANCELLED = 9
     const val IO_ERROR = 10
     const val UNSUPPORTED = 11
+    const val NOT_ENOUGH_SPACE = 12
 }
 
 // Per-call callback into Kotlin, polled by the native reader while
@@ -39,6 +40,16 @@ object ArchiveStatus {
 interface ArchiveCallback {
     fun prefixBytesFor(name: ByteArray): Int
     fun tileWindowFor(name: ByteArray, prefix: ByteArray): IntArray?
+    // One entry's transient head past the retained-prefix budget
+    // (see archive_core.h entryHead): name and head as UTF-8/raw
+    // bytes like the scan's names, the entry's counted index and
+    // its declared/counted size (-1 when unknown). The default
+    // offers no classification (false); a scan callback that
+    // settles entries from these bytes records its verdict itself
+    // and answers true.
+    fun entryHead(
+        name: ByteArray, head: ByteArray, entryIndex: Int, entrySize: Long,
+    ): Boolean = false
     fun keepGoing(bytesDone: Long): Boolean
 }
 
@@ -81,12 +92,17 @@ class ArchiveScanResult {
 
 // One native extraction: status is an ArchiveStatus code and
 // neededBytes/limitBytes the DICT_TOO_LARGE pair as on the scan
-// result.
+// result. entryName is the extracted entry's raw name bytes as
+// UTF-8 (an EMPTY array for the raw single-file format, whose
+// name the caller derives): the caller verifies it against the
+// scanned name the index was counted under, refusing when the
+// archive changed since the scan.
 class ArchiveExtractResult {
     @JvmField var status: Int = ArchiveStatus.IO_ERROR
     @JvmField var message: String? = null
     @JvmField var neededBytes: Long = 0L
     @JvmField var limitBytes: Long = 0L
+    @JvmField var entryName: ByteArray = ByteArray(0)
 }
 
 // The libarchive reader in libcia3ds.so. Loading it here too is
