@@ -2608,7 +2608,11 @@ private fun PreviewCard(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        // The unsupported reason is longer than a
+                        // narrow tile is wide: let it wrap whole
+                        // to two lines instead of ellipsising
+                        // mid-word.
+                        maxLines = if (unsupported) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -2794,12 +2798,12 @@ private fun WiiuPreviewCard(
                             text = stringResource(R.string.wiiu_not_supported),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                 } else {
-                    val formatLine = when (info.container) {
+                    val formatPart = when (info.container) {
                         WiiuContainer.Wux -> {
                             val pct = if (info.imageSize > 0) {
                                 info.fileSize * 1000 / info.imageSize
@@ -2818,9 +2822,11 @@ private fun WiiuPreviewCard(
                         info.productCode.ifBlank { null }?.let { add(it) }
                         info.regionHint.ifBlank { null }?.let { add(it) }
                     }.joinToString("  ·  ")
-                    val subtitle = listOf(formatLine, productLine)
-                        .filter { it.isNotEmpty() }
-                        .joinToString("  ·  ")
+                    // One subtitle line that fits: the product
+                    // code and region identify the disc; the
+                    // container and its size facts sit on the
+                    // fact line below.
+                    val subtitle = productLine.ifEmpty { formatPart }
                     if (subtitle.isNotEmpty()) {
                         Text(
                             text = subtitle,
@@ -2831,13 +2837,9 @@ private fun WiiuPreviewCard(
                         )
                     }
                     val factLine = buildList {
-                        if (info.imageSize > 0) {
-                            add(
-                                stringResource(
-                                    R.string.wiiu_image_size,
-                                    formatBytes(info.imageSize),
-                                )
-                            )
+                        if (formatPart.isNotEmpty()) add(formatPart)
+                        if (info.container == WiiuContainer.Wud && info.imageSize > 0) {
+                            add(formatBytes(info.imageSize))
                         }
                         info.titles.forEach { title ->
                             if (title.titleId.isNotBlank()) {
