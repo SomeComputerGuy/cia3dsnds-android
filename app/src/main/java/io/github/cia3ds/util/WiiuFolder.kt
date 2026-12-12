@@ -79,6 +79,12 @@ sealed interface WiiuFolderPrep {
         val title: WiiuFolderTitle,
         val kind: WiiuFolderKind,
         val sizeBytes: Long,
+        // The files the build enumerated (an installed folder's
+        // whole tree): the WUA space charge's per-file allowance
+        // (wiiuSpaceDestBytes) on the run-time size. 0 for a NUS
+        // folder, whose files live inside its contents -- the
+        // probe's own file count rides on the item for those.
+        val fileCount: Int = 0,
     ) : WiiuFolderPrep
 
     data object NotTitle : WiiuFolderPrep
@@ -173,11 +179,13 @@ private fun buildWiiuFolderTitleFromListing(
             // then meta/meta.xml (RESEARCH.md 10.4, one path).
             val title = WiiuFolderTitle.plain(access, dirs = access.dirs())
             var size = 0L
+            var files = 0
             for (i in 0 until access.fileCount()) {
+                files++
                 val fileSize = access.fileSize(i)
                 if (fileSize > 0) size += fileSize
             }
-            WiiuFolderPrep.Title(title, kind, size)
+            WiiuFolderPrep.Title(title, kind, size, files)
         }
     }
 }
