@@ -872,6 +872,7 @@ class ArchivesTest {
         bytes: ByteArray,
         entryIndex: Int,
         entrySize: Long,
+        maxBytes: Long = Long.MAX_VALUE,
     ): Pair<SeekableZipExtract, ByteArray> {
         val file = File.createTempFile("arc-zip-extract", ".zip")
         try {
@@ -879,7 +880,7 @@ class ArchivesTest {
             ZipFile(file).use { zip ->
                 val out = ByteArrayOutputStream()
                 val result = runBlocking {
-                    extractSeekableZipEntry(zip, entryIndex, entrySize, out)
+                    extractSeekableZipEntry(zip, entryIndex, entrySize, out, maxBytes)
                 }
                 return result to out.toByteArray()
             }
@@ -953,6 +954,54 @@ class ArchivesTest {
         val bytes = zipBytesOf("game.nds" to ByteArray(300) { 7 })
         val (result, _) = extractSeekable(bytes, entryIndex = 5, entrySize = -1L)
         assertEquals(SeekableZipExtract.Refused(ArchiveRefusal.Unreadable), result)
+    }
+
+    @Test
+    fun boundedHeadCopiesAtMostMaxBytes() {
+        // A bounded head stops at maxBytes without refusing: the
+        // short copy is the head asked for, not Damaged -- on the
+        // seekable and streaming paths alike, scanned size or not.
+        val data = ByteArray(300) { (it % 251).toByte() }
+        val bytes = zipBytesOf("game.nds" to data)
+        val (result, copied) = extractSeekable(
+            bytes, entryIndex = 0, entrySize = 300L, maxBytes = 10L,
+        )
+        assertEquals(SeekableZipExtract.Copied(10L), result)
+        assertTrue(data.copyOf(10).contentEquals(copied))
+        val (cenResult, cenCopied) = extractSeekable(
+            bytes, entryIndex = 0, entrySize = -1L, maxBytes = 10L,
+        )
+        assertEquals(SeekableZipExtract.Copied(10L), cenResult)
+        assertTrue(data.copyOf(10).contentEquals(cenCopied))
+        // A head past the whole entry copies the entry whole.
+        val (wholeResult, wholeCopied) = extractSeekable(
+            bytes, entryIndex = 0, entrySize = 300L, maxBytes = 400L,
+        )
+        assertEquals(SeekableZipExtract.Copied(300L), wholeResult)
+        assertTrue(data.contentEquals(wholeCopied))
+        // Streaming: the same bounded head, no limit refusal.
+        val out = ByteArrayOutputStream()
+        assertEquals(
+            10L,
+            runBlocking {
+                extractZipEntry(
+                    ByteArrayInputStream(bytes), 0, out,
+                    limitBytes = 300L, maxBytes = 10L,
+                )
+            },
+        )
+        assertTrue(data.copyOf(10).contentEquals(out.toByteArray()))
+        // The copy loop itself: at most maxBytes, then a clean stop.
+        val head = ByteArrayOutputStream()
+        assertEquals(
+            10L,
+            runBlocking {
+                ByteArrayInputStream(data).copyToCancellable(
+                    head, limitBytes = 300L, maxBytes = 10L,
+                )
+            },
+        )
+        assertTrue(data.copyOf(10).contentEquals(head.toByteArray()))
     }
 
     // --- the capped staging copy loop over streams ---

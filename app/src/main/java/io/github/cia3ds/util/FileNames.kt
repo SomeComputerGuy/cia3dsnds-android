@@ -308,6 +308,24 @@ fun multiPickSplit(names: List<String?>): MultiPickSplit {
 fun inputExtensionOf(displayName: String): String =
     displayName.substringAfterLast('/').substringAfterLast('.', "").lowercase(Locale.ROOT)
 
+// ROM bundle names (Pack mode): .bcci (CCI main), .bcxi (CXI main)
+// and .bcia (CIA-only). Case-insensitive like every helper here --
+// a renamed or uppercased bundle is still recognised by name, and
+// the Pack base slot additionally accepts bundles detected by
+// content under any name.
+fun String.isBundleName(): Boolean {
+    val lower = substringAfterLast('/').lowercase(Locale.ROOT)
+    return lower.endsWith(".bcci") || lower.endsWith(".bcxi") || lower.endsWith(".bcia")
+}
+
+// The ROM containers a Pack slot takes (besides a bundle in the
+// base slot and a one-ROM archive): .cia, .cci/.3ds and .cxi/.app.
+fun String.isPackRomName(): Boolean {
+    val lower = substringAfterLast('/').lowercase(Locale.ROOT)
+    return lower.isCiaName() || lower.isThreeDsRomName() ||
+        lower.endsWith(".cxi") || lower.endsWith(".app")
+}
+
 // The archive format a tile icon is drawn for: one entry per icon
 // the app ships (the vivid file-icon-vectors set, MIT -- see
 // NOTICE), plus Zst/Lzma, which have no icon in the set and take

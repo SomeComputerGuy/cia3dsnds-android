@@ -128,4 +128,19 @@ class SpaceCheckTest {
             0.0,
         )
     }
+
+    @Test
+    fun enormousPairSaturatesToLowNotUnknown() {
+        // Same-volume pool: the summed need saturates at
+        // Long.MAX_VALUE instead of wrapping negative into the
+        // Unknown reading, so a forged enormous charge refuses.
+        val volumes = SpaceVolumes(
+            SpaceVolume(1000L, 1L),
+            SpaceVolume(1000L, 1L),
+        )
+        assertEquals(
+            SpaceCheckResult.Low(1000L, Long.MAX_VALUE),
+            volumes.checkFreeSpace(Long.MAX_VALUE, Long.MAX_VALUE),
+        )
+    }
 }

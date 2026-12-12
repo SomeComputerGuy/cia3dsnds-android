@@ -18,7 +18,7 @@
     <string name="settings_appearance_dark">Dark</string>
     <string name="settings_output_naming_title">Output filename</string>
     <string name="settings_output_naming_template_label">Template</string>
-    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-trim/dsi/dsi-trim for NDS/DSi). The extension is added automatically.</string>
+    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-trim/dsi/dsi-trim for NDS/DSi). The extension is added automatically. This template applies to decryption only — bundles are named after the base game, and unpacked files keep their names from the bundle.</string>
     <string name="settings_output_naming_example">Example: %1$s</string>
     <string name="settings_output_naming_reset">Reset to default</string>
 
@@ -180,4 +180,92 @@
     <string name="stop_decrypting">Stop decrypting</string>
     <string name="stop_action">Stop</string>
     <string name="keep_going">Keep going</string>
+
+    <string name="tab_decrypt">Decrypt</string>
+    <string name="tab_pack">Bundle</string>
+    <string name="notif_pack_title">Creating bundle</string>
+    <string name="notif_unpack_title">Unpacking bundle</string>
+    <string name="notif_pack_done_title">Bundle ready</string>
+    <string name="notif_unpack_done_title">Unpacking finished</string>
+    <string name="notif_pack_done_text">Bundle created: %1$s</string>
+    <string name="notif_unpack_done_text">%1$d files unpacked</string>
+    <string name="notif_pack_failed_title">Bundle creation failed</string>
+    <string name="notif_unpack_failed_title">Unpacking failed</string>
+
+    <string name="pack_pick_hint">Pick a game, update, DLC or bundle.</string>
+    <string name="pack_accepted_formats_game">• Game, update or DLC: .cia, .3ds, .cci, .cxi</string>
+    <string name="pack_accepted_formats_zip">• A .zip holding one of those</string>
+    <string name="pack_accepted_formats_bundle">• Bundle to unpack: .bcci, .bcxi, .bcia</string>
+    <string name="pack_choose_game_or_bundle">Choose game or bundle…</string>
+    <string name="pack_choose_game_update_or_dlc">Choose game, update or DLC…</string>
+    <string name="pack_choose_game_or_dlc">Choose game or DLC…</string>
+    <string name="pack_choose_update_or_dlc">Choose update or DLC…</string>
+    <string name="pack_choose_dlc">Choose DLC (.cia)…</string>
+    <string name="pack_base_label">Base game</string>
+    <string name="pack_update_label">Update</string>
+    <string name="pack_dlc_label">DLC</string>
+    <string name="pack_bundle_label">Bundle contents</string>
+    <string name="pack_loading_bundle">Loading bundle…</string>
+    <string name="pack_main_badge">Main game</string>
+    <string name="pack_encrypted_badge">Encrypted</string>
+    <string name="pack_uncheck_hint">Uncheck anything you don\'t want to unpack.</string>
+    <string name="pack_select_none_hint">Select at least one file to unpack.</string>
+    <string name="pack_more_than_50_note">More than 50 files. All can be unpacked here; Azahar reads only the first 50.</string>
+
+    <string name="pack_match_ok">Bundle Valid</string>
+    <string name="pack_match_invalid">Bundle Invalid</string>
+    <string name="pack_need_base_hint">Add the base game to create the bundle.</string>
+    <string name="pack_refuse_base_not_game">The base must be a game title — this is %1$s (%2$s).</string>
+    <string name="pack_refuse_base_demo">A demo can\'t be the base of a bundle (%1$s).</string>
+    <string name="pack_refuse_base_system">A system title can\'t be the base of a bundle (%1$s).</string>
+    <string name="pack_refuse_dsiware">DSiWare titles can\'t go in a bundle (%1$s).</string>
+    <string name="pack_refuse_missing_id">Could not read a title ID from this file.</string>
+    <string name="pack_refuse_nds">NDS/DSi ROMs can\'t be bundled — use the Decrypt tab.</string>
+    <string name="pack_refuse_unsupported">That isn\'t a supported game, update, DLC or bundle.</string>
+    <string name="pack_refuse_update_kind">The update slot needs an update title (0004000E…); this is %1$s (%2$s).</string>
+    <string name="pack_refuse_update_mismatch">This update is for %1$s, but the base game is %2$s.</string>
+    <string name="pack_refuse_second_update">Already has an update (%1$s) — keep only the newest update.</string>
+    <string name="pack_refuse_second_update_not_added">Already has an update (%1$s) — not added. Keep only the newest update.</string>
+    <string name="pack_refuse_dlc_kind">The DLC slot needs a DLC title (0004008C…); this is %1$s (%2$s).</string>
+    <string name="pack_refuse_dlc_mismatch">This DLC is for %1$s, but the other picked files are for %2$s.</string>
+    <string name="pack_refuse_duplicate">Title %1$s is already in this bundle — Azahar only reads it once.</string>
+    <string name="pack_refuse_update_not_cia">Updates must be .cia files.</string>
+    <string name="pack_refuse_dlc_not_cia">DLC must be .cia files.</string>
+    <string name="pack_refuse_too_many">Too many files — a bundle holds at most 50 entries (including the base game).</string>
+    <string name="pack_refuse_zip_multi">Bundling takes one ROM per zip — this zip has %1$d. Pick a single file instead.</string>
+    <string name="pack_refuse_zip_none">No 3DS ROM found in this zip.</string>
+    <string name="pack_refuse_zip_bundle">Zips holding bundles aren\'t supported — pick the .bcci file directly.</string>
+    <string name="pack_refuse_bundle_corrupt">This bundle is corrupt, or not a ROM bundle.</string>
+    <string name="pack_refuse_bundle_empty">This bundle has no ROM files to unpack.</string>
+
+    <string name="pack_action_pack">Create bundle</string>
+    <string name="pack_action_unpack">Unpack</string>
+    <string name="pack_pick_base">Pick a base game or bundle to start</string>
+    <string name="pack_stop_title">Stop creating the bundle?</string>
+    <string name="unpack_stop_title">Stop unpacking?</string>
+    <string name="pack_done">Done. Bundle created.</string>
+    <string name="pack_done_name">Bundle created: %1$s</string>
+    <string name="pack_unpack_done">Unpacked %1$d files.</string>
+    <string name="pack_decrypting_part">Decrypting %1$s…</string>
+    <string name="pack_packing_part">Adding %1$s to the bundle…</string>
+    <string name="pack_preparing_part">Preparing %1$s…</string>
+    <string name="pack_preparing_part_copied">Preparing %1$s… (%2$s copied)</string>
+    <string name="pack_unpacking_entry">Unpacking %1$s…</string>
+    <string name="pack_space_low_title">Low free space</string>
+    <string name="pack_space_low_message">About %1$s is available, but creating the bundle may need around %2$s. Free space or choose another destination before starting.</string>
+    <string name="pack_unpack_space_low_message">About %1$s is available, but unpacking may need around %2$s. Free space or choose another destination before starting.</string>
+    <string name="pack_space_low_error">Not enough free space to create a bundle: estimated need %1$s, available %2$s.</string>
+    <string name="pack_unpack_space_low_error">Not enough free space to unpack: estimated need %1$s, available %2$s.</string>
+    <string name="pack_error_base_convert">Could not convert the base game to a .cci bundle entry.</string>
+    <string name="pack_error_create_file">Could not create an unpacked file in the chosen folder.</string>
+    <string name="pack_error_bundle_not_regular">Can\'t unpack this bundle from here. Pick the bundle file itself.</string>
+    <string name="pack_error_stage_no_space">Not enough free space to stage %1$s. Free space or choose another source, then try again.</string>
+    <plurals name="pack_unpack_cancelled_kept">
+        <item quantity="one">Cancelled — %1$d finished file kept</item>
+        <item quantity="other">Cancelled — %1$d finished files kept</item>
+    </plurals>
+    <plurals name="pack_bundle_entries_count">
+        <item quantity="one">%1$d file in this bundle</item>
+        <item quantity="other">%1$d files in this bundle</item>
+    </plurals>
 </resources>

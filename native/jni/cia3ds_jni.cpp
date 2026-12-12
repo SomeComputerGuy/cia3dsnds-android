@@ -54,16 +54,6 @@ std::mutex g_process_mutex;
 
 namespace {
 
-enum class CiaKind {
-    Game = 0,
-    Demo = 1,
-    System = 2,
-    DLC = 3,
-    Patch = 4,
-    TWL = 5,
-    Unknown = 6,
-};
-
 struct CiaInfo {
     std::string title_id;
     std::string title_version;
@@ -75,14 +65,6 @@ struct CiaInfo {
     int needs_seed = -1;
     CiaKind kind = CiaKind::Unknown;
 };
-
-/* DSiWare (TWL) titles carry bit 47 of the title id
- * (is_twl_title_id in metadata_sniff.h, the same test sniffing
- * and ctrtool use). */
-bool is_twl_title_id_hex(const std::string &title_id_hex) {
-    if (title_id_hex.size() < 16) return false;
-    return is_twl_title_id(strtoull(title_id_hex.c_str(), nullptr, 16));
-}
 
 /* Whether the bundled seeddb.bin carries title_id (hex), in the
  * format ctrtool's KeyBagInitializer::importSeedDb parses
@@ -168,22 +150,6 @@ std::string fetch_cdn_seed_hex(const SeedFetcher &fetcher, const Log *sink,
     buf[32] = '\0';
     if (sink) sink->emit("seed: from CDN");
     return buf;
-}
-
-CiaKind classify_kind(const std::string &title_id_hex) {
-    if (title_id_hex.size() < 8) return CiaKind::Unknown;
-    std::string hi = title_id_hex.substr(0, 8);
-    for (auto &c : hi) c = (char)tolower(c);
-    if (hi == "00040000") return CiaKind::Game;
-    if (hi == "00040002") return CiaKind::Demo;
-    if (hi == "0004000e") return CiaKind::Patch;
-    if (hi == "0004008c") return CiaKind::DLC;
-    if (hi == "00040010" || hi == "0004001b" || hi == "00040030"
-        || hi == "0004009b" || hi == "000400db" || hi == "00040130"
-        || hi == "00040138") return CiaKind::System;
-    if (is_twl_title_id_hex(title_id_hex))
-        return CiaKind::TWL;
-    return CiaKind::Unknown;
 }
 
 /* The container the decrypt pipeline produces for a requested
@@ -508,18 +474,6 @@ bool list_extracted_partitions(const std::string &dir_path,
     std::sort(out.begin(), out.end(),
               [](const Partition &a, const Partition &b) { return a.slot < b.slot; });
     return !out.empty();
-}
-
-const char *kind_to_suffix(CiaKind k) {
-    switch (k) {
-        case CiaKind::Game: return "Game";
-        case CiaKind::Demo: return "Demo";
-        case CiaKind::System: return "System";
-        case CiaKind::DLC: return "DLC";
-        case CiaKind::Patch: return "Patch";
-        case CiaKind::TWL: return "TWL";
-        default: return "Unknown";
-    }
 }
 
 /* The sniffed metadata, emitted once as the META: lines Cia3ds.kt
@@ -1419,6 +1373,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
      * has none -- the UI subtitle omits a blank version). */
     set_string("version", sniffed.title_version);
     fill_sniff_fields(env, cls, result, sniffed, kind);
+    set_string("container", sniffed.container);
+    /* The raw NCCH header version (u16 at NCCH+0x12) and its content
+     * size, for callers that pack (the bundle metadata blob carries
+     * the NCCH version; the display version above never does). */
+    {
+        jfieldID fv = env->GetFieldID(cls, "ncchVersion", "I");
+        if (fv) env->SetIntField(result, fv, (jint)sniffed.ncch_version);
+        jfieldID fs = env->GetFieldID(cls, "contentSize", "J");
+        if (fs) env->SetLongField(result, fs, (jlong)sniffed.content_size);
+    }
 
     if (parsed && icon.size() == (size_t)kIconDim * kIconDim * 4) {
         jbyteArray arr = env->NewByteArray((jsize)icon.size());

@@ -31,3 +31,8 @@
 # (nativeCiaProfile: FindClass + no-arg ctor + GetFieldID
 # kind/alreadyDecrypted/isNcsd).
 -keep class io.github.cia3ds.jni.Cia3ds$CiaProfileResult { *; }
+
+# BundleListResult is constructed and filled from native code
+# (nativeListBundle: FindClass + no-arg ctor + GetFieldID), so its
+# name, ctor and fields must survive.
+-keep class io.github.cia3ds.jni.Cia3ds$BundleListResult { *; }

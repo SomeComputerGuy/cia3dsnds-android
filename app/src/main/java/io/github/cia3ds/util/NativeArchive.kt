@@ -128,7 +128,10 @@ internal suspend fun scanNativeArchive(
     return ArchiveScan.Entries(entries)
 }
 
-// Extracts one native entry to a fresh temp under tmpRoot, the
+// Extracts one native entry to a fresh temp under tmpRoot, at most
+// maxBytes of it when the caller only needs a bounded head (the
+// native reader has no bounded mode, so a bounded head extracts
+// whole and the temp is truncated to the head after), the
 // twin of the zip reader's extract: same shared temp naming, same
 // refused-on-failure with no temp left behind, seated on the
 // session's staged copy when sourceFor staged one.
@@ -150,6 +153,7 @@ internal suspend fun extractNativeEntryToTemp(
     expectedSize: Long,
     tmpRoot: File,
     session: StagedArchiveSession,
+    maxBytes: Long = Long.MAX_VALUE,
 ): ArchiveExtract {
     val job = currentCoroutineContext()[Job]
     val callback = NativeExtractCallback(job)
@@ -193,6 +197,19 @@ internal suspend fun extractNativeEntryToTemp(
         runCatching { tmp.delete() }
         val reason = refusalForArchiveStatus(result.status) ?: ArchiveRefusal.Unreadable
         return ArchiveExtract.Refused(reason, result.neededBytes, result.limitBytes)
+    }
+    // A bounded head: the native reader extracted whole (it has
+    // no bounded mode), so the temp is cut to the head asked for.
+    if (tmp.length() > maxBytes) {
+        try {
+            java.io.RandomAccessFile(tmp, "rw").use { it.setLength(maxBytes) }
+        } catch (t: CancellationException) {
+            runCatching { tmp.delete() }
+            throw t
+        } catch (_: Throwable) {
+            runCatching { tmp.delete() }
+            return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
+        }
     }
     return ArchiveExtract.Extracted(tmp)
 }

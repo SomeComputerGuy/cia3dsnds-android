@@ -8,6 +8,7 @@
 #include "KeyBag.h"
 
 #include <cerrno>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -32,6 +33,18 @@ uint32_t rd_u32_be(const uint8_t *p) {
 
 uint64_t align_up(uint64_t v, uint64_t a) {
     return (v + (a - 1)) & ~(a - 1);
+}
+
+/* pread_full clamped to [base, base + length): a read starting at
+ * or running past length (or wrapping base + off) fails without
+ * touching the fd, so a mid-archive sniff stays inside its entry.
+ * length UINT64_MAX bounds only by EOF, as the whole-file sniff
+ * always was. */
+bool pread_bounded(int fd, void *dst, size_t n, uint64_t base,
+                   uint64_t length, uint64_t off) {
+    if (off > length || (uint64_t)n > length - off) return false;
+    if (off > UINT64_MAX - base) return false;
+    return pread_full(fd, dst, n, base + off);
 }
 
 // Offset of the TMD in a CIA: header, cert chain and ticket, each
@@ -139,12 +152,13 @@ void select_content0_sha256(const uint8_t *records, uint32_t num_contents,
  * tmd.records_off: a DLC CIA's hundreds of records over FUSE/SAF are
  * otherwise ~2 round trips each. False when the read fails;
  * num_contents == 0 reads nothing and succeeds with empty records. */
-bool read_cia_records(int fd, const CiaTmdLayout &tmd,
+bool read_cia_records(int fd, uint64_t base, uint64_t length,
+                      const CiaTmdLayout &tmd,
                       std::vector<uint8_t> &records) {
     records.assign((size_t)tmd.num_contents * 48, 0);
     return tmd.num_contents == 0 ||
-           pread_full(fd, records.data(), records.size(),
-                      (off_t)tmd.records_off);
+           pread_bounded(fd, records.data(), records.size(), base, length,
+                         tmd.records_off);
 }
 
 /* The title fields both CIA readers report from the layout: the
@@ -189,10 +203,12 @@ bool aes128_cbc_decrypt(const uint8_t *in, size_t len,
  * caller stays unknown) when the ticket or content cannot be read,
  * the key index is not in the table, or the decrypted header is
  * not an NCCH. One read of each region, no second pass. */
-bool encrypted_needs_seed(int fd, const CiaTmdLayout &tmd, uint64_t off,
+bool encrypted_needs_seed(int fd, uint64_t base, uint64_t length,
+                          const CiaTmdLayout &tmd, uint64_t off,
                           uint16_t index, int &needs_seed) {
     uint8_t ticket[0x1F2];
-    if (!pread_full(fd, ticket, sizeof(ticket), (off_t)tmd.ticket_off)) {
+    if (!pread_bounded(fd, ticket, sizeof(ticket), base, length,
+                       tmd.ticket_off)) {
         return false;
     }
     static const ctrtool::KeyBagInitializer key_bag(
@@ -208,7 +224,9 @@ bool encrypted_needs_seed(int fd, const CiaTmdLayout &tmd, uint64_t off,
         return false;
     }
     uint8_t enc[0x200];
-    if (!pread_full(fd, enc, sizeof(enc), (off_t)off)) return false;
+    if (!pread_bounded(fd, enc, sizeof(enc), base, length, off)) {
+        return false;
+    }
     uint8_t civ[16] = {0};
     civ[0] = (uint8_t)(index >> 8);
     civ[1] = (uint8_t)index;
@@ -224,9 +242,10 @@ bool encrypted_needs_seed(int fd, const CiaTmdLayout &tmd, uint64_t off,
     return true;
 }
 
-bool sniff_cia(int fd, SniffedMetadata &out) {
+bool sniff_cia(int fd, uint64_t base, uint64_t length,
+               SniffedMetadata &out) {
     auto fd_read = [&](uint8_t *dst, size_t n, uint64_t off) {
-        return pread_full(fd, dst, n, off);
+        return pread_bounded(fd, dst, n, base, length, off);
     };
     CiaTmdLayout tmd;
     if (!read_cia_tmd_layout(fd_read, tmd)) return false;
@@ -254,7 +273,7 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
          * read settles not-decrypted exactly as the old per-record
          * failure did (any_encrypted). */
         std::vector<uint8_t> records;
-        bool records_ok = read_cia_records(fd, tmd, records);
+        bool records_ok = read_cia_records(fd, base, length, tmd, records);
         if (!records_ok) any_encrypted = true;
         uint64_t content_pos = 0;
         for (uint32_t i = 0; i < num_contents && records_ok; ++i) {
@@ -275,7 +294,8 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
                 if (index == 0 && size >= 0x200
                     && !is_twl_title_id(tmd.title_id)) {
                     int ns;
-                    if (encrypted_needs_seed(fd, tmd, off, index, ns)) {
+                    if (encrypted_needs_seed(fd, base, length, tmd, off,
+                                             index, ns)) {
                         content0_needs_seed = ns;
                     }
                 }
@@ -286,7 +306,8 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
                  * magic is not NCCH is ignored, a failed pread
                  * settles not-decrypted exactly as a failed record
                  * read above does (and as sniff_ncsd does). */
-                if (!pread_full(fd, ncch, sizeof(ncch), (off_t)(off + 0x100))) {
+                if (!pread_bounded(fd, ncch, sizeof(ncch), base, length,
+                                   off + 0x100)) {
                     ncch_decrypted = false;
                 } else if (ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
                         && ncch[3] == 'H') {
@@ -309,6 +330,7 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     }
 
     out.is_3ds = false;
+    out.container = "cia";
     // TWL titles carry bit 47 of the title id (fill_title_fields);
     // their content is an SRL with no NCCH header, so the NCCH check
     // below cannot tell a decrypted one apart. For TWL the TMD
@@ -323,9 +345,27 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     return true;
 }
 
-bool sniff_ncsd(int fd, SniffedMetadata &out) {
+/* An NCCH's content size in bytes: content_blk_size (u32 at +0x04)
+ * in units of 0x200 << the NCCH's own block-size exponent byte at
+ * +0x8E (makerom's GetNcchSize; NcchFlags index 6). The one
+ * computation both sniff branches share -- sniff_ncsd must not use
+ * the NCSD header's own media unit, a different header's byte.
+ * Saturates at UINT64_MAX; exponents above 24 leave 0 instead of
+ * shifting by an unchecked amount (as in parse_ncsd_header) -- the
+ * field is informational, never a validity gate. */
+uint64_t ncch_content_size(const uint8_t *ncch) {
+    uint8_t exponent = ncch[0x8E];
+    if (exponent > 24) return 0;
+    uint64_t unit = (uint64_t)0x200u << exponent;
+    uint64_t units = rd_u32_le(ncch + 0x04);
+    return units > UINT64_MAX / unit ? UINT64_MAX : units * unit;
+}
+
+bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
+                SniffedMetadata &out) {
     uint8_t ncsd[0x100];
-    if (!pread_full(fd, ncsd, sizeof(ncsd), 0x100)) return false;
+    if (!pread_bounded(fd, ncsd, sizeof(ncsd), base, length, 0x100))
+        return false;
     if (ncsd[0] != 'N' || ncsd[1] != 'C' || ncsd[2] != 'S' || ncsd[3] != 'D') {
         return false;
     }
@@ -351,7 +391,8 @@ bool sniff_ncsd(int fd, SniffedMetadata &out) {
             uint64_t off = (uint64_t)header.partitions[i].offset_blocks
                          * header.block_size;
             uint8_t ncch[0x100];
-            bool readable = pread_full(fd, ncch, sizeof(ncch), (off_t)(off + 0x100))
+            bool readable = pread_bounded(fd, ncch, sizeof(ncch), base,
+                                          length, off + 0x100)
                     && ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
                     && ncch[3] == 'H';
             /* Partition 0's seed-crypto flag (other_flag byte 0x88+7
@@ -361,6 +402,15 @@ bool sniff_ncsd(int fd, SniffedMetadata &out) {
              * unknown (-1) when partition 0 is absent or unreadable. */
             if (i == 0 && readable) {
                 partition0_needs_seed = (ncch[0x88 + 7] & 0x20) ? 1 : 0;
+                /* Partition 0's NCCH version/content size, captured
+                 * for the bundle metadata (partition 0 is the base
+                 * NCCH Azahar's TitleInfo reads -- its NCCHContainer
+                 * is built on partition 0; title_version below stays
+                 * empty so the Decrypt UI's version string is
+                 * unchanged). Leaves 0 when partition 0 does not
+                 * read as an NCCH. */
+                out.ncch_version = rd_u16_le(ncch + 0x12);
+                out.content_size = ncch_content_size(ncch);
             }
             if (!readable || (ncch[0x88 + 7] & 0x04) == 0) {
                 all = false;
@@ -370,6 +420,7 @@ bool sniff_ncsd(int fd, SniffedMetadata &out) {
     }
 
     out.is_3ds = true;
+    out.container = "ncsd";
     format_title_id(title_id_le, out.title_id);
     /* No TMD in an NCSD, so no title version to report: leave it
      * empty. Callers must not invent one (a fake "0" passed to
@@ -381,16 +432,91 @@ bool sniff_ncsd(int fd, SniffedMetadata &out) {
     return true;
 }
 
+/* Bare NCCH (CXI/APP): the NCCH header (0x200 bytes) sits at the
+ * base offset, its magic at +0x100 like every NCCH inside a CIA or
+ * NCSD partition -- which is also why a bundle entry's data offset
+ * sniffs as a CXI with the same branch. program_id and content size
+ * come from the header fields. The u16 at +0x12 is the NCCH format
+ * version (0 CFA, 1 CXI prototype, 2 CXI), not a title version: it
+ * stays in ncch_version only (where the Azahar metadata blob needs
+ * the raw value) and title_version stays "0" -- a cartridge/NCCH
+ * header carries no title version, and stamping
+ * the format version there would feed makerom -ver 2 in Decrypt. */
+bool sniff_ncch(int fd, uint64_t base, uint64_t length,
+                SniffedMetadata &out) {
+    uint8_t hdr[0x200];
+    if (!pread_bounded(fd, hdr, sizeof(hdr), base, length, 0)) return false;
+    const uint8_t *ncch = hdr + 0x100;
+    if (ncch[0] != 'N' || ncch[1] != 'C' || ncch[2] != 'C'
+        || ncch[3] != 'H') {
+        return false;
+    }
+    uint64_t program_id = 0;
+    for (int i = 0; i < 8; ++i) {
+        program_id |= (uint64_t)ncch[0x18 + i] << (i * 8);
+    }
+    uint16_t version = rd_u16_le(ncch + 0x12);
+
+    out.is_3ds = true;
+    out.container = "ncch";
+    format_title_id(program_id, out.title_id);
+    out.title_version = "0";
+    out.ncch_version = version;
+    out.content_size = ncch_content_size(ncch);
+    /* The NoCrypto flag bit the CIA/NCSD walks test. is_twl_cia
+     * stays at its false default: this branch is a bare NCCH,
+     * never a CIA, and the TWL question is the title-id test the
+     * callers already apply (classify_kind, isDsiWareTitleId). */
+    out.already_decrypted = (ncch[0x8F] & 0x04) != 0;
+    out.valid = true;
+    return true;
+}
+
+}
+
+bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
+                              uint64_t length, SniffedMetadata &out) {
+    out = SniffedMetadata{};
+    if (fd < 0) return false;
+    if (sniff_cia(fd, base_offset, length, out)) return true;
+    out = SniffedMetadata{};
+    if (sniff_ncsd(fd, base_offset, length, out)) return true;
+    out = SniffedMetadata{};
+    if (sniff_ncch(fd, base_offset, length, out)) return true;
+    out = SniffedMetadata{};
+    return false;
 }
 
 bool sniff_metadata_from_fd(int fd, SniffedMetadata &out) {
-    out = SniffedMetadata{};
-    if (fd < 0) return false;
-    if (sniff_cia(fd, out)) return true;
-    out = SniffedMetadata{};
-    if (sniff_ncsd(fd, out)) return true;
-    out = SniffedMetadata{};
-    return false;
+    return sniff_metadata_at_offset(fd, 0, UINT64_MAX, out);
+}
+
+CiaKind classify_kind(const std::string &title_id_hex) {
+    if (title_id_hex.size() < 8) return CiaKind::Unknown;
+    std::string hi = title_id_hex.substr(0, 8);
+    for (auto &c : hi) c = (char)tolower(c);
+    if (hi == "00040000") return CiaKind::Game;
+    if (hi == "00040002") return CiaKind::Demo;
+    if (hi == "0004000e") return CiaKind::Patch;
+    if (hi == "0004008c") return CiaKind::DLC;
+    if (hi == "00040010" || hi == "0004001b" || hi == "00040030"
+        || hi == "0004009b" || hi == "000400db" || hi == "00040130"
+        || hi == "00040138") return CiaKind::System;
+    if (is_twl_title_id_hex(title_id_hex))
+        return CiaKind::TWL;
+    return CiaKind::Unknown;
+}
+
+const char *kind_to_suffix(CiaKind k) {
+    switch (k) {
+        case CiaKind::Game: return "Game";
+        case CiaKind::Demo: return "Demo";
+        case CiaKind::System: return "System";
+        case CiaKind::DLC: return "DLC";
+        case CiaKind::Patch: return "Patch";
+        case CiaKind::TWL: return "TWL";
+        default: return "Unknown";
+    }
 }
 
 bool sniff_cia_twl_fd(int fd, SniffedMetadata &out) {
@@ -407,7 +533,7 @@ bool sniff_cia_twl_fd(int fd, SniffedMetadata &out) {
          * the only record read the TWL verdict needs (the TMD hash
          * gate in twl_cia refuses extraction when it stays empty). */
         std::vector<uint8_t> records;
-        if (read_cia_records(fd, tmd, records)) {
+        if (read_cia_records(fd, 0, UINT64_MAX, tmd, records)) {
             select_content0_sha256(records.data(), tmd.num_contents,
                                    out.content0_sha256);
         }

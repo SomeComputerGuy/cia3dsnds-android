@@ -222,7 +222,9 @@ internal suspend fun scanZipEntries(
 // entryIndex (scan order, counting the same entries scanZipEntries
 // counted) to out, stopping with ZipCopyLimitExceeded past
 // limitBytes (the entry's known size and the per-entry cap, see
-// extractZipEntryToTemp). Returns the bytes copied, or -1 when the
+// extractZipEntryToTemp) and copying at most maxBytes of them when
+// the caller only needs a bounded head (the default copies the
+// whole entry). Returns the bytes copied, or -1 when the
 // zip has no entry there. Identity is the index, not the name: an
 // archive holding two entries under one name extracts each entry's
 // own bytes. Fallback for providers whose descriptor cannot seek.
@@ -231,6 +233,7 @@ internal suspend fun extractZipEntry(
     entryIndex: Int,
     out: OutputStream,
     limitBytes: Long = Long.MAX_VALUE,
+    maxBytes: Long = Long.MAX_VALUE,
 ): Long {
     ZipInputStream(input).use { zin ->
         var index = 0
@@ -238,7 +241,7 @@ internal suspend fun extractZipEntry(
         while (entry != null) {
             if (!entry.isDirectory) {
                 if (index == entryIndex) {
-                    return zin.copyToCancellable(out, limitBytes)
+                    return zin.copyToCancellable(out, limitBytes, maxBytes)
                 }
                 index += 1
                 // Read through the skipped entry instead of
@@ -285,21 +288,32 @@ private fun zipExtractLimit(entrySize: Long): Long =
 // copyTo would keep it going (wake lock held, notification up) long
 // after the user cancelled. Stops with ZipCopyLimitExceeded before
 // writing a chunk that would take the total past limitBytes.
-// Returns the bytes copied. CancellationException propagates; the
+// At most maxBytes are copied when the caller only needs a bounded
+// head (a bounded head stops there instead of inflating the
+// entry's rest, and is no refusal). Returns the bytes copied.
+// CancellationException propagates; the
 // caller deletes the partial output.
 internal suspend fun InputStream.copyToCancellable(
     out: OutputStream,
     limitBytes: Long = Long.MAX_VALUE,
+    maxBytes: Long = Long.MAX_VALUE,
 ): Long {
     val buf = ByteArray(DEFAULT_BUFFER_SIZE)
     var copied = 0L
+    var remaining = maxBytes
     while (true) {
         currentCoroutineContext().ensureActive()
-        val read = read(buf)
+        val read = if (remaining == Long.MAX_VALUE) {
+            read(buf)
+        } else {
+            if (remaining <= 0L) break
+            read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+        }
         if (read <= 0) break
         if (copied + read > limitBytes) throw ZipCopyLimitExceeded()
         out.write(buf, 0, read)
         copied += read
+        if (remaining != Long.MAX_VALUE) remaining -= read
     }
     return copied
 }
@@ -489,7 +503,10 @@ internal sealed interface SeekableZipExtract {
 // stops past it or the per-entry cap (zipCopyLimitRefusal), data
 // ending short of a known size refusing Damaged -- so a central
 // directory lying small cannot fill the cache temp past the
-// space the scan charged. A missing index refuses Unreadable,
+// space the scan charged. At most maxBytes are copied when the
+// caller only needs a bounded head: a copy stopped at maxBytes
+// short of a larger known size is the head it asked for, not
+// Damaged. A missing index refuses Unreadable,
 // as does any other read failure the reader's own error text
 // does not name a refusal for. The caller's own cancellation
 // propagates; deciding what happens to any partial output is
@@ -501,6 +518,7 @@ internal suspend fun extractSeekableZipEntry(
     entryIndex: Int,
     entrySize: Long,
     out: OutputStream,
+    maxBytes: Long = Long.MAX_VALUE,
 ): SeekableZipExtract {
     // Walk the enumeration counting non-directory entries up to
     // entryIndex instead of materializing the whole central
@@ -523,9 +541,12 @@ internal suspend fun extractSeekableZipEntry(
     val knownSize = if (entrySize >= 0) entrySize else entry.size
     return try {
         val copied = zip.getInputStream(entry).use {
-            it.copyToCancellable(out, zipExtractLimit(knownSize))
+            it.copyToCancellable(out, zipExtractLimit(knownSize), maxBytes)
         }
-        if (knownSize >= 0 && copied != knownSize) {
+        // A bounded head stopped at maxBytes short of the known
+        // size is the head asked for, not short data.
+        val headStopped = maxBytes < knownSize && copied == maxBytes
+        if (knownSize >= 0 && copied != knownSize && !headStopped) {
             SeekableZipExtract.Refused(ArchiveRefusal.Damaged)
         } else {
             SeekableZipExtract.Copied(copied)
@@ -540,7 +561,9 @@ internal suspend fun extractSeekableZipEntry(
 }
 
 // Extracts the entry at entryIndex to a fresh temp file under tmpRoot
-// (the shared cia3ds-archive-tmp cache dir by default). The temp file
+// (the shared cia3ds-archive-tmp cache dir by default), at most
+// maxBytes of it when the caller only needs a bounded head (the
+// default extracts the whole entry). The temp file
 // is named by the shared archiveEntryTempFile helper: the raw entry
 // name can exceed the 255-byte filename limit (a long CJK name from
 // a Windows archiver), and the name is only ever shown in logs,
@@ -576,6 +599,7 @@ internal suspend fun extractZipEntryToTemp(
     entrySize: Long = -1L,
     tmpRoot: File = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME),
     session: StagedArchiveSession,
+    maxBytes: Long = Long.MAX_VALUE,
 ): ArchiveExtract {
     val tmp = archiveEntryTempFile(tmpRoot, entryName)
     // null = no seekable path, fall back to streaming below.
@@ -588,7 +612,7 @@ internal suspend fun extractZipEntryToTemp(
         tmpRoot.mkdirs()
         return tmp.outputStream().use { os ->
             when (val result = extractSeekableZipEntry(
-                zip, entryIndex, entrySize, os,
+                zip, entryIndex, entrySize, os, maxBytes,
             )) {
                 is SeekableZipExtract.Copied -> true
                 is SeekableZipExtract.Refused -> {
@@ -646,12 +670,16 @@ internal suspend fun extractZipEntryToTemp(
             val copied = (stagedFile?.inputStream()
                 ?: ctx.contentResolver.openInputStream(zipUri))?.use { input ->
                 tmp.outputStream().use { os ->
-                    extractZipEntry(input, entryIndex, os, zipExtractLimit(entrySize))
+                    extractZipEntry(input, entryIndex, os, zipExtractLimit(entrySize), maxBytes)
                 }
             } ?: -1L
             if (copied < 0) {
                 false
-            } else if (entrySize >= 0 && copied != entrySize) {
+            } else if (entrySize >= 0 && copied != entrySize &&
+                !(maxBytes < entrySize && copied == maxBytes)
+            ) {
+                // A bounded head stopped at maxBytes short of the
+                // known size is the head asked for, not Damaged.
                 refusal = ArchiveRefusal.Damaged
                 false
             } else {

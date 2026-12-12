@@ -8,9 +8,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.DocumentsContract
+import android.system.Os
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
@@ -24,6 +26,8 @@ import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.DecryptUpdate
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
+import io.github.cia3ds.jni.PackPart
+import io.github.cia3ds.jni.PackPartSource
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
@@ -39,10 +43,16 @@ import io.github.cia3ds.util.StagedArchiveSession
 import io.github.cia3ds.util.sweepArchiveTmpDir
 import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.extractArchiveEntryToTemp
+import io.github.cia3ds.util.formatBytes
 import io.github.cia3ds.util.inputNeedsStaging
 import io.github.cia3ds.util.resolveSpaceVolumes
+import io.github.cia3ds.util.sanitiseUnpackFileName
 import io.github.cia3ds.util.spaceChargeBytes
 import io.github.cia3ds.util.spaceFlagsForVerdict
+import java.io.File
+import java.io.IOException
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -52,6 +62,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -64,6 +75,11 @@ class DecryptionService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var batchJob: Job? = null
+    // The Pack job's twin field: one engine job at a time across
+    // both tabs, so startBatch and startPackJob each refuse while
+    // the other's field is set (and while the native call behind a
+    // finished collector is still finishing).
+    @Volatile private var packJob: Job? = null
     @Volatile private var wakeLock: PowerManager.WakeLock? = null
     // Why the current job is being cancelled, set by cancel()
     // before the job is signalled: the completion paths publish
@@ -104,7 +120,7 @@ class DecryptionService : Service() {
         // enter the foreground to meet the deadline, then leave it
         // and stop -- for this startId only, so a newer start's
         // foreground is never stopped out from under it.
-        if (batchJob == null) {
+        if (batchJob == null && packJob == null) {
             try {
                 startForegroundCompat(1, 0, 0)
                 stopForegroundCompat()
@@ -153,6 +169,13 @@ class DecryptionService : Service() {
     // until the next job replaces it.
     private val _batchLog = MutableStateFlow<BatchLog?>(null)
     val batchLog: StateFlow<BatchLog?> = _batchLog.asStateFlow()
+
+    // The Pack job's per-tick state, beside _state: a pack job is
+    // one job (never a batch), so its progress/result cross to the
+    // UI out of band exactly as a batch's do -- percent/status
+    // here, log lines in the shared _batchLog above.
+    private val _packState = MutableStateFlow<PackState>(PackState.Idle)
+    val packState: StateFlow<PackState> = _packState.asStateFlow()
 
     // One job model: every decrypt is a list of items here -- a
     // batch is many archive entries, a single decrypt (file or
@@ -243,8 +266,8 @@ class DecryptionService : Service() {
             if (notify) postDoneNotification(results)
             stopSelf()
         }
-        // Refuse while a batch job has not finished (batchJob is
-        // non-null from launch until its finally clears it: a
+        // Refuse while a batch or pack job has not finished (the job's
+        // field is non-null from launch until its finally clears it: a
         // cancelled job is no longer active but still owns the
         // state, log and foreground cleanup, and its collect only
         // returns once its native call has really returned). A
@@ -270,7 +293,7 @@ class DecryptionService : Service() {
             // writer, so the line still lands in that job's log.
             LogStream.appendUiLine(this@DecryptionService, line)
         }
-        if (batchJob != null) {
+        if (batchJob != null || packJob != null) {
             stillStopping()
             return BatchStart.Busy
         }
@@ -1299,6 +1322,1262 @@ class DecryptionService : Service() {
         return BatchStart.Started
     }
 
+    // Starts the one Pack job (pack or unpack), the startBatch
+    // twin: Started means the service owns the request from here;
+    // Busy/StartFailed are refusals -- no job started, so the
+    // caller still owns the pack output document it created and
+    // deletes it (unpack created nothing yet). One job at a time
+    // across both tabs: refuses while a batch or a pack job field
+    // is set (its native call still finishing behind a
+    // completed collector included).
+    fun startPackJob(request: PackJobRequest): BatchStart {
+        if (batchJob != null || packJob != null) return BatchStart.Busy
+        try {
+            startForegroundCompat(1, 0, 0, 0, packRunningTitle(request.mode))
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "startForeground failed", e)
+            val msg = getString(R.string.error_service_start_failed)
+            val failure = DecryptResult.Failure(msg)
+            val header = SessionInfo.header()
+            val batchLog = BatchLog(header)
+            batchLog.finish(
+                listOf(BatchResult(request.displayName, failure)),
+                packSummaryLine(request, request.displayName),
+            )
+            _batchLog.value = batchLog
+            _packState.value = PackState.Done(failure, request.mode, request.displayName)
+            stopSelf()
+            return BatchStart.StartFailed
+        }
+        val lock = acquireWakeLock("pack")
+        _packState.value = PackState.Running(0, "", request.mode)
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            runPackJob(request, coroutineContext[Job]!!)
+        }
+        packJob = job
+        job.invokeOnCompletion {
+            runCatching { if (lock.isHeld) lock.release() }
+            if (wakeLock === lock) wakeLock = null
+            // Backstop for a LAZY job cancelled before its body
+            // ran (the body's own settle never runs): a state
+            // still Running is this job's alone to settle. The
+            // deletes dispatch on IO under NonCancellable, as the
+            // batch backstop does, and packJob clears last.
+            if (packJob === job) {
+                if (_packState.value is PackState.Running) {
+                    scope.launch {
+                        try {
+                            withContext(NonCancellable + Dispatchers.IO) {
+                                if (request.mode == PackJobMode.Pack) {
+                                    request.output?.let { deleteDocument(it) }
+                                }
+                            }
+                        } finally {
+                            _packState.value = PackState.Cancelled(request.mode)
+                            stopForegroundCompat()
+                            stopSelf()
+                            if (packJob === job) packJob = null
+                        }
+                    }
+                } else {
+                    packJob = null
+                }
+            }
+        }
+        job.start()
+        return BatchStart.Started
+    }
+
+    // The summary line a pack job's BatchLog finish carries: the
+    // packed name on a pack success, the unpacked count on an
+    // unpack success, the plain failed/cancelled wording otherwise
+    // (BatchLog.finish appends each item's own reason line below).
+    private fun packSummaryLine(
+        request: PackJobRequest,
+        outputLabel: String,
+    ): (Int, Int, Int) -> String = { ok, _, _ ->
+        when {
+            ok <= 0 -> getString(R.string.progress_failed)
+            request.mode == PackJobMode.Pack ->
+                getString(R.string.pack_done_name, outputLabel)
+            else -> getString(R.string.pack_unpack_done, request.unpackEntries.size)
+        }
+    }
+
+    // The one pack job body: pack (resolve/decrypt parts, then one
+    // streaming bundle write) or unpack (one range copy per
+    // selected entry, finished files kept on any failure -- only
+    // the partial entry goes). Temps are job-owned from the moment
+    // their File exists, before the step that fills them returns,
+    // and every exit deletes them in the finally below.
+    private suspend fun runPackJob(request: PackJobRequest, thisJob: Job) {
+        // The parts' staged archive sessions (each archive-entry
+        // part's pick session, handed to this job with the request
+        // like a decrypt job's): this job owns them from here and
+        // closes each distinct one on every exit below, the
+        // engine-load failure included.
+        val jobSessions = request.parts
+            .mapNotNull { (it.source as? BatchSource.ArchiveEntry)?.session }
+            .distinct()
+        val engine = try {
+            Cia3ds.get(this@DecryptionService)
+        } catch (t: Throwable) {
+            android.util.Log.e(TAG, "Cia3ds.get failed", t)
+            val failure = DecryptResult.Failure(t.message ?: "load failed")
+            val header = SessionInfo.header()
+            val batchLog = BatchLog(header)
+            batchLog.append("ERR: failed to load native engine: ${t.message}")
+            val summary = batchLog.finish(
+                listOf(BatchResult(request.displayName, failure)),
+                packSummaryLine(request, request.displayName),
+            )
+            LogStream.start(this@DecryptionService, header)
+            LogStream.append("ERR: failed to load native engine: ${t.message}")
+            summary.forEach { LogStream.append(it) }
+            LogStream.stop()
+            if (request.mode == PackJobMode.Pack) {
+                request.output?.let { deleteDocument(it) }
+            }
+            _batchLog.value = batchLog
+            _packState.value = PackState.Done(
+                failure, request.mode, request.displayName,
+            )
+            stopForegroundCompat()
+            postPackFailedNotification(request, failure)
+            stopSelf()
+            jobSessions.forEach { it.close() }
+            if (packJob === thisJob) packJob = null
+            return
+        }
+
+        val tmpRoot = cacheDir.resolve(ARCHIVE_TMP_DIR_NAME).apply { mkdirs() }
+        val packTmpRoot = cacheDir.resolve("cia3ds-pack-tmp").apply { mkdirs() }
+        // Sweep both temp dirs: everything present is stale here
+        // (startPackJob's guards mean no job is active, and
+        // pick-time temps delete themselves in their own finally),
+        // except this job's own staged archive copies (the parts'
+        // sessions above, closed in the finally below): the sweep
+        // spares a job's live stage exactly as the batch job's does.
+        sweepArchiveTmpDir(
+            this@DecryptionService,
+            jobSessions.flatMap { it.stagedFiles() }.toSet(),
+        )
+        packTmpRoot.listFiles()?.forEach { runCatching { it.delete() } }
+
+        val header = SessionInfo.header()
+        val batchLog = BatchLog(header)
+        _batchLog.value = batchLog
+        LogStream.start(this@DecryptionService, header)
+        val startLine = if (request.mode == PackJobMode.Pack) {
+            "== bundle start: ${request.displayName} =="
+        } else {
+            "== unpack start: ${request.displayName} =="
+        }
+        LogStream.append(startLine)
+        batchLog.beginItem(0, 1, request.displayName)
+
+        fun addLog(line: String) {
+            batchLog.append(line)
+        }
+
+        // The one engine-flow collector for both pack modes (pack's
+        // decrypt/write flows and unpack's per-entry flows alike):
+        // progress percent+message to the caller, log lines to the
+        // batch log, and the last merged metadata returned beside
+        // the Finished result -- the pack base check reads the
+        // decrypt's own format_actual from it instead of
+        // re-probing the produced temp.
+        suspend fun collectFlow(
+            flow: kotlinx.coroutines.flow.Flow<DecryptUpdate>,
+            onProgress: (Int, String) -> Unit,
+        ): Pair<DecryptResult, DecryptMetadata> {
+            var result: DecryptResult? = null
+            var metadata = DecryptMetadata()
+            flow.collect { upd ->
+                when (upd) {
+                    is DecryptUpdate.Progress -> onProgress(upd.percent, upd.message)
+                    is DecryptUpdate.Log -> addLog(upd.line)
+                    is DecryptUpdate.Metadata -> metadata = upd.metadata
+                    is DecryptUpdate.Finished -> result = upd.result
+                }
+            }
+            return (result
+                ?: DecryptResult.Failure("engine finished without a result")) to metadata
+        }
+
+        val temps = mutableListOf<File>()
+        // The pack job's held bundle output fd, opened inside
+        // the pack branch and closed in the finally below on
+        // every exit (null until then, and always null in unpack).
+        var bundleOutPfd: ParcelFileDescriptor? = null
+        // Unpack bookkeeping: every entry file created, the ones
+        // finished (kept on failure/cancel), and the one currently
+        // being written (the only unpack output ever deleted).
+        val completedUnpackNames = mutableListOf<String>()
+        var currentUnpackUri: Uri? = null
+
+        fun logKeptFiles() {
+            for (name in completedUnpackNames) {
+                addLog("kept: $name")
+                LogStream.append("kept: $name")
+            }
+        }
+
+        var lastPercent = -1
+        var lastStatus = ""
+        var lastNotifiedPercent = -1
+        fun publishPack(percent: Int, status: String) {
+            if (!thisJob.isActive) return
+            val pct = percent.coerceIn(0, 100)
+            if (pct == lastPercent && status == lastStatus) return
+            lastPercent = pct
+            lastStatus = status
+            _packState.value = PackState.Running(pct, status, request.mode)
+            if (pct != lastNotifiedPercent) {
+                lastNotifiedPercent = pct
+                updateNotification(1, 0, 0, pct, packRunningTitle(request.mode))
+            }
+        }
+
+        var settled = false
+        fun settleFailure(result: DecryptResult) {
+            if (settled) return
+            settled = true
+            if (request.mode == PackJobMode.Pack) {
+                request.output?.let { deleteDocument(it) }
+            } else {
+                currentUnpackUri?.let { deleteDocument(it) }
+                currentUnpackUri = null
+                logKeptFiles()
+            }
+            val summary = batchLog.finish(
+                listOf(BatchResult(request.displayName, result)),
+                packSummaryLine(request, request.displayName),
+            )
+            summary.forEach { LogStream.append(it) }
+            LogStream.stop()
+            _packState.value = PackState.Done(
+                result, request.mode, request.displayName,
+                completedUnpackNames.size,
+            )
+            stopForegroundCompat()
+            postPackFailedNotification(request, result)
+        }
+
+        fun settleSuccess(outputLabel: String) {
+            if (settled) return
+            settled = true
+            val summary = batchLog.finish(
+                listOf(BatchResult(request.displayName, DecryptResult.Success)),
+                packSummaryLine(request, outputLabel),
+            )
+            summary.forEach { LogStream.append(it) }
+            LogStream.stop()
+            _packState.value = PackState.Done(
+                DecryptResult.Success, request.mode, outputLabel,
+                if (request.mode == PackJobMode.Unpack) {
+                    completedUnpackNames.size
+                } else {
+                    0
+                },
+            )
+            stopForegroundCompat()
+            postPackDoneNotification(request, outputLabel)
+        }
+
+        try {
+            if (request.mode == PackJobMode.Pack) {
+                val output = request.output
+                    ?: throw IllegalStateException("bundle job without output")
+                // Space preflight before any temp is written (the
+                // UI preflight charged the same estimates). This
+                // is only the estimate gate: unknown-size parts
+                // charge 0 here, so the authoritative rechecks
+                // below re-resolve the volumes and re-charge with
+                // actual sizes once each part has resolved.
+                run {
+                    val (cacheBytes, destBytes) = packSpaceCharges(
+                        request.parts,
+                        request.metadata.size,
+                    )
+                    val volumes = resolveSpaceVolumes(this@DecryptionService, output)
+                    val check = volumes.checkFreeSpace(cacheBytes, destBytes)
+                    if (check is SpaceCheckResult.Low) {
+                        val err = "space preflight failed: " +
+                            "neededBytes=${check.needed} availableBytes=${check.available}"
+                        android.util.Log.e(TAG, err)
+                        addLog("ERR: $err")
+                        LogStream.append("ERR: $err")
+                        settleFailure(
+                            DecryptResult.Failure(
+                                getString(
+                                    R.string.pack_space_low_error,
+                                    formatBytes(check.needed),
+                                    formatBytes(check.available),
+                                )
+                            )
+                        )
+                        return
+                    }
+                }
+
+                val producedEst = request.parts.map {
+                    it.sizeBytes.coerceAtLeast(0L)
+                }.toMutableList()
+                val decryptInputsEst = request.parts
+                    .filter { it.needsDecrypt }
+                    .sumOf { it.sizeBytes.coerceAtLeast(0L) }
+                var totalWeight = decryptInputsEst +
+                    bundleArchiveSize(producedEst, request.metadata.size)
+                var weightsDone = 0L
+                fun slicePercent(sliceDone: Long): Int {
+                    val total = totalWeight.coerceAtLeast(1L)
+                    val pct = ((weightsDone + sliceDone) * 100 / total)
+                        .coerceIn(0L, 100L).toInt()
+                    return pct.coerceAtLeast(lastPercent.coerceAtLeast(0))
+                }
+
+                // A part whose size only lands mid-job (a staged
+                // pipe-backed copy, an archive extract) was weighed at
+                // its estimate: move totalWeight to the actual
+                // size -- in the decrypt slice for a decrypt part
+                // and in the archive estimate (recomputed exactly)
+                // for every part -- and let the percent correct
+                // downward once for the new denominator instead of
+                // latching at a stale 100%.
+                fun onPartSizeResolved(index: Int, part: PackPartRequest, actual: Long) {
+                    val estimate = part.sizeBytes.coerceAtLeast(0L)
+                    if (actual == estimate) return
+                    val oldArchive = bundleArchiveSize(
+                        producedEst, request.metadata.size,
+                    )
+                    producedEst[index] = actual
+                    val newArchive = bundleArchiveSize(
+                        producedEst, request.metadata.size,
+                    )
+                    var delta = newArchive - oldArchive
+                    if (part.needsDecrypt) delta += actual - estimate
+                    if (delta != 0L) {
+                        totalWeight += delta
+                        lastPercent = -1
+                    }
+                }
+
+                // Archive bytes written so far (the metadata entry
+                // first, then one block per appended part); the
+                // finish step's log line and the exact total.
+                var archiveBytesWritten = 0L
+                // Actual produced sizes, in part order, as each part
+                // resolves below: the space recheck's known prefix.
+                val resolvedSizes = mutableListOf<Long>()
+                // The authoritative space recheck, run after each
+                // part is appended and before each decrypt (pricing
+                // the in-flight part at its just-staged actual
+                // size, so a part that resolved unknown at
+                // preflight is charged before its decrypt peak is
+                // written; after the last part, before the finish
+                // blocks, the destination charge is the exact
+                // archive size): volumes re-resolved fresh (temps
+                // already written are out of the free total), then
+                // only the work still ahead charged -- unresolved
+                // parts' temps/peaks plus the not-yet-written bundle
+                // at its (now partly actual) size. A Low here fails
+                // the job cleanly instead of ENOSPCing mid-write,
+                // which is what an unknown-size part charged 0 at
+                // preflight would otherwise do. Returns false when
+                // the job must stop (already settled).
+                suspend fun recheckRemainingSpace(inFlightSize: Long = -1L): Boolean {
+                    val (cacheBytes, destBytes) = packRemainingSpaceCharges(
+                        request.parts, resolvedSizes, request.metadata.size,
+                        inFlightSize,
+                    )
+                    val volumes = resolveSpaceVolumes(this@DecryptionService, output)
+                    val check = volumes.checkFreeSpace(cacheBytes, destBytes)
+                    if (check is SpaceCheckResult.Low) {
+                        val err = "space recheck failed: " +
+                            "neededBytes=${check.needed} availableBytes=${check.available}"
+                        android.util.Log.e(TAG, err)
+                        addLog("ERR: $err")
+                        LogStream.append("ERR: $err")
+                        settleFailure(
+                            DecryptResult.Failure(
+                                getString(
+                                    R.string.pack_space_low_error,
+                                    formatBytes(check.needed),
+                                    formatBytes(check.available),
+                                )
+                            )
+                        )
+                        return false
+                    }
+                    return true
+                }
+
+                // One archive block (512 header + data padded to a
+                // 512 multiple), the slice a finished entry credits.
+                fun blockOf(size: Long): Long {
+                    val rem = size % 512
+                    return 512 + if (rem == 0L) size else size + (512 - rem)
+                }
+
+                // A produced size just landed (a decrypt result, a
+                // streamed append): re-weigh the archive estimate
+                // onto it exactly as onPartSizeResolved re-weighs an
+                // input resolution, and let the percent correct
+                // downward once for the new denominator.
+                fun onProducedSizeResolved(index: Int, produced: Long) {
+                    val oldArchive = bundleArchiveSize(
+                        producedEst, request.metadata.size,
+                    )
+                    producedEst[index] = produced
+                    val delta = bundleArchiveSize(
+                        producedEst, request.metadata.size,
+                    ) - oldArchive
+                    if (delta != 0L) {
+                        totalWeight += delta
+                        lastPercent = -1
+                    }
+                }
+
+                // Settles one session step's result shape: true on
+                // Success, false once the failure is settled (the
+                // caller just returns), CancellationException on
+                // Cancelled (the job catch deletes the partial
+                // bundle document and every temp).
+                fun settleStepOk(result: DecryptResult): Boolean =
+                    when (result) {
+                        is DecryptResult.Success -> true
+                        is DecryptResult.Cancelled ->
+                            throw CancellationException()
+                        is DecryptResult.Failure -> {
+                            settleFailure(result)
+                            false
+                        }
+                        is DecryptResult.AlreadyDecrypted -> {
+                            settleFailure(
+                                DecryptResult.Failure(
+                                    getString(
+                                        R.string.error_generic,
+                                        "bundle creation produced no output",
+                                    )
+                                )
+                            )
+                            false
+                        }
+                    }
+
+                // Open the bundle output ONCE ("rwt" truncates the
+                // fresh document) and hold it borrowed across the
+                // job: every session step and every direct decrypt
+                // writes through this one fd, positioned by this
+                // loop. Seekable (a regular-file provider fd), a
+                // part's decrypt streams straight into the bundle
+                // at its entry's data offset behind a placeholder
+                // header patched afterwards; not seekable (a pipe),
+                // parts decrypt to temps appended one at a time.
+                // Closed in the job finally on every exit, returns
+                // included; by then each step's collection has
+                // ended, so its native call has returned and
+                // closing cannot race it (the unpack bundlePfd
+                // pattern).
+                val outPfd = withContext(Dispatchers.IO) {
+                    runCatching {
+                        contentResolver.openFileDescriptor(output, "rwt")
+                    }.getOrNull()
+                }
+                if (outPfd == null) {
+                    settleFailure(
+                        DecryptResult.Failure("Cannot open output")
+                    )
+                    return
+                }
+                bundleOutPfd = outPfd
+                val directToBundle = bundleFdSeekable(outPfd)
+                val modeLine = if (directToBundle) {
+                    "bundle: output is seekable; decrypting parts straight into the bundle"
+                } else {
+                    "bundle: output is not seekable; decrypting parts one at a time to cache temps"
+                }
+                addLog(modeLine)
+                LogStream.append(modeLine)
+
+                // Append one produced entry to the open bundle:
+                // true on success, false once settled, cancel
+                // thrown. Percent is over this entry's archive
+                // block on top of the completed slices.
+                suspend fun appendEntry(
+                    source: PackPartSource,
+                    entryName: String,
+                    entrySize: Long,
+                    displayName: String,
+                ): Boolean {
+                    val (result, _) = collectFlow(
+                        engine.bundleAppendAsFlow(
+                            outPfd,
+                            PackPart(source, entryName, entrySize),
+                        ),
+                    ) { pct, msg ->
+                        publishPack(
+                            slicePercent(
+                                blockOf(entrySize) *
+                                    pct.coerceIn(0, 100) / 100,
+                            ),
+                            if (msg.isNotEmpty()) {
+                                getString(R.string.pack_packing_part, msg)
+                            } else {
+                                getString(
+                                    R.string.pack_packing_part,
+                                    displayName,
+                                )
+                            },
+                        )
+                    }
+                    return settleStepOk(result)
+                }
+
+                // The metadata entry opens the archive (the
+                // native step logs the bundle entry count, as the
+                // one-shot write did); its block credits once it
+                // is in.
+                val basePartForStatus = request.parts.firstOrNull()
+                publishPack(
+                    slicePercent(0),
+                    getString(
+                        R.string.pack_packing_part,
+                        basePartForStatus?.displayName
+                            ?: request.displayName,
+                    ),
+                )
+                val (beginResult, _) = collectFlow(
+                    engine.bundleBeginAsFlow(
+                        outPfd, request.metadata, request.parts.size,
+                    ),
+                ) { _, _ -> }
+                if (!settleStepOk(beginResult)) return
+                weightsDone += blockOf(request.metadata.size.toLong())
+                archiveBytesWritten +=
+                    blockOf(request.metadata.size.toLong())
+
+                for ((partIndex, part) in request.parts.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    publishPack(
+                        slicePercent(0),
+                        getString(R.string.pack_preparing_part, part.displayName),
+                    )
+                    // Resolve the part's input uri (extracting an
+                    // archive entry to its temp first), owning the temp
+                    // before the next cancellation point.
+                    var resolvedUri: Uri
+                    var resolvedIsTempFile = false
+                    when (val src = part.source) {
+                        is BatchSource.Direct -> resolvedUri = src.uri
+                        is BatchSource.ArchiveEntry -> {
+                            addLog("extracting ${src.entryName} from archive\u2026")
+                            LogStream.append("extracting ${src.entryName} from archive\u2026")
+                            val extracted = extractArchiveEntryToTemp(
+                                this@DecryptionService, src.archiveUri,
+                                src.archiveName, src.entryIndex,
+                                src.entryName, part.sizeBytes, tmpRoot,
+                                kind = src.kind, session = src.session,
+                            )
+                            // Own the temp before the next
+                            // cancellation point, as the decrypt job
+                            // does: a cancel during extraction deletes
+                            // it inside the extract call and throws.
+                            if (extracted is ArchiveExtract.Extracted) {
+                                temps += extracted.file
+                            }
+                            currentCoroutineContext().ensureActive()
+                            if (extracted is ArchiveExtract.Refused) {
+                                // The extract-time twin of the scan
+                                // refusals, as on the decrypt job: the
+                                // same plain message (with its
+                                // figures, for a too-large
+                                // dictionary) instead of one generic
+                                // extract failure.
+                                val msg = archiveRefusalText(
+                                    this@DecryptionService, extracted.reason,
+                                    extracted.neededBytes, extracted.limitBytes,
+                                )
+                                settleFailure(DecryptResult.Failure(msg))
+                                return
+                            }
+                            resolvedUri = Uri.fromFile(
+                                (extracted as ArchiveExtract.Extracted).file,
+                            )
+                            resolvedIsTempFile = true
+                        }
+                    }
+                    var resolvedSize = if (resolvedIsTempFile) {
+                        File(resolvedUri.path!!).length()
+                    } else {
+                        part.sizeBytes
+                    }
+                    if (resolvedIsTempFile) {
+                        // The extract landed the archive part's actual
+                        // size: re-weigh it (see onPartSizeResolved).
+                        onPartSizeResolved(partIndex, part, resolvedSize)
+                    }
+                    // A direct part streamed as-is needs a known
+                    // size for its tar header: a pipe-backed fd
+                    // with none is staged to a sized temp first.
+                    suspend fun stageIfUnknownSize(): Boolean {
+                        if (resolvedSize >= 0L) return true
+                        val staged = File(
+                            packTmpRoot, "pack-${UUID.randomUUID()}.bin",
+                        )
+                        temps += staged
+                        publishPack(
+                            slicePercent(0),
+                            getString(R.string.pack_preparing_part, part.displayName),
+                        )
+                        var lastStagedReported = 0L
+                        val stagedSize = try {
+                            stageUriToTemp(
+                                this@DecryptionService, resolvedUri, staged,
+                            ) { copied ->
+                                // The total is unknown -- that is why
+                                // the part is staged -- so percent
+                                // cannot advance; report the copied
+                                // bytes instead, throttled: onCopied
+                                // fires per read chunk, and a publish
+                                // per chunk would flood the state flow
+                                // with the same preparing status.
+                                if (copied - lastStagedReported >= 16L * 1024 * 1024) {
+                                    lastStagedReported = copied
+                                    publishPack(
+                                        slicePercent(0),
+                                        getString(
+                                            R.string.pack_preparing_part_copied,
+                                            part.displayName,
+                                            formatBytes(copied),
+                                        ),
+                                    )
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: IOException) {
+                            // A copy failure settles like the
+                            // cannot-open -1 below it: cleanly,
+                            // with the reason -- never the raw
+                            // exception (a cache-internal path)
+                            // as the user-visible failure.
+                            settleFailure(
+                                DecryptResult.Failure(
+                                    if (isNoSpaceError(e)) {
+                                        getString(
+                                            R.string.pack_error_stage_no_space,
+                                            part.displayName,
+                                        )
+                                    } else {
+                                        getString(R.string.error_generic, "could not stage ${part.displayName}")
+                                    }
+                                )
+                            )
+                            return false
+                        }
+                        currentCoroutineContext().ensureActive()
+                        if (stagedSize < 0L) {
+                            settleFailure(
+                                DecryptResult.Failure(
+                                    getString(R.string.error_generic, "could not stage ${part.displayName}")
+                                )
+                            )
+                            return false
+                        }
+                        resolvedUri = Uri.fromFile(staged)
+                        resolvedIsTempFile = true
+                        resolvedSize = stagedSize
+                        // The staged size is the part's first known
+                        // size: re-weigh the job on it before the
+                        // decrypt slice starts (see
+                        // onPartSizeResolved).
+                        onPartSizeResolved(partIndex, part, stagedSize)
+                        return true
+                    }
+
+                    var producedSize = -1L
+                    // This part's source temp (archive extract or staged
+                    // copy), freed the moment its bytes are in the
+                    // bundle -- after its decrypt in the temp mode
+                    // (the append reads the decrypt output), after
+                    // its append everywhere else. Never held into
+                    // the next part.
+                    fun freeResolvedTemp() {
+                        if (resolvedIsTempFile) {
+                            val sourceFile = File(resolvedUri.path!!)
+                            runCatching { sourceFile.delete() }
+                            temps -= sourceFile
+                        }
+                    }
+                    fun resolvedPartSource(): PackPartSource =
+                        if (resolvedIsTempFile) {
+                            PackPartSource.FileSource(
+                                File(resolvedUri.path!!)
+                            )
+                        } else {
+                            PackPartSource.UriSource(resolvedUri)
+                        }
+                    // Credits a finished entry's archive block and
+                    // re-weighs the estimate onto its produced size.
+                    fun creditEntry(index: Int, produced: Long) {
+                        weightsDone += blockOf(produced)
+                        archiveBytesWritten += blockOf(produced)
+                        onProducedSizeResolved(index, produced)
+                    }
+                    if (part.needsDecrypt) {
+                        if (!stageIfUnknownSize()) return
+                        // The size is known now (staged above when
+                        // it was unknown): recheck at the actual
+                        // size before the decrypt peak is written,
+                        // instead of ENOSPCing mid-decrypt.
+                        if (!recheckRemainingSpace(resolvedSize)) return
+                        val decryptSlice = resolvedSize.coerceAtLeast(0L)
+                        val format = part.decryptFormat
+                        if (format == null) {
+                            settleFailure(
+                                DecryptResult.Failure(
+                                    getString(R.string.error_generic, "no decrypt format for ${part.displayName}")
+                                )
+                            )
+                            return
+                        }
+                        publishPack(
+                            slicePercent(0),
+                            getString(R.string.pack_decrypting_part, part.displayName),
+                        )
+                        if (directToBundle) {
+                            // Placeholder header, then the decrypt
+                            // streams its result straight into the
+                            // bundle at the data offset (the engine
+                            // writes sequentially from the fd's
+                            // current offset and never seeks it);
+                            // the produced size is the fd movement,
+                            // patched over the placeholder after.
+                            val headerOffset = runCatching {
+                                bundleFdTell(outPfd)
+                            }.getOrNull()
+                            if (headerOffset == null) {
+                                settleFailure(
+                                    DecryptResult.Failure(
+                                        getString(R.string.error_generic, "could not position bundle output")
+                                    )
+                                )
+                                return
+                            }
+                            val (placeholderResult, _) = collectFlow(
+                                engine.bundlePlaceholderAsFlow(outPfd),
+                            ) { _, _ -> }
+                            if (!settleStepOk(placeholderResult)) return
+                            val positioned = runCatching {
+                                bundleFdSeekTo(
+                                    outPfd, headerOffset + 512,
+                                )
+                            }.isSuccess
+                            if (!positioned) {
+                                settleFailure(
+                                    DecryptResult.Failure(
+                                        getString(R.string.error_generic, "could not position bundle output")
+                                    )
+                                )
+                                return
+                            }
+                            val (result, decryptMetadata) = collectFlow(
+                                engine.decryptToFdAsFlow(
+                                    input = resolvedUri,
+                                    outputPfd = outPfd,
+                                    format = format,
+                                    originalName = part.displayName,
+                                ),
+                            ) { pct, _ ->
+                                publishPack(
+                                    slicePercent(
+                                        decryptSlice * pct.coerceIn(0, 100) / 100,
+                                    ),
+                                    getString(
+                                        R.string.pack_decrypting_part,
+                                        part.displayName,
+                                    ),
+                                )
+                            }
+                            when (result) {
+                                is DecryptResult.Success -> {
+                                    weightsDone += decryptSlice
+                                    currentCoroutineContext().ensureActive()
+                                    // The base must really have become a
+                                    // CCI (see the temp mode below).
+                                    if (part.label == "base") {
+                                        if (decryptMetadata.actualFormat != ActualFormat.Ncsd) {
+                                            settleFailure(
+                                                DecryptResult.Failure(
+                                                    getString(R.string.pack_error_base_convert)
+                                                )
+                                            )
+                                            return
+                                        }
+                                    }
+                                    val end = runCatching {
+                                        bundleFdTell(outPfd)
+                                    }.getOrNull()
+                                    if (end == null || end < headerOffset + 512) {
+                                        settleFailure(
+                                            DecryptResult.Failure(
+                                                getString(R.string.error_generic, "could not read bundle position")
+                                            )
+                                        )
+                                        return
+                                    }
+                                    producedSize = end - (headerOffset + 512)
+                                    val (patchResult, _) = collectFlow(
+                                        engine.bundlePatchHeaderAsFlow(
+                                            outPfd, headerOffset,
+                                            part.entryName, producedSize,
+                                        ),
+                                    ) { _, _ -> }
+                                    if (!settleStepOk(patchResult)) return
+                                    val (padResult, _) = collectFlow(
+                                        engine.bundlePadAsFlow(
+                                            outPfd, producedSize,
+                                        ),
+                                    ) { _, _ -> }
+                                    if (!settleStepOk(padResult)) return
+                                    creditEntry(partIndex, producedSize)
+                                    freeResolvedTemp()
+                                }
+                                is DecryptResult.AlreadyDecrypted -> {
+                                    // No decrypt work ran and the
+                                    // engine wrote nothing (rc 10
+                                    // returns before any output
+                                    // write): credit nothing, take
+                                    // the phantom slice back out of
+                                    // the total, rewind over the
+                                    // placeholder, and let the
+                                    // append write the real header
+                                    // there instead.
+                                    totalWeight -= decryptSlice
+                                    lastPercent = -1
+                                    val rewound = runCatching {
+                                        bundleFdSeekTo(outPfd, headerOffset)
+                                    }.isSuccess
+                                    if (!rewound) {
+                                        settleFailure(
+                                            DecryptResult.Failure(
+                                                getString(R.string.error_generic, "could not position bundle output")
+                                            )
+                                        )
+                                        return
+                                    }
+                                    if (!stageIfUnknownSize()) return
+                                    if (!appendEntry(
+                                            resolvedPartSource(),
+                                            part.entryName,
+                                            resolvedSize,
+                                            part.displayName,
+                                        )
+                                    ) return
+                                    // Nothing stands past this entry
+                                    // by construction (the append
+                                    // overwrote the placeholder
+                                    // exactly); truncate the fd at
+                                    // the entry end so no stale byte
+                                    // could survive into the finish
+                                    // blocks whatever a future
+                                    // engine change writes early.
+                                    val entryEnd = runCatching {
+                                        bundleFdTell(outPfd)
+                                    }.getOrNull()
+                                    if (entryEnd != null) {
+                                        runCatching {
+                                            Os.ftruncate(outPfd.fileDescriptor, entryEnd)
+                                        }
+                                    }
+                                    producedSize = resolvedSize
+                                    creditEntry(partIndex, producedSize)
+                                    freeResolvedTemp()
+                                }
+                                is DecryptResult.Cancelled ->
+                                    throw CancellationException()
+                                is DecryptResult.Failure -> {
+                                    settleFailure(result)
+                                    return
+                                }
+                            }
+                        } else {
+                            val ext = part.producedExtension.lowercase()
+                            val tmp = File(
+                                packTmpRoot, "pack-${UUID.randomUUID()}.$ext",
+                            )
+                            temps += tmp
+                            val (result, decryptMetadata) = collectFlow(
+                                engine.decryptAsFlow(
+                                    input = resolvedUri,
+                                    output = Uri.fromFile(tmp),
+                                    format = format,
+                                    originalName = part.displayName,
+                                ),
+                            ) { pct, _ ->
+                                publishPack(
+                                    slicePercent(
+                                        decryptSlice * pct.coerceIn(0, 100) / 100,
+                                    ),
+                                    getString(
+                                        R.string.pack_decrypting_part,
+                                        part.displayName,
+                                    ),
+                                )
+                            }
+                            when (result) {
+                                is DecryptResult.Success -> {
+                                    weightsDone += decryptSlice
+                                    currentCoroutineContext().ensureActive()
+                                    // The base must really have become a
+                                    // CCI: a Game CIA asked as CCI always
+                                    // rebuilds NCSD, but never write a
+                                    // .cci entry that is not one. The
+                                    // decrypt's own format_actual says
+                                    // which container it produced (the
+                                    // keeping-CIA fallback for a non-Game
+                                    // title reports "cia" there), so no
+                                    // second probe of the temp is needed.
+                                    if (part.label == "base") {
+                                        if (decryptMetadata.actualFormat != ActualFormat.Ncsd) {
+                                            settleFailure(
+                                                DecryptResult.Failure(
+                                                    getString(R.string.pack_error_base_convert)
+                                                )
+                                            )
+                                            return
+                                        }
+                                    }
+                                    // The decrypt output replaces the
+                                    // source from here on: free the
+                                    // source temp (archive extract or staged
+                                    // copy) right away, instead of holding
+                                    // every part's source beside its
+                                    // output until the bundle write. The
+                                    // mirror image of the AlreadyDecrypted
+                                    // branch below, which frees the
+                                    // unused decrypt output instead.
+                                    producedSize = tmp.length()
+                                    freeResolvedTemp()
+                                    if (!appendEntry(
+                                            PackPartSource.FileSource(tmp),
+                                            part.entryName,
+                                            producedSize,
+                                            part.displayName,
+                                        )
+                                    ) return
+                                    // Appended: this part's temp goes
+                                    // now, before the next part's
+                                    // decrypt peak is written -- the
+                                    // one-at-a-time rule that replaces
+                                    // the standing temps.
+                                    runCatching { tmp.delete() }
+                                    temps -= tmp
+                                    creditEntry(partIndex, producedSize)
+                                }
+                                is DecryptResult.AlreadyDecrypted -> {
+                                    // No decrypt work ran (the native
+                                    // header sniff only): credit nothing
+                                    // and take this part's slice back out
+                                    // of the total, the onPartSizeResolved
+                                    // delta shape, so neither numerator
+                                    // nor denominator carries the phantom
+                                    // slice into the write phase.
+                                    totalWeight -= decryptSlice
+                                    lastPercent = -1
+                                    // Already decrypted and the format
+                                    // asked for is its own: stream the
+                                    // resolved input instead (staging it
+                                    // first when its size is unknown).
+                                    runCatching { tmp.delete() }
+                                    temps -= tmp
+                                    if (!stageIfUnknownSize()) return
+                                    if (!appendEntry(
+                                            resolvedPartSource(),
+                                            part.entryName,
+                                            resolvedSize,
+                                            part.displayName,
+                                        )
+                                    ) return
+                                    producedSize = resolvedSize
+                                    creditEntry(partIndex, producedSize)
+                                    freeResolvedTemp()
+                                }
+                                is DecryptResult.Cancelled ->
+                                    throw CancellationException()
+                                is DecryptResult.Failure -> {
+                                    settleFailure(result)
+                                    return
+                                }
+                            }
+                        }
+                    } else {
+                        if (!stageIfUnknownSize()) return
+                        if (!appendEntry(
+                                resolvedPartSource(),
+                                part.entryName,
+                                resolvedSize,
+                                part.displayName,
+                            )
+                        ) return
+                        producedSize = resolvedSize
+                        creditEntry(partIndex, producedSize)
+                        freeResolvedTemp()
+                    }
+                    resolvedSizes += producedSize
+                    // Authoritative recheck with this part appended
+                    // (its temps are already deleted, so only the
+                    // parts still ahead charge cache); after the
+                    // last part this charges the exact archive size
+                    // before the finish blocks are written.
+                    if (!recheckRemainingSpace()) return
+                }
+
+                // The finish blocks: percent finishes over the
+                // exact written bytes plus the two end blocks.
+                totalWeight = weightsDone + 1024
+                // The denominator just became exact: let the percent
+                // correct to it once instead of latching at the
+                // estimate-based one.
+                lastPercent = -1
+                publishPack(
+                    slicePercent(0),
+                    getString(
+                        R.string.pack_packing_part,
+                        basePartForStatus?.displayName
+                            ?: request.displayName,
+                    ),
+                )
+                val (writeResult, _) = collectFlow(
+                    engine.bundleFinishAsFlow(
+                        outPfd, archiveBytesWritten + 1024,
+                    ),
+                ) { _, _ -> }
+                when (writeResult) {
+                    is DecryptResult.Success -> {
+                        val label = runCatching {
+                            DocumentFile.fromSingleUri(this@DecryptionService, output)?.name
+                        }.getOrNull() ?: request.displayName
+                        settleSuccess(label)
+                    }
+                    is DecryptResult.Cancelled -> throw CancellationException()
+                    is DecryptResult.Failure -> settleFailure(writeResult)
+                    is DecryptResult.AlreadyDecrypted -> settleFailure(
+                        DecryptResult.Failure(
+                            getString(R.string.error_generic, "bundle creation produced no output")
+                        )
+                    )
+                }
+                return
+            }
+
+            // Unpack. A pipe-backed (non-regular) bundle fd cannot
+            // be range-copied, and staging a multi-gigabyte bundle
+            // just to unpack it is never what the user asked for:
+            // refuse it with the reason instead.
+            val bundleUri = request.bundleUri
+            val treeUri = request.tree
+            if (bundleUri == null || treeUri == null) {
+                settleFailure(
+                    DecryptResult.Failure(
+                        getString(R.string.pack_error_create_file)
+                    )
+                )
+                return
+            }
+            // Open the bundle once for the whole job: this one fd
+            // is both the regular-file probe and every entry's
+            // native input (borrowed by unpackEntryAsFlow, never
+            // closed by the runner core), instead of a provider
+            // open per entry on top of the probe open, with its
+            // per-entry mutex/flow setup. Closed in the finally
+            // below on every exit, returns included; by then each
+            // entry's collection has ended, so its native call has
+            // returned and closing cannot race it.
+            val bundlePfd = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openFileDescriptor(bundleUri, "r")
+                }.getOrNull()
+            }
+            if (bundlePfd == null) {
+                settleFailure(DecryptResult.Failure("Cannot open input"))
+                return
+            }
+            try {
+                val regular = File("/proc/self/fd/${bundlePfd.fd}").isFile
+                currentCoroutineContext().ensureActive()
+                if (!regular) {
+                    val msg = getString(R.string.pack_error_bundle_not_regular)
+                    addLog("ERR: $msg")
+                    LogStream.append("ERR: $msg")
+                    settleFailure(DecryptResult.Failure(msg))
+                    return
+                }
+                run {
+                    val selectedBytes = request.unpackEntries.sumOf { it.size }
+                    val (cacheBytes, destBytes) = unpackSpaceCharges(
+                        selectedBytes = selectedBytes,
+                    )
+                    val volumes = resolveSpaceVolumes(this@DecryptionService, treeUri)
+                    val check = volumes.checkFreeSpace(cacheBytes, destBytes)
+                    if (check is SpaceCheckResult.Low) {
+                        val err = "space preflight failed: " +
+                            "neededBytes=${check.needed} availableBytes=${check.available}"
+                        android.util.Log.e(TAG, err)
+                        addLog("ERR: $err")
+                        LogStream.append("ERR: $err")
+                        settleFailure(
+                            DecryptResult.Failure(
+                                getString(
+                                    R.string.pack_unpack_space_low_error,
+                                    formatBytes(check.needed),
+                                    formatBytes(check.available),
+                                )
+                            )
+                        )
+                        return
+                    }
+                }
+                val treeDoc = DocumentFile.fromTreeUri(this@DecryptionService, treeUri)
+                if (treeDoc == null) {
+                    settleFailure(
+                        DecryptResult.Failure(getString(R.string.pack_error_create_file))
+                    )
+                    return
+                }
+                val existingNames = listedOutNames(this@DecryptionService, treeDoc)
+                val usedNames = mutableSetOf<String>()
+                val totalWeight = request.unpackEntries
+                    .sumOf { it.size.coerceAtLeast(0L) }.coerceAtLeast(1L)
+                var weightsDone = 0L
+                fun unpackPercent(sliceDone: Long): Int {
+                    val pct = ((weightsDone + sliceDone) * 100 / totalWeight)
+                        .coerceIn(0L, 100L).toInt()
+                    return pct.coerceAtLeast(lastPercent.coerceAtLeast(0))
+                }
+
+                for (entry in request.unpackEntries) {
+                    currentCoroutineContext().ensureActive()
+                    val fileName = resolveBatchOutputName(
+                        sanitiseUnpackFileName(entry.entryName),
+                        usedNames,
+                        existingNames,
+                    )
+                    val outFile = treeDoc.createFile(
+                        "application/octet-stream", fileName,
+                    )
+                    if (outFile == null) {
+                        settleFailure(
+                            DecryptResult.Failure(
+                                getString(R.string.pack_error_create_file)
+                            )
+                        )
+                        return
+                    }
+                    // The provider may have uniquified the name
+                    // past our candidate; record and report the
+                    // name it actually took, as the batch path
+                    // does, so the kept-files log names the file
+                    // on disk and a later entry cannot reuse it.
+                    val actualName = outFile.name ?: fileName
+                    actualName.lowercase(Locale.ROOT).let { usedNames.add(it) }
+                    currentUnpackUri = outFile.uri
+                    addLog("unpacking $actualName")
+                    LogStream.append("unpacking $actualName")
+                    publishPack(
+                        unpackPercent(0),
+                        getString(R.string.pack_unpacking_entry, actualName),
+                    )
+                    val entrySize = entry.size.coerceAtLeast(0L)
+                    val (result, _) = collectFlow(
+                        engine.unpackEntryAsFlow(
+                            bundlePfd, entry.offset, entry.size, outFile.uri,
+                        ),
+                    ) { pct, _ ->
+                        publishPack(
+                            unpackPercent(entrySize * pct.coerceIn(0, 100) / 100),
+                            getString(R.string.pack_unpacking_entry, actualName),
+                        )
+                    }
+                    when (result) {
+                        is DecryptResult.Success -> {
+                            completedUnpackNames += actualName
+                            currentUnpackUri = null
+                            weightsDone += entrySize
+                            currentCoroutineContext().ensureActive()
+                        }
+                        is DecryptResult.Cancelled -> throw CancellationException()
+                        is DecryptResult.Failure -> {
+                            settleFailure(result)
+                            return
+                        }
+                        is DecryptResult.AlreadyDecrypted -> {
+                            settleFailure(
+                                DecryptResult.Failure(
+                                    getString(R.string.error_generic, "unpack produced no file")
+                                )
+                            )
+                            return
+                        }
+                    }
+                }
+                settleSuccess(request.displayName)
+            } finally {
+                runCatching { bundlePfd.close() }
+            }
+        } catch (e: CancellationException) {
+            // Pack: the partial bundle document goes. Unpack: only
+            // the entry being written goes; finished files stay
+            // and the log lists them.
+            if (request.mode == PackJobMode.Pack) {
+                request.output?.let { deleteDocument(it) }
+            } else {
+                currentUnpackUri?.let { deleteDocument(it) }
+                logKeptFiles()
+            }
+            val line = if (request.mode == PackJobMode.Pack) {
+                "== bundle cancelled =="
+            } else {
+                "== unpack cancelled =="
+            }
+            batchLog.append(line)
+            LogStream.append(line)
+            LogStream.stop()
+            _packState.value = PackState.Cancelled(request.mode)
+            stopForegroundCompat()
+            throw e
+        } catch (t: Throwable) {
+            android.util.Log.e(TAG, "bundle job stopped unexpectedly", t)
+            val failure = DecryptResult.Failure(t.message ?: "unexpected error")
+            if (!settled) {
+                val errLine = "ERR: bundle job stopped unexpectedly: ${t.message ?: "unexpected error"}"
+                batchLog.append(errLine)
+                LogStream.append(errLine)
+                settleFailure(failure)
+            }
+        } finally {
+            runCatching { bundleOutPfd?.close() }
+            jobSessions.forEach { it.close() }
+            temps.forEach { runCatching { it.delete() } }
+            if (packJob === thisJob) {
+                stopSelf()
+                packJob = null
+            }
+        }
+    }
+
+
+    // Deletes one created document (a pack bundle, one unpacked
+    // entry). A delete that fails is only a leftover partial file;
+    // never let it fail the job.
+    private fun deleteDocument(uri: Uri) {
+        runCatching {
+            DocumentFile.fromSingleUri(this, uri)?.delete()
+        }.onFailure { android.util.Log.e(TAG, "failed to delete document $uri", it) }
+    }
+
     // Take back one item's output (see shouldDeleteBatchOutput):
     // the file the service created at the item's start when one
     // is handed, else a pre-created output. A delete that fails
@@ -1386,11 +2665,25 @@ class DecryptionService : Service() {
         // its next step (or finishes its native call, which polls
         // the flag above) and its completion path sets Cancelled,
         // clears batchJob and deletes the current item's temp file.
+        // A pack job observes the same signal the same way.
         // Clearing state or the job here would let the still-running
         // loop resurrect Running for the remaining items and a
         // quick restart would launch a second loop beside it.
         Cia3ds.cancelIfLoaded()
         batchJob?.cancel()
+        packJob?.cancel()
+    }
+
+    // Holds the CPU for one job under a "<TAG>:<name>" lock,
+    // released by the job's completion handler (or in onDestroy).
+    // The timeout bounds a leaked lock; jobs release long before.
+    private fun acquireWakeLock(name: String): PowerManager.WakeLock {
+        val lock = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:$name")
+        lock.setReferenceCounted(false)
+        lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+        wakeLock = lock
+        return lock
     }
 
     private fun releaseWakeLock() {
@@ -1399,21 +2692,27 @@ class DecryptionService : Service() {
         runCatching { if (lock.isHeld) lock.release() }
     }
 
-    private fun startForegroundCompat(total: Int, done: Int, failed: Int, percent: Int = 0) {
+    private fun startForegroundCompat(
+        total: Int, done: Int, failed: Int, percent: Int = 0,
+        title: String = getString(R.string.notif_title),
+    ) {
         // The type argument needs API 29; minSdk is 24, so the
         // two-arg call serves the older versions.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, buildNotification(total, done, failed, percent), serviceTypeData())
+            startForeground(NOTIF_ID, buildNotification(total, done, failed, percent, title), serviceTypeData())
         } else {
-            startForeground(NOTIF_ID, buildNotification(total, done, failed, percent))
+            startForeground(NOTIF_ID, buildNotification(total, done, failed, percent, title))
         }
     }
 
-    private fun updateNotification(total: Int, done: Int, failed: Int, percent: Int = 0) {
+    private fun updateNotification(
+        total: Int, done: Int, failed: Int, percent: Int = 0,
+        title: String = getString(R.string.notif_title),
+    ) {
         val nm = androidx.core.app.NotificationManagerCompat.from(this)
         if (nm.areNotificationsEnabled()) {
             try {
-                nm.notify(NOTIF_ID, buildNotification(total, done, failed, percent))
+                nm.notify(NOTIF_ID, buildNotification(total, done, failed, percent, title))
             } catch (_: SecurityException) {
             }
         }
@@ -1440,7 +2739,10 @@ class DecryptionService : Service() {
         )
     }
 
-    private fun buildNotification(total: Int, done: Int, failed: Int, percent: Int = 0): Notification {
+    private fun buildNotification(
+        total: Int, done: Int, failed: Int, percent: Int = 0,
+        title: String = getString(R.string.notif_title),
+    ): Notification {
         val pi = contentPendingIntent
         val cancelPi = cancelPendingIntent
         // A one-item job reports the item's own percent; a batch
@@ -1453,7 +2755,7 @@ class DecryptionService : Service() {
         }
         return NotificationCompat.Builder(this, getString(R.string.notif_channel_id))
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(getString(R.string.notif_title))
+            .setContentTitle(title)
             .setContentText(text)
             .setProgress(if (single) 100 else total, if (single) percent.coerceIn(0, 100) else done, false)
             .setOngoing(true)
@@ -1466,17 +2768,73 @@ class DecryptionService : Service() {
             .build()
     }
 
+    // The pack job's running title by mode. The pack foreground
+    // notification is buildNotification's single-job (total == 1)
+    // percent shape under this title -- one job at a time across
+    // both tabs, reusing NOTIF_ID.
+    private fun packRunningTitle(mode: PackJobMode): String =
+        getString(
+            if (mode == PackJobMode.Pack) {
+                R.string.notif_pack_title
+            } else {
+                R.string.notif_unpack_title
+            }
+        )
+
+    private fun postPackDoneNotification(request: PackJobRequest, outputLabel: String) {
+        val (title, text) = if (request.mode == PackJobMode.Pack) {
+            getString(R.string.notif_pack_done_title) to
+                getString(R.string.notif_pack_done_text, outputLabel)
+        } else {
+            getString(R.string.notif_unpack_done_title) to
+                getString(
+                    R.string.notif_unpack_done_text,
+                    request.unpackEntries.size,
+                )
+        }
+        postDoneNotification(title, text)
+    }
+
+    // The pack twin of the success post above, for every failure
+    // settle (settleFailure and the engine-load failure): without
+    // it a backgrounded pack that fails (ENOSPC mid-staging, say)
+    // loses its foreground notification and nothing tells the user
+    // the job finished at all -- unlike every decrypt failure,
+    // whose paths all post. The text is the failure's own message.
+    private fun postPackFailedNotification(request: PackJobRequest, result: DecryptResult) {
+        val title = getString(
+            if (request.mode == PackJobMode.Pack) {
+                R.string.notif_pack_failed_title
+            } else {
+                R.string.notif_unpack_failed_title
+            }
+        )
+        val text = (result as? DecryptResult.Failure)?.message
+            ?: getString(R.string.progress_failed)
+        postDoneNotification(title, text)
+    }
+
     private fun postDoneNotification(results: List<BatchResult>) {
         val ok = results.count { it.result is DecryptResult.Success }
         val skipped = results.count { it.result is DecryptResult.AlreadyDecrypted }
         val failed = results.count { it.result is DecryptResult.Failure }
+        postDoneNotification(
+            getString(R.string.notif_done_title),
+            getString(R.string.notif_done_text, ok, skipped, failed),
+        )
+    }
+
+    // The one done-notification post (NOTIF_DONE_ID, auto-cancel,
+    // tap-to-open): batch counts, pack success and pack failure
+    // differ only in title/text.
+    private fun postDoneNotification(title: String, text: String) {
         val nm = androidx.core.app.NotificationManagerCompat.from(this)
         if (!nm.areNotificationsEnabled()) return
         val pi = contentPendingIntent
         val notif = NotificationCompat.Builder(this, getString(R.string.notif_channel_id))
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(getString(R.string.notif_done_title))
-            .setContentText(getString(R.string.notif_done_text, ok, skipped, failed))
+            .setContentTitle(title)
+            .setContentText(text)
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 /* DSiWare (TWL) titles carry bit 47 of the title id (the same test
@@ -10,6 +11,31 @@
 inline bool is_twl_title_id(uint64_t title_id) {
     return ((title_id >> 47) & 1) == 1;
 }
+
+/* The same test on a title id carried as 16 hex chars (the form the
+ * sniffs format and the JNI layer passes around). */
+inline bool is_twl_title_id_hex(const std::string &title_id_hex) {
+    if (title_id_hex.size() < 16) return false;
+    return is_twl_title_id(strtoull(title_id_hex.c_str(), nullptr, 16));
+}
+
+/* The title-kind classification every entry point shares (moved here
+ * from cia3ds_jni.cpp; shared by cia3ds_jni.cpp and bundle_jni.cpp):
+ * classify_kind reads the title-id high word, kind_to_suffix spells
+ * a kind the way the META log lines and the Kotlin
+ * TitleKind.fromNative expect. */
+enum class CiaKind {
+    Game = 0,
+    Demo = 1,
+    System = 2,
+    DLC = 3,
+    Patch = 4,
+    TWL = 5,
+    Unknown = 6,
+};
+
+CiaKind classify_kind(const std::string &title_id_hex);
+const char *kind_to_suffix(CiaKind k);
 
 struct SniffedMetadata {
     std::string title_id;
@@ -40,9 +66,39 @@ struct SniffedMetadata {
      * CDN seed only when this is not 0 and the bundled seeddb.bin
      * lacks the title, mirroring ctrtool's seeddb-first order. */
     int needs_seed = -1;
+    // Container the sniff settled on: "cia", "ncsd" (CCI/3DS) or
+    // "ncch" (bare CXI/APP); empty while invalid. CIA is the only
+    // container the pre-bundle sniffs produced.
+    std::string container;
+    // NCCH format version (u16 at NCCH+0x12: 0 CFA, 1 CXI prototype,
+    // 2 CXI): the bare NCCH's own, or an NCSD's partition 0's (the
+    // base NCCH Azahar's TitleInfo reads). It is a format version,
+    // never a title version -- title_version stays empty for NCSD
+    // and "0" for NCCH -- and is kept only where the Azahar
+    // metadata blob needs the raw value. 0 for a CIA (its content
+    // NCCHs are not read past the NoCrypto flag) and when no NCCH
+    // header was read.
+    uint16_t ncch_version = 0;
+    // The same NCCH's content_size (u32 at NCCH+0x04) times its own
+    // content unit (0x200 << exponent byte at NCCH+0x8E), in bytes;
+    // 0 when unavailable, as for CIA above.
+    uint64_t content_size = 0;
 };
 
 bool sniff_metadata_from_fd(int fd, SniffedMetadata &out);
+
+/* sniff_metadata_from_fd at an explicit base offset: the same CIA
+ * layout / NCSD / bare-NCCH branches, every read shifted by
+ * base_offset and clamped to [base_offset, base_offset + length) --
+ * a read that would leave that window fails, so a sniff mid-archive
+ * (the bundle lister's entry enrichment) can never derive metadata
+ * from a neighbouring entry's bytes the way Azahar's bounded
+ * subfile (TarIOFile(position, size)) cannot. length UINT64_MAX is
+ * the whole-file sniff (bounded only by EOF); base_offset 0 with
+ * length UINT64_MAX is the sniff above. *fd must be seekable
+ * (pread). */
+bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
+                              uint64_t length, SniffedMetadata &out);
 
 /* FD twin of sniff_cia_twl_prefix: settles the DSiWare (TWL) question
  * from the CIA header/TMD layout alone (title id/version, bit 47), so
