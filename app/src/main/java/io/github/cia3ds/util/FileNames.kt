@@ -47,13 +47,15 @@ fun String.isWiiuImageName(): Boolean {
 fun isWiiuProbeInput(fileName: String?, isFolderInput: Boolean): Boolean =
     isFolderInput || fileName?.isWiiuImageName() == true
 
-// Every batchable file name: the names the archive scan indexes
-// and the multi-pick batches. Wii U disc images are single-file
-// inputs instead (isWiiuImageName / classifyPickedName), so they
-// are not here.
+// Every file name the single-file picker and incoming intents
+// accept. Wii U disc images are in (a single-file input), but
+// they are never batchable: classifyPickedName routes them to
+// the Wii U single ahead of this check, and the archive scan
+// partitions them out as skipped (see scanSettledArchive).
 fun String.isSupportedInputName(): Boolean {
     val lower = substringAfterLast('/').lowercase(Locale.ROOT)
-    return lower.isCiaName() || lower.isThreeDsRomName() || lower.isNdsRomName()
+    return lower.isCiaName() || lower.isThreeDsRomName() || lower.isNdsRomName() ||
+        lower.isWiiuImageName()
 }
 
 // The archive suffixes the pickers offer, each with the icon kind

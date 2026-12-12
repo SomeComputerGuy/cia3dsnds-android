@@ -34,7 +34,7 @@ class WiiuFlowTest {
         )
         assertEquals(listOf(0), split.supportedIndices)
         assertEquals(listOf(1, 2), split.skippedWiiuIndices)
-        assertEquals(listOf(3), split.skippedZipIndices)
+        assertEquals(listOf(3), split.skippedArchiveIndices)
         assertEquals(listOf(4), split.skippedUnsupportedIndices)
     }
 

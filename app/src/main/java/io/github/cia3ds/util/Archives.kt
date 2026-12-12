@@ -820,7 +820,13 @@ suspend fun scanSettledArchive(
         is ArchiveScan.Refused -> scan
         is ArchiveScan.Entries -> {
             val out = mutableListOf<ArchiveEntryInfo>()
-            for (entry in scan.entries.filter { it.name.isSupportedInputName() }) {
+            // Wii U images are supported single-file inputs but
+            // never archive-batchable: the scan partitions them
+            // out as skipped (one disc image at a time, picked on
+            // its own), exactly as a multi-pick skips them.
+            for (entry in scan.entries.filter {
+                it.name.isSupportedInputName() && !it.name.isWiiuImageName()
+            }) {
                 val settled = settleArchiveEntryVerdictDetailed(
                     ctx, uri, archiveName, entry, session,
                 )
@@ -847,7 +853,7 @@ suspend fun scanSettledArchive(
                 // was skipped (the count alone would read as if
                 // the archive held fewer files than it does).
                 skippedEntryNames = scan.entries
-                    .filterNot { it.name.isSupportedInputName() }
+                    .filterNot { it.name.isSupportedInputName() && !it.name.isWiiuImageName() }
                     .map { it.name } + scan.skippedEntryNames,
             )
         }
