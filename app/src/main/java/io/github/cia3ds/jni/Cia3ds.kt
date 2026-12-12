@@ -9,6 +9,7 @@ import android.util.Log
 import io.github.cia3ds.BuildConfig
 import io.github.cia3ds.seed.SeedFetcher
 import io.github.cia3ds.util.LogStream
+import io.github.cia3ds.util.SafChild
 import io.github.cia3ds.util.listSafChildren
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -1334,14 +1335,24 @@ class WiiuFolderTitle(
  * cached as an empty result: it throws
  * WiiuFolderAccessException (fileCount reports -1), so a revoked
  * grant reads as a provider failure, never as an empty folder. */
-class WiiuTreeFolderAccess(context: Context, treeUri: Uri) : WiiuFolderAccess {
+class WiiuTreeFolderAccess(
+    context: Context,
+    treeUri: Uri,
+    // The root listing the caller already took for this probe or
+    // run, handed in so the root is listed once, not again here:
+    // it seeds the root map and the plain walk below. Null lists
+    // the root on first use, as before.
+    rootChildren: List<SafChild>? = null,
+) : WiiuFolderAccess {
     private val appCtx = context.applicationContext
     private val treeUri = treeUri
+    private val seededRootChildren = rootChildren
 
     private data class PlainEntry(val path: String, val id: String, val size: Long)
 
     private val lock = Any()
-    private var rootByLowerName: Map<String, String>? = null
+    private var rootByLowerName: Map<String, String>? =
+        seededRootChildren?.associate { it.name.lowercase(Locale.ROOT) to it.id }
     private var rootFailed = false
     private var plainEntries: List<PlainEntry>? = null
     private var plainDirs: List<String> = emptyList()
@@ -1406,11 +1417,15 @@ class WiiuTreeFolderAccess(context: Context, treeUri: Uri) : WiiuFolderAccess {
         if (plainEntries != null) return
         synchronized(lock) {
             if (plainEntries != null) return@synchronized
-            val root = rootId()
             val files = mutableListOf<PlainEntry>()
             val dirs = mutableListOf<String>()
-            var failed = root == null
-            if (root != null) {
+            // The seeded root listing (when handed in) stands in
+            // for a fresh root query; null here is a failed
+            // listing (or no root id), never an empty folder.
+            val roots = seededRootChildren
+                ?: rootId()?.let { listSafChildren(appCtx, treeUri, it) }
+            var failed = roots == null
+            if (roots != null) {
                 // Returns false when any listing in the walk
                 // failed; a partial enumeration is never cached.
                 fun walk(dirId: String, rel: String): Boolean {
@@ -1427,18 +1442,13 @@ class WiiuTreeFolderAccess(context: Context, treeUri: Uri) : WiiuFolderAccess {
                     }
                     return true
                 }
-                val roots = listSafChildren(appCtx, treeUri, root)
-                if (roots == null) {
-                    failed = true
-                } else {
-                    for (child in roots) {
-                        val lower = child.name.lowercase(Locale.ROOT)
-                        if (child.isDir && (lower == "code" ||
-                                lower == "content" || lower == "meta")) {
-                            if (!walk(child.id, child.name)) {
-                                failed = true
-                                break
-                            }
+                for (child in roots) {
+                    val lower = child.name.lowercase(Locale.ROOT)
+                    if (child.isDir && (lower == "code" ||
+                            lower == "content" || lower == "meta")) {
+                        if (!walk(child.id, child.name)) {
+                            failed = true
+                            break
                         }
                     }
                 }

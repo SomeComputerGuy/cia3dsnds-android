@@ -485,7 +485,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val info = wiiuInfo ?: return 0L
         val estimate = wiiuSpaceDestBytes(
             wiiuFormat, info.dataBytes, info.imageSize,
-            info.titles.sumOf { it.fileCount },
+            // A title's fileCount is -1 when its folder listing
+            // failed: it counts no files, never a negative charge.
+            info.titles.sumOf { it.fileCount.coerceAtLeast(0) },
         )
         val fallbackSize = if (inputMode == InputMode.WiiuFolder) {
             wiiuFolderSize

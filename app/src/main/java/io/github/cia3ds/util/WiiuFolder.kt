@@ -122,7 +122,7 @@ private fun buildWiiuFolderTitleFromListing(
     kind: WiiuFolderKind,
     root: List<SafChild>,
 ): WiiuFolderPrep.Title? {
-    val access = WiiuTreeFolderAccess(ctx.applicationContext, treeUri)
+    val access = WiiuTreeFolderAccess(ctx.applicationContext, treeUri, root)
     return when (kind) {
         WiiuFolderKind.Nus -> {
             val byLowerName = root.filter { !it.isDir }
