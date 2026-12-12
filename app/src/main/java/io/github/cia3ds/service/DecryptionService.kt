@@ -406,6 +406,20 @@ class DecryptionService : Service() {
             val engine = try {
                 Cia3ds.get(this@DecryptionService)
             } catch (t: Throwable) {
+                if (!thisJob.isActive) {
+                    // A Stop that landed during the load settles
+                    // as cancelled, not as this load failure:
+                    // throwing here leaves the still-Running
+                    // state to the completion backstop below
+                    // (this path runs before the try/finally, so
+                    // batchJob still holds this job and the
+                    // backstop recognises it), which publishes
+                    // Cancelled, takes back every pre-created
+                    // output and closes the staged session. The
+                    // pack engine-load catch settles the same
+                    // way (runPackJob).
+                    throw CancellationException()
+                }
                 android.util.Log.e(TAG, "Cia3ds.get failed", t)
                 val failure = DecryptResult.Failure(t.message ?: "load failed")
                 val failedResults = items.map { BatchResult(it.displayName, failure) }
@@ -1154,8 +1168,20 @@ class DecryptionService : Service() {
                         runItem()
                     } finally {
                         // Each item deletes its own temp here, on
-                        // every exit including cancellation.
-                        tempFile?.let { runCatching { it.delete() } }
+                        // every exit including cancellation. Checked
+                        // like the pack temps (deleteTempChecked):
+                        // a refused delete would strand the extract
+                        // temp silently until a later sweep.
+                        tempFile?.let { f ->
+                            if (runCatching { f.delete() }.getOrNull() != true &&
+                                f.exists()
+                            ) {
+                                val err = "could not delete temp file ${f.name}"
+                                android.util.Log.e(TAG, err)
+                                addLog("ERR: $err")
+                                LogStream.append("ERR: $err")
+                            }
+                        }
                     }
                     // A success written under a ".part" name takes
                     // its reserved final name now: only a renamed
@@ -1177,8 +1203,35 @@ class DecryptionService : Service() {
                             }.getOrNull()
                         }
                         if (renamed != null) {
+                            // The renamed document is this item's
+                            // output from here either way (the
+                            // non-Success cleanup below takes back
+                            // whatever it actually is named), so
+                            // record it before the name check: a
+                            // provider that uniquified or replaced
+                            // the reserved name in the gap since
+                            // prep must fail the item over the
+                            // wrongly-named file, never record
+                            // Success over it. The unpack twin
+                            // records the actual name the same
+                            // way (outFile.name in runPackJob).
                             createdOutputUris[index] = renamed
-                            partOutputNames.remove(index)
+                            val actualName = runCatching {
+                                DocumentFile.fromSingleUri(
+                                    this@DecryptionService, renamed,
+                                )?.name
+                            }.getOrNull()
+                            if (actualName == partName) {
+                                partOutputNames.remove(index)
+                            } else {
+                                val err =
+                                    "renamed output is $actualName, not $partName"
+                                android.util.Log.e(TAG, err)
+                                addLog("ERR: $err")
+                                LogStream.append("ERR: $err")
+                                publish()
+                                r = DecryptResult.Failure(err)
+                            }
                         } else {
                             val err = "could not rename completed output to $partName"
                             android.util.Log.e(TAG, err)
@@ -1285,18 +1338,50 @@ class DecryptionService : Service() {
                 }
                 val finalResults = results.toList() +
                     cutOff.map { BatchResult(it.displayName, failure) }
-                // End the item sections first, as on the cancel
-                // path: the error line is a job-level line, so it
-                // lands in the tail after the last section's
-                // dropped-counter line and before the summary
-                // settleDone appends after it -- the same order
-                // the log file gets them in.
-                batchLog.closeSections()
-                val errLine =
-                    "ERR: batch stopped unexpectedly: ${t.message ?: "unexpected error"}"
-                batchLog.append(errLine)
-                LogStream.append(errLine)
-                settleDone(batchLog, finalResults)
+                if (!thisJob.isActive) {
+                    // A Stop that landed during the work above:
+                    // settle as cancelled here, in place, not as
+                    // this failure -- publishing Done would
+                    // overwrite the cancelled outcome the user
+                    // asked for, with a failed notification over
+                    // the finished items' results. The cut-off
+                    // outputs are already taken back above; the
+                    // sections end and the cancelled lines land
+                    // in the tail exactly as on the
+                    // CancellationException path, carrying the
+                    // finished items' results. Publishing inline
+                    // (not throwing) because the finally below
+                    // clears batchJob before the completion
+                    // backstop can recognise this job. The pack
+                    // twin's settleFailure guard settles the same
+                    // way (publishCancelled).
+                    batchLog.closeSections()
+                    if (cancelReason == CancelReason.ForegroundTimeLimit) {
+                        val limitLine = getString(R.string.error_fg_limit)
+                        batchLog.append(limitLine)
+                        LogStream.append(limitLine)
+                    }
+                    batchLog.append("== batch cancelled ==")
+                    LogStream.append("== batch cancelled ==")
+                    LogStream.stop()
+                    _state.value = BatchState.Cancelled(
+                        items.size, isBatch, cancelReason, results.toList(),
+                    )
+                    stopForegroundCompat()
+                } else {
+                    // End the item sections first, as on the cancel
+                    // path: the error line is a job-level line, so it
+                    // lands in the tail after the last section's
+                    // dropped-counter line and before the summary
+                    // settleDone appends after it -- the same order
+                    // the log file gets them in.
+                    batchLog.closeSections()
+                    val errLine =
+                        "ERR: batch stopped unexpectedly: ${t.message ?: "unexpected error"}"
+                    batchLog.append(errLine)
+                    LogStream.append(errLine)
+                    settleDone(batchLog, finalResults)
+                }
             } finally {
                 // The job's staged archive copy ends with the job,
                 // on every exit (done, cancelled, unexpected).
@@ -1651,6 +1736,26 @@ class DecryptionService : Service() {
         }
 
         val temps = mutableListOf<File>()
+
+        // Deletes one job temp through a checked delete: a
+        // delete() that refuses (returns false without throwing)
+        // leaks a GB-scale staged temp just as a throwing one
+        // does, so check the result and log the failure instead
+        // of discarding it. True when the file is gone (a temp
+        // that no longer exists is already clean); on false the
+        // caller keeps the temp tracked in temps, so the job
+        // finally's sweep retries it instead of losing it.
+        fun deleteTempChecked(file: File): Boolean {
+            val deleted = runCatching { file.delete() }.getOrNull() == true ||
+                !file.exists()
+            if (!deleted) {
+                val err = "could not delete temp file ${file.name}"
+                android.util.Log.e(TAG, err)
+                addLog("ERR: $err")
+                LogStream.append("ERR: $err")
+            }
+            return deleted
+        }
         // The pack job's held bundle output fd, opened inside
         // the pack branch and closed in the finally below on
         // every exit (null until then, and always null in unpack).
@@ -1877,16 +1982,25 @@ class DecryptionService : Service() {
                 val producedEst = request.parts.map {
                     it.sizeBytes.coerceAtLeast(0L)
                 }.toMutableList()
+                // Saturating sums (PackJob's helpers): a forged
+                // part size near Long.MAX_VALUE must read as an
+                // enormous weight, never wrap the total small or
+                // negative and latch a wrong percent.
                 val decryptInputsEst = request.parts
                     .filter { it.needsDecrypt }
-                    .sumOf { it.sizeBytes.coerceAtLeast(0L) }
-                var totalWeight = decryptInputsEst +
-                    bundleArchiveSize(producedEst, request.metadata.size)
+                    .fold(0L) { acc, part ->
+                        saturatingAdd(acc, part.sizeBytes.coerceAtLeast(0L))
+                    }
+                var totalWeight = saturatingAdd(
+                    decryptInputsEst,
+                    bundleArchiveSize(producedEst, request.metadata.size),
+                )
                 var weightsDone = 0L
                 fun slicePercent(sliceDone: Long): Int {
                     val total = totalWeight.coerceAtLeast(1L)
-                    val pct = ((weightsDone + sliceDone) * 100 / total)
-                        .coerceIn(0L, 100L).toInt()
+                    val pct = (saturatingMul(
+                        saturatingAdd(weightsDone, sliceDone), 100L,
+                    ) / total).coerceIn(0L, 100L).toInt()
                     return pct.coerceAtLeast(lastPercent.coerceAtLeast(0))
                 }
 
@@ -1909,9 +2023,11 @@ class DecryptionService : Service() {
                         producedEst, request.metadata.size,
                     )
                     var delta = newArchive - oldArchive
-                    if (part.needsDecrypt) delta += actual - estimate
+                    if (part.needsDecrypt) {
+                        delta = saturatingAdd(delta, actual - estimate)
+                    }
                     if (delta != 0L) {
-                        totalWeight += delta
+                        totalWeight = saturatingAdd(totalWeight, delta)
                         lastPercent = -1
                     }
                 }
@@ -1985,9 +2101,17 @@ class DecryptionService : Service() {
 
                 // One archive block (512 header + data padded to a
                 // 512 multiple), the slice a finished entry credits.
+                // Saturating like bundleArchiveSize's block: a
+                // forged size near Long.MAX_VALUE must not wrap
+                // the credit (or the percent over it) negative.
                 fun blockOf(size: Long): Long {
-                    val rem = size % 512
-                    return 512 + if (rem == 0L) size else size + (512 - rem)
+                    val padded = if (size <= 0L) {
+                        0L
+                    } else {
+                        val rem = size % 512
+                        if (rem == 0L) size else saturatingAdd(size, 512 - rem)
+                    }
+                    return saturatingAdd(512L, padded)
                 }
 
                 // A produced size just landed (a decrypt result, a
@@ -2004,7 +2128,7 @@ class DecryptionService : Service() {
                         producedEst, request.metadata.size,
                     ) - oldArchive
                     if (delta != 0L) {
-                        totalWeight += delta
+                        totalWeight = saturatingAdd(totalWeight, delta)
                         lastPercent = -1
                     }
                 }
@@ -2094,8 +2218,10 @@ class DecryptionService : Service() {
                     ) { pct, msg ->
                         publishPack(
                             slicePercent(
-                                blockOf(entrySize) *
-                                    pct.coerceIn(0, 100) / 100,
+                                saturatingMul(
+                                    blockOf(entrySize),
+                                    pct.coerceIn(0, 100).toLong(),
+                                ) / 100,
                             ),
                             if (msg.isNotEmpty()) {
                                 getString(R.string.pack_packing_part, msg)
@@ -2129,9 +2255,13 @@ class DecryptionService : Service() {
                     ),
                 ) { _, _ -> }
                 if (!settleStepOk(beginResult)) return
-                weightsDone += blockOf(request.metadata.size.toLong())
-                archiveBytesWritten +=
-                    blockOf(request.metadata.size.toLong())
+                weightsDone = saturatingAdd(
+                    weightsDone, blockOf(request.metadata.size.toLong()),
+                )
+                archiveBytesWritten = saturatingAdd(
+                    archiveBytesWritten,
+                    blockOf(request.metadata.size.toLong()),
+                )
 
                 for ((partIndex, part) in request.parts.withIndex()) {
                     currentCoroutineContext().ensureActive()
@@ -2282,8 +2412,13 @@ class DecryptionService : Service() {
                     fun freeResolvedTemp() {
                         if (resolvedIsTempFile) {
                             val sourceFile = File(resolvedUri.path!!)
-                            runCatching { sourceFile.delete() }
-                            temps -= sourceFile
+                            // Checked: a refused delete keeps the
+                            // temp tracked for the job finally's
+                            // sweep instead of untracking it here
+                            // and losing the retry (and the log).
+                            if (deleteTempChecked(sourceFile)) {
+                                temps -= sourceFile
+                            }
                         }
                     }
                     fun resolvedPartSource(): PackPartSource =
@@ -2297,8 +2432,9 @@ class DecryptionService : Service() {
                     // Credits a finished entry's archive block and
                     // re-weighs the estimate onto its produced size.
                     fun creditEntry(index: Int, produced: Long) {
-                        weightsDone += blockOf(produced)
-                        archiveBytesWritten += blockOf(produced)
+                        weightsDone = saturatingAdd(weightsDone, blockOf(produced))
+                        archiveBytesWritten =
+                            saturatingAdd(archiveBytesWritten, blockOf(produced))
                         onProducedSizeResolved(index, produced)
                     }
                     if (part.needsDecrypt) {
@@ -2368,7 +2504,7 @@ class DecryptionService : Service() {
                             ) { pct, _ ->
                                 publishPack(
                                     slicePercent(
-                                        decryptSlice * pct.coerceIn(0, 100) / 100,
+                                        saturatingMul(decryptSlice, pct.coerceIn(0, 100).toLong()) / 100,
                                     ),
                                     getString(
                                         R.string.pack_decrypting_part,
@@ -2378,7 +2514,7 @@ class DecryptionService : Service() {
                             }
                             when (result) {
                                 is DecryptResult.Success -> {
-                                    weightsDone += decryptSlice
+                                    weightsDone = saturatingAdd(weightsDone, decryptSlice)
                                     currentCoroutineContext().ensureActive()
                                     // The base must really have become a
                                     // CCI (see the temp mode below).
@@ -2517,7 +2653,7 @@ class DecryptionService : Service() {
                             ) { pct, _ ->
                                 publishPack(
                                     slicePercent(
-                                        decryptSlice * pct.coerceIn(0, 100) / 100,
+                                        saturatingMul(decryptSlice, pct.coerceIn(0, 100).toLong()) / 100,
                                     ),
                                     getString(
                                         R.string.pack_decrypting_part,
@@ -2527,7 +2663,7 @@ class DecryptionService : Service() {
                             }
                             when (result) {
                                 is DecryptResult.Success -> {
-                                    weightsDone += decryptSlice
+                                    weightsDone = saturatingAdd(weightsDone, decryptSlice)
                                     currentCoroutineContext().ensureActive()
                                     // The base must really have become a
                                     // CCI: a Game CIA asked as CCI always
@@ -2570,9 +2706,11 @@ class DecryptionService : Service() {
                                     // now, before the next part's
                                     // decrypt peak is written -- the
                                     // one-at-a-time rule that replaces
-                                    // the standing temps.
-                                    runCatching { tmp.delete() }
-                                    temps -= tmp
+                                    // the standing temps. Checked
+                                    // (deleteTempChecked): a refused
+                                    // delete keeps the temp tracked
+                                    // for the finally sweep.
+                                    if (deleteTempChecked(tmp)) temps -= tmp
                                     creditEntry(partIndex, producedSize)
                                 }
                                 is DecryptResult.AlreadyDecrypted -> {
@@ -2589,8 +2727,9 @@ class DecryptionService : Service() {
                                     // asked for is its own: stream the
                                     // resolved input instead (staging it
                                     // first when its size is unknown).
-                                    runCatching { tmp.delete() }
-                                    temps -= tmp
+                                    // Checked: a refused delete keeps
+                                    // the temp tracked (see above).
+                                    if (deleteTempChecked(tmp)) temps -= tmp
                                     if (!stageIfUnknownSize()) return
                                     if (!appendEntry(
                                             resolvedPartSource(),
@@ -2635,7 +2774,7 @@ class DecryptionService : Service() {
 
                 // The finish blocks: percent finishes over the
                 // exact written bytes plus the two end blocks.
-                totalWeight = weightsDone + 1024
+                totalWeight = saturatingAdd(weightsDone, 1024L)
                 // The denominator just became exact: let the percent
                 // correct to it once instead of latching at the
                 // estimate-based one.
@@ -2650,7 +2789,7 @@ class DecryptionService : Service() {
                 )
                 val (writeResult, _) = collectFlow(
                     engine.bundleFinishAsFlow(
-                        outPfd, archiveBytesWritten + 1024,
+                        outPfd, saturatingAdd(archiveBytesWritten, 1024L),
                     ),
                 ) { _, _ -> }
                 when (writeResult) {
@@ -2726,7 +2865,15 @@ class DecryptionService : Service() {
                     return
                 }
                 run {
-                    val selectedBytes = request.unpackEntries.sumOf { it.size }
+                    // Saturating sum of the coerced entry sizes:
+                    // a crafted bundle's u64 sizes past
+                    // Long.MAX_VALUE (negative as signed) wrap a
+                    // plain sumOf small or negative and sail
+                    // through the space check; saturated, they
+                    // read as an enormous charge and refuse.
+                    val selectedBytes = request.unpackEntries.fold(0L) { acc, entry ->
+                        saturatingAdd(acc, entry.size.coerceAtLeast(0L))
+                    }
                     val (cacheBytes, destBytes) = unpackSpaceCharges(
                         selectedBytes = selectedBytes,
                     )
@@ -2760,11 +2907,14 @@ class DecryptionService : Service() {
                 val existingNames = listedOutNames(this@DecryptionService, treeDoc)
                 val usedNames = mutableSetOf<String>()
                 val totalWeight = request.unpackEntries
-                    .sumOf { it.size.coerceAtLeast(0L) }.coerceAtLeast(1L)
+                    .fold(0L) { acc, entry ->
+                        saturatingAdd(acc, entry.size.coerceAtLeast(0L))
+                    }.coerceAtLeast(1L)
                 var weightsDone = 0L
                 fun unpackPercent(sliceDone: Long): Int {
-                    val pct = ((weightsDone + sliceDone) * 100 / totalWeight)
-                        .coerceIn(0L, 100L).toInt()
+                    val pct = (saturatingMul(
+                        saturatingAdd(weightsDone, sliceDone), 100L,
+                    ) / totalWeight).coerceIn(0L, 100L).toInt()
                     return pct.coerceAtLeast(lastPercent.coerceAtLeast(0))
                 }
 
@@ -2802,12 +2952,26 @@ class DecryptionService : Service() {
                     )
                     val entrySize = entry.size.coerceAtLeast(0L)
                     val (result, _) = collectFlow(
+                        // The coerced offset/size the charges
+                        // priced (entrySize above), never the
+                        // bundle's raw u64 fields: a forged size
+                        // past Long.MAX_VALUE reaches native as
+                        // the huge charge it was refused or
+                        // priced at, not as a negative length.
                         engine.unpackEntryAsFlow(
-                            bundlePfd, entry.offset, entry.size, outFile.uri,
+                            bundlePfd,
+                            entry.offset.coerceAtLeast(0L),
+                            entrySize,
+                            outFile.uri,
                         ),
                     ) { pct, _ ->
                         publishPack(
-                            unpackPercent(entrySize * pct.coerceIn(0, 100) / 100),
+                            unpackPercent(
+                                saturatingMul(
+                                    entrySize,
+                                    pct.coerceIn(0, 100).toLong(),
+                                ) / 100,
+                            ),
                             getString(R.string.pack_unpacking_entry, actualName),
                         )
                     }
@@ -2815,7 +2979,7 @@ class DecryptionService : Service() {
                         is DecryptResult.Success -> {
                             completedUnpackNames += actualName
                             currentUnpackUri = null
-                            weightsDone += entrySize
+                            weightsDone = saturatingAdd(weightsDone, entrySize)
                             currentCoroutineContext().ensureActive()
                         }
                         is DecryptResult.Cancelled -> throw CancellationException()
@@ -2862,7 +3026,7 @@ class DecryptionService : Service() {
         } finally {
             closeBundleOut()
             jobSessions.forEach { it.close() }
-            temps.forEach { runCatching { it.delete() } }
+            temps.forEach { deleteTempChecked(it) }
             if (packJob === thisJob) {
                 stopSelf()
                 packJob = null
@@ -2878,8 +3042,10 @@ class DecryptionService : Service() {
     // all) leaks the partial file under its finished name just as
     // a throwing one does, so check the result and log the
     // failure instead of swallowing it silently, as deleteOutput
-    // below does for batch outputs.
-    private fun deleteDocument(uri: Uri) {
+    // below does for batch outputs. Returns whether the document
+    // is gone: the one caller that must not proceed over a
+    // stranded file (createDeferredItemOutput's probe) checks it.
+    private fun deleteDocument(uri: Uri): Boolean {
         val result = runCatching {
             DocumentFile.fromSingleUri(this, uri)?.delete()
         }
@@ -2896,6 +3062,7 @@ class DecryptionService : Service() {
                 "ERR: could not delete document $uri",
             )
         }
+        return result.getOrNull() == true
     }
 
     // Take back one item's output (see shouldDeleteBatchOutput):
@@ -2951,10 +3118,13 @@ class DecryptionService : Service() {
         if (documentSupportsRename(part.uri)) {
             return part.uri to true
         }
-        // Taken back through the checked deleteDocument: a refused
-        // delete here would strand the ".part" document beside the
-        // final-name file created instead, silently.
-        deleteDocument(part.uri)
+        // Taken back through the checked deleteDocument: when
+        // the delete is refused the probe must fail the item
+        // (null, like an uncreatable output) instead of creating
+        // the final name beside it -- an empty "<name>.part"
+        // stranded next to the real output is the leak this
+        // check exists to close.
+        if (!deleteDocument(part.uri)) return null
         val direct = dir.createFile("application/octet-stream", finalName) ?: return null
         return direct.uri to false
     }
@@ -3339,6 +3509,14 @@ data class BatchItem(
     // runItem), clearing it once the job's session holds the
     // stage. Charged once per job, not per item.
     val stagedArchiveBytes: Long = 0L,
+    // The grouped folder batch prep created for this item's
+    // archive (its outputDirUri) when prep created it -- not a
+    // folder it reused -- so the caller's abandonment cleanup
+    // (deleteBatchOutputs) can take the still-empty folder back
+    // when no job ever dispatches these items. Null on every
+    // other item: a reused folder is the user's own, and a
+    // dispatched job's folder holds its outputs.
+    val createdDirUri: Uri? = null,
 )
 
 sealed interface BatchSource {

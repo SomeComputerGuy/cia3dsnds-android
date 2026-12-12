@@ -109,17 +109,19 @@ sealed interface PackState {
     data class Cancelled(val mode: PackJobMode) : PackState
 }
 
-// Saturating add/multiply for every space charge in this file:
-// a forged or archive-declared size can at most read as an enormous
-// charge, never wrap into a small one that passes the space gate.
-private fun saturatingAdd(a: Long, b: Long): Long =
+// Saturating add/multiply for every space charge in this file
+// and the pack job's percent weights in DecryptionService: a
+// forged or archive-declared size can at most read as an enormous
+// charge, never wrap into a small one that passes the space gate
+// (or a negative percent).
+internal fun saturatingAdd(a: Long, b: Long): Long =
     try {
         Math.addExact(a, b)
     } catch (_: ArithmeticException) {
         Long.MAX_VALUE
     }
 
-private fun saturatingMul(a: Long, b: Long): Long =
+internal fun saturatingMul(a: Long, b: Long): Long =
     try {
         Math.multiplyExact(a, b)
     } catch (_: ArithmeticException) {
