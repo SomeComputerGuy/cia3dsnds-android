@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -80,7 +82,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -4161,6 +4165,7 @@ private fun HelpButton(contentDescription: String, onClick: () -> Unit) {
 // starting "• " is a bullet: the bullet stands alone and the
 // text after it wraps under itself, not under the bullet, at a
 // narrow width.
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HelpDialog(
     title: String,
@@ -4181,11 +4186,33 @@ private fun HelpDialog(
                         Row {
                             Text("•", style = MaterialTheme.typography.bodyMedium)
                             Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = line.substring(2),
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f),
-                            )
+                            // One Text per word, trailing space
+                            // included, in a flow row: a word
+                            // (an extension like ".tar.zst") then
+                            // wraps whole, so the line breaker can
+                            // only break at the spaces between
+                            // words, never inside a word after a
+                            // '.'. The words' own semantics are
+                            // replaced by the whole line's text,
+                            // exactly as the single Text read.
+                            val body = line.substring(2)
+                            val words = body.split(" ")
+                            FlowRow(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clearAndSetSemantics { text = AnnotatedString(body) },
+                            ) {
+                                words.forEachIndexed { index, word ->
+                                    Text(
+                                        text = if (index < words.lastIndex) {
+                                            "$word "
+                                        } else {
+                                            word
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                }
+                            }
                         }
                     } else {
                         Text(line, style = MaterialTheme.typography.bodyMedium)
