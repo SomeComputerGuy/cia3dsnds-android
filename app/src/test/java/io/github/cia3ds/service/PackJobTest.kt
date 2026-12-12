@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package io.github.cia3ds.service
+
+import android.net.FakeUri
+import android.net.Uri
+import io.github.cia3ds.jni.OutputFormat
+import io.github.cia3ds.util.ArchiveKind
+import io.github.cia3ds.util.StagedArchiveSession
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PackJobTest {
+
+    // The Android stub jar throws on every Uri factory and
+    // constructor, and Uri itself is abstract (so it cannot be
+    // allocated directly): the charges only ever read a part's
+    // sizes/kind, never call into the Uri, so the tests allocate
+    // a constructor-free FakeUri token (android.net test fake)
+    // to build requests on the JVM.
+    private fun dummyUri(): Uri {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val theUnsafe = unsafeClass.getDeclaredField("theUnsafe")
+            .apply { isAccessible = true }
+        val unsafe = theUnsafe.get(null)
+        val allocate = unsafeClass.getMethod(
+            "allocateInstance", Class::class.java,
+        )
+        return allocate.invoke(unsafe, FakeUri::class.java) as Uri
+    }
+
+    private fun part(
+        size: Long,
+        needsDecrypt: Boolean = false,
+        archive: Boolean = false,
+        label: String = "base",
+    ): PackPartRequest = PackPartRequest(
+        label = label,
+        source = if (archive) {
+            BatchSource.ArchiveEntry(
+                dummyUri(), "game.cci", "game.cci", 0,
+                ArchiveKind.Zip, StagedArchiveSession(),
+            )
+        } else {
+            BatchSource.Direct(dummyUri())
+        },
+        displayName = "game.cci",
+        sizeBytes = size,
+        needsDecrypt = needsDecrypt,
+        decryptFormat = if (needsDecrypt) OutputFormat.Cci else null,
+        entryName = "00040000000EDF00 - Game.cci",
+        producedExtension = "cci",
+    )
+
+    @Test
+    fun archiveSizeHandCases() {
+        // Metadata block + per-entry 512 header + padded data +
+        // two zero end blocks.
+        assertEquals(1536L, bundleArchiveSize(emptyList(), 0))
+        assertEquals(2048L, bundleArchiveSize(listOf(0L), 0))
+        assertEquals(2560L, bundleArchiveSize(listOf(511L), 0))
+        assertEquals(2560L, bundleArchiveSize(listOf(512L), 0))
+        assertEquals(3584L, bundleArchiveSize(listOf(513L), 100))
+        assertEquals(2048L, bundleArchiveSize(emptyList(), 100))
+    }
+
+    @Test
+    fun packChargesDecryptPeakOnlyLargestPart() {
+        val parts = listOf(
+            part(1000L, needsDecrypt = true),
+            part(100L, needsDecrypt = true, label = "update"),
+        )
+        val (cache, dest) = packSpaceCharges(parts, 10)
+        // Parts decrypt into the bundle one at a time, so only
+        // the largest part's 2.0x decrypt peak charges -- the
+        // produced temps no longer stack (was 1000 + 100 temps
+        // plus the peak).
+        assertEquals(2000L, cache)
+        assertEquals(
+            bundleArchiveSize(listOf(1000L, 100L), 10),
+            dest,
+        )
+        assertEquals(4608L, dest)
+    }
+
+    @Test
+    fun packChargesArchiveTermAndUnknownContributesZero() {
+        val archivePart = part(500L, needsDecrypt = false, archive = true)
+        val unknown = part(-1L, needsDecrypt = true, label = "dlc")
+        val (cache, dest) = packSpaceCharges(listOf(archivePart, unknown), 0)
+        // The archive part's own extract temp is its whole peak; the
+        // unknown-size decrypt part
+        // contributes 0 to both its temp and the peak (an
+        // estimate-time gap the service's recheck closes with
+        // the actual size once the part resolves).
+        assertEquals(500L, cache)
+        assertEquals(
+            bundleArchiveSize(listOf(500L, 0L), 0),
+            dest,
+        )
+    }
+
+    @Test
+    fun packChargesAllUnknownReadsUnknown() {
+        val (cache, dest) = packSpaceCharges(
+            listOf(part(-1L), part(-1L, label = "update")),
+            10,
+        )
+        assertEquals(0L, cache)
+        assertEquals(0L, dest)
+        // The needsDecrypt variant (a pipe-backed encrypted CIA
+        // at unknown size) reads Unknown too: the charge must
+        // mirror spaceChargeBytes for every part kind, never a
+        // fabricated archive-only Ok gate.
+        val (cache2, dest2) = packSpaceCharges(
+            listOf(part(-1L, needsDecrypt = true)),
+            10,
+        )
+        assertEquals(0L, cache2)
+        assertEquals(0L, dest2)
+        val (cache3, dest3) = packSpaceCharges(
+            listOf(
+                part(-1L, needsDecrypt = true),
+                part(-1L, needsDecrypt = true, label = "dlc"),
+            ),
+            10,
+        )
+        assertEquals(0L, cache3)
+        assertEquals(0L, dest3)
+    }
+
+    @Test
+    fun packRemainingChargesInFlightPartAtActualSize() {
+        // The in-flight (just-staged) unknown-size decrypt part
+        // prices at its actual size: the 2.0x peak 6000 on cache
+        // (no standing output temp anymore), and the destination
+        // at the actual size -- not its -1 estimate's 0.
+        val parts = listOf(part(-1L, needsDecrypt = true))
+        val (cache, dest) = packRemainingSpaceCharges(
+            parts, emptyList(), 10, inFlightSize = 3000L,
+        )
+        assertEquals(6000L, cache)
+        assertEquals(bundleArchiveSize(listOf(3000L), 10), dest)
+    }
+
+    @Test
+    fun packRemainingInFlightArchivePartSkipsArchiveTerm() {
+        // An archive in-flight part's extract temp is already written
+        // (already out of the free total), so only its decrypt
+        // temp + peak charge, with no second archive term. The future
+        // known archive part still charges its extract temp.
+        val parts = listOf(
+            part(-1L, needsDecrypt = true, archive = true),
+            part(500L, needsDecrypt = true, archive = true, label = "update"),
+        )
+        val (cache, dest) = packRemainingSpaceCharges(
+            parts, emptyList(), 0, inFlightSize = 3000L,
+        )
+        // In-flight: its 2.0x peak 6000 (its archive temp is already
+        // written, out of the free total). Future part's peak is
+        // 2.0x500 + its 500 archive temp = 1500, under the in-flight
+        // peak: peaks do not stack across parts.
+        assertEquals(6000L, cache)
+        assertEquals(bundleArchiveSize(listOf(3000L, 500L), 0), dest)
+    }
+
+    @Test
+    fun packRemainingInFlightAfterResolvedPrefix() {
+        val parts = listOf(
+            part(1000L, needsDecrypt = true),
+            part(-1L, needsDecrypt = true, label = "dlc"),
+        )
+        val (cache, dest) = packRemainingSpaceCharges(
+            parts, listOf(900L), 10, inFlightSize = 3000L,
+        )
+        assertEquals(6000L, cache)
+        assertEquals(bundleArchiveSize(listOf(900L, 3000L), 10), dest)
+    }
+
+    @Test
+    fun noSpaceErrorDetectedByMessageAndCause() {
+        assertTrue(
+            isNoSpaceError(
+                java.io.IOException("write failed: No space left on device")
+            ),
+        )
+        assertTrue(
+            isNoSpaceError(
+                java.io.IOException(
+                    "wrap",
+                    java.io.IOException("ENOSPC (28)"),
+                ),
+            ),
+        )
+        assertTrue(
+            !isNoSpaceError(java.io.IOException("provider stream died"))
+        )
+    }
+
+    @Test
+    fun packChargesNoDecryptNoCache() {
+        val (cache, _) = packSpaceCharges(listOf(part(1000L)), 10)
+        assertEquals(0L, cache)
+    }
+
+    @Test
+    fun packChargesEightGiBExact() {
+        val size = 8L * 1024 * 1024 * 1024
+        val (cache, dest) = packSpaceCharges(
+            listOf(part(size, needsDecrypt = true)),
+            100,
+        )
+        assertEquals(size * 2, cache)
+        assertTrue(dest > size)
+        // Exact: meta block (512+512) + entry block (512+size)
+        // + 1024 end blocks; size is a 512 multiple.
+        assertEquals(512L + 512L + 512L + size + 1024L, dest)
+    }
+
+    @Test
+    fun packChargesSaturateNearLongMax() {
+        // A forged/archive-declared size just past Long.MAX/2: the
+        // 2.0x peak doubling and every cache sum saturate at
+        // Long.MAX_VALUE instead of wrapping into a small (or
+        // negative) charge that would pass the space gate.
+        val huge = Long.MAX_VALUE / 2 + 1
+        val (cache, dest) = packSpaceCharges(
+            listOf(part(huge, needsDecrypt = true)),
+            10,
+        )
+        assertEquals(Long.MAX_VALUE, cache)
+        // The destination for one such part still fits (the
+        // archive math saturates only past it) and stays exact.
+        // (Cache saturates through the 2.0x peak alone now.)
+        assertEquals(bundleArchiveSize(listOf(huge), 10), dest)
+        val (cache2, dest2) = packRemainingSpaceCharges(
+            listOf(part(-1L, needsDecrypt = true)),
+            emptyList(), 10, inFlightSize = huge,
+        )
+        assertEquals(Long.MAX_VALUE, cache2)
+        assertEquals(bundleArchiveSize(listOf(huge), 10), dest2)
+    }
+
+    @Test
+    fun packRemainingChargesAllResolvedIsExactArchiveOnly() {
+        val parts = listOf(
+            part(1000L, needsDecrypt = true),
+            part(100L, archive = true, label = "update"),
+        )
+        // Both resolved at their actual (produced) sizes: nothing
+        // is left to write to cache, and the destination charge
+        // is the exact archive -- the before-bundle-write recheck.
+        val (cache, dest) = packRemainingSpaceCharges(
+            parts, listOf(900L, 100L), 10,
+        )
+        assertEquals(0L, cache)
+        assertEquals(bundleArchiveSize(listOf(900L, 100L), 10), dest)
+    }
+
+    @Test
+    fun packRemainingChargesResolvedPrefixChargesOnlyFutureWork() {
+        val parts = listOf(
+            part(-1L, needsDecrypt = true),
+            part(500L, needsDecrypt = true, archive = true, label = "update"),
+            part(200L, label = "dlc"),
+        )
+        // The first part resolved at its actual 3000 bytes (its
+        // unknown estimate charged 0 at preflight): it was
+        // appended and its temps deleted, so the recheck charges
+        // only the future archive+decrypt part's peak (2.0x500 +
+        // archive temp 500) to cache, and the destination the archive
+        // with the actual first size in it.
+        val (cache, dest) = packRemainingSpaceCharges(
+            parts, listOf(3000L), 0,
+        )
+        assertEquals(1500L, cache)
+        assertEquals(
+            bundleArchiveSize(listOf(3000L, 500L, 200L), 0),
+            dest,
+        )
+    }
+
+    @Test
+    fun packRemainingChargesNothingResolvedMatchesPreflightEstimates() {
+        val parts = listOf(
+            part(1000L, needsDecrypt = true),
+            part(-1L, label = "dlc"),
+        )
+        assertEquals(
+            packSpaceCharges(parts, 10),
+            packRemainingSpaceCharges(parts, emptyList(), 10),
+        )
+    }
+
+    @Test
+    fun packChargesManyDecryptPartsPeakDoesNotStack() {
+        // Three encrypted parts of similar size: the cache charge
+        // is the largest one's 2.0x peak alone, never the sum --
+        // each part's temp is deleted before the next decrypt.
+        val parts = listOf(
+            part(1000L, needsDecrypt = true),
+            part(900L, needsDecrypt = true, label = "update"),
+            part(800L, needsDecrypt = true, label = "dlc"),
+        )
+        val (cache, dest) = packSpaceCharges(parts, 10)
+        assertEquals(2000L, cache)
+        assertEquals(
+            bundleArchiveSize(listOf(1000L, 900L, 800L), 10),
+            dest,
+        )
+        // An archive decrypt part charges its extract temp beside its
+        // own peak only.
+        val (archiveCache, _) = packSpaceCharges(
+            listOf(part(500L, needsDecrypt = true, archive = true)),
+            10,
+        )
+        assertEquals(1500L, archiveCache)
+    }
+
+    @Test
+    fun unpackCharges() {
+        assertEquals(
+            0L to 300L,
+            unpackSpaceCharges(selectedBytes = 300L),
+        )
+        assertEquals(
+            0L to 0L,
+            unpackSpaceCharges(selectedBytes = -1L),
+        )
+    }
+}
