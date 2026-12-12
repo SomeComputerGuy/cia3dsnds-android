@@ -117,7 +117,6 @@ import io.github.cia3ds.util.isNoSpaceError
 import io.github.cia3ds.util.isPackRomName
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.matchParts
-import io.github.cia3ds.util.panelLine
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.scanArchive
 import io.github.cia3ds.util.suggestedBundleFileName
