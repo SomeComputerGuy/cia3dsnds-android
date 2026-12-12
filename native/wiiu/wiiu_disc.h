@@ -76,7 +76,7 @@ struct WiiuTmd {
 
 struct WiiuCluster {
     uint32_t offsetSectors = 0; /* relative to partition start */
-    uint32_t size = 0;          /* bytes on disc */
+    uint32_t sizeSectors = 0;   /* plaintext size, in 0x8000 sectors like offsetSectors */
     uint8_t hashMode = 0; /* 0 raw, 1 raw stream, 2 hashed interleaved */
 };
 
@@ -215,10 +215,11 @@ int wiiuExtractFile(WudImage &image, const WiiuFst &fst,
                     const WiiuEnv &env, std::vector<uint8_t> &out,
                     bool &found);
 
-/* "<name>".." </name>" content of the first occurrence, for the flat
- * meta.xml/app.xml documents Cemu parses with an XML parser. Values
- * are taken verbatim (no entity decoding beyond the five standard
- * ones); false when the tag is absent or unterminated. */
+/* "<name ...>".." </name>" content of the first occurrence, for the flat
+ * meta.xml/app.xml documents Cemu parses with an XML parser (real
+ * discs put attributes on the tags); values are taken verbatim (no
+ * entity decoding beyond the five standard ones); false when the tag
+ * is absent or unterminated. */
 bool wiiuXmlTag(const std::string &xml, const char *tag, std::string &out);
 
 /* Hex parse for app.xml title_id/title_version (both hex there). */

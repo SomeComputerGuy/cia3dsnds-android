@@ -170,15 +170,40 @@ int loadProvenDisc(OpenDisc &disc, const WiiuKey &discKey,
  * title's first FST block for its title key. The winning candidate
  * is always re-proven by the full parse before use. */
 
+/* The title ID in a GM partition's name: the 16 hex digits right
+ * after the 2-letter prefix. Real discs pad the name past the ID
+ * ("GM0005000010143500000000000000" measured on a Wind Waker HD
+ * dump, as with the UP partition next to it); anything shorter or
+ * non-hex carries no ID. */
+bool gmPartitionTitleId(const std::string &name, uint64_t &out) {
+    if (!startsWith(name, "GM") || name.size() < 18) return false;
+    uint64_t id = 0;
+    for (size_t i = 2; i < 18; i++) {
+        char c = name[i];
+        unsigned digit;
+        if (c >= '0' && c <= '9') digit = (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') digit = (unsigned)(c - 'A' + 10);
+        else return false;
+        id = (id << 4) | digit;
+    }
+    out = id;
+    return true;
+}
+
 /* The GM title ID a candidate's stored TID is matched against: the
- * ticket's title ID, plus the TMD's when one was read (on a real
- * disc the two agree; accepting either only widens the direct
- * trial, and the FST magic still decides). */
+ * ticket's title ID, plus the TMD's when one was read and the one in
+ * the partition name (on a real disc all three agree; accepting any
+ * of them only widens the direct trial, and the FST magic still
+ * decides). */
 bool candidateMatchesGm(const WiiuCandidate &candidate,
                         const GmVolume &gm) {
     if (candidate.titleId == 0) return false;
     if (candidate.titleId == gm.ticket.titleId) return true;
-    return gm.hasTmd && candidate.titleId == gm.tmd.titleId;
+    if (gm.hasTmd && candidate.titleId == gm.tmd.titleId) return true;
+    uint64_t partitionTitleId = 0;
+    return gmPartitionTitleId(gm.partitionName, partitionTitleId) &&
+           candidate.titleId == partitionTitleId;
 }
 
 /* One GM title's matched key. `titleKey` is a scratch copy owned by
