@@ -1035,6 +1035,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             doc?.length()?.takeIf { it > 0 } ?: -1L
         }.getOrDefault(-1L)
 
+        // A .wua before the bundle-name route below: an incoming
+        // delivery forwards here with knownBundle set, and a .wua
+        // must still reach its own lister, never the 3DS one.
+        if (name.lowercase(Locale.ROOT).endsWith(".wua")) {
+            return resolveWuaIo(uri, name, size)
+        }
         // A bundle opens the unpack list whatever chooser picked
         // it: every chooser accepts every part type (installPart
         // sorts parts into their slots; a bundle has no slot).
@@ -1063,9 +1069,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // disc, and an archive holding one NUS title folder lands
         // as that title (staged whole by the job). None of them
         // reaches the 3DS preview/sniff below.
-        if (name.lowercase(Locale.ROOT).endsWith(".wua")) {
-            return resolveWuaIo(uri, name, size)
-        }
         if (name.isWiiuImageName()) {
             return resolveWiiuDiscIo(uri, name, size)
         }

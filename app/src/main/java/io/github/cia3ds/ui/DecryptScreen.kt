@@ -5453,6 +5453,9 @@ private suspend fun sniffDirectNds(ctx: Context, uri: Uri): NdsSniffResult =
 internal suspend fun isIncomingBundle(ctx: Context, uri: Uri): Boolean {
     val name = DocumentFile.fromSingleUri(ctx, uri)?.name ?: uri.lastPathSegment
     if (name != null && name.isBundleName()) return true
+    // A .wua is a bundle too: it forwards to the Pack tab, whose
+    // pick routes it by name to the .wua lister (see PackScreen).
+    if (name != null && name.lowercase(Locale.ROOT).endsWith(".wua")) return true
     return runCatchingCancellable { Cia3ds.get(ctx).isBundlePrefix(uri) }
         .getOrDefault(false)
 }
