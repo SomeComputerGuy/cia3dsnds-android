@@ -4,14 +4,16 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Base64
-import io.github.cia3ds.wiiu.StreamTooLargeException
-import io.github.cia3ds.wiiu.readBytesCapped
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.URI
 import java.net.URISyntaxException
 import java.util.concurrent.atomic.AtomicReference
@@ -49,7 +51,6 @@ enum class UrlFetchErrorKind {
     Offline,
     RedirectNoLocation,
     TooManyRedirects,
-    TooLarge,
     Http,
     Failed,
 }
@@ -57,27 +58,27 @@ enum class UrlFetchErrorKind {
 class UrlFetchException(val kind: UrlFetchErrorKind, val httpCode: Int = 0) :
     IOException("fetch failed")
 
-// Fetches a URL's bytes. https only: credentials would go over
+// Fetches a URL as a stream. https only: credentials would go over
 // the wire in clear on http, so http (and https redirects to
 // http, or to another origin carrying the credentials) are
 // refused. The platform TLS validation does the authentication;
-// there are no trust overrides and no pinning. The body is capped
-// at the caller's maxBytes; the bytes are returned as fetched
-// (a gzip body stays gzipped for the caller's own importer).
-// Cancellation disconnects the in-flight connection, which is
-// what stops a blocking read a trickling server would otherwise
-// hold open; the failure handed back is a typed
-// UrlFetchException, never text.
-suspend fun fetchUrlBytes(
+// there are no trust overrides and no pinning. The body is not
+// buffered or decoded (a gzip body stays gzipped): closing the
+// returned stream disconnects the connection, and the caller
+// caps what it reads from it while streaming, exactly as it
+// would a file. Cancellation disconnects the in-flight
+// connection, which is what stops a blocking read a trickling
+// server would otherwise hold open; the failure handed back
+// before the body starts is a typed UrlFetchException, never
+// text.
+suspend fun fetchUrlStream(
     context: Context,
     url: String,
     auth: UrlAuth,
-    maxBytes: Int,
-): Result<ByteArray> =
-    fetchUrlBytes(
+): Result<InputStream> =
+    fetchUrlStream(
         url = url,
         auth = auth,
-        maxBytes = maxBytes,
         openConnection = { uri -> uri.toURL().openConnection() as HttpsURLConnection },
         isOnline = { isOnline(context) },
     )
@@ -87,56 +88,98 @@ suspend fun fetchUrlBytes(
 // encodes with android.util.Base64 (which a plain JVM test
 // cannot run) and asks the ConnectivityManager, a test hands
 // back a fake connection, its own encoder and its own answer.
-// Cancellation propagates; every other failure becomes a Result
-// failure with a typed, credential-free error.
-internal suspend fun fetchUrlBytes(
+// Cancellation propagates; every other failure before the body
+// starts becomes a Result failure with a typed,
+// credential-free error.
+internal suspend fun fetchUrlStream(
     url: String,
     auth: UrlAuth,
-    maxBytes: Int,
     openConnection: (URI) -> HttpsURLConnection,
     encodeBasic: (ByteArray) -> String = { credentials ->
         Base64.encodeToString(credentials, Base64.NO_WRAP)
     },
     isOnline: () -> Boolean = { true },
-): Result<ByteArray> {
+): Result<InputStream> {
     val active = AtomicReference<HttpsURLConnection?>(null)
     // Cancelling the caller cannot interrupt a blocking socket
-    // read on its own; disconnecting the connection can.
+    // read on its own; disconnecting the connection can. The
+    // registration moves to the returned stream, which disposes
+    // it on close.
     val job: Job? = currentCoroutineContext()[Job]
     val registration = job?.invokeOnCompletion { active.get()?.disconnect() }
-    return try {
+    val connection = try {
         withContext(Dispatchers.IO) {
             try {
-                Result.success(
-                    downloadHttps(url, auth, maxBytes, openConnection, encodeBasic, isOnline, active)
-                )
+                openHttpsStream(url, auth, openConnection, encodeBasic, isOnline, active)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: UrlFetchException) {
-                Result.failure(e)
+                throw e
             } catch (e: Exception) {
-                Result.failure(UrlFetchException(UrlFetchErrorKind.Failed))
+                throw UrlFetchException(UrlFetchErrorKind.Failed)
             }
         }
-    } finally {
+    } catch (e: CancellationException) {
         registration?.dispose()
+        throw e
+    } catch (e: UrlFetchException) {
+        registration?.dispose()
+        return Result.failure(e)
+    }
+    val raw = try {
+        connection.inputStream.also { currentCoroutineContext().ensureActive() }
+    } catch (e: CancellationException) {
+        registration?.dispose()
+        active.compareAndSet(connection, null)
+        connection.disconnect()
+        throw e
+    } catch (e: Exception) {
+        registration?.dispose()
+        active.compareAndSet(connection, null)
+        connection.disconnect()
+        return Result.failure(UrlFetchException(UrlFetchErrorKind.Failed))
+    }
+    return Result.success(FetchStream(raw, connection, registration))
+}
+
+// The connection's stream with the cancellation registration on
+// it: closing it (the caller owns the stream) ends the
+// registration and disconnects the connection.
+private class FetchStream(
+    raw: InputStream,
+    private val connection: HttpsURLConnection,
+    private val registration: DisposableHandle?,
+) : FilterInputStream(raw) {
+    override fun close() {
+        registration?.dispose()
+        try {
+            super.close()
+        } finally {
+            connection.disconnect()
+        }
     }
 }
 
-private fun downloadHttps(
+private suspend fun openHttpsStream(
     url: String,
     auth: UrlAuth,
-    maxBytes: Int,
     openConnection: (URI) -> HttpsURLConnection,
     encodeBasic: (ByteArray) -> String,
     isOnline: () -> Boolean,
     active: AtomicReference<HttpsURLConnection?>,
-): ByteArray {
+): HttpsURLConnection {
     if (!isOnline()) throw UrlFetchException(UrlFetchErrorKind.Offline)
     var current = parseHttps(url)
     var currentAuth = auth
     var redirects = 0
     while (true) {
+        // Cancel can land between iterations, after the previous
+        // connection's finally cleared `active`: the completion
+        // handler then had nothing to disconnect, so recheck
+        // here and again once this connection is the active one,
+        // or a cancelled fetch would still issue its next request
+        // and hand its body to a dead job.
+        currentCoroutineContext().ensureActive()
         val connection = openConnection(current).apply {
             connectTimeout = TIMEOUT_MS
             readTimeout = TIMEOUT_MS
@@ -145,16 +188,27 @@ private fun downloadHttps(
             when (val a = currentAuth) {
                 UrlAuth.None -> Unit
                 is UrlAuth.Basic -> {
+                    // The one mutable credential copy: wipe it
+                    // once encoded, on every path.
                     val credentials = "${a.username}:${a.password}"
                         .toByteArray(Charsets.UTF_8)
-                    setRequestProperty("Authorization", "Basic ${encodeBasic(credentials)}")
+                    try {
+                        setRequestProperty(
+                            "Authorization",
+                            "Basic ${encodeBasic(credentials)}",
+                        )
+                    } finally {
+                        credentials.fill(0)
+                    }
                 }
                 is UrlAuth.Bearer ->
                     setRequestProperty("Authorization", "Bearer ${a.token}")
             }
         }
         active.set(connection)
+        var returned = false
         try {
+            currentCoroutineContext().ensureActive()
             val code = connection.responseCode
             if (code in 300..399) {
                 val location = connection.getHeaderField("Location")
@@ -170,14 +224,13 @@ private fun downloadHttps(
             if (code !in 200..299) {
                 throw UrlFetchException(UrlFetchErrorKind.Http, code)
             }
-            try {
-                return connection.inputStream.use { it.readBytesCapped(maxBytes) }
-            } catch (e: StreamTooLargeException) {
-                throw UrlFetchException(UrlFetchErrorKind.TooLarge)
-            }
+            returned = true
+            return connection
         } finally {
-            active.compareAndSet(connection, null)
-            connection.disconnect()
+            if (!returned) {
+                active.compareAndSet(connection, null)
+                connection.disconnect()
+            }
         }
     }
 }

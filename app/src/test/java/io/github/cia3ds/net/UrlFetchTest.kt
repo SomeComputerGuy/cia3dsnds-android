@@ -3,8 +3,12 @@ package io.github.cia3ds.net
 import io.github.cia3ds.wiiu.KeyFilesRead
 import io.github.cia3ds.wiiu.readKeyFiles
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
@@ -19,6 +23,7 @@ import java.net.URI
 import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPOutputStream
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
@@ -43,6 +48,7 @@ class UrlFetchTest {
 
         val requestHeaders = LinkedHashMap<String, String>()
         var onDisconnect: () -> Unit = {}
+        var onLocation: () -> Unit = {}
 
         override fun setRequestProperty(key: String, value: String) {
             requestHeaders[key] = value
@@ -51,7 +57,12 @@ class UrlFetchTest {
         override fun getResponseCode(): Int = code
 
         override fun getHeaderField(name: String): String? =
-            if (name.equals("Location", ignoreCase = true)) location else null
+            if (name.equals("Location", ignoreCase = true)) {
+                onLocation()
+                location
+            } else {
+                null
+            }
 
         override fun getInputStream(): InputStream =
             bodyStream ?: ByteArrayInputStream(body)
@@ -93,15 +104,17 @@ class UrlFetchTest {
         }
     }
 
-    private val bigCap = 1024 * 1024
+    // Reads a fetched stream whole, as a test double for a caller
+    // that consumes bytes directly.
+    private fun Result<InputStream>.bodyBytes(): ByteArray =
+        getOrThrow().use { it.readBytes() }
 
     @Test
     fun httpUrlIsRefusedBeforeAnyConnection() = runBlocking {
         var opened = false
-        val result = fetchUrlBytes(
+        val result = fetchUrlStream(
             "http://example.test/keys.txt",
             UrlAuth.None,
-            bigCap,
             openConnection = {
                 opened = true
                 throw AssertionError("must not connect")
@@ -117,10 +130,9 @@ class UrlFetchTest {
     @Test
     fun offlineIsItsOwnErrorBeforeAnyConnection() = runBlocking {
         var opened = false
-        val result = fetchUrlBytes(
+        val result = fetchUrlStream(
             "https://example.test/keys.txt",
             UrlAuth.None,
-            bigCap,
             openConnection = {
                 opened = true
                 throw AssertionError("must not connect")
@@ -147,13 +159,12 @@ class UrlFetchTest {
             code = 200,
             body = "aabbcc\n".toByteArray(Charsets.UTF_8),
         )
-        val result = fetchUrlBytes(
+        val result = fetchUrlStream(
             "https://first.test/keys.txt",
             UrlAuth.Bearer("secret-token"),
-            bigCap,
             opener(seen, first, second),
         )
-        assertArrayEquals("aabbcc\n".toByteArray(Charsets.UTF_8), result.getOrThrow())
+        assertArrayEquals("aabbcc\n".toByteArray(Charsets.UTF_8), result.bodyBytes())
         assertEquals("Bearer secret-token", first.requestHeaders["Authorization"])
         assertFalse(second.requestHeaders.containsKey("Authorization"))
         assertEquals(2, seen.size)
@@ -172,13 +183,12 @@ class UrlFetchTest {
             code = 200,
             body = "ok\n".toByteArray(Charsets.UTF_8),
         )
-        val result = fetchUrlBytes(
+        val result = fetchUrlStream(
             "https://first.test/keys.txt",
             UrlAuth.Bearer("secret-token"),
-            bigCap,
             opener(seen, first, second),
         )
-        assertArrayEquals("ok\n".toByteArray(Charsets.UTF_8), result.getOrThrow())
+        assertArrayEquals("ok\n".toByteArray(Charsets.UTF_8), result.bodyBytes())
         assertEquals("Bearer secret-token", second.requestHeaders["Authorization"])
     }
 
@@ -195,13 +205,12 @@ class UrlFetchTest {
             code = 200,
             body = "aabbcc\n".toByteArray(Charsets.UTF_8),
         )
-        val result = fetchUrlBytes(
+        val result = fetchUrlStream(
             "https://nas.example/keys.txt",
             UrlAuth.Bearer("secret-token"),
-            bigCap,
             opener(seen, first, second),
         )
-        assertArrayEquals("aabbcc\n".toByteArray(Charsets.UTF_8), result.getOrThrow())
+        assertArrayEquals("aabbcc\n".toByteArray(Charsets.UTF_8), result.bodyBytes())
         assertFalse(second.requestHeaders.containsKey("Authorization"))
     }
 
@@ -217,22 +226,20 @@ class UrlFetchTest {
             code = 200,
             body = "ok\n".toByteArray(Charsets.UTF_8),
         )
-        val result = fetchUrlBytes(
+        val result = fetchUrlStream(
             "https://first.test/keys.txt",
             UrlAuth.Bearer("secret-token"),
-            bigCap,
             opener(mutableListOf(), first, second),
         )
-        assertArrayEquals("ok\n".toByteArray(Charsets.UTF_8), result.getOrThrow())
+        assertArrayEquals("ok\n".toByteArray(Charsets.UTF_8), result.bodyBytes())
         assertEquals("Bearer secret-token", second.requestHeaders["Authorization"])
     }
 
     @Test
     fun hostlessHttpsUrlIsInvalidNotNotHttps() = runBlocking {
-        val result = fetchUrlBytes(
+        val result = fetchUrlStream(
             "https:///keys.txt",
             UrlAuth.None,
-            bigCap,
             openConnection = { throw AssertionError("must not connect") },
         )
         assertEquals(
@@ -249,10 +256,9 @@ class UrlFetchTest {
             code = 302,
             location = "http://first.test/keys.txt",
         )
-        val result = fetchUrlBytes(
+        val result = fetchUrlStream(
             "https://first.test/keys.txt",
             UrlAuth.Bearer("secret-token"),
-            bigCap,
             opener(seen, first),
         )
         assertEquals(
@@ -272,38 +278,47 @@ class UrlFetchTest {
             code = 200,
             body = "ok\n".toByteArray(Charsets.UTF_8),
         )
-        val result = fetchUrlBytes(
+        var captured: ByteArray? = null
+        val result = fetchUrlStream(
             "https://first.test/keys.txt",
             UrlAuth.Basic("user", "p@ss"),
-            bigCap,
             opener(mutableListOf(), only),
             encodeBasic = { credentials ->
+                captured = credentials
                 java.util.Base64.getEncoder().encodeToString(credentials)
             },
         )
-        assertArrayEquals("ok\n".toByteArray(Charsets.UTF_8), result.getOrThrow())
+        assertArrayEquals("ok\n".toByteArray(Charsets.UTF_8), result.bodyBytes())
         val expected = java.util.Base64.getEncoder()
             .encodeToString("user:p@ss".toByteArray(Charsets.UTF_8))
         assertEquals("Basic $expected", only.requestHeaders["Authorization"])
+        // The mutable credential copy is wiped once encoded.
+        assertTrue(captured!!.all { it == 0.toByte() })
     }
 
+    // The URL import path's second half, streaming: fetched bytes
+    // go to the same content-sniffing importer as the key-file
+    // picker, which refuses an over-cap text body while streaming
+    // (its 1 MiB text cap), instead of the fetcher buffering the
+    // whole body first. The importer closes the stream, which
+    // disconnects the connection.
     @Test
-    fun bodyOverTheCallersCapIsRefused() = runBlocking {
+    fun oversizedTextStreamIsRefusedByTheImporter() = runBlocking {
+        var disconnected = false
         val big = FakeConnection(
             URL("https://first.test/keys.txt"),
             code = 200,
-            body = ByteArray(9) { 'a'.code.toByte() },
+            body = ByteArray(2 * 1024 * 1024) { 'a'.code.toByte() },
         )
-        val result = fetchUrlBytes(
+        big.onDisconnect = { disconnected = true }
+        val stream = fetchUrlStream(
             "https://first.test/keys.txt",
             UrlAuth.None,
-            8,
             opener(mutableListOf(), big),
-        )
-        assertEquals(
-            UrlFetchErrorKind.TooLarge,
-            (result.exceptionOrNull() as UrlFetchException).kind,
-        )
+        ).getOrThrow()
+        val read = readKeyFiles(listOf("keys.txt" to { stream })) { _, _ -> null }
+        assertEquals(KeyFilesRead.TextTooLarge, read)
+        assertTrue(disconnected)
     }
 
     @Test
@@ -312,10 +327,9 @@ class UrlFetchTest {
             URL("https://first.test/keys.txt?token=secret-token"),
             code = 404,
         )
-        val result = fetchUrlBytes(
+        val result = fetchUrlStream(
             "https://first.test/keys.txt?token=secret-token",
             UrlAuth.Bearer("secret-token"),
-            bigCap,
             opener(mutableListOf(), missing),
         )
         val error = result.exceptionOrNull() as UrlFetchException
@@ -350,13 +364,17 @@ class UrlFetchTest {
             disconnected = true
             latch.countDown()
         }
-        val job = async {
-            fetchUrlBytes(
+        // On IO, like the real importer's read: the blocking
+        // read must not sit on the cancelling thread.
+        val job = async(Dispatchers.IO) {
+            fetchUrlStream(
                 "https://first.test/keys.txt",
                 UrlAuth.None,
-                bigCap,
                 opener(mutableListOf(), fake),
-            )
+            ).getOrThrow().use { it.readBytes() }
+            // A caller that checks cancellation after its read
+            // (the importer and the URL-import path both do).
+            currentCoroutineContext().ensureActive()
         }
         delay(300)
         job.cancel()
@@ -370,6 +388,44 @@ class UrlFetchTest {
             assertTrue(cancelled)
         }
         assertTrue(disconnected)
+    }
+
+    // Cancel lands after the redirect response but before the
+    // next request: the previous connection is already cleared
+    // from `active`, so the completion handler disconnects
+    // nothing; the loop-top recheck is what stops the next
+    // request from being issued at all.
+    @Test
+    fun cancellationBetweenRedirectsIssuesNoNextRequest() = runBlocking {
+        val seen = mutableListOf<FakeConnection>()
+        val first = FakeConnection(
+            URL("https://first.test/keys.txt"),
+            code = 302,
+            location = "/other/keys.txt",
+        )
+        val second = FakeConnection(
+            URL("https://first.test/other/keys.txt"),
+            code = 200,
+            body = "ok\n".toByteArray(Charsets.UTF_8),
+        )
+        val selfJob = AtomicReference<Job?>(null)
+        first.onLocation = { selfJob.get()?.cancel() }
+        val job = async {
+            selfJob.set(currentCoroutineContext()[Job])
+            fetchUrlStream(
+                "https://first.test/keys.txt",
+                UrlAuth.None,
+                opener(seen, first, second),
+            )
+        }
+        val cancelled = try {
+            job.await()
+            false
+        } catch (e: CancellationException) {
+            true
+        }
+        assertTrue(cancelled)
+        assertEquals(1, seen.size)
     }
 
     // The URL import path's second half: fetched bytes go to the
@@ -386,23 +442,30 @@ class UrlFetchTest {
             GZIPOutputStream(out).use { it.write(plain) }
         }.toByteArray()
 
-        val only = FakeConnection(
+        val rawFake = FakeConnection(
             URL("https://first.test/keys.txt.gz"),
             code = 200,
             body = gzipped,
         )
-        val fetched = fetchUrlBytes(
+        val rawFetched = fetchUrlStream(
             "https://first.test/keys.txt.gz",
             UrlAuth.None,
-            bigCap,
-            opener(mutableListOf(), only),
-        ).getOrThrow()
+            opener(mutableListOf(), rawFake),
+        ).bodyBytes()
         // Still gzipped on arrival: decoding is the importer's job.
-        assertArrayEquals(gzipped, fetched)
+        assertArrayEquals(gzipped, rawFetched)
 
-        val read = readKeyFiles(
-            listOf("keys.txt.gz" to { ByteArrayInputStream(fetched) }),
-        ) { _, _ -> null }
+        val fake = FakeConnection(
+            URL("https://first.test/keys.txt.gz"),
+            code = 200,
+            body = gzipped,
+        )
+        val stream = fetchUrlStream(
+            "https://first.test/keys.txt.gz",
+            UrlAuth.None,
+            opener(mutableListOf(), fake),
+        ).getOrThrow()
+        val read = readKeyFiles(listOf("keys.txt.gz" to { stream })) { _, _ -> null }
         val success = read as KeyFilesRead.Success
         assertEquals(listOf(keyOne, keyTwo), success.items.map { it.parsed.key })
     }

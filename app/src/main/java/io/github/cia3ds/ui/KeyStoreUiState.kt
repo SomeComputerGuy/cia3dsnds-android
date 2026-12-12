@@ -11,16 +11,17 @@ import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.net.UrlAuth
 import io.github.cia3ds.net.UrlFetchErrorKind
 import io.github.cia3ds.net.UrlFetchException
-import io.github.cia3ds.net.fetchUrlBytes
+import io.github.cia3ds.net.fetchUrlStream
 import io.github.cia3ds.wiiu.KeyFilesRead
 import io.github.cia3ds.wiiu.ParseResult
 import io.github.cia3ds.wiiu.WiiuKeyParser
 import io.github.cia3ds.wiiu.WiiuKeyStore
-import io.github.cia3ds.wiiu.WiiuVaultParser
 import io.github.cia3ds.wiiu.readKeyFiles
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,7 +30,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayInputStream
 
 // One result message from a key-store operation, handed from the
 // view model to whichever screen is composed when it lands.
@@ -80,7 +80,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     val downloadSucceeded: StateFlow<Boolean> = _downloadSucceeded.asStateFlow()
 
     // The running download, so its Cancel can stop it: cancelling
-    // the job disconnects the connection (see fetchUrlBytes),
+    // the job disconnects the connection (see fetchUrlStream),
     // which is what unblocks a trickling server's read.
     private var downloadJob: Job? = null
 
@@ -220,11 +220,12 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     }
 
     // Fetches, parses and stores in this one coroutine. The
-    // fetched bytes go to the same content-sniffing reader as
+    // fetched stream goes to the same content-sniffing reader as
     // the key-file picker (text, gzip and vault packages alike),
-    // capped at the vault import's own decompressed cap, so a
-    // download over that cap is refused before it is read. On
-    // any failure the dialog stays up with its fields intact:
+    // which caps each format while streaming (text at 1 MiB, a
+    // vault at its decompressed cap), so nothing is buffered
+    // whole here first. On any failure the dialog stays up with
+    // its fields intact:
     // urlError carries the message there (the typed fetch error
     // mapped to a string, or the store-failure text when the
     // download worked but the keys could not be saved). Only a
@@ -246,18 +247,13 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         val job = launchOp {
             _downloading.value = true
             try {
-                val result = fetchUrlBytes(
-                    appContext,
-                    url,
-                    auth,
-                    WiiuVaultParser.MAX_DECOMPRESSED_BYTES,
-                )
+                val result = fetchUrlStream(appContext, url, auth)
                 result.fold(
-                    onSuccess = { bytes ->
+                    onSuccess = { stream ->
                         val read = try {
                             withContext(Dispatchers.IO) {
                                 readKeyFiles(
-                                    listOf(host to { ByteArrayInputStream(bytes) }),
+                                    listOf(host to { stream }),
                                 ) { encrypted, titleId ->
                                     try {
                                         Cia3ds.get(appContext)
@@ -274,6 +270,12 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                         } catch (e: Exception) {
                             KeyFilesRead.ReadFailed
                         }
+                        // A cancel that landed while the importer
+                        // was reading surfaces there as a failed
+                        // read (the disconnect ends its blocking
+                        // read); a cancelled download reports
+                        // nothing and stores nothing.
+                        currentCoroutineContext().ensureActive()
                         when (read) {
                             is KeyFilesRead.Success -> {
                                 val stored = try {
@@ -341,8 +343,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                 appContext.getString(R.string.wiiu_download_redirect_no_location)
             UrlFetchErrorKind.TooManyRedirects ->
                 appContext.getString(R.string.wiiu_download_too_many_redirects)
-            UrlFetchErrorKind.TooLarge ->
-                appContext.getString(R.string.wiiu_download_too_large)
             UrlFetchErrorKind.Http ->
                 appContext.getString(R.string.wiiu_download_http_failed, error.httpCode)
             UrlFetchErrorKind.Failed ->
