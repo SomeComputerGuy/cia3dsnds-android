@@ -480,8 +480,14 @@ jobject list_bundle_result(JNIEnv *env, jint inFd) {
             push_none("metadata");
         } else if (ends_with_rom_extension(entry.name)) {
             SniffedMetadata sniff;
+            /* want_needs_seed=false: this enrichment keeps only
+             * title_id/kind/version/container/already_decrypted/
+             * is_twl, so paying the ticket title-key derivation and
+             * a decrypt per encrypted content for a needs_seed
+             * verdict nobody reads would walk every content header
+             * of an all-clear encrypted CIA under g_process_mutex. */
             if (sniff_metadata_at_offset(inFd, entry.offset, entry.size,
-                                         sniff)
+                                         sniff, false)
                 && sniff.valid) {
                 title_ids.push_back(sniff.title_id);
                 kinds.push_back(kind_to_suffix(
