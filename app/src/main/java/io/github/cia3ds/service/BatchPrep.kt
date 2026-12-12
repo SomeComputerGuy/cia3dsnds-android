@@ -168,7 +168,9 @@ private fun listChildren(ctx: Context, targetDir: DocumentFile): List<ListedChil
 // per prep and reused for every item. A listing failure reads as an
 // empty folder; the service's createFile at the item's start (its
 // own uniquifying) is the backstop then.
-private fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> =
+// Internal for the Pack unpack job, which uniquifies its entry
+// names against the same one-query listing.
+internal fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> =
     listChildren(ctx, targetDir)?.mapNotNull { child ->
         child.name.lowercase(Locale.ROOT)
     }?.toSet() ?: targetDir.listFiles()
