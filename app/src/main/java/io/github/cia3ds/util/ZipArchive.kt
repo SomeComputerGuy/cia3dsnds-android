@@ -1628,10 +1628,10 @@ internal suspend fun extractZipEntryToTemp(
             sessionSeekableZip(session, zipUri) { openSeekableZip(ctx, zipUri) }
         }
     } catch (e: ZipScanRefusal) {
-        runCatching { tmp.delete() }
+        session.dropTempFile(tmp)
         return ArchiveExtract.Refused(e.refusal)
     } catch (t: CancellationException) {
-        runCatching { tmp.delete() }
+        session.dropTempFile(tmp)
         throw t
     } catch (t: Throwable) {
         // Opening/enumerating the seekable reader failed past
@@ -1639,18 +1639,18 @@ internal suspend fun extractZipEntryToTemp(
         // directory enumeration): an unclassified raw failure
         // here would escape past the temp delete and the
         // refusal mapping every other extract failure takes.
-        runCatching { tmp.delete() }
+        session.dropTempFile(tmp)
         return ArchiveExtract.Refused(zipExtractRefusal(t))
     }
     if (seekable != null) {
         found = try {
             copyFromZip(seekable)
         } catch (t: CancellationException) {
-            runCatching { tmp.delete() }
+            session.dropTempFile(tmp)
             throw t
         } catch (t: Throwable) {
             refusal = zipExtractRefusal(t)
-            runCatching { tmp.delete() }
+            session.dropTempFile(tmp)
             false
         }
     }
@@ -1680,19 +1680,19 @@ internal suspend fun extractZipEntryToTemp(
             }
         } catch (t: ZipCopyLimitExceeded) {
             refusal = t.settledRefusal ?: zipCopyLimitRefusal(entrySize)
-            runCatching { tmp.delete() }
+            session.dropTempFile(tmp)
             false
         } catch (t: CancellationException) {
-            runCatching { tmp.delete() }
+            session.dropTempFile(tmp)
             throw t
         } catch (t: Throwable) {
             refusal = zipExtractRefusal(t)
-            runCatching { tmp.delete() }
+            session.dropTempFile(tmp)
             false
         }
     }
     if (found != true) {
-        runCatching { tmp.delete() }
+        session.dropTempFile(tmp)
         return ArchiveExtract.Refused(refusal)
     }
     return ArchiveExtract.Extracted(tmp)
