@@ -151,7 +151,7 @@ bool nds_info_from_header_banner(const uint8_t *hdr, size_t hdr_len,
 /* The "key=value" lines nativeNdsInfo returns, '\n'-separated. */
 std::string nds_format_info(const NdsInfo &info);
 
-/* The truncated-dump check both process paths need, from the sniff
+/* The truncated-dump check the process paths need, from the sniff
  * info alone: a truncated sniff (info.truncated, the file stops
  * before its 0x4000 header or the secure words its header needs)
  * or a file shorter than the used size its header claims
@@ -160,8 +160,8 @@ std::string nds_format_info(const NdsInfo &info);
  * info.dsi_area_missing explains why the 0x210 size was folded back
  * to the 0x80 one), else logs the reason (when log is non-null) and
  * returns 23. nds_process_staged runs it before opening the staged
- * file; the ops-0 direct copy in the JNI layer, which never stages,
- * runs it on the info from its pre-copy re-sniff of the input fd. */
+ * file, on the info from the caller's sniff of that same staged
+ * copy (every op set stages, ops 0 included). */
 int nds_check_complete(const NdsInfo &info,
                        const std::function<void(const std::string &)> &log);
 

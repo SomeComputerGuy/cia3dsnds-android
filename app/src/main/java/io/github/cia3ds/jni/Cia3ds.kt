@@ -500,19 +500,23 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // inputSizeBytes is the size the caller already knows for this
     // input (the BatchItem's inputSizeBytes: the pick-time provider
     // query for a direct file, the archive entry's recorded size
-    // for an archive item), handed to nativeProcessNds as its
-    // pipe-staging progress hint: a pipe-backed (non-regular) fd
-    // carries no size fstat can read, so the staging leg has no
-    // denominator unless a known size supplies one. -1 (or any
-    // non-positive value) means unknown: native then posts no
-    // staging percentage at all instead of inventing movement for
-    // a stream of unknown length. A hint only -- native never
-    // checks the streamed byte count against it, so a size that
-    // drifted cannot fail a good copy, and a regular file (an
-    // extracted archive temp, say) never consults it at all.
-    // Re-querying the provider here, per item, would only repeat
-    // the pick's query -- and answer nothing at all for a file://
-    // archive temp no provider serves.
+    // for an archive item), handed to nativeProcessNds for its
+    // pipe-backed staging: a pipe-backed (non-regular) fd carries
+    // no size fstat can read, so the staging leg has no progress
+    // denominator unless a known size supplies one -- and native
+    // also verifies the streamed byte count against it, failing the
+    // staging as a read error when the provider ends early or runs
+    // past the size it reported, instead of staging a truncated
+    // file under a success verdict. A size that drifted since the
+    // pick therefore fails the copy (re-pick the input) where it
+    // once silently truncated; a regular file (an extracted archive
+    // temp, say) never consults it at all, verifying against its
+    // fstat size instead. -1 (or any non-positive value) means
+    // unknown: native posts no staging percentage and verifies no
+    // count (the staging copy is still capped at the cache volume's
+    // measured free space). Re-querying the provider here, per item,
+    // would only repeat the pick's query -- and answer nothing at
+    // all for a file:// archive temp no provider serves.
     private suspend fun processNds(
         input: Uri,
         output: Uri,
@@ -561,9 +565,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
         output: Uri,
         ops: Int,
         originalName: String,
-        // The caller-known input size for native's pipe-staging
-        // progress hint (see processNds): the batch service passes
-        // its item's inputSizeBytes, -1 when no size is known.
+        // The caller-known input size for native's pipe staging
+        // (see processNds): the batch service passes its item's
+        // inputSizeBytes, -1 when no size is known.
         inputSizeBytes: Long = -1L,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         processNds(input, output, ops, originalName, inputSizeBytes, progressEmit, logEmit)

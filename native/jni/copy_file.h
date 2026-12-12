@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -58,7 +59,13 @@
  * Copies retry EINTR, handle short writes, and verify the byte
  * count: a regular-file source (or a range) that delivers fewer
  * bytes than it holds fails as a read error instead of silently
- * truncating the destination. `flush` in CopyOptions asks for an
+ * truncating the destination, as does a non-regular source whose
+ * caller supplied its reported size as the expected count
+ * (copy_fd_to_path's `expected`). The *_to_path staging copies are
+ * additionally capped at the destination volume's measured free
+ * space (near the reported size when one is known), so a
+ * non-regular source that streams past every known size stops at
+ * the cap instead of filling the volume. `flush` in CopyOptions asks for an
  * fdatasync of a regular destination before success is reported, so
  * delayed writeback errors from FUSE/SAF providers (out of space,
  * filesystem file-size limits) surface here instead of at the
@@ -99,11 +106,22 @@ struct CopyOutcome {
  * (final-output copies only), `progress` receives 0..100 over the
  * bytes copied (only when the total is known), `cancelled` aborts
  * the copy between chunks and while a pipe-backed read or write is
- * stalled (the poll slices in copy_loop/write_all). */
+ * stalled (the poll slices in copy_loop/write_all), and
+ * `has_max_bytes` caps how many bytes this copy may write: a chunk
+ * that would take the copy past `max_bytes` is refused before it is
+ * written, as an ENOSPC write error, so a non-regular source that
+ * streams past every size its caller knows stops at the cap instead
+ * of filling the destination volume. The *_to_path staging helpers
+ * set the cap themselves (see staging_cap_bytes below); max_bytes is
+ * counted over this copy's own bytes, exactly like copy_loop's
+ * expected count, so a caller that already wrote a prefix passes the
+ * remaining allowance. */
 struct CopyOptions {
     bool flush = false;
     std::function<void(int)> progress;
     std::function<bool()> cancelled;
+    bool has_max_bytes = false;
+    uint64_t max_bytes = 0;
 };
 
 namespace copy_file_detail {
@@ -361,6 +379,21 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
         }
         if (n < 0) { out.error = errno; out.phase = CopyPhase::Read; return false; }
         if (n == 0) break;
+        if (opts.has_max_bytes) {
+            /* Refuse the chunk that crosses the cap before writing
+             * it: a write past the measured free space would fail
+             * ENOSPC inside write_all anyway, and a source streaming
+             * past its reported size stops here, at the cap, instead
+             * of after the volume filled. The subtraction form keeps
+             * the comparison overflow-free at any copied count. */
+            uint64_t already = out.copied - start_copied;
+            if (already > opts.max_bytes
+                || (uint64_t)n > opts.max_bytes - already) {
+                out.error = ENOSPC;
+                out.phase = CopyPhase::Write;
+                return false;
+            }
+        }
         if (!write_all(out_fd, buf.get(), (size_t)n, out, opts)) return false;
         if ((src_drops || dst_drops)
             && out.copied - start_copied - dropped >= kDropStride) {
@@ -392,6 +425,64 @@ inline uint64_t regular_size(int fd) {
     return (uint64_t)st.st_size;
 }
 
+/* Free bytes on the volume holding path (f_bavail blocks, so an
+ * unprivileged app's own share), walking up to the nearest existing
+ * ancestor when path itself does not exist yet -- the staging
+ * helpers measure before creating the destination file, whose parent
+ * work dir always exists. 0 when no ancestor stats: unmeasured, and
+ * the caller then sets no cap, leaving the write's own ENOSPC as the
+ * backstop (the destinations here are app-cache files, where statvfs
+ * on the parent cannot realistically fail). */
+inline uint64_t path_free_bytes(const std::string &path) {
+    std::string p = path;
+    for (;;) {
+        struct statvfs vfs;
+        if (statvfs(p.c_str(), &vfs) == 0) {
+            uint64_t block = (uint64_t)vfs.f_frsize;
+            uint64_t blocks = (uint64_t)vfs.f_bavail;
+            if (block != 0 && blocks > UINT64_MAX / block) return UINT64_MAX;
+            return blocks * block;
+        }
+        std::string::size_type slash = p.find_last_of('/');
+        if (slash == std::string::npos) return 0;
+        if (slash == 0) {
+            if (p.size() == 1) return 0;
+            p = "/";
+        } else p.resize(slash);
+    }
+}
+
+/* The byte cap for a staging copy to path: the volume's measured
+ * free bytes, brought down to near the reported source size (plus
+ * 1 MiB of slack for a report that rounds or stales a little) when
+ * one is known -- a provider that reports 1 KiB and streams
+ * gigabytes then refuses after ~1 MiB instead of filling the cache
+ * volume, where an unreported size keeps the whole free-space cap.
+ * Mirrors copyArchiveStage's capBytes (util/Archives.kt). 0 (no cap)
+ * when the free space could not be measured. */
+inline uint64_t staging_cap_bytes(const std::string &path, uint64_t reported) {
+    uint64_t free_bytes = path_free_bytes(path);
+    if (free_bytes == 0) return 0;
+    if (reported == 0) return free_bytes;
+    constexpr uint64_t kSlack = 1024 * 1024;
+    uint64_t near_reported = reported > UINT64_MAX - kSlack
+                                 ? UINT64_MAX
+                                 : reported + kSlack;
+    return free_bytes < near_reported ? free_bytes : near_reported;
+}
+
+/* Sets the staging cap on opts unless the caller already set one:
+ * the caller's explicit cap wins, the measured one is the default. */
+inline void apply_staging_cap(const std::string &path, uint64_t reported,
+                              CopyOptions &opts) {
+    if (opts.has_max_bytes) return;
+    uint64_t cap = staging_cap_bytes(path, reported);
+    if (cap != 0) {
+        opts.has_max_bytes = true;
+        opts.max_bytes = cap;
+    }
+}
+
 inline int open_dest(const std::string &path, CopyOutcome &out) {
     int dest = open(path.c_str(),
                     O_WRONLY | O_CREAT | O_TRUNC | O_LARGEFILE | O_CLOEXEC, 0600);
@@ -417,22 +508,37 @@ inline bool close_dest_checked(int dest, bool ok, CopyOutcome &out) {
 /* total_hint is the caller's best-known source size for a
  * non-regular source (a pipe-backed SAF fd whose provider reported
  * its size to Kotlin): it becomes out.total when fstat gives no
- * regular size, so progress (and only progress) has a denominator.
- * It is not passed to copy_loop as the expected count -- how many
- * bytes actually arrive stays unverified, exactly as for any
- * non-regular source, and the progress percentage is clamped at
- * 100 in copy_loop in case the hint undershoots. 0 (the default,
- * unknown) keeps the old behaviour: total 0, no progress posts. */
+ * regular size, so progress has a denominator. `expected` is that
+ * same reported size passed as the count copy_loop verifies the
+ * streamed bytes against when the source is not a regular file --
+ * the stage-then-trust callers (nds_jni.cpp's pipe staging) hand it
+ * over so a provider that ends its stream early fails as a read
+ * error instead of staging a truncated file under a success verdict;
+ * callers with no trustworthy reported size leave it 0 and keep the
+ * old unverified behaviour, the progress percentage clamped at 100
+ * in copy_loop in case the hint undershoots. A regular source always
+ * verifies against its fstat size, whatever either argument says.
+ * Either way the copy is capped at the destination volume's measured
+ * free space, brought down to near the reported/expected size when
+ * one is known (staging_cap_bytes), unless opts already carries a
+ * cap: these *_to_path copies stage into the app cache, where an
+ * endless non-regular stream must stop at the cap, not at ENOSPC
+ * with the volume full. */
 inline bool copy_fd_to_path(int fd, const std::string &path, CopyOutcome &out,
                             const CopyOptions &opts = {},
-                            uint64_t total_hint = 0) {
+                            uint64_t total_hint = 0, uint64_t expected = 0) {
     out = CopyOutcome{};
     if (fd < 0) { out.error = EBADF; return false; }
     uint64_t regular = copy_file_detail::regular_size(fd);
-    out.total = regular != 0 ? regular : total_hint;
+    uint64_t want = regular != 0 ? regular : expected;
+    out.total = want != 0 ? want : total_hint;
+    CopyOptions local_opts = opts;
+    copy_file_detail::apply_staging_cap(path, want != 0 ? want : total_hint,
+                                        local_opts);
     int dest = copy_file_detail::open_dest(path, out);
     if (dest < 0) return false;
-    bool ok = copy_file_detail::copy_loop(fd, dest, out, opts, regular, false, 0);
+    bool ok = copy_file_detail::copy_loop(fd, dest, out, local_opts, want,
+                                          false, 0);
     if (ok && opts.flush) ok = copy_file_detail::flush_dest(dest, out);
     out.ok = copy_file_detail::close_dest_checked(dest, ok, out);
     return out.ok;
@@ -444,11 +550,14 @@ inline bool copy_fd_to_path(int fd, const std::string &path, CopyOutcome &out,
  * rest of fd. Written for the one caller that exists -- the
  * pipe-backed sniff staging in nds_jni.cpp, whose fd is not a
  * regular file -- so the input's total size is unknown: out.total
- * stays 0, there is no progress total and no byte-count verification
- * (copy_loop only posts progress and only verifies when the expected
- * count is non-zero), and out.copied counts the prefix plus the rest
- * of the fd. The staged-file sniff downstream is what validates the
- * result. */
+ * stays 0, there is no progress total and no expected-count
+ * verification (copy_loop only verifies a non-zero expected count),
+ * and out.copied counts the prefix plus the rest of the fd. The
+ * staged-file sniff downstream is what validates the result. The
+ * copy is still capped (opts' cap when the caller set one, else the
+ * destination volume's measured free space), the prefix counting
+ * against it, so an endless provider stream stops at the cap instead
+ * of filling the cache volume. */
 inline bool copy_prefix_then_fd_to_path(int fd, const uint8_t *prefix,
                                         size_t prefix_len,
                                         const std::string &path,
@@ -456,6 +565,16 @@ inline bool copy_prefix_then_fd_to_path(int fd, const uint8_t *prefix,
                                         const CopyOptions &opts = {}) {
     out = CopyOutcome{};
     if (fd < 0) { out.error = EBADF; return false; }
+    CopyOptions local_opts = opts;
+    if (!local_opts.has_max_bytes) {
+        copy_file_detail::apply_staging_cap(path, 0, local_opts);
+    }
+    if (local_opts.has_max_bytes
+        && (uint64_t)prefix_len > local_opts.max_bytes) {
+        out.error = ENOSPC;
+        out.phase = CopyPhase::Write;
+        return false;
+    }
     int dest = copy_file_detail::open_dest(path, out);
     if (dest < 0) return false;
     bool ok = true;
@@ -468,24 +587,17 @@ inline bool copy_prefix_then_fd_to_path(int fd, const uint8_t *prefix,
                                          prefix_len, out, opts);
     }
     if (ok) {
-        ok = copy_file_detail::copy_loop(fd, dest, out, opts, 0,
+        /* The loop counts only its own bytes against the cap, so it
+         * gets what is left of the allowance after the prefix. */
+        if (local_opts.has_max_bytes) {
+            local_opts.max_bytes -= (uint64_t)prefix_len;
+        }
+        ok = copy_file_detail::copy_loop(fd, dest, out, local_opts, 0,
                                          false, 0);
     }
     if (ok && opts.flush) ok = copy_file_detail::flush_dest(dest, out);
     out.ok = copy_file_detail::close_dest_checked(dest, ok, out);
     return out.ok;
-}
-
-inline bool copy_fd_to_fd(int in_fd, int out_fd, CopyOutcome &out,
-                          const CopyOptions &opts = {}) {
-    out = CopyOutcome{};
-    if (in_fd < 0 || out_fd < 0) { out.error = EBADF; return false; }
-    out.total = copy_file_detail::regular_size(in_fd);
-    bool ok = copy_file_detail::copy_loop(in_fd, out_fd, out, opts, out.total,
-                                          false, 0);
-    if (ok && opts.flush) ok = copy_file_detail::flush_dest(out_fd, out);
-    out.ok = ok;
-    return ok;
 }
 
 inline bool copy_path_to_fd(const std::string &path, int fd, CopyOutcome &out,

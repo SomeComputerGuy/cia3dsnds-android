@@ -448,8 +448,9 @@ int nds_check_complete(const NdsInfo &info,
     }
     if (info.trim_size <= info.file_size) {
         /* The one finding a complete file can still carry: a DS-mode
-         * dump processed at its 0x80 NDS used size. Both process paths
-         * run this check exactly once, so the note is logged here. */
+         * dump processed at its 0x80 NDS used size. The staged
+         * process runs this check exactly once, so the note is
+         * logged here. */
         if (info.dsi_area_missing && log) {
             log("DSi area missing (DS-mode dump); processing as NDS");
         }
