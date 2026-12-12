@@ -130,7 +130,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
         log: NativeLogCallback?,
     ): Int
 
-    private external fun nativeListBundle(inFd: Int): BundleListResult?
+    private external fun nativeListBundle(
+        inFd: Int,
+        listCancel: NativeSniffCancelCallback,
+    ): BundleListResult?
 
     private external fun nativeIsBundlePrefix(prefix: ByteArray): Boolean
 
@@ -502,109 +505,101 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // same refusal the unpack job applies -- and null only when
     // the input cannot be opened at all. A caller cancellation
     // throws CancellationException, before and during the native
-    // walk alike: native error 13 is never returned as a result.
+    // walk alike: the walk polls this call's own token (below),
+    // never the global g_cancel, so a native error 13 is this
+    // caller's cancellation only when its own job is cancelled --
+    // with a live caller job it is returned as the list error,
+    // never read as this caller's cancellation.
     // This wrapper bypasses runNative like preview does: native
-    // serialises on g_process_mutex; listBundle clears the cancel
-    // flag under nativeJobMutex before calling, as its native
-    // side polls it.
+    // serialises on g_process_mutex.
     suspend fun listBundle(input: Uri): BundleList? {
-        // nativeListBundle polls the cancel flag, so this wrapper
-        // follows the ndsInfo pattern: drop any stale flag under
-        // nativeJobMutex with the isCancelled check after it, and
-        // route a caller cancel to nativeCancel while native runs
-        // (a bare fd block would leave a stop unheard until the
-        // walk and every enrichment sniff had finished).
-        nativeJobMutex.lock()
-        try {
-            runCatching { nativeClearCancel() }
-            if (currentCoroutineContext().job.isCancelled) {
-                throw CancellationException()
-            }
-        } finally {
-            nativeJobMutex.unlock()
-        }
+        // The list's own token polls the caller job's
+        // cancellation, never g_cancel (the ndsInfo pattern): the
+        // walk blocks on g_process_mutex behind a running job,
+        // and polling the global flag would let that job's stop
+        // -- or a stale flag a cancelled job left set -- abort
+        // this uncancelled pick, while routing the caller's
+        // cancel through nativeCancel would set the global flag
+        // under a running job and kill it. No nativeClearCancel
+        // either: nothing here polls the flag, and a stop pressed
+        // for a job queued behind this list must stay set for
+        // that job.
         val callerJob = currentCoroutineContext().job
-        val cancelJob = Job(callerJob)
-        val cancelHandle = cancelJob.invokeOnCompletion {
-            runCatching { nativeCancel() }
-        }
-        try {
-            val listed = withContext(Dispatchers.IO) {
-                val pfd = try {
-                    appCtx.contentResolver.openFileDescriptor(input, "r")
-                } catch (t: CancellationException) {
-                    throw t
-                } catch (t: Throwable) {
-                    null
-                } ?: return@withContext null
-                pfd.use { opened ->
-                    // The held fd's own stat decides regular-ness
-                    // (Os.fstat + S_ISREG, the inputNeedsStaging
-                    // pattern): a /proc/self/fd path probe fails on
-                    // an unlinked provider temp ("... (deleted)") or
-                    // an untraversable directory even though the fd
-                    // preads fine -- and this very list accepts the
-                    // same file through the unpack door. The native
-                    // fstat backstops it. A pipe-backed fd cannot be
-                    // walked without staging a full copy first, which
-                    // pack mode refuses outright (one rule, zero
-                    // copies).
-                    val stat = runCatching {
-                        Os.fstat(opened.fileDescriptor)
-                    }.getOrNull()
-                    if (stat == null || !OsConstants.S_ISREG(stat.st_mode)) {
-                        BundleList(emptyList(), BUNDLE_LIST_NOT_REGULAR_ERROR)
-                    } else {
-                        val r = nativeListBundle(opened.fd)
-                        when {
-                            r == null -> {
-                                // Native result construction failed
-                                // outright; report the IO error it
-                                // is rather than "cannot open".
-                                BundleList(emptyList(), 34)
-                            }
-                            r.error == 13 -> throw CancellationException()
-                            r.error != 0 -> BundleList(emptyList(), r.error)
-                            else -> {
-                                val names = r.names ?: emptyArray()
-                                val sizes = r.sizes ?: LongArray(0)
-                                val offsets = r.offsets ?: LongArray(0)
-                                val titleIds = r.titleIds ?: emptyArray()
-                                val kinds = r.kinds ?: emptyArray()
-                                val versions = r.versions ?: emptyArray()
-                                val containers = r.containers ?: emptyArray()
-                                val decrypted = r.decrypted ?: BooleanArray(0)
-                                val isTwls = r.isTwls ?: BooleanArray(0)
-                                BundleList(
-                                    names.indices.map { i ->
-                                        BundleEntry(
-                                            name = names[i],
-                                            size = sizes.getOrElse(i) { 0L },
-                                            offset = offsets.getOrElse(i) { 0L },
-                                            titleId = titleIds.getOrElse(i) { "" },
-                                            kind = TitleKind.fromNative(kinds.getOrElse(i) { "" }),
-                                            version = versions.getOrElse(i) { "" },
-                                            alreadyDecrypted = decrypted.getOrElse(i) { false },
-                                            isTwl = isTwls.getOrElse(i) { false },
-                                            container = containers.getOrElse(i) { "" },
-                                        )
-                                    },
-                                    0,
-                                    r.hasMoreThan50,
-                                )
-                            }
+        val listed = withContext(Dispatchers.IO) {
+            val pfd = try {
+                appCtx.contentResolver.openFileDescriptor(input, "r")
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                null
+            } ?: return@withContext null
+            pfd.use { opened ->
+                // The held fd's own stat decides regular-ness
+                // (Os.fstat + S_ISREG, the inputNeedsStaging
+                // pattern): a /proc/self/fd path probe fails on
+                // an unlinked provider temp ("... (deleted)") or
+                // an untraversable directory even though the fd
+                // preads fine -- and this very list accepts the
+                // same file through the unpack door. The native
+                // fstat backstops it. A pipe-backed fd cannot be
+                // walked without staging a full copy first, which
+                // pack mode refuses outright (one rule, zero
+                // copies).
+                val stat = runCatching {
+                    Os.fstat(opened.fileDescriptor)
+                }.getOrNull()
+                if (stat == null || !OsConstants.S_ISREG(stat.st_mode)) {
+                    BundleList(emptyList(), BUNDLE_LIST_NOT_REGULAR_ERROR)
+                } else {
+                    val listCancel =
+                        NativeSniffCancelCallback { callerJob.isCancelled }
+                    val r = nativeListBundle(opened.fd, listCancel)
+                    when {
+                        r == null -> {
+                            // Native result construction failed
+                            // outright; report the IO error it
+                            // is rather than "cannot open".
+                            BundleList(emptyList(), 34)
+                        }
+                        r.error == 13 && callerJob.isCancelled ->
+                            throw CancellationException()
+                        r.error != 0 -> BundleList(emptyList(), r.error)
+                        else -> {
+                            val names = r.names ?: emptyArray()
+                            val sizes = r.sizes ?: LongArray(0)
+                            val offsets = r.offsets ?: LongArray(0)
+                            val titleIds = r.titleIds ?: emptyArray()
+                            val kinds = r.kinds ?: emptyArray()
+                            val versions = r.versions ?: emptyArray()
+                            val containers = r.containers ?: emptyArray()
+                            val decrypted = r.decrypted ?: BooleanArray(0)
+                            val isTwls = r.isTwls ?: BooleanArray(0)
+                            BundleList(
+                                names.indices.map { i ->
+                                    BundleEntry(
+                                        name = names[i],
+                                        size = sizes.getOrElse(i) { 0L },
+                                        offset = offsets.getOrElse(i) { 0L },
+                                        titleId = titleIds.getOrElse(i) { "" },
+                                        kind = TitleKind.fromNative(kinds.getOrElse(i) { "" }),
+                                        version = versions.getOrElse(i) { "" },
+                                        alreadyDecrypted = decrypted.getOrElse(i) { false },
+                                        isTwl = isTwls.getOrElse(i) { false },
+                                        container = containers.getOrElse(i) { "" },
+                                    )
+                                },
+                                0,
+                                r.hasMoreThan50,
+                            )
                         }
                     }
                 }
             }
-            if (callerJob.isCancelled) {
-                throw CancellationException()
-            }
-            return listed
-        } finally {
-            cancelHandle.dispose()
-            cancelJob.cancel()
         }
+        if (callerJob.isCancelled) {
+            throw CancellationException()
+        }
+        return listed
     }
 
     // Bounded first-block bundle test for the incoming-VIEW probe:
@@ -1354,8 +1349,9 @@ fun interface NativeSeedFetcherCallback {
     fun onFetch(titleIdHex: String): ByteArray?
 }
 
-// Polled by nativeNdsInfo's slow paths between chunks: the sniff's
-// own token polls the caller job's cancellation, never g_cancel.
+// Polled by nativeNdsInfo's slow paths between chunks and by
+// nativeListBundle's walk alike: the call's own token polls the
+// caller job's cancellation, never g_cancel.
 fun interface NativeSniffCancelCallback {
     fun isCancelled(): Boolean
 }

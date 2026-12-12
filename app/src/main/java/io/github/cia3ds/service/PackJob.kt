@@ -52,7 +52,10 @@ data class PackPartRequest(
     // the job's Kotlin staging is skipped for a known-size part,
     // so the native engine stages the pipe input itself beside
     // its decrypt work dir -- a standing 1.0x copy the space
-    // charges must carry for such a part (see packPartCachePeak).
+    // charges must carry for such a part when it decrypts (see
+    // packPartCachePeak). A passthrough part never decrypts and
+    // is appended from its resolved uri, so it is never staged
+    // and charges no copy.
     // False for archive parts (their extract temp is the charged
     // source temp) and for regular-file Direct parts.
     val inputNeedsStaging: Boolean = false,
@@ -165,8 +168,9 @@ fun bundleArchiveSize(sizes: List<Long>, metadataSize: Int): Long {
 // in-flight part only before its temp exists -- in practice
 // the service rechecks after staging, when the temp is already
 // out of the free total, and passes false there). A known-size
-// pipe-backed Direct part passes sourceTemp too, for the copy
-// the native engine stages itself beside the decrypt work dir
+// pipe-backed Direct part that decrypts passes sourceTemp too,
+// for the copy the native engine stages itself beside the
+// decrypt work dir
 // (the job's own staging is skipped at a known size): its temp
 // does not exist at either charge, in-flight or not, so the
 // in-flight exception below never drops it. A part that needs
@@ -214,7 +218,8 @@ fun packSpaceCharges(
                 part.needsDecrypt,
                 part.source is BatchSource.ArchiveEntry ||
                     needsEngineStaging(part) ||
-                    (part.inputNeedsStaging && part.sizeBytes >= 0L),
+                    (part.needsDecrypt && part.inputNeedsStaging &&
+                        part.sizeBytes >= 0L),
             ),
         )
     }
@@ -301,7 +306,8 @@ fun packRemainingSpaceCharges(
                 // through this one boolean.
                 (!inFlight && part.source is BatchSource.ArchiveEntry) ||
                     needsEngineStaging(part) ||
-                    (part.inputNeedsStaging && part.sizeBytes >= 0L),
+                    (part.needsDecrypt && part.inputNeedsStaging &&
+                        part.sizeBytes >= 0L),
             ),
         )
     }
