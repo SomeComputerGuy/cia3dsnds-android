@@ -69,16 +69,8 @@ bool aesCbcDecryptInPlace(uint8_t *data, size_t len, const WiiuKey &key,
 bool aesCbcDecrypt(const uint8_t *in, uint8_t *out, size_t len,
                    const WiiuKey &key, const uint8_t ivIn[16]) {
     if (len % 16 != 0) return false;
-    mbedtls_aes_context ctx;
-    mbedtls_aes_init(&ctx);
-    int rc = mbedtls_aes_setkey_dec(&ctx, key.data(), 128);
-    if (rc == 0) {
-        uint8_t iv[16];
-        std::memcpy(iv, ivIn, 16);
-        rc = mbedtls_aes_crypt_cbc(&ctx, MBEDTLS_AES_DECRYPT, len, iv, in, out);
-    }
-    mbedtls_aes_free(&ctx);
-    return rc == 0;
+    if (in != out) std::memcpy(out, in, len);
+    return aesCbcDecryptInPlace(out, len, key, ivIn);
 }
 
 std::string xmlUnescape(const std::string &s) {
@@ -324,12 +316,11 @@ int wiiuReadPartitionHeader(WudImage &image, const WiiuPartition &part,
     uint8_t raw[0x60];
     int rc = mapRead(image.readAt(part.byteOffset, raw, sizeof(raw)));
     if (rc != 0) return rc;
-    out.magic = be32(raw);
     /* Cemu accepts magic OR sector size (its && is a bug noted in
-     * RESEARCH.md 1.1); we require both. */
-    if (out.magic != kPartitionHeaderMagic) return 34;
-    out.sectorSize = be32(raw + 0x04);
-    if (out.sectorSize != kDiscSectorSize) return 34;
+     * RESEARCH.md 1.1); we require both. Neither value is stored:
+     * no caller consumes them past this check. */
+    if (be32(raw) != kPartitionHeaderMagic) return 34;
+    if (be32(raw + 0x04) != kDiscSectorSize) return 34;
     out.fstSize = be32(raw + 0x14);
     out.fstSector = be32(raw + 0x18);
     out.partitionByteOffset = part.byteOffset;
@@ -381,7 +372,6 @@ int wiiuParseFstBytes(const uint8_t *data, size_t fstSize,
     if (be32(data) != kFstMagic) return kWiiuBadFstMagic;
     uint32_t offsetFactor = be32(data + 0x04);
     uint32_t numClusters = be32(data + 0x08);
-    bool hashDisabled = data[0x0C] != 0;
     if (numClusters >= kMaxClusters) return 34;
     if (0x20ull + (uint64_t)numClusters * 0x20 > fstSize) return 34;
 
@@ -411,7 +401,6 @@ int wiiuParseFstBytes(const uint8_t *data, size_t fstSize,
 
     WiiuFst volume;
     volume.offsetFactor = offsetFactor;
-    volume.hashDisabled = hashDisabled;
     volume.partitionByteOffset = partitionByteOffset;
     volume.key = key;
     volume.hasKey = true;
@@ -455,7 +444,6 @@ int wiiuParseFstBytes(const uint8_t *data, size_t fstSize,
         entry.index = i;
         entry.isDir = isDir;
         entry.isLink = isLink;
-        entry.name = name;
         entry.offset = be32(e + 4);
         entry.size = be32(e + 8);
         entry.clusterIndex = be16(e + 0x0E);
@@ -521,7 +509,6 @@ bool wiiuParseTmd(const uint8_t *data, size_t len, WiiuTmd &out) {
         c.index = be16(e + 0x04);
         c.type = be16(e + 0x06);
         c.size = be64(e + 0x08);
-        std::memcpy(c.hash, e + 0x10, 16);
         out.contents.push_back(c);
     }
     return true;
@@ -551,9 +538,6 @@ WiiuClusterSource wiiuDiscClusterSource(WudImage &image,
                                  kDiscSectorSize +
                       offsetInCluster;
         return image.readAt(at, buf, len);
-    };
-    source.clusterDiscSize = [](uint32_t) -> uint64_t {
-        return UINT64_MAX; /* the image reader bounds every read */
     };
     return source;
 }
@@ -595,95 +579,40 @@ bool wiiuFstPlainIsMagic(const uint8_t plain[16]) {
     return be32(plain) == kFstMagic;
 }
 
-int wiiuReadFileAt(const WiiuClusterSource &source, const WiiuFst &fst,
-                   const WiiuFileEntry &entry, uint64_t offset,
-                   uint8_t *buf, size_t len) {
+/* The one cluster walker behind both file readers below: walk
+ * [rangeStart, rangeStart+len) of one file disc-block by
+ * disc-block in order. Each hashed or raw block is read, decrypted
+ * (and H0-verified) exactly once into a reused buffer and sliced
+ * to the sink; the raw CBC IV is carried across sectors
+ * in-stream instead of re-reading the previous sector's tail per
+ * block. (This used to exist twice -- once per reader -- and the
+ * copies drifted: chunking one by 64 KiB against the 0xFC00
+ * hashed-block size re-decrypted most blocks twice.) When `env`
+ * is non-null the cancel flag is polled between blocks; the sink
+ * returns false to abort on a write failure (reported as 33). */
+static int streamFileRange(const WiiuClusterSource &source, const WiiuFst &fst,
+                    const WiiuFileEntry &entry, uint64_t rangeStart,
+                    uint64_t len, const WiiuEnv *env,
+                    const std::function<bool(const uint8_t *, size_t)> &sink) {
     if (len == 0) return 0;
     const WiiuCluster *clusterPtr;
     uint64_t absStart;
     int rc = fileRange(fst, entry, absStart, clusterPtr);
     if (rc != 0) return rc;
     const WiiuCluster &cluster = *clusterPtr;
-    uint64_t absPos = absStart + offset;
     uint64_t capacity = clusterCapacity(cluster);
-    if (absPos > capacity || len > capacity - absPos) return 34;
+    uint64_t pos = absStart + rangeStart;
+    if (pos > capacity || len > capacity - pos) return 34;
+    uint64_t left = len;
 
-    size_t done = 0;
-    if (cluster.hashMode == 2) {
-        /* One block buffer for the whole read: each disc block is
-         * decrypted and H0-verified once, then sliced out. */
-        std::vector<uint8_t> block(kHashedBlockOnDisc);
-        while (done < len) {
-            uint64_t cur = absPos + done;
-            uint64_t blockIndex = cur / kHashedBlockData;
-            uint32_t within = (uint32_t)(cur % kHashedBlockData);
-            int rc = decryptHashedBlock(source, fst, entry.clusterIndex,
-                                        blockIndex, block.data());
-            if (rc != 0) return rc;
-            size_t chunk = std::min<size_t>(len - done, kHashedBlockData - within);
-            std::memcpy(buf + done, block.data() + kHashedBlockHash + within,
-                        chunk);
-            done += chunk;
-        }
-        return 0;
-    }
-
-    std::vector<uint8_t> scratch(kDiscSectorSize);
-    uint8_t iv[16];
-    uint8_t nextIv[16];
-    bool haveIv = false;
-    while (done < len) {
-        uint64_t cur = absPos + done;
-        uint64_t blockIndex = cur / kDiscSectorSize;
-        uint32_t within = (uint32_t)(cur % kDiscSectorSize);
-        if (!haveIv) {
-            int rc = rawSectorIv(source, entry.clusterIndex,
-                                 (uint32_t)blockIndex, iv);
-            if (rc != 0) return rc;
-            haveIv = true;
-        }
-        int rc = decryptRawSector(source, fst, entry.clusterIndex,
-                                  (uint32_t)blockIndex, iv, scratch.data(),
-                                  nextIv);
-        if (rc != 0) return rc;
-        std::memcpy(iv, nextIv, 16);
-        size_t chunk = std::min<size_t>(len - done, kDiscSectorSize - within);
-        std::memcpy(buf + done, scratch.data() + within, chunk);
-        done += chunk;
-    }
-    return 0;
-}
-
-int wiiuStreamFile(const WiiuClusterSource &source, const WiiuFst &fst,
-                   const WiiuFileEntry &entry, const WiiuEnv &env,
-                   const std::function<bool(const uint8_t *, size_t)> &sink) {
-    if (entry.size == 0) return 0;
-    const WiiuCluster *clusterPtr;
-    uint64_t absStart;
-    int rc = fileRange(fst, entry, absStart, clusterPtr);
-    if (rc != 0) return rc;
-    const WiiuCluster &cluster = *clusterPtr;
-    uint64_t capacity = clusterCapacity(cluster);
-    if (absStart > capacity || entry.size > capacity - absStart) return 34;
-
-    /* Walk the file disc-block by disc-block in order. Each hashed
-     * or raw block is read, decrypted (and H0-verified) exactly
-     * once into a reused buffer and sliced to the sink; the raw
-     * CBC IV is carried across sectors in-stream instead of
-     * re-reading the previous sector's tail per block. Chunking by
-     * 64 KiB here (as this used to do through wiiuReadFileAt) drifted
-     * against the 0xFC00 hashed-block size and re-decrypted most
-     * blocks twice. */
-    uint64_t pos = absStart;
-    uint64_t left = entry.size;
     if (cluster.hashMode == 2) {
         std::vector<uint8_t> block(kHashedBlockOnDisc);
         while (left > 0) {
-            if (env.isCancelled()) return 13;
+            if (env && env->isCancelled()) return 13;
             uint64_t blockIndex = pos / kHashedBlockData;
             uint32_t within = (uint32_t)(pos % kHashedBlockData);
-            int rc = decryptHashedBlock(source, fst, entry.clusterIndex,
-                                        blockIndex, block.data());
+            rc = decryptHashedBlock(source, fst, entry.clusterIndex,
+                                    blockIndex, block.data());
             if (rc != 0) return rc;
             size_t chunk = (size_t)std::min<uint64_t>(left,
                                                       kHashedBlockData - within);
@@ -699,10 +628,10 @@ int wiiuStreamFile(const WiiuClusterSource &source, const WiiuFst &fst,
     std::vector<uint8_t> scratch(kDiscSectorSize);
     uint8_t iv[16];
     rc = rawSectorIv(source, entry.clusterIndex,
-                     (uint32_t)(absStart / kDiscSectorSize), iv);
+                     (uint32_t)(pos / kDiscSectorSize), iv);
     if (rc != 0) return rc;
     while (left > 0) {
-        if (env.isCancelled()) return 13;
+        if (env && env->isCancelled()) return 13;
         uint64_t blockIndex = pos / kDiscSectorSize;
         uint32_t within = (uint32_t)(pos % kDiscSectorSize);
         uint8_t nextIv[16];
@@ -717,6 +646,25 @@ int wiiuStreamFile(const WiiuClusterSource &source, const WiiuFst &fst,
         left -= chunk;
     }
     return 0;
+}
+
+int wiiuReadFileAt(const WiiuClusterSource &source, const WiiuFst &fst,
+                   const WiiuFileEntry &entry, uint64_t offset,
+                   uint8_t *buf, size_t len) {
+    size_t done = 0;
+    return streamFileRange(source, fst, entry, offset, len, nullptr,
+                           [&](const uint8_t *data, size_t n) {
+                               std::memcpy(buf + done, data, n);
+                               done += n;
+                               return true;
+                           });
+}
+
+int wiiuStreamFile(const WiiuClusterSource &source, const WiiuFst &fst,
+                   const WiiuFileEntry &entry, const WiiuEnv &env,
+                   const std::function<bool(const uint8_t *, size_t)> &sink) {
+    if (entry.size == 0) return 0;
+    return streamFileRange(source, fst, entry, 0, entry.size, &env, sink);
 }
 
 int wiiuExtractFile(const WiiuClusterSource &source, const WiiuFst &fst,
@@ -786,4 +734,65 @@ bool wiiuParseHexU64(const std::string &text, uint64_t &out) {
     }
     out = v;
     return true;
+}
+
+uint64_t wiiuFstDataBytes(const WiiuFst &fst, uint32_t *fileCountOut) {
+    uint64_t total = 0;
+    uint32_t count = 0;
+    for (const auto &e : fst.entries) {
+        if (!e.isDir && !e.isLink) {
+            total += e.size;
+            count++;
+        }
+    }
+    if (fileCountOut) *fileCountOut = count;
+    return total;
+}
+
+std::vector<const WiiuFileEntry *> wiiuSortedFiles(const WiiuFst &fst) {
+    std::vector<const WiiuFileEntry *> files;
+    for (const auto &e : fst.entries) {
+        if (!e.isDir && !e.isLink) files.push_back(&e);
+    }
+    /* Disc order: reads stay sequential down the clusters. */
+    std::sort(files.begin(), files.end(),
+              [](const WiiuFileEntry *a, const WiiuFileEntry *b) {
+                  if (a->clusterIndex != b->clusterIndex) {
+                      return a->clusterIndex < b->clusterIndex;
+                  }
+                  if (a->offset != b->offset) return a->offset < b->offset;
+                  return a->index < b->index;
+              });
+    return files;
+}
+
+std::string wiiuMetaField(const std::vector<uint8_t> &xmlData,
+                          const char *tag) {
+    if (xmlData.empty()) return "";
+    std::string xml((const char *)xmlData.data(), xmlData.size());
+    std::string value;
+    if (!wiiuXmlTag(xml, tag, value)) return "";
+    for (char &c : value) {
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+    }
+    return value;
+}
+
+WiiuAppXmlIdentity wiiuParseAppXml(const std::vector<uint8_t> &appXml) {
+    WiiuAppXmlIdentity out;
+    if (appXml.empty()) return out;
+    std::string xml((const char *)appXml.data(), appXml.size());
+    std::string text;
+    uint64_t parsed = 0;
+    if (wiiuXmlTag(xml, "title_id", text) &&
+        wiiuParseHexU64(text, parsed) && parsed != 0) {
+        out.hasTitleId = true;
+        out.titleId = parsed;
+    }
+    if (wiiuXmlTag(xml, "title_version", text) &&
+        wiiuParseHexU64(text, parsed)) {
+        out.hasVersion = true;
+        out.version = (uint32_t)(parsed & 0xFFFF);
+    }
+    return out;
 }

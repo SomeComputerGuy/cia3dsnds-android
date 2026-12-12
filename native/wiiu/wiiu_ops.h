@@ -108,19 +108,25 @@ int wiiuProcess(int inFd, int outFd, int op,
  * `<titleId>_v<version>` root folder, the extra relative
  * directories to create under it (installed folders may hold empty
  * ones; disc/NUS volumes leave this empty and the writer derives
- * parents from the file paths), the relative file paths in write
- * order, and how to stream one file's plaintext to a sink. The
- * stream callback keeps its own volume alive for the duration of
- * the wiiuWriteWua call. */
+ * parents from the file paths), and the files in write order, each
+ * with its stream bound at prepare time (the FST entry pointer for
+ * disc/NUS volumes, the enumerated index for installed folders) --
+ * the writer never re-derives an entry by path lookup. The stream
+ * callback keeps its own volume alive for the duration of the
+ * wiiuWriteWua call. */
+struct WiiuPreparedFile {
+    std::string path;
+    std::function<int(const WiiuEnv &env,
+                      const std::function<bool(const uint8_t *, size_t)> &sink)>
+        stream;
+};
+
 struct WiiuPreparedTitle {
     uint64_t folderId = 0;
     uint32_t folderVersion = 0;
     uint64_t dataBytes = 0;
     std::vector<std::string> dirs;
-    std::vector<std::string> files;
-    std::function<int(const WiiuEnv &env, const std::string &path,
-                      const std::function<bool(const uint8_t *, size_t)> &sink)>
-        streamFile;
+    std::vector<WiiuPreparedFile> files;
 };
 
 /* Write one WUA holding every prepared title, each under its own

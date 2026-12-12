@@ -25,8 +25,9 @@
 # WiiuFolderTitle fields are read from native code (nativeWiiuProbeFolder /
 # nativeWiiuFoldersToWua: GetFieldID access/isNus/tmd/ticket/titleId/version/
 # dirs), and its WiiuFolderAccess methods are looked up by name on the
-# interface and called back from native (GetMethodID openContent/openFile/
-# fileCount/filePath/fileSize), so both classes survive shrinking whole.
+# access object's own class and called back from native (GetMethodID
+# openContent/openFile/fileCount/filePath/fileSize), so both classes
+# survive shrinking whole.
 -keep class io.github.cia3ds.jni.WiiuFolderTitle { *; }
 -keep class io.github.cia3ds.jni.WiiuFolderAccess { *; }
 -keep class io.github.cia3ds.jni.WiiuTreeFolderAccess { *; }

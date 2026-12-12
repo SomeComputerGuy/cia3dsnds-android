@@ -38,9 +38,12 @@ struct WiiuPlainTitle {
     /* Open the file at a files[] index (fd, or -1 on failure). */
     std::function<int(size_t fileIndex)> openFile;
     /* Fallback identity when neither app.xml nor meta.xml carries
-     * one (0 = none supplied). */
+     * one (titleId 0 = none supplied). `version` is -1 when the
+     * caller supplied none: 0 is a legitimate title version, so it
+     * cannot double as the not-supplied marker (a supplied title
+     * ID alone must still let meta.xml supply the version). */
     uint64_t titleId = 0;
-    uint32_t version = 0;
+    int32_t version = -1;
 };
 
 using WiiuFolderTitle = std::variant<WiiuNusTitle, WiiuPlainTitle>;
