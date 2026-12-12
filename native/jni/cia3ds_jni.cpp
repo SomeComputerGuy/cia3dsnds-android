@@ -480,10 +480,36 @@ bool read_ncch_regions(const Partition &part, NcchRegions &out) {
     if (format_version == 1 && hdr[0x160] != 0) {
         out.exhdr_size = 0x800;
     }
-    out.exefs_off  = (uint64_t)exefs_blk_off * 0x200ULL;
-    out.exefs_size = (uint64_t)exefs_blk_size * 0x200ULL;
-    out.romfs_off  = (uint64_t)romfs_blk_off * 0x200ULL;
-    out.romfs_size = (uint64_t)romfs_blk_size * 0x200ULL;
+    /* The block unit ExeFS/RomFS offsets and sizes are counted in:
+     * ctrtool's NcchProcess::importHeader (NcchProcess.cpp:129-141)
+     * sets mBlockSize to 1 for format 1 (prototype) and to
+     * 1 << (flags.block_size_log + 9) otherwise -- the exponent byte
+     * is NcchFlags index 6 at NCCH+0x8E (hdr+0x18E here) -- and
+     * determineRegionLayout (:203-215) multiplies every region
+     * offset/size by it. Exponents above 24 are rejected as in
+     * parse_ncsd_header instead of shifting by an unchecked amount,
+     * and a block count that would overflow the multiply is
+     * rejected with it (the bounds check below is in wrapped
+     * arithmetic otherwise). The exheader above is counted in
+     * bytes, not blocks, so no unit applies there. */
+    uint64_t block_unit;
+    if (format_version == 1) {
+        block_unit = 1;
+    } else {
+        uint8_t exponent = hdr[0x18E];
+        if (exponent > 24) return false;
+        block_unit = (uint64_t)0x200ULL << exponent;
+    }
+    if ((uint64_t)exefs_blk_off > UINT64_MAX / block_unit
+        || (uint64_t)exefs_blk_size > UINT64_MAX / block_unit
+        || (uint64_t)romfs_blk_off > UINT64_MAX / block_unit
+        || (uint64_t)romfs_blk_size > UINT64_MAX / block_unit) {
+        return false;
+    }
+    out.exefs_off  = (uint64_t)exefs_blk_off * block_unit;
+    out.exefs_size = (uint64_t)exefs_blk_size * block_unit;
+    out.romfs_off  = (uint64_t)romfs_blk_off * block_unit;
+    out.romfs_size = (uint64_t)romfs_blk_size * block_unit;
     /* Every field above is untrusted input: reject regions that lie
      * outside the partition file or overlap each other, so the
      * parallel splices below are provably confined to their own

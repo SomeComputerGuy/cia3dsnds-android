@@ -309,8 +309,8 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
              * cannot change any output: stop instead of pread-ing
              * their headers over FUSE/SAF for nothing. The record
              * scan itself is in memory, but each header read is a
-             * provider round trip. A profile sniff
-             * (want_needs_seed=false) settles on the verdict alone:
+             * provider round trip. A want_needs_seed=false sniff
+             * (profile, bundle lister) settles on the verdict alone:
              * it never reads needs_seed, so the seed half of this
              * condition is dropped and the walk stops the moment
              * already_decrypted is known false. */
@@ -415,9 +415,10 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
      * Otherwise the OR over the included contents: set if any
      * carried the bit, clear only when every content that could
      * settle it did and none was left unknown, unknown else. A
-     * profile sniff (want_needs_seed=false) assigns nothing: the
-     * field keeps its -1 default and no encrypted content above
-     * paid a title-key derivation or header decrypt for it. */
+     * want_needs_seed=false sniff (profile, bundle lister) assigns
+     * nothing: the field keeps its -1 default and no encrypted
+     * content above paid a title-key derivation or header decrypt
+     * for it. */
     if (want_needs_seed) {
         out.needs_seed = out.is_twl_cia ? 0
             : any_seed ? 1
@@ -432,17 +433,22 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
 
 /* An NCCH's content size in bytes: content_blk_size (u32 at +0x04)
  * in units of 0x200 << the NCCH's own block-size exponent byte at
- * +0x8E (makerom's GetNcchSize; NcchFlags index 6). The one
- * computation both sniff branches share -- sniff_ncsd must not use
- * the NCSD header's own media unit, a different header's byte.
- * Saturates at UINT64_MAX; exponents above 24 leave 0 instead of
- * shifting by an unchecked amount (as in parse_ncsd_header) -- the
- * field is informational, never a validity gate. */
+ * +0x8E (makerom's GetNcchSize; NcchFlags index 6), or 1 for a
+ * format-1 prototype -- ctrtool's NcchProcess::importHeader
+ * (NcchProcess.cpp:129-141) sets mBlockSize=1 there whatever the
+ * exponent byte says, and mContentSize is content_blk_size times
+ * it (:159). The one computation both sniff branches share --
+ * sniff_ncsd must not use the NCSD header's own media unit, a
+ * different header's byte. Saturates at UINT64_MAX; exponents
+ * above 24 leave 0 instead of shifting by an unchecked amount
+ * (as in parse_ncsd_header) -- the field is informational, never a
+ * validity gate. */
 uint64_t ncch_content_size(const uint8_t *ncch) {
+    uint64_t units = rd_u32_le(ncch + 0x04);
+    if (rd_u16_le(ncch + 0x12) == 1) return units;
     uint8_t exponent = ncch[0x8E];
     if (exponent > 24) return 0;
     uint64_t unit = (uint64_t)0x200u << exponent;
-    uint64_t units = rd_u32_le(ncch + 0x04);
     return units > UINT64_MAX / unit ? UINT64_MAX : units * unit;
 }
 
@@ -532,10 +538,11 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
      * empty. Callers must not invent one (a fake "0" passed to
      * makerom's -ver would suppress its remaster-version default);
      * display readers show the empty value as "0". */
-    /* As in sniff_cia: a profile sniff assigns nothing and the
-     * field keeps its -1 default. The partition walk above is
-     * still paid in full either way -- at most eight headers, and
-     * the header byte read for the verdict is the seed byte too. */
+    /* As in sniff_cia: a want_needs_seed=false sniff assigns
+     * nothing and the field keeps its -1 default. The partition
+     * walk above is still paid in full either way -- at most eight
+     * headers, and the header byte read for the verdict is the seed
+     * byte too. */
     if (want_needs_seed) {
         out.needs_seed = any_seed ? 1
             : (seed_known_clear && !seed_unknown ? 0 : -1);
@@ -584,7 +591,7 @@ bool sniff_ncch(int fd, uint64_t base, uint64_t length,
      * seed-crypto need -- without it the value stays at the -1
      * unknown default and every caller pays the seeddb scan and
      * CDN fallback for a seed this header says is not needed. A
-     * profile sniff (want_needs_seed=false) assigns nothing. */
+     * want_needs_seed=false sniff assigns nothing. */
     if (want_needs_seed) {
         out.needs_seed = (ncch[0x8F] & 0x20) ? 1 : 0;
     }

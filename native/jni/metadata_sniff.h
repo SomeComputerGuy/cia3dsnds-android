@@ -89,8 +89,9 @@ struct SniffedMetadata {
     // header was read.
     uint16_t ncch_version = 0;
     // The same NCCH's content_size (u32 at NCCH+0x04) times its own
-    // content unit (0x200 << exponent byte at NCCH+0x8E), in bytes;
-    // 0 when unavailable, as for CIA above.
+    // content unit (0x200 << exponent byte at NCCH+0x8E, or 1 for a
+    // format-1 prototype), in bytes; 0 when unavailable, as for CIA
+    // above.
     uint64_t content_size = 0;
 };
 
@@ -106,13 +107,15 @@ bool sniff_metadata_from_fd(int fd, SniffedMetadata &out,
  * subfile (TarIOFile(position, size)) cannot. length UINT64_MAX is
  * the whole-file sniff (bounded only by EOF); base_offset 0 with
  * length UINT64_MAX is the sniff above. *fd must be seekable
- * (pread). want_needs_seed=false is the profile-only sniff: it
- * leaves needs_seed at its -1 unknown default and pays nothing for
- * a seed verdict -- no ticket title-key derivation, no encrypted
- * content header decrypts -- and the CIA walk stops as soon as
- * already_decrypted is settled either way. Only a caller that will
- * never read needs_seed (the CiaProfileResult fields) may pass it;
- * a caller carrying the value into a seed fetch keeps the default. */
+ * (pread). want_needs_seed=false is for a caller that never reads
+ * needs_seed -- the profile sniff and the bundle lister's per-entry
+ * enrichment: it leaves needs_seed at its -1 unknown default and
+ * pays nothing for a seed verdict -- no ticket title-key derivation,
+ * no encrypted content header decrypts -- and the CIA walk stops as
+ * soon as already_decrypted is settled either way. Only a caller
+ * that will never read needs_seed (the CiaProfileResult fields, the
+ * lister enrichment above) may pass it; a caller carrying the value
+ * into a seed fetch keeps the default. */
 bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
                               uint64_t length, SniffedMetadata &out,
                               bool want_needs_seed = true);
