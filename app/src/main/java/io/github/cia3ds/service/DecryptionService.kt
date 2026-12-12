@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.system.Os
+import android.system.OsConstants
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
@@ -45,6 +46,7 @@ import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.extractArchiveEntryToTemp
 import io.github.cia3ds.util.formatBytes
 import io.github.cia3ds.util.inputNeedsStaging
+import io.github.cia3ds.util.isNoSpaceError
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.sanitiseUnpackFileName
 import io.github.cia3ds.util.spaceChargeBytes
@@ -177,6 +179,26 @@ class DecryptionService : Service() {
     private val _packState = MutableStateFlow<PackState>(PackState.Idle)
     val packState: StateFlow<PackState> = _packState.asStateFlow()
 
+    // The one trace a Busy refusal leaves (startBatch and
+    // startPackJob alike): the still-stopping line to the settling
+    // job's panel log and, queued, to its log file -- a start
+    // refused under a settling job must not vanish silently, or
+    // nothing anywhere says why the tap did nothing.
+    private fun stillStopping() {
+        val line = getString(R.string.service_still_stopping)
+        // Panel side: once the settling job has finished its
+        // log, BatchLog routes this to the tail after the
+        // summary (finish ended the sections), matching the
+        // file side below.
+        _batchLog.value?.append(line)
+        // Queued like every other caller-thread line: the start
+        // calls run on the main thread, and the file write must
+        // not run there (see LogStream.appendUiLine). The previous
+        // job's stop drains the queue before closing its writer,
+        // so the line still lands in that job's log.
+        LogStream.appendUiLine(this, line)
+    }
+
     // One job model: every decrypt is a list of items here -- a
     // batch is many archive entries, a single decrypt (file or
     // single archive entry) is a one-item list -- so every job runs in this
@@ -278,21 +300,8 @@ class DecryptionService : Service() {
         // net only: a stopping job stays Running(stopping=true)
         // until its collect returns, so the UI offers no start
         // that could trip it, and it carries no user-facing
-        // message -- the one log line below is its only trace.
-        fun stillStopping() {
-            val line = getString(R.string.service_still_stopping)
-            // Panel side: once the settling job has finished its
-            // log, BatchLog routes this to the tail after the
-            // summary (finish ended the sections), matching the
-            // file side below.
-            _batchLog.value?.append(line)
-            // Queued like every other caller-thread line: startBatch
-            // runs on the main thread, and the file write must not
-            // run there (see LogStream.appendUiLine). The previous
-            // job's stop drains the queue before closing its
-            // writer, so the line still lands in that job's log.
-            LogStream.appendUiLine(this@DecryptionService, line)
-        }
+        // message -- the one log line stillStopping() writes is
+        // its only trace.
         if (batchJob != null || packJob != null) {
             stillStopping()
             return BatchStart.Busy
@@ -1364,7 +1373,10 @@ class DecryptionService : Service() {
     // is set (its native call still finishing behind a
     // completed collector included).
     fun startPackJob(request: PackJobRequest): BatchStart {
-        if (batchJob != null || packJob != null) return BatchStart.Busy
+        if (batchJob != null || packJob != null) {
+            stillStopping()
+            return BatchStart.Busy
+        }
         try {
             startForegroundCompat(1, 0, 0, 0, packRunningTitle(request.mode))
         } catch (e: Exception) {
@@ -1382,6 +1394,12 @@ class DecryptionService : Service() {
             stopSelf()
             return BatchStart.StartFailed
         }
+        // This job starts (the Busy guard above refused nothing):
+        // clear the previous job's stopping mark and cancel reason
+        // here, on the same terms as startBatch, so a refused
+        // start cannot clear either under the job still stopping.
+        stopping = false
+        cancelReason = CancelReason.User
         val lock = acquireWakeLock("pack")
         _packState.value = PackState.Running(0, "", request.mode)
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -1569,7 +1587,7 @@ class DecryptionService : Service() {
             if (pct == lastPercent && status == lastStatus) return
             lastPercent = pct
             lastStatus = status
-            _packState.value = PackState.Running(pct, status, request.mode)
+            _packState.value = PackState.Running(pct, status, request.mode, stopping)
             if (pct != lastNotifiedPercent) {
                 lastNotifiedPercent = pct
                 updateNotification(1, 0, 0, pct, packRunningTitle(request.mode))
@@ -1707,28 +1725,45 @@ class DecryptionService : Service() {
                 // Actual produced sizes, in part order, as each part
                 // resolves below: the space recheck's known prefix.
                 val resolvedSizes = mutableListOf<Long>()
+                // The destination volume resolved once from the
+                // held output fd (below), its free-space numbers
+                // refreshed per recheck by refreshedFromFd: the
+                // volume's identity cannot change while outPfd is
+                // held, so re-opening the output document per part
+                // would only re-read the same volume at a binder
+                // round-trip per part.
+                var packVolumes: SpaceVolumes? = null
                 // The authoritative space recheck, run after each
                 // part is appended and before each decrypt (pricing
                 // the in-flight part at its just-staged actual
                 // size, so a part that resolved unknown at
                 // preflight is charged before its decrypt peak is
                 // written; after the last part, before the finish
-                // blocks, the destination charge is the exact
-                // archive size): volumes re-resolved fresh (temps
-                // already written are out of the free total), then
-                // only the work still ahead charged -- unresolved
-                // parts' temps/peaks plus the not-yet-written bundle
-                // at its (now partly actual) size. A Low here fails
-                // the job cleanly instead of ENOSPCing mid-write,
-                // which is what an unknown-size part charged 0 at
-                // preflight would otherwise do. Returns false when
-                // the job must stop (already settled).
+                // blocks, the destination charge is the two end
+                // blocks alone): only the work still ahead charged
+                // -- unresolved parts' temps/peaks plus the
+                // not-yet-written remainder of the bundle (the
+                // full archive at its now partly actual size minus
+                // archiveBytesWritten, already out of the free
+                // total). A Low here fails the job cleanly instead
+                // of ENOSPCing mid-write, which is what an
+                // unknown-size part charged 0 at preflight would
+                // otherwise do. Returns false when the job must
+                // stop (already settled).
                 suspend fun recheckRemainingSpace(inFlightSize: Long = -1L): Boolean {
                     val (cacheBytes, destBytes) = packRemainingSpaceCharges(
                         request.parts, resolvedSizes, request.metadata.size,
-                        inFlightSize,
+                        inFlightSize, archiveBytesWritten,
                     )
-                    val volumes = resolveSpaceVolumes(this@DecryptionService, output)
+                    val heldPfd = bundleOutPfd
+                    val volumes = if (heldPfd != null) {
+                        val base = packVolumes
+                            ?: resolveSpaceVolumes(this@DecryptionService, heldPfd)
+                                .also { packVolumes = it }
+                        base.refreshedFromFd(heldPfd)
+                    } else {
+                        resolveSpaceVolumes(this@DecryptionService, output)
+                    }
                     val check = volumes.checkFreeSpace(cacheBytes, destBytes)
                     if (check is SpaceCheckResult.Low) {
                         val err = "space recheck failed: " +
@@ -2443,7 +2478,16 @@ class DecryptionService : Service() {
                 return
             }
             try {
-                val regular = File("/proc/self/fd/${bundlePfd.fd}").isFile
+                // Regular-file probe on the held fd itself
+                // (Os.fstat + S_ISREG, the inputNeedsStaging
+                // pattern), not on a /proc/self/fd path string: a
+                // provider serving the bundle over an unlinked
+                // temp reads "(deleted)" through the path and
+                // would refuse a file this fd preads perfectly
+                // well. An fd that will not stat reads refused.
+                val regular = runCatching {
+                    Os.fstat(bundlePfd.fileDescriptor)
+                }.getOrNull()?.let { OsConstants.S_ISREG(it.st_mode) } ?: false
                 currentCoroutineContext().ensureActive()
                 if (!regular) {
                     val msg = getString(R.string.pack_error_bundle_not_regular)
@@ -2622,9 +2666,26 @@ class DecryptionService : Service() {
     // job.
     private fun deleteOutput(item: BatchItem, createdUri: Uri? = null) {
         val out = createdUri ?: item.output ?: return
-        runCatching {
+        // A delete() that refuses (returns false without throwing,
+        // or yields no document at all) leaks the unfinished file
+        // just as a throwing one does: check the result and log
+        // the failure instead of swallowing it silently.
+        val result = runCatching {
             DocumentFile.fromSingleUri(this, out)?.delete()
-        }.onFailure { android.util.Log.e(TAG, "failed to delete output for ${item.displayName}", it) }
+        }
+        if (result.getOrNull() != true) {
+            val failure = result.exceptionOrNull()
+            android.util.Log.e(
+                TAG,
+                "failed to delete output for ${item.displayName}: " +
+                    (failure?.message ?: "delete refused"),
+                failure,
+            )
+            LogStream.appendUiLine(
+                this,
+                "ERR: could not delete output for ${item.displayName}",
+            )
+        }
     }
 
     // Creates a deferred batch item's output at its start, in the
@@ -2680,17 +2741,26 @@ class DecryptionService : Service() {
 
     fun cancel(reason: CancelReason = CancelReason.User) {
         // Record why before signalling: the job's completion path
-        // reads it when it publishes BatchState.Cancelled.
-        cancelReason = reason
+        // reads it when it publishes BatchState.Cancelled. The
+        // first reason wins while a job is stopping: a second
+        // cancel (a notification Cancel tap after a
+        // foreground-time-limit stop, say) must not overwrite
+        // the reason the settling job will publish.
+        if (!stopping) {
+            cancelReason = reason
+        }
         // The job stays published as Running from here until its
         // native call has really returned (its collect does not
         // return until then), so mark it stopping now: the bar
         // flips to "Stopping…" at once and Stop is no longer
         // offered, instead of the job reading as over while the
-        // engine still works.
+        // engine still works. Both mirrors flip, batch and pack.
         stopping = true
         (_state.value as? BatchState.Running)?.let {
             _state.value = it.copy(stopping = true)
+        }
+        (_packState.value as? PackState.Running)?.let {
+            _packState.value = it.copy(stopping = true)
         }
         // Signal only, through the peek-only companion: a cancel
         // that lands before the engine was ever loaded (the

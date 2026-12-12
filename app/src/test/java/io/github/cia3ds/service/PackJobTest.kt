@@ -7,6 +7,7 @@ import android.net.Uri
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.util.ArchiveKind
 import io.github.cia3ds.util.StagedArchiveSession
+import io.github.cia3ds.util.isNoSpaceError
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -135,13 +136,20 @@ class PackJobTest {
         // The in-flight (just-staged) unknown-size decrypt part
         // prices at its actual size: the 2.0x peak 6000 on cache
         // (no standing output temp anymore), and the destination
-        // at the actual size -- not its -1 estimate's 0.
+        // at the actual size -- not its -1 estimate's 0. The
+        // metadata entry is already written (its block out of the
+        // free total), so the destination charge is the archive
+        // minus that block.
         val parts = listOf(part(-1L, needsDecrypt = true))
+        val metadataWritten = bundleArchiveSize(emptyList(), 10) - 1024L
         val (cache, dest) = packRemainingSpaceCharges(
             parts, emptyList(), 10, inFlightSize = 3000L,
+            archiveBytesWritten = metadataWritten,
         )
         assertEquals(6000L, cache)
-        assertEquals(bundleArchiveSize(listOf(3000L), 10), dest)
+        assertEquals(
+            bundleArchiveSize(listOf(3000L), 10) - metadataWritten, dest,
+        )
     }
 
     @Test
@@ -154,15 +162,19 @@ class PackJobTest {
             part(-1L, needsDecrypt = true, archive = true),
             part(500L, needsDecrypt = true, archive = true, label = "update"),
         )
+        val metadataWritten = bundleArchiveSize(emptyList(), 0) - 1024L
         val (cache, dest) = packRemainingSpaceCharges(
             parts, emptyList(), 0, inFlightSize = 3000L,
+            archiveBytesWritten = metadataWritten,
         )
         // In-flight: its 2.0x peak 6000 (its archive temp is already
         // written, out of the free total). Future part's peak is
         // 2.0x500 + its 500 archive temp = 1500, under the in-flight
         // peak: peaks do not stack across parts.
         assertEquals(6000L, cache)
-        assertEquals(bundleArchiveSize(listOf(3000L, 500L), 0), dest)
+        assertEquals(
+            bundleArchiveSize(listOf(3000L, 500L), 0) - metadataWritten, dest,
+        )
     }
 
     @Test
@@ -171,11 +183,15 @@ class PackJobTest {
             part(1000L, needsDecrypt = true),
             part(-1L, needsDecrypt = true, label = "dlc"),
         )
+        // Metadata + the resolved first part's block are already
+        // written and out of the free total.
+        val written = bundleArchiveSize(listOf(900L), 10) - 1024L
         val (cache, dest) = packRemainingSpaceCharges(
             parts, listOf(900L), 10, inFlightSize = 3000L,
+            archiveBytesWritten = written,
         )
         assertEquals(6000L, cache)
-        assertEquals(bundleArchiveSize(listOf(900L, 3000L), 10), dest)
+        assertEquals(bundleArchiveSize(listOf(900L, 3000L), 10) - written, dest)
     }
 
     @Test
@@ -192,6 +208,12 @@ class PackJobTest {
                     java.io.IOException("ENOSPC (28)"),
                 ),
             ),
+        )
+        // The union both callers now share: a lowercase "enospc"
+        // wording reads as no-space too, not only the archive
+        // side's spelling.
+        assertTrue(
+            isNoSpaceError(java.io.IOException("write failed: enospc")),
         )
         assertTrue(
             !isNoSpaceError(java.io.IOException("provider stream died"))
@@ -243,19 +265,23 @@ class PackJobTest {
     }
 
     @Test
-    fun packRemainingChargesAllResolvedIsExactArchiveOnly() {
+    fun packRemainingChargesAllResolvedIsEndBlocksOnly() {
         val parts = listOf(
             part(1000L, needsDecrypt = true),
             part(100L, archive = true, label = "update"),
         )
-        // Both resolved at their actual (produced) sizes: nothing
-        // is left to write to cache, and the destination charge
-        // is the exact archive -- the before-bundle-write recheck.
+        // Both resolved at their actual (produced) sizes and
+        // appended: nothing is left to write to cache, and the
+        // destination charge is only the not-yet-written remainder
+        // -- the two end blocks -- never the whole archive again
+        // (its bytes are already out of the free total). This is
+        // the before-finish-blocks recheck.
+        val written = bundleArchiveSize(listOf(900L, 100L), 10) - 1024L
         val (cache, dest) = packRemainingSpaceCharges(
-            parts, listOf(900L, 100L), 10,
+            parts, listOf(900L, 100L), 10, archiveBytesWritten = written,
         )
         assertEquals(0L, cache)
-        assertEquals(bundleArchiveSize(listOf(900L, 100L), 10), dest)
+        assertEquals(1024L, dest)
     }
 
     @Test
@@ -269,14 +295,17 @@ class PackJobTest {
         // unknown estimate charged 0 at preflight): it was
         // appended and its temps deleted, so the recheck charges
         // only the future archive+decrypt part's peak (2.0x500 +
-        // archive temp 500) to cache, and the destination the archive
-        // with the actual first size in it.
+        // archive temp 500) to cache, and the destination the
+        // archive remainder -- the future blocks plus the end
+        // blocks, the written metadata + first blocks already out
+        // of the free total.
+        val written = bundleArchiveSize(listOf(3000L), 0) - 1024L
         val (cache, dest) = packRemainingSpaceCharges(
-            parts, listOf(3000L), 0,
+            parts, listOf(3000L), 0, archiveBytesWritten = written,
         )
         assertEquals(1500L, cache)
         assertEquals(
-            bundleArchiveSize(listOf(3000L, 500L, 200L), 0),
+            bundleArchiveSize(listOf(3000L, 500L, 200L), 0) - written,
             dest,
         )
     }

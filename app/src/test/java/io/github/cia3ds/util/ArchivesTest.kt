@@ -230,6 +230,10 @@ class ArchivesTest {
         assertEquals("game.nds", archiveGroupedBaseName("game.nds.gz"))
         assertEquals("archive", archiveGroupedBaseName("archive"))
         assertEquals("archive", archiveGroupedBaseName(".zip"))
+        // A name that is only dots beside its suffix strips to a
+        // dot segment, which falls back like a blank base.
+        assertEquals("archive", archiveGroupedBaseName("..zip"))
+        assertEquals("archive", archiveGroupedBaseName("...zip"))
         assertEquals("game", archiveGroupedBaseName("folder/game.tar.xz"))
     }
 

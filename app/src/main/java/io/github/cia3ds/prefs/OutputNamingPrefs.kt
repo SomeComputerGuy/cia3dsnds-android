@@ -8,6 +8,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
+import io.github.cia3ds.util.takeUtf8Bytes
 
 const val DEFAULT_OUTPUT_TEMPLATE = "{name}-decrypted"
 
@@ -64,7 +65,29 @@ private fun applyTemplate(template: String, name: String, token: String, extensi
         result.endsWith(trailingExtension, ignoreCase = true) ->
             result = result.dropLast(trailingExtension.length)
     }
-    return "$result.$extension"
+    // The built stem is handed to SAF createFile verbatim below,
+    // so it is made a safe single file name first, here at the
+    // one place every output name (batch prep, single decrypt,
+    // the settings example) is built: path separators and control
+    // characters are stripped (a picked display name or a typed
+    // template carrying either would otherwise fail every output
+    // creation, or land under a provider-mangled name), a blank
+    // or "." / ".." stem falls back, and the stem is capped so
+    // stem + "." + extension fits the 255 UTF-8 bytes the entry
+    // sanitiser in util/FileNames caps at -- whole characters
+    // only, beside the appended extension.
+    val extBytes = ".$extension".toByteArray(Charsets.UTF_8).size
+    val cleaned = result
+        .filter { it.code >= 0x20 && it.code != 0x7F && it != '/' && it != '\\' }
+        .let { stem ->
+            val usable = if (stem.isBlank() || stem == "." || stem == "..") {
+                "decrypted"
+            } else {
+                stem
+            }
+            usable.takeUtf8Bytes((255 - extBytes).coerceAtLeast(0))
+        }
+    return "$cleaned.$extension"
 }
 
 @Composable

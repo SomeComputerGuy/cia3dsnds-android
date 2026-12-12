@@ -81,8 +81,21 @@ class SeedFetcher(private val appCtx: Context) {
                         return@withContext cachedBytes
                     }
                     0 -> {
-                        log("seed: cache says no CDN seed for $tid")
-                        return@withContext null
+                        // The negative cache expires: the CDN can
+                        // gain a seed for this title later, and a
+                        // permanent 0-byte answer would never look
+                        // again. Its age is the file's own mtime
+                        // (written by the all-404 path below, and
+                        // by older builds the same way); an expired
+                        // entry is dropped and the fetch runs again.
+                        val ageMs =
+                            System.currentTimeMillis() - cached.lastModified()
+                        if (ageMs < NEGATIVE_CACHE_TTL_MS) {
+                            log("seed: cache says no CDN seed for $tid")
+                            return@withContext null
+                        }
+                        log("seed: expired no-seed cache for $tid, re-fetching")
+                        cached.delete()
                     }
                     else -> {
                         log("seed: corrupt cache for $tid (${cachedBytes?.size ?: cachedLength} bytes), re-fetching")
@@ -141,7 +154,16 @@ class SeedFetcher(private val appCtx: Context) {
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         connectTimeout = 5_000
                         readTimeout = 5_000
-                        instanceFollowRedirects = true
+                        // Never follow a redirect: the follow-up
+                        // would be a fresh platform connection, and
+                        // the pinned factory/verifier below are set
+                        // on this connection only -- following one
+                        // would silently swap the pinned peer for
+                        // platform trust exactly when the host
+                        // changes. A 3xx lands in the else branch
+                        // below (not a 404: no negative cache, the
+                        // next lookup retries).
+                        instanceFollowRedirects = false
                         setRequestProperty("User-Agent", "cia3dsnds-android")
                         requestMethod = "GET"
                         if (this is HttpsURLConnection) {
@@ -345,6 +367,15 @@ class SeedFetcher(private val appCtx: Context) {
         // retried after the TTL at the latest.
         @Volatile private var cdnUnreachableUntilMs = 0L
         private const val CDN_UNREACHABLE_TTL_MS = 3 * 60 * 1000L
+
+        // How long a 0-byte "no CDN seed" cache entry is trusted
+        // (see the cache read in fetch()): long, because a title
+        // with no seed on the CDN is the common case and each
+        // recheck costs one request per country -- but finite,
+        // because the CDN can gain a seed for the title later and
+        // a permanent negative answer would never look again
+        // until app data is cleared.
+        private const val NEGATIVE_CACHE_TTL_MS = 7L * 24 * 60 * 60 * 1000L
 
         private val cdnHostnameVerifier = HostnameVerifier { hostname, session: SSLSession ->
             if (hostname != CDN_HOST) return@HostnameVerifier false

@@ -141,7 +141,9 @@ fun String.hasBareMultiVolumeSuffix(): Boolean {
 // The archive name with every archive suffix stripped, repeatedly:
 // the grouped-output folder name ("game.tar.gz" -> "game", and a
 // lone compressed ROM keeps its own suffix, "game.nds.gz" ->
-// "game.nds"). "archive" when nothing is left.
+// "game.nds"). "archive" when nothing is left, or only a dot
+// segment is ("..zip" -> ".", "...zip" -> ".."): a "." / ".."
+// folder name would reach createDirectory as-is.
 fun archiveGroupedBaseName(archiveName: String): String {
     var base = archiveName.substringAfterLast('/').substringAfterLast('\\').trim()
     while (true) {
@@ -149,7 +151,7 @@ fun archiveGroupedBaseName(archiveName: String): String {
         val suffix = ARCHIVE_SUFFIXES.firstOrNull { lower.endsWith(it) } ?: break
         base = base.dropLast(suffix.length)
     }
-    return base.ifBlank { "archive" }
+    return if (base.isBlank() || base == "." || base == "..") "archive" else base
 }
 
 // The name of the raw single entry behind a compression filter:
@@ -197,8 +199,10 @@ private fun String.utf8ByteLength(): Int {
 
 // The longest prefix of this string fitting maxBytes of UTF-8,
 // whole characters only: one forward walk that stops where the
-// budget runs out, however long the string is.
-private fun String.takeUtf8Bytes(maxBytes: Int): String {
+// budget runs out, however long the string is. Internal beside
+// the entry-name cap, so the output-name builder
+// (prefs/OutputNamingPrefs) caps its names with the same walk.
+internal fun String.takeUtf8Bytes(maxBytes: Int): String {
     if (maxBytes <= 0) return ""
     var total = 0
     var i = 0

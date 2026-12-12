@@ -18,6 +18,7 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.util.ArchiveEntryInfo
+import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.StagedArchiveSession
 import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.isCiaName
@@ -618,7 +619,26 @@ fun deleteBatchOutputs(ctx: Context, items: List<BatchItem>) {
     items.forEach { item ->
         // A decided no-op item has no output to take back.
         item.output?.let { out ->
-            runCatching { DocumentFile.fromSingleUri(ctx, out)?.delete() }
+            // A delete() that refuses (returns false without
+            // throwing) leaks the file just as a throwing one
+            // does: check the result and log the failure instead
+            // of discarding it silently.
+            val result = runCatching {
+                DocumentFile.fromSingleUri(ctx, out)?.delete()
+            }
+            if (result.getOrNull() != true) {
+                val failure = result.exceptionOrNull()
+                Log.e(
+                    "cia3ds-batch",
+                    "could not delete output for ${item.displayName}: " +
+                        (failure?.message ?: "delete refused"),
+                    failure,
+                )
+                LogStream.appendUiLine(
+                    ctx,
+                    "ERR: could not delete output for ${item.displayName}",
+                )
+            }
         }
     }
 }

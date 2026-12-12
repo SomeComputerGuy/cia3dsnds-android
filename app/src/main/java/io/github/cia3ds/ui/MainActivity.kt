@@ -125,7 +125,13 @@ class MainActivity : ComponentActivity() {
     private fun extractUri(intent: Intent?): Uri? {
         if (intent == null) return null
         return when (intent.action) {
+            // Some senders carry the uri only in the clip data,
+            // with intent.data null: fall back to its first item
+            // instead of dropping the delivery silently.
             Intent.ACTION_VIEW -> intent.data
+                ?: intent.clipData
+                    ?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)?.uri
             else -> null
         }
     }
@@ -304,36 +310,45 @@ private fun LogDropdownMenu(
                 onDismissRequest()
                 scope.launch {
                     val text = withContext(Dispatchers.IO) {
-                        val f = LogStream.readableFile(ctx)
-                        f?.let {
-                            runCatching {
-                                java.io.RandomAccessFile(it, "r").use { raf ->
-                                    val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
-                                    raf.seek(start)
-                                    val buf = ByteArray((raf.length() - start).toInt())
-                                    raf.readFully(buf)
-                                    // A tail cut lands at an
-                                    // arbitrary byte: start at
-                                    // the next line boundary so
-                                    // the paste never begins
-                                    // mid-line (or mid-UTF-8
-                                    // character), and mark the
-                                    // truncation for whoever
-                                    // reads the pasted log.
-                                    val tailStart = if (start > 0) {
-                                        val nl = buf.indexOf('\n'.code.toByte())
-                                        if (nl >= 0) nl + 1 else buf.size
-                                    } else {
-                                        0
+                        // Read under LogStream's own lock, the one
+                        // its writers hold (@Synchronized append,
+                        // start's truncate): reading outside it
+                        // races a starting job's in-place truncate
+                        // of current.log -- the copy could get the
+                        // new job's header spliced in, or short-read
+                        // and fail spuriously.
+                        synchronized(LogStream) {
+                            val f = LogStream.readableFile(ctx)
+                            f?.let {
+                                runCatching {
+                                    java.io.RandomAccessFile(it, "r").use { raf ->
+                                        val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
+                                        raf.seek(start)
+                                        val buf = ByteArray((raf.length() - start).toInt())
+                                        raf.readFully(buf)
+                                        // A tail cut lands at an
+                                        // arbitrary byte: start at
+                                        // the next line boundary so
+                                        // the paste never begins
+                                        // mid-line (or mid-UTF-8
+                                        // character), and mark the
+                                        // truncation for whoever
+                                        // reads the pasted log.
+                                        val tailStart = if (start > 0) {
+                                            val nl = buf.indexOf('\n'.code.toByte())
+                                            if (nl >= 0) nl + 1 else buf.size
+                                        } else {
+                                            0
+                                        }
+                                        val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
+                                        if (start > 0) {
+                                            ctx.getString(R.string.log_copy_truncated) + "\n" + tail
+                                        } else {
+                                            tail
+                                        }
                                     }
-                                    val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
-                                    if (start > 0) {
-                                        ctx.getString(R.string.log_copy_truncated) + "\n" + tail
-                                    } else {
-                                        tail
-                                    }
-                                }
-                            }.getOrNull()
+                                }.getOrNull()
+                            }
                         }
                     }
                     val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
@@ -493,11 +508,22 @@ internal fun MainTabTopBar(
     ) { uri ->
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
-                val src = LogStream.readableFile(ctx)
-                val saved = src != null && runCatching {
+                // Copy under LogStream's own lock, the one its
+                // writers hold (@Synchronized append, start's
+                // truncate): resolving and reading outside it
+                // races a starting job's in-place truncate of
+                // current.log, which would splice the new job's
+                // header into the saved log mid-copy.
+                val saved = runCatching {
                     val os = ctx.contentResolver.openOutputStream(uri, "wt")
                         ?: error("no output stream")
-                    os.use { out -> src.inputStream().use { it.copyTo(out) } }
+                    os.use { out ->
+                        synchronized(LogStream) {
+                            val src = LogStream.readableFile(ctx)
+                                ?: error("no log file")
+                            src.inputStream().use { it.copyTo(out) }
+                        }
+                    }
                 }.isSuccess
                 if (!saved) {
                     runCatching {
