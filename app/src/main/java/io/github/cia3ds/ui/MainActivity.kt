@@ -70,6 +70,7 @@ import io.github.cia3ds.R
 import io.github.cia3ds.prefs.rememberOutputTemplateState
 import io.github.cia3ds.util.LogStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -309,7 +310,12 @@ private fun LogDropdownMenu(
             onClick = {
                 onDismissRequest()
                 scope.launch {
-                    val text = withContext(Dispatchers.IO) {
+                    // NonCancellable: this scope dies with the
+                    // composition (navigating to Settings/About),
+                    // and a cancel landing at the read's suspension
+                    // point must not suppress the copy itself or
+                    // the failure toast below it.
+                    val text = withContext(NonCancellable + Dispatchers.IO) {
                         // Read under LogStream's own lock, the one
                         // its writers hold (@Synchronized append,
                         // start's truncate): reading outside it
@@ -355,7 +361,14 @@ private fun LogDropdownMenu(
                     val copied = text != null && clipboard != null && runCatching {
                         clipboard.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
                     }.isSuccess
-                    if (!copied) showLogError(R.string.log_copy_failed)
+                    // NonCancellable, as the read above: the scope
+                    // may already be cancelled by navigation, and
+                    // the failure must still be reported.
+                    if (!copied) {
+                        withContext(NonCancellable) {
+                            showLogError(R.string.log_copy_failed)
+                        }
+                    }
                 }
             },
         )
@@ -508,28 +521,75 @@ internal fun MainTabTopBar(
     ) { uri ->
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
-                // Copy under LogStream's own lock, the one its
-                // writers hold (@Synchronized append, start's
-                // truncate): resolving and reading outside it
-                // races a starting job's in-place truncate of
-                // current.log, which would splice the new job's
-                // header into the saved log mid-copy.
                 val saved = runCatching {
-                    val os = ctx.contentResolver.openOutputStream(uri, "wt")
-                        ?: error("no output stream")
-                    os.use { out ->
-                        synchronized(LogStream) {
-                            val src = LogStream.readableFile(ctx)
-                                ?: error("no log file")
-                            src.inputStream().use { it.copyTo(out) }
+                    // Snapshot the log to a cache temp under
+                    // LogStream's own lock, the one its writers
+                    // hold (@Synchronized append, start's
+                    // truncate): resolving and reading outside it
+                    // races a starting job's in-place truncate of
+                    // current.log, which would splice the new job's
+                    // header into the saved log mid-copy. The
+                    // snapshot copy itself is local-disk work; the
+                    // write to the picked document below runs
+                    // after the lock is released, so a slow SD or
+                    // cloud provider no longer stalls every
+                    // LogStream.append from the running job behind
+                    // this copy. The temp is deleted once streamed.
+                    val snapshot = synchronized(LogStream) {
+                        val src = LogStream.readableFile(ctx)
+                            ?: error("no log file")
+                        val tmp = java.io.File(
+                            ctx.cacheDir,
+                            "log-save-${java.util.UUID.randomUUID()}.tmp",
+                        )
+                        try {
+                            tmp.outputStream().use { out ->
+                                src.inputStream().use { it.copyTo(out) }
+                            }
+                            tmp
+                        } catch (t: Throwable) {
+                            runCatching { tmp.delete() }
+                            throw t
+                        }
+                    }
+                    try {
+                        val os = ctx.contentResolver.openOutputStream(uri, "wt")
+                            ?: error("no output stream")
+                        os.use { out ->
+                            snapshot.inputStream().use { it.copyTo(out) }
+                        }
+                    } finally {
+                        if (runCatching { snapshot.delete() }.getOrDefault(false) != true) {
+                            android.util.Log.e(
+                                "MainActivity",
+                                "could not delete log-save snapshot ${snapshot.name}",
+                            )
                         }
                     }
                 }.isSuccess
                 if (!saved) {
-                    runCatching {
-                        DocumentFile.fromSingleUri(ctx, uri)?.delete()
+                    // NonCancellable: this scope dies with the
+                    // composition (navigating to Settings/About),
+                    // and a cancel landing here must not suppress
+                    // the empty-document take-back or the failure
+                    // toast. The take-back is checked like every
+                    // other created-document delete: a refused
+                    // delete() would leave the empty .txt behind
+                    // looking like a saved log, silently.
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        val deleted = runCatching {
+                            DocumentFile.fromSingleUri(ctx, uri)?.delete()
+                        }.getOrNull() == true
+                        if (!deleted) {
+                            android.util.Log.e(
+                                "MainActivity",
+                                "could not delete empty saved-log document $uri",
+                            )
+                        }
                     }
-                    withContext(Dispatchers.Main) { showLogError(R.string.log_save_failed) }
+                    withContext(NonCancellable + Dispatchers.Main) {
+                        showLogError(R.string.log_save_failed)
+                    }
                 }
             }
         }
