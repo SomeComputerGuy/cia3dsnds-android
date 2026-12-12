@@ -20,7 +20,9 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.Collections
 import java.util.UUID
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 // The one archive abstraction: every picked archive is scanned,
@@ -87,7 +89,10 @@ const val MAX_RETAINED_NAME_BYTES = 4 * 1024 * 1024
 // and the staged copy a pipe-backed archive is scanned/extracted
 // from (held by the one StagedArchiveSession a pick owns from its scan
 // through batch prep and into its service job, deleted when the
-// pick is replaced/cleared or the job ends).
+// pick is replaced/cleared or the job ends). The session likewise
+// holds each uri's one open seekable zip (ZipArchive's reader) for
+// the same span, so a scan's central-directory parse serves every
+// extract of the pick instead of one parse per entry.
 const val ARCHIVE_TMP_DIR_NAME = "cia3ds-archive-tmp"
 
 // The same cache dir under its pre-archive name: when the zip-only
@@ -415,15 +420,33 @@ private suspend fun readHeadBytes(stream: InputStream, maxBytes: Int): ByteArray
     return buf.copyOf(readTotal)
 }
 
+// The refusal these head bytes carry before any reader runs, or
+// null when they settle nothing: the spanned-zip marker refuses by
+// bytes alone, whatever the name (a first segment renamed ".zip"
+// would otherwise scan as an empty/partial zip instead of the
+// multi-volume refusal), and a bare ".rNN" / ".zNN" name counts as
+// multi-volume only when its head bytes carry that family's
+// archive magic ("mario.z64" is an N64 ROM, not a ZIP volume).
+private fun multiVolumeHeadRefusal(head: ByteArray, archiveName: String?): ArchiveRefusal? = when {
+    isSpannedZipHead(head) -> ArchiveRefusal.MultiVolume
+    archiveName?.hasBareMultiVolumeSuffix() == true &&
+        bareVolumeMagicMatches(head, archiveName) -> ArchiveRefusal.MultiVolume
+    else -> null
+}
+
 // One archive scan: a container-named multi-volume name (".part1.rar",
 // ".7z.001") is refused before anything is read (the picker owns one
-// document, and a lone volume can never be read whole); a bare
+// document, and a lone volume can never be read whole); the head
+// bytes are read next (memoized by the session, so sourceFor's own
+// classification reuses them) and the spanned-zip / bare-volume
+// refusals they settle run before the session's staging decision --
+// those refusals cost four head bytes already in hand, while
+// staging a pipe-backed first segment or bare volume would copy
+// the whole segment to cache only to refuse it. A bare
 // ".rNN" / ".zNN" name reaches the head bytes first and is refused
 // the same way only once its bytes carry that family's magic, so a
 // valid tar/7z merely renamed "game.r00" scans instead of refusing
-// unread. A spanned-zip head (PK\x07\x08) refuses MultiVolume
-// whatever the name, ".zip" included (a lone first segment has no
-// central directory to scan). Otherwise the head bytes pick the
+// unread. Otherwise the head bytes pick the
 // reader and the scan runs
 // there. A uri that cannot be opened at all
 // refuses Unreadable -- a failed scan, not an empty archive. Every
@@ -444,45 +467,41 @@ suspend fun scanArchive(
     if (archiveName?.isContainerMultiVolumeArchiveName() == true) {
         return ArchiveScan.Refused(ArchiveRefusal.MultiVolume)
     }
-    // The session's decision comes before any provider open: a
-    // staged copy is scanned without reopening the provider (its
-    // head bytes are read from the copy), and a memoized refusal
-    // for a format only seek can read (7z) refuses here without
-    // re-peeking the pipe for NEEDS_SEEK.
+    // The head bytes first (memoized on the session, so the
+    // staging decision below classifies from them without opening
+    // the provider twice), and the refusals they settle before any
+    // staging copy is made.
+    val head = session.headFor(uri) ?: session.headBytesFor(ctx, uri)
+    if (head != null) {
+        multiVolumeHeadRefusal(head, archiveName)?.let { refusal ->
+            return ArchiveScan.Refused(refusal)
+        }
+    }
     val stagedFile = when (val source = session.sourceFor(ctx, uri)) {
         is ArchiveSource.Staged -> source.file
         is ArchiveSource.Refused -> return ArchiveScan.Refused(source.reason)
         ArchiveSource.InPlace -> null
     }
-    val head = try {
-        session.headFor(uri)
-            ?: if (stagedFile != null) {
-                readArchiveHeadBytesFromFile(stagedFile)
-            } else {
-                readArchiveHeadBytes(ctx, uri)
-            }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
+    val scanHead = head ?: if (stagedFile != null) {
+        // The provider head could not be read but the session
+        // holds a staged copy (staged under an earlier decision):
+        // its bytes are the archive's, read from the copy.
+        try {
+            readArchiveHeadBytesFromFile(stagedFile).also { session.recordHeadFor(uri, it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
+        }
+    } else {
         return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
     }
-    session.recordHeadFor(uri, head)
-    // The spanned-zip marker refuses by bytes alone, whatever the
-    // name: a first segment renamed ".zip" would otherwise scan as
-    // an empty/partial zip instead of the multi-volume refusal.
-    if (isSpannedZipHead(head)) {
-        return ArchiveScan.Refused(ArchiveRefusal.MultiVolume)
+    if (head == null) {
+        multiVolumeHeadRefusal(scanHead, archiveName)?.let { refusal ->
+            return ArchiveScan.Refused(refusal)
+        }
     }
-    // A bare ".rNN" / ".zNN" name counts as multi-volume only when
-    // its head bytes carry that family's archive magic ("mario.z64"
-    // is an N64 ROM, not a ZIP volume): without the magic the name
-    // falls through to the ordinary detection below.
-    if (archiveName?.hasBareMultiVolumeSuffix() == true &&
-        bareVolumeMagicMatches(head, archiveName)
-    ) {
-        return ArchiveScan.Refused(ArchiveRefusal.MultiVolume)
-    }
-    val kind = detectArchiveKind(head, archiveName)
+    val kind = detectArchiveKind(scanHead, archiveName)
         ?: return ArchiveScan.Refused(ArchiveRefusal.Unsupported)
     val scan = try {
         when (kind) {
@@ -548,6 +567,7 @@ suspend fun extractArchiveEntryToTemp(
     return when (kind) {
         ArchiveKind.Zip -> extractZipEntryToTemp(
             ctx, archiveUri, entryIndex, entryName, entrySize, tmpRoot, session, maxBytes,
+            archiveName,
         )
         ArchiveKind.Native -> extractNativeEntryToTemp(
             ctx, archiveUri, archiveName, entryIndex, entryName, entrySize, tmpRoot, session,
@@ -596,7 +616,10 @@ internal data class SettledArchiveEntry(
 )
 
 // The settled outcome for one archive entry: the prefix
-// classification when it settles, otherwise a bounded head of the
+// classification when it settles, otherwise a retained prefix
+// shorter than its bound (which every reader only produces for a
+// whole entry, see below) sniffed directly, otherwise a bounded
+// head of the
 // entry (keepBytesFor bytes -- all the prefix tests read) extracted
 // and prefix-classified, and only when the head still settles
 // nothing the full native sniff of the whole extracted entry. A
@@ -646,8 +669,35 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     // A full retained prefix that settled nothing skips the head
     // (it already held these bytes) and falls to the whole sniff.
     val bound = keepBytesFor(entry.name)
-    val haveFullPrefix = entry.prefix != null && bound > 0 &&
-        entry.prefix.size >= bound
+    // A retained prefix shorter than the bound is the whole entry:
+    // every reader retains to the entry's end when its ask is
+    // unfilled (the zip readers' readPrefixBytes stops at the
+    // entry's end, the native core's retention loop reads to EOF
+    // unless the ask filled), and prefixes are kept whole-ask-or-
+    // nothing, never partial. Sniff those bytes directly instead
+    // of head-extracting them back out of the archive -- reopening
+    // and re-inflating every preceding entry to re-read bytes
+    // already in hand, per tiny entry.
+    val retainedPrefix = entry.prefix
+    if (bound > 0 && retainedPrefix != null && retainedPrefix.size < bound &&
+        (entry.size < 0 || entry.size == retainedPrefix.size.toLong())
+    ) {
+        val tmp = archiveEntryTempFile(
+            File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME), entry.name,
+        )
+        return try {
+            tmp.parentFile?.mkdirs()
+            tmp.writeBytes(retainedPrefix)
+            sniffTmp(tmp)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            SettledArchiveEntry(NdsVerdict.Unknown)
+        } finally {
+            runCatching { tmp.delete() }
+        }
+    }
+    val haveFullPrefix = retainedPrefix != null && bound > 0 &&
+        retainedPrefix.size >= bound
     if (bound > 0 && !haveFullPrefix) {
         val headExtracted = try {
             extractArchiveEntryToTemp(
@@ -795,6 +845,29 @@ internal sealed interface ArchiveSource {
     data class Refused(val reason: ArchiveRefusal) : ArchiveSource
 }
 
+// Every StagedArchiveSession not yet closed, held weakly so a
+// session its owner dropped without closing stops sparing its
+// stage at the next sweep instead of forever: a sweep
+// (sweepArchiveTmpDir) spares every live session's staged copies,
+// whichever tab or job owns the session, while close()
+// unregisters here and deletes its own copies.
+private object LiveStagedArchiveSessions {
+    private val sessions: MutableSet<StagedArchiveSession> =
+        Collections.newSetFromMap(WeakHashMap<StagedArchiveSession, Boolean>())
+
+    fun register(session: StagedArchiveSession) {
+        synchronized(sessions) { sessions.add(session) }
+    }
+
+    fun unregister(session: StagedArchiveSession) {
+        synchronized(sessions) { sessions.remove(session) }
+    }
+
+    fun stagedFiles(): Set<File> = synchronized(sessions) {
+        sessions.flatMap { it.stagedFiles() }.toSet()
+    }
+}
+
 // The one staged copy a pipe-backed archive needs for one pick:
 // owned by the caller from its scan through batch prep's settle
 // retry and handed into the service job (on the job's archive
@@ -844,6 +917,10 @@ internal sealed interface ArchiveSource {
 // caller reports the same unreadable archive a failed stage does
 // instead of reading a stage file close() already deleted.
 class StagedArchiveSession {
+    init {
+        LiveStagedArchiveSessions.register(this)
+    }
+
     private val byUri = ConcurrentHashMap<String, ArchiveStaging>()
 
     // Each staged file's length, recorded once when its stage is
@@ -864,6 +941,56 @@ class StagedArchiveSession {
     // Guards only closed + install/snapshot below, held for map
     // operations alone -- never across a staging copy.
     private val installLock = Any()
+
+    // The seekable zip readers opened for this pick/job, one per
+    // uri, held open until close() (or eviction when a seekable
+    // scan falls back to streaming, so extracts keep the scan's
+    // streaming order): a batch extraction reuses the one
+    // central-directory parse the scan paid for instead of
+    // re-opening (re-parsing) the directory per entry, and the
+    // held enumeration is the very order the scan indexed, so
+    // scan order and extract order cannot diverge between the
+    // two probes. Sequential scan/extract callers per pick/job,
+    // as every caller here already is.
+    private val seekableZipByUri = ConcurrentHashMap<String, SeekableZip>()
+
+    // The held seekable zip for this uri, null when none is open.
+    internal fun cachedSeekableZip(uri: Uri): SeekableZip? =
+        seekableZipByUri[uri.toString()]
+
+    // Holds zip as this uri's seekable reader and returns the held
+    // one (an already-held winner when another thread installed
+    // first; the loser is closed here). A closed session refuses
+    // the install, closes zip and returns null -- its pick is
+    // over, and the caller falls back as it would with no reader.
+    internal fun cacheSeekableZip(uri: Uri, zip: SeekableZip): SeekableZip? {
+        var refusedClosed = false
+        val installed = synchronized(installLock) {
+            if (closed) {
+                refusedClosed = true
+                null
+            } else {
+                seekableZipByUri.putIfAbsent(uri.toString(), zip) ?: zip
+            }
+        }
+        if (refusedClosed) {
+            runCatching { zip.close() }
+            return null
+        }
+        if (installed !== zip) {
+            runCatching { zip.close() }
+        }
+        return installed
+    }
+
+    // Drops (and closes) this uri's held seekable zip: the scan
+    // that opened it fell back to the streaming order, so extracts
+    // must stream too instead of indexing the central directory.
+    internal fun evictSeekableZip(uri: Uri) {
+        seekableZipByUri.remove(uri.toString())?.let { held ->
+            runCatching { held.close() }
+        }
+    }
 
     @Volatile
     private var closed = false
@@ -1046,7 +1173,9 @@ class StagedArchiveSession {
         byUri.values.filterIsInstance<ArchiveStaging.Staged>().map { it.file }.toSet()
 
     internal fun close() {
+        LiveStagedArchiveSessions.unregister(this)
         var snapshot: List<ArchiveStaging> = emptyList()
+        var zipSnapshot: List<SeekableZip> = emptyList()
         synchronized(installLock) {
             if (!closed) {
                 closed = true
@@ -1055,6 +1184,8 @@ class StagedArchiveSession {
                 stagedBytesByUri.clear()
                 inPlaceByUri.clear()
                 headByUri.clear()
+                zipSnapshot = seekableZipByUri.values.toList()
+                seekableZipByUri.clear()
             }
         }
         snapshot.forEach { staging ->
@@ -1062,6 +1193,7 @@ class StagedArchiveSession {
                 runCatching { staging.file.delete() }
             }
         }
+        zipSnapshot.forEach { held -> runCatching { held.close() } }
     }
 }
 
@@ -1073,11 +1205,20 @@ class StagedArchiveSession {
 // so anything still here at a sweep is orphaned by a process
 // death mid-scan/prep/job -- files nothing else will ever delete,
 // occupying cache across picks. Swept when a new archive scan
-// starts (the input gates guarantee no job or prep is live then,
-// and cancelling the previous scan first makes it race-free) and
-// again at service job start as the backstop.
+// starts and again at service job start as the backstop. Every
+// live session's staged copies are always spared (the registry
+// in LiveStagedArchiveSessions), on top of the caller's own
+// spare set: a pick landed on one tab keeps its session -- and
+// its stage -- across a tab switch, so the other tab's pick-time
+// sweep must not delete the file under the landed pick; only a
+// session nobody holds any more (closed, or dropped without a
+// close and garbage-collected) stops being spared. The explicit
+// spare set remains for a caller whose live stage the registry
+// cannot know (a session this process did not create cannot
+// exist here, but the job sweeps spell their own out regardless).
 internal fun sweepArchiveTmpDir(ctx: Context, spare: Set<File> = emptySet()) {
-    val sparedPaths = spare.map { it.absolutePath }.toSet()
+    val sparedPaths = (spare + LiveStagedArchiveSessions.stagedFiles())
+        .map { it.absolutePath }.toSet()
     for (dirName in listOf(ARCHIVE_TMP_DIR_NAME, LEGACY_ARCHIVE_TMP_DIR_NAME)) {
         val tmpRoot = File(ctx.cacheDir, dirName)
         tmpRoot.listFiles()?.forEach { file ->
