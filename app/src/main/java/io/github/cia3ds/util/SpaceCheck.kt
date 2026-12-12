@@ -86,18 +86,71 @@ fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
 // The destination-side charge of one Wii U job, the Wii U twin of
 // spaceChargeBytes: a Wii U job stages nothing in cache (no temp
 // copies -- the engine streams through pread), so its whole charge
-// is the output file. A WUA holds the decrypted GM file bytes
-// (dataBytes, the probe's total) plus 1% for archive metadata; a
-// WUX can approach the uncompressed image size in the worst case
-// (sector dedup only shrinks it) and a WUD is exactly the
-// uncompressed image size, so both charge imageSizeBytes (the
-// probe's uncompressed size, not the picked file's size -- a .wux
-// input file is smaller than the .wud it expands to).
-fun wiiuSpaceDestBytes(op: WiiuOp, dataBytes: Long, imageSizeBytes: Long): Long =
-    when (op) {
-        WiiuOp.Wua -> dataBytes.coerceAtLeast(0L) + dataBytes.coerceAtLeast(0L) / 100
-        WiiuOp.Wux, WiiuOp.Wud -> imageSizeBytes.coerceAtLeast(0L)
+// is the output file, derived from each writer's own layout:
+// a WUD is exactly the image size; a WUX is the 0x20 header plus
+// one u32 index entry per 0x8000 sector, the sector array aligned
+// up to a sector, plus one full sector per disc sector in the
+// worst case (processWudToWux, native/wiiu/wiiu_ops.cpp); a WUA
+// stores each 64 KiB block at most at its input size (incompressible
+// blocks go in raw) including the final block padded to 64 KiB,
+// plus 40-byte offset records per 16 blocks, at most 7 bytes of
+// 8-byte alignment padding and the 144-byte footer
+// (ZArchiveWriter::StoreBlock/Finalize, zarchivecommon.h),
+// plus a stated allowance of 273 bytes per file for its 16-byte
+// tree entry and a name of up to 255 bytes with its length prefix
+// (directory entries are not separately counted, so the WUA
+// charge is a bound on the data section plus that allowance, not
+// an exact size).
+fun wiiuSpaceDestBytes(
+    op: WiiuOp,
+    dataBytes: Long,
+    imageSizeBytes: Long,
+    fileCount: Int = 0,
+): Long = when (op) {
+    WiiuOp.Wua -> {
+        val data = dataBytes.coerceAtLeast(0L)
+        if (data == 0L) {
+            0L
+        } else {
+            val blocks = (data + WUA_BLOCK_BYTES - 1) / WUA_BLOCK_BYTES
+            blocks * WUA_BLOCK_BYTES +
+                ((blocks + WUA_OFFSET_ENTRIES - 1) / WUA_OFFSET_ENTRIES) *
+                WUA_OFFSET_RECORD_BYTES +
+                fileCount.coerceAtLeast(0) * WUA_PER_FILE_ALLOWANCE_BYTES +
+                WUA_FOOTER_BYTES + 7L
+        }
     }
+    WiiuOp.Wux -> {
+        val image = imageSizeBytes.coerceAtLeast(0L)
+        if (image == 0L) {
+            0L
+        } else {
+            val sector = WUX_SECTOR_BYTES
+            val count = (image + sector - 1) / sector
+            val arrayStart = ((0x20L + 4L * count + sector - 1) / sector) * sector
+            arrayStart + count * sector
+        }
+    }
+    WiiuOp.Wud -> imageSizeBytes.coerceAtLeast(0L)
+}
+
+// ZArchive layout constants (native/third_party/zarchive:
+// COMPRESSED_BLOCK_SIZE and ENTRIES_PER_OFFSETRECORD in
+// zarchivecommon.h, the 40-byte CompressionOffsetRecord and the
+// 144-byte Footer beside them).
+private const val WUA_BLOCK_BYTES = 64L * 1024L
+private const val WUA_OFFSET_ENTRIES = 16L
+private const val WUA_OFFSET_RECORD_BYTES = 40L
+private const val WUA_FOOTER_BYTES = 144L
+
+// Stated per-file allowance for a WUA tree entry (16 bytes) plus
+// its name-table entry (a name of at most 255 bytes plus its
+// 1-2 byte length prefix); see wiiuSpaceDestBytes.
+private const val WUA_PER_FILE_ALLOWANCE_BYTES = 273L
+
+// The sector the WUX writer always writes (kWuxSectorSize,
+// native/wiiu/wiiu_ops.cpp), whatever the input container was.
+private const val WUX_SECTOR_BYTES = 0x8000L
 
 // The charge both Wii U space checks actually gate on, from an
 // estimate: a zero estimate (no settled probe sizes, or a probe that

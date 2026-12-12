@@ -6,8 +6,12 @@ import io.github.cia3ds.jni.WiiuKeySource
 import io.github.cia3ds.jni.WiiuOp
 import io.github.cia3ds.jni.WiiuProbeState
 import io.github.cia3ds.prefs.applyTemplate
+import io.github.cia3ds.ui.WiiuProbeFailure
+import io.github.cia3ds.ui.wiiuCandidatesFingerprint
+import io.github.cia3ds.ui.wiiuProbeFailureFor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -36,13 +40,84 @@ class WiiuFlowTest {
 
     @Test
     fun wiiuSpaceChargeIsDestinationOnly() {
-        // WUA: the GM data bytes plus 1% archive metadata.
-        assertEquals(1010L, wiiuSpaceDestBytes(WiiuOp.Wua, 1000L, 25_000L))
+        // WUA: the data padded to whole 64 KiB blocks (each block
+        // stores at most its input size), plus one 40-byte offset
+        // record, the 144-byte footer and at most 7 bytes of
+        // alignment padding: 65536 + 40 + 144 + 7.
+        assertEquals(65727L, wiiuSpaceDestBytes(WiiuOp.Wua, 1000L, 25_000L))
+        // The stated per-file allowance (273 bytes) rides on top.
+        assertEquals(
+            65727L + 2 * 273L,
+            wiiuSpaceDestBytes(WiiuOp.Wua, 1000L, 25_000L, fileCount = 2),
+        )
         assertEquals(0L, wiiuSpaceDestBytes(WiiuOp.Wua, 0L, 25_000L))
-        // WUX/WUD: the uncompressed image size, whatever the
-        // picked file's own (compressed) size is.
-        assertEquals(25_000L, wiiuSpaceDestBytes(WiiuOp.Wux, 1000L, 25_000L))
+        // WUX: header+index aligned up to the 0x8000 sector array
+        // start, plus one full sector per disc sector (every
+        // sector unique): align_up(0x20 + 4, 0x8000) + 0x8000 for a
+        // one-sector image, whatever the picked file's own size.
+        assertEquals(65536L, wiiuSpaceDestBytes(WiiuOp.Wux, 1000L, 25_000L))
+        assertEquals(98304L, wiiuSpaceDestBytes(WiiuOp.Wux, 1000L, 32769L))
+        // WUD: exactly the uncompressed image size.
         assertEquals(25_000L, wiiuSpaceDestBytes(WiiuOp.Wud, 1000L, 25_000L))
+    }
+
+    @Test
+    fun wiiuProbeInputRouting() {
+        // A disc image by name, and a folder input (which never
+        // has a single-file name) both route to the Wii U probe;
+        // anything else takes the sniff.
+        assertTrue(isWiiuProbeInput("game.wud", isFolderInput = false))
+        assertTrue(isWiiuProbeInput("game.wux", isFolderInput = false))
+        assertTrue(isWiiuProbeInput(null, isFolderInput = true))
+        assertTrue(isWiiuProbeInput("any name", isFolderInput = true))
+        assertFalse(isWiiuProbeInput("game.cia", isFolderInput = false))
+        assertFalse(isWiiuProbeInput(null, isFolderInput = false))
+    }
+
+    @Test
+    fun wiiuProbeFailureMapping() {
+        assertEquals(
+            WiiuProbeFailure.NotDisc,
+            wiiuProbeFailureFor(WiiuInfo(state = WiiuProbeState.NotWiiu)),
+        )
+        assertEquals(
+            WiiuProbeFailure.Corrupt,
+            wiiuProbeFailureFor(
+                WiiuInfo(container = WiiuContainer.Wud, state = WiiuProbeState.Corrupt),
+            ),
+        )
+        assertEquals(
+            null,
+            wiiuProbeFailureFor(
+                WiiuInfo(container = WiiuContainer.Wud, state = WiiuProbeState.Ready),
+            ),
+        )
+        assertEquals(
+            null,
+            wiiuProbeFailureFor(
+                WiiuInfo(container = WiiuContainer.Folder, state = WiiuProbeState.Ready),
+            ),
+        )
+    }
+
+    @Test
+    fun wiiuCandidatesFingerprintTracksKeysAndTitleIds() {
+        val keys = listOf("aa".repeat(16), "bb".repeat(16))
+        val tids = longArrayOf(0L, 0x1234L)
+        val hash = wiiuCandidatesFingerprint(keys, tids)
+        // Same candidates again (a match recording changed no
+        // key or title ID): the same fingerprint.
+        assertEquals(hash, wiiuCandidatesFingerprint(keys.toList(), tids.copyOf()))
+        // A key added, deleted or re-titled moves it.
+        assertNotEquals(
+            hash,
+            wiiuCandidatesFingerprint(keys + "cc".repeat(16), tids + 0L),
+        )
+        assertNotEquals(hash, wiiuCandidatesFingerprint(keys.dropLast(1), tids.dropLast(1).toLongArray()))
+        assertNotEquals(
+            hash,
+            wiiuCandidatesFingerprint(keys, longArrayOf(0L, 0x9999L)),
+        )
     }
 
     @Test
