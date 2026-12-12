@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MIT AND GPL-3.0-only */
+/* Moved from upstream cia3ds-android's native/jni/cia3ds_jni.cpp (MIT); this fork's changes GPL-3.0. */
+
 #pragma once
 
 #include <cstddef>
@@ -68,7 +71,9 @@ struct SniffedMetadata {
      * seed for it, so a clear bit on content 0 alone never settles
      * 0 while a later content is unread. Callers fetch a CDN seed
      * only when this is not 0 and the bundled seeddb.bin lacks the
-     * title, mirroring ctrtool's seeddb-first order. */
+     * title, mirroring ctrtool's seeddb-first order. A sniff taken
+     * with want_needs_seed=false (below) never settles it: this
+     * stays -1 however clear the headers are. */
     int needs_seed = -1;
     // Container the sniff settled on: "cia", "ncsd" (CCI/3DS) or
     // "ncch" (bare CXI/APP); empty while invalid. CIA is the only
@@ -89,7 +94,8 @@ struct SniffedMetadata {
     uint64_t content_size = 0;
 };
 
-bool sniff_metadata_from_fd(int fd, SniffedMetadata &out);
+bool sniff_metadata_from_fd(int fd, SniffedMetadata &out,
+                            bool want_needs_seed = true);
 
 /* sniff_metadata_from_fd at an explicit base offset: the same CIA
  * layout / NCSD / bare-NCCH branches, every read shifted by
@@ -100,9 +106,16 @@ bool sniff_metadata_from_fd(int fd, SniffedMetadata &out);
  * subfile (TarIOFile(position, size)) cannot. length UINT64_MAX is
  * the whole-file sniff (bounded only by EOF); base_offset 0 with
  * length UINT64_MAX is the sniff above. *fd must be seekable
- * (pread). */
+ * (pread). want_needs_seed=false is the profile-only sniff: it
+ * leaves needs_seed at its -1 unknown default and pays nothing for
+ * a seed verdict -- no ticket title-key derivation, no encrypted
+ * content header decrypts -- and the CIA walk stops as soon as
+ * already_decrypted is settled either way. Only a caller that will
+ * never read needs_seed (the CiaProfileResult fields) may pass it;
+ * a caller carrying the value into a seed fetch keeps the default. */
 bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
-                              uint64_t length, SniffedMetadata &out);
+                              uint64_t length, SniffedMetadata &out,
+                              bool want_needs_seed = true);
 
 /* FD twin of sniff_cia_twl_prefix: settles the DSiWare (TWL) question
  * from the CIA header/TMD layout alone (title id/version, bit 47), so

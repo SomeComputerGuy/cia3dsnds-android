@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MIT AND GPL-3.0-only */
+/* Upstream cia3ds-android's native/jni/cia3ds_jni.cpp (MIT); this fork's changes GPL-3.0. */
+
 #include <jni.h>
 #include <android/log.h>
 
@@ -14,16 +17,12 @@
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
-#include <iostream>
 #include <memory>
-#include <signal.h>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <thread>
-#include <time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -43,6 +42,7 @@ int makerom_main(int argc, char *argv[]);
 #include "metadata_sniff.h"
 #include "ncsd_header.h"
 #include "stdout_capture.h"
+#include "tool_child.h"
 
 int ctrtool_main(int argc, char *argv[], char *envp[]);
 
@@ -176,61 +176,6 @@ bool produced_is_ncsd(bool wantCci, bool is_ncsd_input, CiaKind kind) {
     return kind == CiaKind::Game;
 }
 
-/* Run one vendored tool (ctrtool_main / makerom_main) in a forked
- * child the caller can cancel. The tools run to completion without
- * ever polling g_cancel, so called in-process a Stop pressed
- * during a multi-minute extract/decrypt/rebuild waits for the
- * tool to return while g_process_mutex stays held and every job
- * queued on it stalls behind a job the user already stopped. In
- * the child, this thread polls was_cancelled every 100 ms and
- * SIGKILLs the child when it fires, then reaps it before
- * returning false, so no tool output, work-dir write or stdout
- * redirection outlives the cancel. The child ends by flushing the
- * C streams and std::cout/std::cerr explicitly, then _exit: its
- * captured output reaches the caller's StdoutCapture file as a
- * return from the tool's main would leave it, without running the
- * parent process's atexit handlers or static destructors in the
- * fork copy. A fork failure falls back to running the
- * tool inline (the old behaviour) and reports its exit code.
- * Returns true when the tool ran to completion (exit_code its
- * status, 1 when it died by signal or could not be waited for),
- * false when cancelled (exit_code untouched beyond its preset). */
-bool run_tool_in_child(const std::function<int()> &tool,
-                       const std::function<bool()> &was_cancelled,
-                       int &exit_code) {
-    exit_code = 1;
-    pid_t pid = fork();
-    if (pid == 0) {
-        int rc = tool();
-        fflush(nullptr);
-        std::cout.flush();
-        std::cerr.flush();
-        _exit(rc);
-    }
-    if (pid < 0) {
-        exit_code = tool();
-        return true;
-    }
-    int status = 0;
-    for (;;) {
-        pid_t done = waitpid(pid, &status, WNOHANG);
-        if (done == pid) break;
-        if (done < 0 && errno != EINTR) break;
-        if (was_cancelled()) {
-            kill(pid, SIGKILL);
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-            }
-            return false;
-        }
-        if (done == 0) {
-            struct timespec pause {0, 100000000L};
-            nanosleep(&pause, nullptr);
-        }
-    }
-    if (WIFEXITED(status)) exit_code = WEXITSTATUS(status);
-    return true;
-}
-
 struct Partition {
     std::string path;
     int slot;
@@ -262,12 +207,21 @@ bool partition_is_update_cfa(const uint8_t *hdr) {
     return content_type == 1 || content_type == 5;
 }
 
+/* copy_out, when given, receives the failing partition copy's
+ * CopyOutcome (phase/error/copied/total of that one copy) so the
+ * caller can name the real cause -- a full cache, a refused file
+ * size -- with emit_copy_error instead of blaming a corrupt dump
+ * for every failure. Carve failures that are not copy failures
+ * (unreadable header, an extent past the input) leave it untouched
+ * (error 0, phase None) and the caller keeps its corrupt-dump
+ * wording for those. */
 bool carve_ncsd_partitions(const std::string &input_path,
                            const std::string &contents_dir,
                            std::vector<Partition> &out,
                            bool skip_update_cfa,
                            const LogSink *sink = nullptr,
-                           const CopyOptions &opts = {}) {
+                           const CopyOptions &opts = {},
+                           CopyOutcome *copy_out = nullptr) {
     int fd = open(input_path.c_str(), O_RDONLY | O_LARGEFILE);
     if (fd < 0) return false;
     uint8_t hdr[0x100];
@@ -320,8 +274,12 @@ bool carve_ncsd_partitions(const std::string &input_path,
         char name[32];
         snprintf(name, sizeof(name), "c.%04x.%08x", i, i);
         std::string dst = contents_dir + "/" + name;
-        CopyOutcome copy_out;
-        if (!copy_range_to_path(fd, off, len, dst, copy_out, opts)) { failed = true; break; }
+        CopyOutcome copy_failure;
+        if (!copy_range_to_path(fd, off, len, dst, copy_failure, opts)) {
+            if (copy_out) *copy_out = copy_failure;
+            failed = true;
+            break;
+        }
         Partition p;
         p.path = dst;
         p.slot = i;
@@ -1054,11 +1012,22 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         /* A CIA output drops system-update partitions at carve time
          * (see carve_ncsd_partitions); an NCSD rebuild keeps them. */
         bool skip_update_cfa = !produced_is_ncsd(wantCci, info.is_ncsd, info.kind);
+        CopyOutcome carve_copy;
         if (!carve_ncsd_partitions(input_path_for_tools, contents_dir, partitions,
-                                   skip_update_cfa, &sink, carve_opts)) {
-            if (cancelled()) {
+                                   skip_update_cfa, &sink, carve_opts, &carve_copy)) {
+            if (cancelled() || carve_copy.cancelled) {
                 sink.emit("Cancelled by user.");
                 return 13;
+            }
+            /* A copy failure (full cache, refused size, lost write
+             * access) names its own errno via emit_copy_error, like
+             * every other copy path; only a carve that never copied
+             * (bad header, extent past the input) is blamed on the
+             * dump below. */
+            if (carve_copy.error != 0) {
+                emit_copy_error(sink, "carve of an NCSD partition to the working file",
+                                carve_copy, false);
+                return 5;
             }
             sink.emit("ERR: could not carve NCCH partitions from this NCSD (.3ds/.cci) file.");
             sink.emit("Most common reasons:");
@@ -1622,7 +1591,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeCiaProfile(
     JNIEnv *env, jobject /*thiz*/, jint inFd) {
 
     SniffedMetadata sniffed;
-    if (!sniff_metadata_from_fd(inFd, sniffed) || !sniffed.valid
+    /* Profile sniff (want_needs_seed=false): fill_sniff_fields
+     * carries no seed need, so no content pays the title-key
+     * derivation and header decrypt a seed verdict costs, and the
+     * CIA walk stops once already_decrypted is settled. */
+    if (!sniff_metadata_from_fd(inFd, sniffed, false) || !sniffed.valid
         || sniffed.is_twl_cia
         || (sniffed.container != "cia" && sniffed.container != "ncsd")) {
         return nullptr;

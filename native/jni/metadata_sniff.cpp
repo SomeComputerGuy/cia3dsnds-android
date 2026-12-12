@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MIT AND GPL-3.0-only */
+/* Moved from upstream cia3ds-android's native/jni/cia3ds_jni.cpp (MIT); this fork's changes GPL-3.0. */
+
 #include "metadata_sniff.h"
 
 #include "io_util.h"
@@ -250,7 +253,7 @@ bool encrypted_content_needs_seed(int fd, uint64_t base, uint64_t length,
 }
 
 bool sniff_cia(int fd, uint64_t base, uint64_t length,
-               SniffedMetadata &out) {
+               SniffedMetadata &out, bool want_needs_seed) {
     auto fd_read = [&](uint8_t *dst, size_t n, uint64_t off) {
         return pread_bounded(fd, dst, n, base, length, off);
     };
@@ -306,9 +309,13 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
              * cannot change any output: stop instead of pread-ing
              * their headers over FUSE/SAF for nothing. The record
              * scan itself is in memory, but each header read is a
-             * provider round trip. */
+             * provider round trip. A profile sniff
+             * (want_needs_seed=false) settles on the verdict alone:
+             * it never reads needs_seed, so the seed half of this
+             * condition is dropped and the walk stops the moment
+             * already_decrypted is known false. */
             if ((any_encrypted || (!is_twl && !ncch_decrypted))
-                && (any_seed || is_twl)) {
+                && (!want_needs_seed || any_seed || is_twl)) {
                 break;
             }
             const uint8_t *cmd = records.data() + (size_t)i * 48;
@@ -345,7 +352,7 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
                  * settled set, and for TWL titles (no NCCH seed
                  * crypto). Stays unknown for this content when
                  * the decrypt cannot be done. */
-                if (!is_twl && !any_seed && size >= 0x200) {
+                if (want_needs_seed && !is_twl && !any_seed && size >= 0x200) {
                     if (!title_key_tried) {
                         title_key_tried = true;
                         title_key_ok = cia_title_key(fd, base, length,
@@ -407,10 +414,15 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
     /* A TWL CIA's content is an SRL, not an NCCH: no seed crypto.
      * Otherwise the OR over the included contents: set if any
      * carried the bit, clear only when every content that could
-     * settle it did and none was left unknown, unknown else. */
-    out.needs_seed = out.is_twl_cia ? 0
-        : any_seed ? 1
-        : (seed_known_clear && !seed_unknown ? 0 : -1);
+     * settle it did and none was left unknown, unknown else. A
+     * profile sniff (want_needs_seed=false) assigns nothing: the
+     * field keeps its -1 default and no encrypted content above
+     * paid a title-key derivation or header decrypt for it. */
+    if (want_needs_seed) {
+        out.needs_seed = out.is_twl_cia ? 0
+            : any_seed ? 1
+            : (seed_known_clear && !seed_unknown ? 0 : -1);
+    }
     out.already_decrypted = out.is_twl_cia
         ? (saw_content && !any_encrypted)
         : (saw_content && saw_ncch && !any_encrypted && ncch_decrypted);
@@ -435,7 +447,7 @@ uint64_t ncch_content_size(const uint8_t *ncch) {
 }
 
 bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
-                SniffedMetadata &out) {
+                SniffedMetadata &out, bool want_needs_seed) {
     uint8_t ncsd[0x100];
     if (!pread_bounded(fd, ncsd, sizeof(ncsd), base, length, 0x100))
         return false;
@@ -520,8 +532,14 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
      * empty. Callers must not invent one (a fake "0" passed to
      * makerom's -ver would suppress its remaster-version default);
      * display readers show the empty value as "0". */
-    out.needs_seed = any_seed ? 1
-        : (seed_known_clear && !seed_unknown ? 0 : -1);
+    /* As in sniff_cia: a profile sniff assigns nothing and the
+     * field keeps its -1 default. The partition walk above is
+     * still paid in full either way -- at most eight headers, and
+     * the header byte read for the verdict is the seed byte too. */
+    if (want_needs_seed) {
+        out.needs_seed = any_seed ? 1
+            : (seed_known_clear && !seed_unknown ? 0 : -1);
+    }
     out.already_decrypted = ncch_decrypted;
     out.valid = true;
     return true;
@@ -538,7 +556,7 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
  * header carries no title version, and stamping
  * the format version there would feed makerom -ver 2 in Decrypt. */
 bool sniff_ncch(int fd, uint64_t base, uint64_t length,
-                SniffedMetadata &out) {
+                SniffedMetadata &out, bool want_needs_seed) {
     uint8_t hdr[0x200];
     if (!pread_bounded(fd, hdr, sizeof(hdr), base, length, 0)) return false;
     const uint8_t *ncch = hdr + 0x100;
@@ -565,8 +583,11 @@ bool sniff_ncch(int fd, uint64_t base, uint64_t length,
     /* The same byte's SeededAesKeyY bit (0x20), the bare NCCH's own
      * seed-crypto need -- without it the value stays at the -1
      * unknown default and every caller pays the seeddb scan and
-     * CDN fallback for a seed this header says is not needed. */
-    out.needs_seed = (ncch[0x8F] & 0x20) ? 1 : 0;
+     * CDN fallback for a seed this header says is not needed. A
+     * profile sniff (want_needs_seed=false) assigns nothing. */
+    if (want_needs_seed) {
+        out.needs_seed = (ncch[0x8F] & 0x20) ? 1 : 0;
+    }
     out.valid = true;
     return true;
 }
@@ -574,20 +595,22 @@ bool sniff_ncch(int fd, uint64_t base, uint64_t length,
 }
 
 bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
-                              uint64_t length, SniffedMetadata &out) {
+                              uint64_t length, SniffedMetadata &out,
+                              bool want_needs_seed) {
     out = SniffedMetadata{};
     if (fd < 0) return false;
-    if (sniff_cia(fd, base_offset, length, out)) return true;
+    if (sniff_cia(fd, base_offset, length, out, want_needs_seed)) return true;
     out = SniffedMetadata{};
-    if (sniff_ncsd(fd, base_offset, length, out)) return true;
+    if (sniff_ncsd(fd, base_offset, length, out, want_needs_seed)) return true;
     out = SniffedMetadata{};
-    if (sniff_ncch(fd, base_offset, length, out)) return true;
+    if (sniff_ncch(fd, base_offset, length, out, want_needs_seed)) return true;
     out = SniffedMetadata{};
     return false;
 }
 
-bool sniff_metadata_from_fd(int fd, SniffedMetadata &out) {
-    return sniff_metadata_at_offset(fd, 0, UINT64_MAX, out);
+bool sniff_metadata_from_fd(int fd, SniffedMetadata &out,
+                            bool want_needs_seed) {
+    return sniff_metadata_at_offset(fd, 0, UINT64_MAX, out, want_needs_seed);
 }
 
 CiaKind classify_kind(const std::string &title_id_hex) {
