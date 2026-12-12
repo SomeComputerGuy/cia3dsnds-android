@@ -475,6 +475,22 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
             continue;
         }
         /* Raw: hash the decrypted content in order. */
+        /* Read through a synthetic one-cluster volume sized by
+         * the TMD, as the FST load reads content 0: a real FST
+         * cluster row's sector count need not cover the TMD size
+         * (Smash's FST content names 0x10000 in the TMD over a
+         * smaller FST row), and the capacity check would refuse
+         * the tail the hash must cover. The cluster index stays
+         * the content index, which the .app source maps. */
+        WiiuFst tmpFst;
+        tmpFst.offsetFactor = 1;
+        tmpFst.partitionByteOffset = 0;
+        tmpFst.key = vol.fst.key;
+        tmpFst.hasKey = true;
+        tmpFst.clusters.assign(idx + 1, WiiuCluster{});
+        tmpFst.clusters[idx].sizeSectors =
+            (uint32_t)std::max<uint64_t>((c.size + 0x7FFF) / 0x8000, 1);
+        tmpFst.clusters[idx].hashMode = vol.fst.clusters[idx].hashMode;
         WiiuFileEntry entry;
         entry.clusterIndex = (uint16_t)idx;
         entry.offset = 0;
@@ -497,7 +513,7 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
                 break;
             }
             size_t want = (size_t)std::min<uint64_t>(buf.size(), c.size - done);
-            rc = wiiuReadFileAt(vol.source, vol.fst, entry, done, buf.data(),
+            rc = wiiuReadFileAt(vol.source, tmpFst, entry, done, buf.data(),
                                 want);
             if (rc != 0) break;
             if (useSha1) {
