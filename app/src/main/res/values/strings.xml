@@ -63,7 +63,7 @@
     <string name="accepted_formats_3ds">• 3DS: .cia, .3ds, .cci</string>
     <string name="accepted_formats_nds">• DS / DSi: .nds, .dsi, .srl</string>
     <string name="accepted_formats_archives">• Archives: .zip, .7z, .rar, .tar</string>
-    <string name="accepted_formats_compressed_archives">• Compressed archives: .tar.gz, .tgz, .tar.bz2, .tar.xz, .tar.zst, .tar.lzma</string>
+    <string name="accepted_formats_compressed_archives">• Compressed archives: .tar.gz, .tgz, .tar.bz2, .tbz2, .tbz, .tar.xz, .txz, .tar.zst, .tzst, .tar.lzma</string>
     <string name="accepted_formats_compressed">• Compressed files: .gz, .bz2, .xz, .zst, .lzma</string>
     <string name="nds_preview_unknown_title">Unknown title</string>
 
@@ -114,7 +114,7 @@
     <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0 and the vendored libblz code is GPL-3.0-or-later. Upstream cia3ds-android\'s original code remains under the MIT License. This fork\'s additions (the NDS/DSi code and any other code new in this fork) are under GPL-3.0. The full texts are shown below.</string>
     <string name="about_license_show">Show license details</string>
     <string name="about_license_hide">Hide license details</string>
-    <string name="about_license_gpl">GNU General Public License v3 (GPL-3.0) — this app, ndstool, libblz</string>
+    <string name="about_license_gpl">GNU General Public License v3 (GPL-3.0) — this app, ndstool; libblz is GPL-3.0-or-later</string>
     <string name="about_license_mit">MIT License</string>
     <string name="about_license_libarchive">libarchive (BSD-2-Clause; a few parts public domain, CC0 or BSD-3, see the license text)</string>
     <string name="about_license_liblzma">liblzma / xz (0BSD)</string>
@@ -199,7 +199,7 @@
 
     <string name="pack_pick_hint">Pick a game, update, DLC or bundle.</string>
     <string name="pack_accepted_formats_game">• Base game: .cia, .3ds, .cci, .cxi, .app; update or DLC: .cia only</string>
-    <string name="pack_accepted_formats_zip">• An archive (.zip, .7z, .rar, .tar) holding one of those</string>
+    <string name="pack_accepted_formats_zip">• An archive (.zip, .7z, .rar, .tar, .tar.gz, .tgz, .tar.bz2, .tbz2, .tbz, .tar.xz, .txz, .tar.zst, .tzst, .tar.lzma) holding one of those, or a compressed file (.gz, .bz2, .xz, .zst, .lzma) holding one of those</string>
     <string name="pack_accepted_formats_bundle">• Bundle to unpack: .bcci, .bcxi, .bcia</string>
     <string name="pack_choose_game_or_bundle">Choose game or bundle…</string>
     <string name="pack_choose_game_update_or_dlc">Choose game, update or DLC…</string>
@@ -236,7 +236,7 @@
     <string name="pack_refuse_duplicate">Title %1$s is already in this bundle — Azahar only reads it once.</string>
     <string name="pack_refuse_update_not_cia">Updates must be .cia files.</string>
     <string name="pack_refuse_dlc_not_cia">DLC must be .cia files.</string>
-    <string name="pack_refuse_too_many">Too many files — a bundle holds at most 50 entries (including the base game).</string>
+    <string name="pack_refuse_too_many">Too many files — a bundle holds at most 49 files plus the metadata entry (50 entries in all).</string>
     <string name="pack_refuse_zip_multi">Bundling takes one ROM per archive — this archive has %1$d. Pick a single file instead.</string>
     <string name="pack_refuse_zip_none">No 3DS ROM found in this archive.</string>
     <string name="pack_refuse_zip_bundle">Archives holding bundles aren\'t supported — pick the bundle file itself.</string>
