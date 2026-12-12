@@ -153,6 +153,62 @@ class KeyDownloadTest {
     }
 
     @Test
+    fun crossPortRedirectStripsBearerToken() = runBlocking {
+        val seen = mutableListOf<FakeConnection>()
+        val first = FakeConnection(
+            URL("https://nas.example/keys.txt"),
+            code = 302,
+            location = "https://nas.example:8443/keys.txt",
+        )
+        val second = FakeConnection(
+            URL("https://nas.example:8443/keys.txt"),
+            code = 200,
+            body = "aabbcc\n".toByteArray(Charsets.UTF_8),
+        )
+        val result = downloadKeyText(
+            "https://nas.example/keys.txt",
+            UrlAuth.Bearer("secret-token"),
+            opener(seen, first, second),
+        )
+        assertEquals("aabbcc\n", result.getOrThrow())
+        assertFalse(second.requestHeaders.containsKey("Authorization"))
+    }
+
+    @Test
+    fun explicitDefaultPortRedirectKeepsBearerToken() = runBlocking {
+        val first = FakeConnection(
+            URL("https://first.test/keys.txt"),
+            code = 302,
+            location = "https://first.test:443/other/keys.txt",
+        )
+        val second = FakeConnection(
+            URL("https://first.test/other/keys.txt"),
+            code = 200,
+            body = "ok\n".toByteArray(Charsets.UTF_8),
+        )
+        val result = downloadKeyText(
+            "https://first.test/keys.txt",
+            UrlAuth.Bearer("secret-token"),
+            opener(mutableListOf(), first, second),
+        )
+        assertEquals("ok\n", result.getOrThrow())
+        assertEquals("Bearer secret-token", second.requestHeaders["Authorization"])
+    }
+
+    @Test
+    fun hostlessHttpsUrlIsInvalidNotNotHttps() = runBlocking {
+        val result = downloadKeyText(
+            "https:///keys.txt",
+            UrlAuth.None,
+            openConnection = { throw AssertionError("must not connect") },
+        )
+        assertEquals(
+            DownloadErrorKind.InvalidUrl,
+            (result.exceptionOrNull() as DownloadException).kind,
+        )
+    }
+
+    @Test
     fun httpsToHttpRedirectIsRefusedEvenToTheSameHost() = runBlocking {
         val seen = mutableListOf<FakeConnection>()
         val first = FakeConnection(

@@ -137,6 +137,36 @@ class WiiuKeyFilesTest {
     }
 
     @Test
+    fun binarySixteenByteFileStartingWithGzipMagicIsOneKey() = runBlocking {
+        // A 16-byte binary key whose bytes start 1f 8b must stay one
+        // key: no valid gzip member is that short.
+        val bytes = ByteArray(16) { (it * 37 + 1).toByte() }
+        bytes[0] = 0x1f
+        bytes[1] = 0x8b.toByte()
+        val result = success(readKeyFiles(listOf(source("game.key", bytes)), noTickets))
+        assertEquals(bytes.toHex(), result.items.single().parsed.key)
+    }
+
+    @Test
+    fun truncatedGzippedTextIsCorruptNotReadFailed() = runBlocking {
+        // Decompressed text past the 512-byte peek, compressed
+        // stream cut short: corruption surfacing in the text read
+        // is Corrupt, like everywhere else in the gzip path.
+        val text = buildString {
+            var state = 123456789
+            repeat(400) {
+                state = state * 1103515245 + 12345
+                append("%08x\n".format(state and 0x7FFFFFFF))
+            }
+            append(keyOne).append('\n')
+        }.toByteArray(Charsets.UTF_8)
+        val compressed = gzip(text)
+        val truncated = compressed.copyOf(compressed.size * 3 / 5)
+        val read = readKeyFiles(listOf(source("keys.txt.gz", truncated)), noTickets)
+        assertEquals(KeyFilesRead.Corrupt, read)
+    }
+
+    @Test
     fun openerFailureIsReadFailed() = runBlocking {
         val missing = readKeyFiles(listOf("gone" to { null }), noTickets)
         assertEquals(KeyFilesRead.ReadFailed, missing)

@@ -138,14 +138,23 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         launchOp {
             val read = try {
                 withContext(Dispatchers.IO) {
-                    val engine = Cia3ds.get(appContext)
                     val sources = uris.map { uri ->
                         displayName(appContext, uri) to {
                             appContext.contentResolver.openInputStream(uri)
                         }
                     }
+                    // The engine is resolved only if a ticket
+                    // actually needs unwrapping: a ticketless
+                    // import never loads native, and a failed load
+                    // folds into the ticket's corrupt result.
                     readKeyFiles(sources) { encrypted, titleId ->
-                        engine.wiiuUnwrapTicketKey(encrypted, titleId)
+                        try {
+                            Cia3ds.get(appContext).wiiuUnwrapTicketKey(encrypted, titleId)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            null
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -227,6 +236,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     // downloadSucceeded, which tells the dialog to close and
     // clear. Cancellable via cancelDownload while it runs.
     fun downloadKeys(url: String, auth: UrlAuth) {
+        _urlError.value = null
         val host = try {
             java.net.URI(url).host?.takeIf { it.isNotEmpty() }
         } catch (e: CancellationException) {
@@ -234,7 +244,10 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         } catch (e: Exception) {
             null
         } ?: appContext.getString(R.string.wiiu_source_url)
-        downloadJob = launchOp {
+        // Only a started download replaces downloadJob: launchOp
+        // returns null when dropped (busy), and overwriting with
+        // that null would strand the running download's Cancel.
+        val job = launchOp {
             _downloading.value = true
             try {
                 val result = downloadKeyText(url, auth)
@@ -257,6 +270,11 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
             } finally {
                 _downloading.value = false
             }
+        }
+        if (job != null) {
+            downloadJob = job
+        } else {
+            _urlError.value = appContext.getString(R.string.wiiu_download_failed)
         }
     }
 

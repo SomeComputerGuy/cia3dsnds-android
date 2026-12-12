@@ -54,7 +54,7 @@ class DownloadException(val kind: DownloadErrorKind, val httpCode: Int = 0) :
 
 // Downloads a key file as text. https only: credentials would go
 // over the wire in clear on http, so http (and https redirects to
-// http, or to another host carrying the credentials) are refused.
+// http, or to another origin carrying the credentials) are refused.
 // The platform TLS validation does the authentication; there are no
 // trust overrides. The body is capped at 1 MiB. Cancellation
 // disconnects the in-flight connection, which is what stops a
@@ -140,7 +140,7 @@ private fun downloadHttps(
                     throw DownloadException(DownloadErrorKind.TooManyRedirects)
                 }
                 val next = parseHttpsSafe(current.resolve(location))
-                if (next.host != current.host) currentAuth = UrlAuth.None
+                if (!sameOrigin(next, current)) currentAuth = UrlAuth.None
                 current = next
                 continue
             }
@@ -170,8 +170,23 @@ private fun parseHttps(url: String): URI {
 }
 
 private fun parseHttpsSafe(uri: URI): URI {
-    if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrEmpty()) {
+    if (!uri.scheme.equals("https", ignoreCase = true)) {
         throw DownloadException(DownloadErrorKind.NotHttps)
+    }
+    if (uri.host.isNullOrEmpty()) {
+        throw DownloadException(DownloadErrorKind.InvalidUrl)
     }
     return uri
 }
+
+// Credentials travel only within one origin: scheme, host and
+// effective port (an absent port is the https default), so a
+// redirect to another port on the same host — another service in
+// front of the same name — is treated as a different origin.
+private fun sameOrigin(a: URI, b: URI): Boolean =
+    a.scheme.equals(b.scheme, ignoreCase = true) &&
+        a.host.equals(b.host, ignoreCase = true) &&
+        effectivePort(a) == effectivePort(b)
+
+private fun effectivePort(uri: URI): Int =
+    if (uri.port >= 0) uri.port else 443

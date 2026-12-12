@@ -256,6 +256,7 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                                 Text(
                                     text = row.label.ifEmpty { stringResource(R.string.wiiu_no_label) },
                                     style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 2,
                                 )
                                 Text(
                                     text = row.key,

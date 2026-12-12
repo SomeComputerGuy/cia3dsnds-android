@@ -1,6 +1,8 @@
 package io.github.cia3ds.wiiu
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.io.InputStream
 import java.io.PushbackInputStream
 import java.util.zip.GZIPInputStream
@@ -22,6 +24,10 @@ sealed interface KeyFilesRead {
 }
 
 private const val MAX_KEY_FILE_BYTES = 1024 * 1024
+
+// The peek size: one tar header, which is also the Pushback buffer
+// size and the vault sniff's peek (WiiuVaultParser.HEADER_BYTES).
+private const val PEEK_BYTES = 512
 
 // Reads every picked file by content: the first 512 bytes of each
 // are peeked and pushed back, then the file is treated as a vault
@@ -63,6 +69,27 @@ suspend fun readKeyFiles(
         return null
     }
 
+    // Peeks up to PEEK_BYTES from `stream` into `buffer` and pushes
+    // them back, so the caller reads the stream from its start. The
+    // one copy of the peek loop: each caller maps a failure here to
+    // its own error kind. Returns the pushback stream and how many
+    // bytes were peeked (the buffer holds them).
+    suspend fun peek512(
+        stream: InputStream,
+        buffer: ByteArray,
+    ): Pair<PushbackInputStream, Int> {
+        val pushed = PushbackInputStream(stream, buffer.size)
+        var read = 0
+        while (read < buffer.size) {
+            currentCoroutineContext().ensureActive()
+            val n = pushed.read(buffer, read, buffer.size - read)
+            if (n < 0) break
+            read += n
+        }
+        pushed.unread(buffer, 0, read)
+        return pushed to read
+    }
+
     // A gzip file: a package when its decompressed stream starts
     // with a tar header (or an empty tar's zero block), parsed as
     // one; anything else is a gzipped text key file and takes the
@@ -80,37 +107,39 @@ suspend fun readKeyFiles(
         } catch (e: Exception) {
             throw VaultImportException(VaultImportError.Corrupt)
         }
-        val pushed = PushbackInputStream(gunzipped, 512)
-        val head = ByteArray(512)
-        var headRead = 0
-        try {
-            while (headRead < head.size) {
-                val n = pushed.read(head, headRead, head.size - headRead)
-                if (n < 0) break
-                headRead += n
+        // use{}: closing the gzip stream ends its Inflater; closing
+        // only the raw stream underneath would leave that to GC.
+        return gunzipped.use {
+            val head = ByteArray(PEEK_BYTES)
+            val (pushed, headRead) = try {
+                peek512(gunzipped, head)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw VaultImportException(VaultImportError.Corrupt)
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            throw VaultImportException(VaultImportError.Corrupt)
+            val isPackage = headRead == head.size &&
+                (WiiuVaultParser.isTarHeader(head) ||
+                    head.all { it == 0.toByte() })
+            if (isPackage) {
+                merge(WiiuVaultParser.parseArchive(pushed, unwrapTitleKey), source)
+                return@use null
+            }
+            val bytes = try {
+                pushed.readBytesCapped(MAX_KEY_FILE_BYTES)
+            } catch (e: StreamTooLargeException) {
+                return@use KeyFilesRead.TextTooLarge
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw VaultImportException(VaultImportError.Corrupt)
+            }
+            textKeys(bytes, source)
         }
-        pushed.unread(head, 0, headRead)
-        val isPackage = headRead == head.size &&
-            (WiiuVaultParser.isTarHeader(head) ||
-                head.all { it == 0.toByte() })
-        if (isPackage) {
-            merge(WiiuVaultParser.parseArchive(pushed, unwrapTitleKey), source)
-            return null
-        }
-        val bytes = try {
-            pushed.readBytesCapped(MAX_KEY_FILE_BYTES)
-        } catch (e: StreamTooLargeException) {
-            return KeyFilesRead.TextTooLarge
-        }
-        return textKeys(bytes, source)
     }
 
     for ((name, open) in sources) {
+        currentCoroutineContext().ensureActive()
         val raw = try {
             open()
         } catch (e: CancellationException) {
@@ -119,21 +148,14 @@ suspend fun readKeyFiles(
             return KeyFilesRead.ReadFailed
         } ?: return KeyFilesRead.ReadFailed
         val failure = raw.use { stream ->
-            val peek = PushbackInputStream(stream, 512)
-            val header = ByteArray(512)
-            var read = 0
-            try {
-                while (read < header.size) {
-                    val n = peek.read(header, read, header.size - read)
-                    if (n < 0) break
-                    read += n
-                }
+            val header = ByteArray(PEEK_BYTES)
+            val (peek, read) = try {
+                peek512(stream, header)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 return@use KeyFilesRead.ReadFailed
             }
-            peek.unread(header, 0, read)
             try {
                 when (WiiuVaultParser.sniff(header, read)) {
                     VaultKind.GzipTar -> {
