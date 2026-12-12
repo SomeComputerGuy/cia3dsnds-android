@@ -52,6 +52,10 @@ struct WiiuProbeInfo {
     bool probeFailed = false; /* the sniff itself failed (I/O) */
     bool isWiiu = false;
     bool isWux = false;
+    /* Explicit container for folder probes ("nus" / "folder");
+     * empty on the disc path, where wiiuProbeText derives
+     * "wud"/"wux" from isWux/isWiiu as before. */
+    std::string container;
     uint64_t fileSize = 0;
     uint64_t imageSize = 0;
     uint32_t sectorSize = 0x8000;
@@ -99,3 +103,29 @@ std::string wiiuProbeText(const WiiuProbeInfo &info);
 int wiiuProcess(int inFd, int outFd, int op,
                 const std::vector<WiiuCandidate> &candidates,
                 const WiiuKey &commonKey, const WiiuEnv &env);
+
+/* One title fully prepared for WUA writing (RESEARCH.md 10.4): the
+ * `<titleId>_v<version>` root folder, the extra relative
+ * directories to create under it (installed folders may hold empty
+ * ones; disc/NUS volumes leave this empty and the writer derives
+ * parents from the file paths), the relative file paths in write
+ * order, and how to stream one file's plaintext to a sink. The
+ * stream callback keeps its own volume alive for the duration of
+ * the wiiuWriteWua call. */
+struct WiiuPreparedTitle {
+    uint64_t folderId = 0;
+    uint32_t folderVersion = 0;
+    uint64_t dataBytes = 0;
+    std::vector<std::string> dirs;
+    std::vector<std::string> files;
+    std::function<int(const WiiuEnv &env, const std::string &path,
+                      const std::function<bool(const uint8_t *, size_t)> &sink)>
+        streamFile;
+};
+
+/* Write one WUA holding every prepared title, each under its own
+ * root folder. This is the one WUA writer: the disc export and the
+ * folder export (including a multi-title archive) both end here.
+ * Returns 0, 13/33/34 as the streams and the writer fail. */
+int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
+                 const WiiuEnv &env);
