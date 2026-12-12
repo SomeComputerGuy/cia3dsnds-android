@@ -232,7 +232,14 @@ class SpaceVolumes internal constructor(
         cacheNeededBytes: Long,
         destNeededBytes: Long,
     ): SpaceCheckResult {
-        val totalNeededBytes = cacheNeededBytes + destNeededBytes
+        // Saturate like the pack charges feeding this gate: an
+        // enormous (forged-size) pair must stay an enormous need,
+        // never wrap past zero into the Unknown reading below.
+        val totalNeededBytes = try {
+            Math.addExact(cacheNeededBytes, destNeededBytes)
+        } catch (_: ArithmeticException) {
+            Long.MAX_VALUE
+        }
         if (totalNeededBytes <= 0L) return SpaceCheckResult.Unknown
 
         val cache = cacheVolume

@@ -428,8 +428,12 @@ suspend fun scanArchive(
 }
 
 // Extracts the entry at entryIndex to a fresh temp file under tmpRoot
-// (the shared cia3ds-archive-tmp cache dir by default), through the
-// reader kind names -- the kind scanArchive stamped on the entry,
+// (the shared cia3ds-archive-tmp cache dir by default), at most
+// maxBytes of it when the caller only needs a bounded head (the
+// default extracts the whole entry: the zip reader stops inflating
+// at the head, the native reader -- which has no bounded mode --
+// extracts whole and the temp is truncated to the head after).
+// Through the reader kind names -- the kind scanArchive stamped on the entry,
 // detected from the head bytes only when the caller carries none.
 // Returns ArchiveExtract.Refused (no temp left behind) when the
 // entry is missing or the archive cannot be read there; only the
@@ -454,6 +458,7 @@ suspend fun extractArchiveEntryToTemp(
     tmpRoot: File = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME),
     kind: ArchiveKind? = null,
     session: StagedArchiveSession? = null,
+    maxBytes: Long = Long.MAX_VALUE,
 ): ArchiveExtract {
     // The session's decision first, as in scanArchive: a staged
     // copy serves this extract without opening the provider, and
@@ -482,10 +487,11 @@ suspend fun extractArchiveEntryToTemp(
     }
     return when (reader) {
         ArchiveKind.Zip -> extractZipEntryToTemp(
-            ctx, archiveUri, entryIndex, entryName, entrySize, tmpRoot, session,
+            ctx, archiveUri, entryIndex, entryName, entrySize, tmpRoot, session, maxBytes,
         )
         ArchiveKind.Native -> extractNativeEntryToTemp(
             ctx, archiveUri, archiveName, entryIndex, entryName, entrySize, tmpRoot, session,
+            maxBytes,
         )
     }
 }
