@@ -58,6 +58,18 @@ int build_CCI(user_settings *usrset)
 		goto finish;
 	}
 	
+	/* cia3ds: refuse an output path aliasing a streamed content input;
+	 * the "wb" open below would truncate it before it is read. */
+	if(set->content.fileBacked){
+		for(int i = 0; i < CCI_MAX_CONTENT; i++){
+			if(set->content.active[i] && SameFile(usrset->common.outFileName, set->content.path[i])){
+				fprintf(stderr,"[CCI ERROR] Output file is also content %d: %s\n",i,usrset->common.outFileName);
+				result = FAILED_TO_CREATE_OUTFILE;
+				goto finish;
+			}
+		}
+	}
+
 	set->out = fopen(usrset->common.outFileName,"wb");
 	if(!set->out){
 		fprintf(stderr,"[CCI ERROR] Failed to create '%s'\n",usrset->common.outFileName);
@@ -260,13 +272,33 @@ void GetTitleSaveSize(cci_settings *set)
 		ncch_info info;
 		memset(&info, 0, sizeof(info));
 		GetNcchInfo(&info, &set->content.header[0]);
-		if(info.exhdrSize >= sizeof(extended_hdr)){
+		/* cia3ds: bound the exheader against the partition size and
+		 * zero-init it, so a short read cannot feed uninitialized
+		 * stack to the save-size fields below. */
+		if(info.exhdrSize >= sizeof(extended_hdr)
+			&& info.exhdrOffset <= set->content.dSize[0]
+			&& sizeof(extended_hdr) <= set->content.dSize[0] - info.exhdrOffset){
 			FILE *fp = fopen(set->content.path[0], "rb");
 			if(fp){
 				extended_hdr exhdr;
-				ReadFile64(&exhdr, sizeof(exhdr), info.exhdrOffset, fp);
+				memset(&exhdr, 0, sizeof(exhdr));
+				/* cia3ds: check the read count and decrypt like the
+				 * CIA path (CryptNcchRegion with the NCCH key); a
+				 * short read or an unloadable key leaves saveSize
+				 * at 0 instead of deriving it from ciphertext. */
+				if(fseek_64(fp, info.exhdrOffset) == 0
+					&& fread(&exhdr, 1, sizeof(exhdr), fp) == sizeof(exhdr)){
+					bool usable = true;
+					if(IsNcchEncrypted(&set->content.header[0])){
+						if(!SetNcchKeys(set->keys, &set->content.header[0]))
+							usable = false;
+						else
+							CryptNcchRegion((u8*)&exhdr, sizeof(extended_hdr), 0, info.titleId, set->keys->aes.ncchKey0, ncch_exhdr);
+					}
+					if(usable)
+						set->romInfo.saveSize = GetSaveDataSize_frm_exhdr(&exhdr);
+				}
 				fclose(fp);
-				set->romInfo.saveSize = GetSaveDataSize_frm_exhdr(&exhdr);
 			}
 		}
 	}
@@ -382,15 +414,25 @@ int ProcessNcchForCci(cci_settings *set)
 					memdump(stdout," > ProgramId: 0x",hdr->programId,8);
 				}
 				GetNewNcchIdForCci(titleId,srcId,i,set->options.tmdHdr);
+				/* cia3ds: in file-backed mode ncch is a lone header,
+				 * so an encrypted CFA whose IDs need rewriting cannot
+				 * go through ModifyNcchIds (it would decrypt and
+				 * re-encrypt the RomFS through this 0x200-byte buffer).
+				 * Refuse it; matching IDs need no rewrite and a
+				 * non-CFA mismatch is refused inside ModifyNcchIds
+				 * before any RomFS access. The app marks partitions
+				 * decrypted before makerom, so its CFAs are unaffected. */
+				if(set->content.fileBacked && IsCfa(hdr) && IsNcchEncrypted(hdr)
+					&& (memcmp(titleId,hdr->titleId,8) != 0 || memcmp(srcId,hdr->programId,8) != 0)){
+					fprintf(stderr,"[CCI ERROR] Cannot modify IDs of encrypted content %d in streaming mode\n",i);
+					return -1;
+				}
 				if(ModifyNcchIds(ncch, titleId, srcId, set->keys))
 					return -1;
-				if(set->content.fileBacked){
-					FILE *fp = fopen(set->content.path[i], "r+b");
-					if(!fp) return FAILED_TO_OPEN_FILE;
-					bool wrote = fwrite(ncch, 1, sizeof(ncch_hdr), fp) == sizeof(ncch_hdr);
-					fclose(fp);
-					if(!wrote) return FAILED_TO_IMPORT_FILE;
-				}
+				/* cia3ds: the retitled header stays in
+				 * set->content.header[i] and is emitted at the output
+				 * offset by WriteCciDataToOutput; the input partition
+				 * is never opened for writing. */
 				if(set->options.verbose){
 					printf("[New Ids]\n");
 					memdump(stdout," > TitleId:   0x",hdr->titleId,8);
@@ -718,12 +760,26 @@ int WriteCciDataToOutput(cci_settings *set)
 			if(set->content.fileBacked){
 				FILE *input = fopen(set->content.path[i], "rb");
 				if(!input){ free(stream_buffer); return FAILED_TO_OPEN_FILE; }
+				if(set->content.dSize[i] < sizeof(ncch_hdr)){
+					fclose(input);
+					free(stream_buffer);
+					return FAILED_TO_IMPORT_FILE;
+				}
 				fseek_64(set->out, set->content.cOffset[i]);
-				u64 remaining = set->content.dSize[i];
+				/* cia3ds: emit the (possibly retitled) in-memory
+				 * header, then stream the rest of the partition past
+				 * it, so the input file is never modified. */
+				if(fwrite(&set->content.header[i], sizeof(ncch_hdr), 1, set->out) != 1
+					|| fseek_64(input, sizeof(ncch_hdr)) != 0){
+					fclose(input);
+					free(stream_buffer);
+					return FAILED_TO_IMPORT_FILE;
+				}
+				u64 remaining = set->content.dSize[i] - sizeof(ncch_hdr);
 				/* Page-cache hygiene: every 64MB, write back and drop
 				 * the cache behind the streamed ranges. */
-				u64 outAnchor = set->content.cOffset[i];
-				u64 inAnchor = 0;
+				u64 outAnchor = set->content.cOffset[i] + sizeof(ncch_hdr);
+				u64 inAnchor = sizeof(ncch_hdr);
 				u64 sinceDrop = 0;
 				while(remaining > 0){
 					size_t chunk = remaining > MB ? MB : (size_t)remaining;

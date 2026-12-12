@@ -822,6 +822,13 @@ BZFILE * bzopen_or_bzdopen
       }
       mode++;
    }
+   if (writing) {
+      /* cia3ds: decoder-only build, no write support. Reject before
+       * opening anything: fopen(path, "wb") would truncate the file
+       * (and fdopen would take ownership of the caller's fd, which
+       * the failure path below then closes) only to fail anyway. */
+      return NULL;
+   }
    strcat(mode2, writing ? "w" : "r" );
    strcat(mode2,"b");   /* binary mode */
 

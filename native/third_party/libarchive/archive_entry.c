@@ -433,6 +433,11 @@ archive_entry_gname(struct archive_entry *entry)
 		return (p);
 	if (errno == ENOMEM)
 		__archive_errx(1, "No memory");
+	/* cia3ds: fall back to the UTF-8 form when the locale conversion
+	 * fails, as archive_entry_pathname() does. */
+	if (archive_mstring_get_utf8(
+	    entry->archive, &entry->ae_gname, &p) == 0 && p != NULL)
+		return (p);
 	return (NULL);
 }
 
@@ -486,6 +491,12 @@ archive_entry_hardlink(struct archive_entry *entry)
 		return (p);
 	if (errno == ENOMEM)
 		__archive_errx(1, "No memory");
+	/* cia3ds: fall back to the UTF-8 form when the locale conversion
+	 * fails, as archive_entry_pathname() does, so tar's pax-linkpath
+	 * check sees the real target instead of the mangled form. */
+	if (archive_mstring_get_utf8(
+	    entry->archive, &entry->ae_linkname, &p) == 0 && p != NULL)
+		return (p);
 	return (NULL);
 }
 
@@ -721,6 +732,11 @@ archive_entry_sourcepath(struct archive_entry *entry)
 		return (p);
 	if (errno == ENOMEM)
 		__archive_errx(1, "No memory");
+	/* cia3ds: fall back to the UTF-8 form when the locale conversion
+	 * fails, as archive_entry_pathname() does. */
+	if (archive_mstring_get_utf8(
+	    entry->archive, &entry->ae_sourcepath, &p) == 0 && p != NULL)
+		return (p);
 	return (NULL);
 }
 
@@ -745,6 +761,12 @@ archive_entry_symlink(struct archive_entry *entry)
 		return (p);
 	if (errno == ENOMEM)
 		__archive_errx(1, "No memory");
+	/* cia3ds: fall back to the UTF-8 form when the locale conversion
+	 * fails, as archive_entry_pathname() does, so tar's pax-linkpath
+	 * check sees the real target instead of the mangled form. */
+	if (archive_mstring_get_utf8(
+	    entry->archive, &entry->ae_linkname, &p) == 0 && p != NULL)
+		return (p);
 	return (NULL);
 }
 
@@ -823,6 +845,11 @@ archive_entry_uname(struct archive_entry *entry)
 		return (p);
 	if (errno == ENOMEM)
 		__archive_errx(1, "No memory");
+	/* cia3ds: fall back to the UTF-8 form when the locale conversion
+	 * fails, as archive_entry_pathname() does. */
+	if (archive_mstring_get_utf8(
+	    entry->archive, &entry->ae_uname, &p) == 0 && p != NULL)
+		return (p);
 	return (NULL);
 }
 

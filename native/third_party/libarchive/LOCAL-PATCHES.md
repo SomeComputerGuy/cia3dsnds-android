@@ -37,6 +37,13 @@ hostile .7z could force a multi-gigabyte allocation. Hunks in
   the sub-streams allocated so far plus this one's declared
   unpack size exceed the limit (all three buffers are live at
   once, so the check is cumulative, not per-buffer).
+- BCJ2 sub-stream bytes retained in `zip->sub_stream_buff` are
+  reserved against the limit for decoders live alongside them
+  (`zip->cia3ds_reserved_bytes`, set in
+  `setup_decode_folder()` and subtracted in
+  `init_decompression()`'s LZMA and PPMd checks): retained
+  buffers plus a decoder dictionary otherwise could each reach
+  the full limit at once (~2x peak on a crafted BCJ2 archive).
 
 ## xz/lzma filter: memlimit (archive_read_support_filter_xz.c)
 
@@ -71,7 +78,25 @@ only when errno is EILSEQ: the best-effort conversion above
 substitutes '?' without necessarily setting EILSEQ, and tar's
 header reader uses `archive_entry_pathname()` to decide whether
 a pax name is already set -- missing it made the ustar header
-overwrite the pax name with the locale-mangled one.
+overwrite the pax name with the locale-mangled one. The same
+UTF-8 fallback is in `archive_entry_symlink()`,
+`archive_entry_hardlink()`, `archive_entry_uname()`,
+`archive_entry_gname()` and `archive_entry_sourcepath()` (tar's
+pax-linkpath check uses the symlink/hardlink getters the same
+way), so a pax link target is not overwritten by the ustar
+header's locale-mangled linkname either.
+
+One divergence stays: the kept UTF-8 form is built by calling
+`archive_string_append_unicode()` directly, which ignores
+`SCONV_NORMALIZATION_C`/`SCONV_NORMALIZATION_D` (normalization
+lives in the wchar-stage converters that call bypasses). So a
+conversion that asked for normalization (for example a tar
+hdrcharset of UTF-8-MAC) keeps the input's composed/decomposed
+form where an iconv build would normalize it. Names stay usable
+and distinct on ext4/f2fs; only byte-for-byte equality with a
+normalizing build differs. This build has no iconv and no wchar
+locale path to normalize through, so the divergence is accepted
+rather than routed around.
 
 ## Empty-block bid behind a filter (archive_read_support_format_tar.c)
 

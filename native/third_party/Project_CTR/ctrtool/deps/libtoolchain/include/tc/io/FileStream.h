@@ -106,6 +106,11 @@ public:
 		/**
 		 * @brief Gets the underlying POSIX file descriptor, or -1 when the stream is disposed or not a POSIX file.
 		 * @note Added for the Android build's page-cache hygiene in ctrtool's streaming writes.
+		 * @note The descriptor is borrowed from this stream: the stream owns it
+		 * (its FileHandle closes it) and it is valid only while this stream is
+		 * alive and open. Callers must not close it, cache it, or use it after
+		 * the stream is disposed; use it only for operations like fadvise and
+		 * sync_file_range that do not take ownership.
 		 **/
 	int fd() const;
 
