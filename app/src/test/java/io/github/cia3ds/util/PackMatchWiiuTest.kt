@@ -420,4 +420,50 @@ class PackMatchWiiuTest {
             ),
         )
     }
+
+    @Test
+    fun pipeBackedDiscAndWuaStageOrRefuseAsNoSpace() {
+        // A seekable input probes in place. A pipe-backed one
+        // stages whole when its known size fits the cache (and
+        // stages at an unknown size, letting the copy settle);
+        // a known oversize refuses as its own no-space verdict,
+        // never as a direct (unfair) probe.
+        assertEquals(
+            WiiuPickStaging.Direct,
+            wiiuPickStaging(false, 100L, 0L),
+        )
+        assertEquals(
+            WiiuPickStaging.Stage,
+            wiiuPickStaging(true, 100L, 100L),
+        )
+        assertEquals(
+            WiiuPickStaging.Stage,
+            wiiuPickStaging(true, -1L, 0L),
+        )
+        assertEquals(
+            WiiuPickStaging.Stage,
+            wiiuPickStaging(true, 100L, null),
+        )
+        assertEquals(
+            WiiuPickStaging.NoSpace,
+            wiiuPickStaging(true, 101L, 100L),
+        )
+    }
+
+    @Test
+    fun archiveWithoutTmdStaysThe3dsRoutes() {
+        // No title.tmd anywhere: None -- the Wii U archive route
+        // hands the pick's one scan and session back unclosed
+        // (its return sits before that route's try/finally), so
+        // resolveArchiveIo owns the session for the 3DS route
+        // over the same scan.
+        assertEquals(
+            WiiuArchiveTitle.None,
+            wiiuArchiveTitle(listOf("game.cia", "roms/mario.nds", "a/b.txt")),
+        )
+        assertEquals(
+            WiiuArchiveTitle.None,
+            wiiuArchiveTitle(emptyList()),
+        )
+    }
 }

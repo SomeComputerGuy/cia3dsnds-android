@@ -196,4 +196,26 @@ class PackUiLogicTest {
             mayCatchUpDecryptLog(running, false, packLog, seenBatch, seenSingle, false, false),
         )
     }
+
+    @Test
+    fun packWiiuStringsSayWhatExists() {
+        // The folder button launches OpenDocumentTree only, and
+        // the help bullet's archive is a NUS-folder archive (the
+        // detector recognises title.tmd): the shipped strings
+        // promise neither a folder-tree archive pick nor an
+        // installed-folder archive.
+        val candidates = listOf(
+            "src/main/res/values/strings.xml",
+            "app/src/main/res/values/strings.xml",
+        )
+        val file = candidates.map { java.io.File(it) }.firstOrNull {
+            it.isFile
+        }
+        assertTrue("strings.xml not found from ${System.getProperty("user.dir")}", file != null)
+        val xml = file!!.readText()
+        assertTrue(xml.contains("Choose Wii U folder…"))
+        assertFalse(xml.contains("folder or archive"))
+        assertTrue(xml.contains("archive holding one NUS folder"))
+        assertFalse(xml.contains("archive holding one such folder"))
+    }
 }

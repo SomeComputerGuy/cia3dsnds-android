@@ -1052,8 +1052,8 @@ class DecryptionService : Service() {
                         // never stored on the item, never logged --
                         // and the native engine matches the disc
                         // and title keys itself. Return codes 30-35
-                        // come back as engine Failures like every
-                        // other engine's.
+                        // and 37 come back as engine Failures like
+                        // every other engine's.
                         // A picked Wii U title folder: like the
                         // disc branch below, but there is no input
                         // file to open -- the title is rebuilt
@@ -2212,7 +2212,7 @@ class DecryptionService : Service() {
                     wiiuPackSpaceCharges(request.wiiuParts)
                 val volumes = resolveSpaceVolumes(this@DecryptionService, output)
                 val spaceCheck = volumes.checkFreeSpace(cacheBytes, destBytes)
-                if (spaceCheck is SpaceCheckResult.Low) {
+                if (!request.ignoreLowSpace && spaceCheck is SpaceCheckResult.Low) {
                     val err = "space preflight failed: " +
                         "neededBytes=${spaceCheck.needed} availableBytes=${spaceCheck.available}"
                     android.util.Log.e(TAG, err)
@@ -2446,7 +2446,7 @@ class DecryptionService : Service() {
                     }
                     val volumes = resolveSpaceVolumes(this@DecryptionService, treeUri)
                     val check = volumes.checkFreeSpace(0L, selectedBytes)
-                    if (check is SpaceCheckResult.Low) {
+                    if (!request.ignoreLowSpace && check is SpaceCheckResult.Low) {
                         settleFailure(
                             DecryptResult.Failure(
                                 getString(
@@ -2573,7 +2573,7 @@ class DecryptionService : Service() {
                     ) { it in engineStagedParts }
                     val volumes = resolveSpaceVolumes(this@DecryptionService, output)
                     val check = volumes.checkFreeSpace(cacheBytes, destBytes)
-                    if (check is SpaceCheckResult.Low) {
+                    if (!request.ignoreLowSpace && check is SpaceCheckResult.Low) {
                         val err = "space preflight failed: " +
                             "neededBytes=${check.needed} availableBytes=${check.available}"
                         android.util.Log.e(TAG, err)
@@ -2692,7 +2692,7 @@ class DecryptionService : Service() {
                         resolveSpaceVolumes(this@DecryptionService, output)
                     }
                     val check = volumes.checkFreeSpace(cacheBytes, destBytes)
-                    if (check is SpaceCheckResult.Low) {
+                    if (!request.ignoreLowSpace && check is SpaceCheckResult.Low) {
                         val err = "space recheck failed: " +
                             "neededBytes=${check.needed} availableBytes=${check.available}"
                         android.util.Log.e(TAG, err)
@@ -3503,7 +3503,7 @@ class DecryptionService : Service() {
                     )
                     val volumes = resolveSpaceVolumes(this@DecryptionService, treeUri)
                     val check = volumes.checkFreeSpace(cacheBytes, destBytes)
-                    if (check is SpaceCheckResult.Low) {
+                    if (!request.ignoreLowSpace && check is SpaceCheckResult.Low) {
                         val err = "space preflight failed: " +
                             "neededBytes=${check.needed} availableBytes=${check.available}"
                         android.util.Log.e(TAG, err)

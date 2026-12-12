@@ -88,6 +88,14 @@ data class PackJobRequest(
     // Wii U unpack titles (platform WiiU, mode Unpack): each is
     // written as its own single-title .wua into `tree`.
     val wiiuUnpackTitles: List<WiiuUnpackTitleRequest> = emptyList(),
+
+    // The user's low-space Continue (the Decrypt tab's
+    // ignoreLowSpace): the UI preflight already warned about this
+    // job's charge and the user chose to go ahead, so the service
+    // skips its own Low refusals for the job instead of refusing
+    // the identical charge again. Only a low-space Continue sets
+    // it, never a check that cleared.
+    val ignoreLowSpace: Boolean = false,
 )
 
 // How one Wii U pack part's title is reached at run time.

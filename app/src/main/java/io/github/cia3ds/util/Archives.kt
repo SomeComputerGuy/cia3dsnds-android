@@ -769,6 +769,24 @@ suspend fun extractArchiveEntryToTemp(
     return extracted
 }
 
+// The bytes one stageWiiuArchiveTitle pass still has to extract:
+// its (scanned size, staged destination length) pairs, where a
+// destination already staged at the scanned size counts 0 (the
+// pass skips it) and every other entry counts its scanned size
+// (a negative scanned size counts 0, the sentinel rule, and is
+// never already-staged: an unknown-size destination cannot be
+// confirmed complete by length). This is the preflight
+// wiiuStageFits gates, so successive passes over one staged dir
+// charge only the missing bytes, never bytes already in cache.
+fun wiiuStageMissingBytes(pairs: List<Pair<Long, Long?>>): Long =
+    pairs.sumOf { (scanned, destLength) ->
+        if (scanned >= 0L && destLength != null && destLength == scanned) {
+            0L
+        } else {
+            scanned.coerceAtLeast(0L)
+        }
+    }
+
 // Stages one archived NUS title -- the entries under its prefix
 // that `include` admits, beside their relative paths inside
 // destDir (a fresh cache dir the caller owns and deletes) -- the
@@ -778,12 +796,17 @@ suspend fun extractArchiveEntryToTemp(
 // wiiuArchiveRelPath's (case-insensitive prefix, "."/".." segments
 // skipped) plus the caller's include, and every destination is
 // canonical-checked inside destDir, so no entry name can write
-// outside the staged dir. The selected entries' scanned sizes are
+// outside the staged dir. A destination already staged at the
+// entry's scanned size is skipped, never re-extracted, and the
+// selected entries' missing bytes (wiiuStageMissingBytes) are
 // preflighted against the cache's free space before a byte is
 // extracted (wiiuStageFits): a shortfall refuses NotEnoughSpace
-// here, never mid-copy. Returns Extracted(destDir) on success or
-// the one Refused that stopped it (no partial entry left beside
-// its path); only the caller's own cancellation throws.
+// here, never mid-copy -- so a later pass over one destDir (the
+// pick's probe set, then the whole-title retry) stages only
+// what the earlier passes missed. Returns Extracted(destDir) on
+// success or the one Refused that stopped it (no partial entry
+// left beside its path); only the caller's own cancellation
+// throws.
 suspend fun stageWiiuArchiveTitle(
     ctx: Context,
     archiveUri: Uri,
@@ -800,7 +823,12 @@ suspend fun stageWiiuArchiveTitle(
         if (rel.isBlank() || rel.endsWith("/")) continue
         if (include(rel)) selected += entry to rel
     }
-    val needed = selected.sumOf { it.first.size.coerceAtLeast(0L) }
+    val needed = wiiuStageMissingBytes(
+        selected.map { (entry, rel) ->
+            val dest = File(destDir, rel)
+            entry.size to if (dest.isFile) dest.length() else null
+        },
+    )
     val free = runCatching { StatFs(ctx.cacheDir.path).availableBytes }
         .getOrNull()
     if (!wiiuStageFits(needed, free)) {
@@ -817,6 +845,13 @@ suspend fun stageWiiuArchiveTitle(
         if (destCanon != rootCanon &&
             !destCanon.startsWith(rootCanon + File.separator)
         ) {
+            continue
+        }
+        // Already staged at the scanned size by an earlier pass
+        // over this destDir: keep it, never re-extract (its bytes
+        // are already out of the free-space total the preflight
+        // above read).
+        if (entry.size >= 0L && dest.isFile && dest.length() == entry.size) {
             continue
         }
         var tmp: File? = null

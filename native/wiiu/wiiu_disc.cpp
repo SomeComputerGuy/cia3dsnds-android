@@ -8,6 +8,7 @@
  * are corrupt data (34), not undefined behaviour. */
 
 #include "wiiu_disc.h"
+#include "wiiu_ops.h"
 
 #include <algorithm>
 #include <cstring>
@@ -815,6 +816,22 @@ int wiiuResolveAppXmlIdentity(const WiiuClusterSource &source,
     if (rc != 0) return rc;
     if (found) {
         WiiuAppXmlIdentity appIds = wiiuParseAppXml(appData);
+        /* Cemu mounts by app.xml identity, so a title whose
+         * app.xml names a different title than its TMD/ticket
+         * would pack under the wrong slot's identity: refuse
+         * instead of overriding the caller's (TMD/ticket)
+         * folderId with it. One check for the disc and NUS
+         * prepare paths, which both resolve identity here. */
+        if (appIds.hasTitleId && folderId != 0 &&
+            appIds.titleId != folderId) {
+            if (env.log) {
+                env.log->emitf("wiiu: code/app.xml title_id %016llx differs "
+                               "from TMD/ticket title ID %016llx",
+                               (unsigned long long)appIds.titleId,
+                               (unsigned long long)folderId);
+            }
+            return kWiiuAppXmlMismatch;
+        }
         if (appIds.hasTitleId) folderId = appIds.titleId;
         if (appIds.hasVersion) folderVersion = appIds.version;
     }

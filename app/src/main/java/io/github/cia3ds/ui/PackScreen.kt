@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.StatFs
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -90,6 +91,7 @@ import io.github.cia3ds.service.WiiuPackSourceKind
 import io.github.cia3ds.service.WiiuUnpackTitleRequest
 import io.github.cia3ds.service.packSpaceCharges
 import io.github.cia3ds.service.refreshedArchiveSession
+import io.github.cia3ds.service.stageUriToTemp
 import io.github.cia3ds.service.wiiuPackSpaceCharges
 import io.github.cia3ds.service.unpackSpaceCharges
 import io.github.cia3ds.util.BundleVerdict
@@ -140,6 +142,8 @@ import io.github.cia3ds.util.wiiuArchiveStageFailure
 import io.github.cia3ds.util.wiiuTmdContentIds
 import io.github.cia3ds.util.wiiuWuaIdentityMismatch
 import io.github.cia3ds.util.wiiuArchiveTitle
+import io.github.cia3ds.util.WiiuPickStaging
+import io.github.cia3ds.util.wiiuPickStaging
 import io.github.cia3ds.wiiu.WiiuKeyStore
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.scanArchive
@@ -215,6 +219,16 @@ data class PackPartInfo(
     // An archived title folder's pick session, handed to the job
     // so its staging reuses this pick's one staged copy.
     val wiiuSession: StagedArchiveSession? = null,
+    // A pipe-backed (non-seekable) disc/.wua input staged whole
+    // to this cache copy at pick time: wiiuUri names the copy
+    // (the probe and the job read it, never the pipe), and the
+    // copy stands while the part does -- deleted with the part
+    // (closePartSession), never by the job, so a re-run reads
+    // the same copy. Its bytes were preflighted at the pick
+    // (wiiuPickStaging) and are already out of the free-space
+    // total, so the job's charges never count them again. Null
+    // on every seekable-input part.
+    val wiiuStagedFile: File? = null,
 ) {
     fun toMatchPart(): MatchPart = MatchPart(
         titleId = titleId,
@@ -287,6 +301,11 @@ data class WuaPickState(
     val sizeBytes: Long,
     val titles: List<WuaTitleInfo>,
     val selected: SnapshotStateMap<Int, Boolean>,
+    // A pipe-backed .wua staged whole to this cache copy at pick
+    // time (uri names the copy): deleted when this pick is
+    // superseded or cleared (dropWuaBundle), the wiiuStagedFile
+    // rule. Null on every seekable-input pick.
+    val stagedFile: File? = null,
 ) {
     var selectedCount by mutableStateOf(selected.values.count { it })
         private set
@@ -304,7 +323,9 @@ data class WuaPickState(
 }
 
 // A low-space warning's charge snapshot: the built request is
-// kept whole, so Continue starts exactly what was charged.
+// kept whole, so Continue starts exactly what was charged --
+// with its ignoreLowSpace set (continueLowSpace), so the service
+// does not refuse the identical Low again.
 data class PackPendingSpace(
     val request: PackJobRequest,
     val available: Long,
@@ -326,6 +347,20 @@ private sealed interface PickOutcome {
     data class Bundle(val bundle: BundlePickState) : PickOutcome
     data class WuaBundle(val bundle: WuaPickState) : PickOutcome
     data class Refused(val message: String) : PickOutcome
+}
+
+// The outcome of stageWiiuPickInput: the uri a Wii U disc/.wua
+// probe reads (the picked uri itself, or its pick-staged cache
+// copy stands in for it -- Ready.stagedFile, kept with the
+// landed part/bundle), or the pick's own refusal.
+private sealed interface PickStage {
+    data class Ready(
+        val uri: Uri,
+        val stagedFile: File?,
+        val size: Long,
+    ) : PickStage
+
+    data class RefusedStage(val outcome: PickOutcome.Refused) : PickStage
 }
 
 class PackUiState(application: Application) : AndroidViewModel(application) {
@@ -595,10 +630,33 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             (part.source as? BatchSource.ArchiveEntry)?.session,
             part.wiiuSession,
         )
-        if (sessions.isEmpty()) return
+        val stagedFile = part.wiiuStagedFile
+        if (sessions.isEmpty() && stagedFile == null) return
         viewModelScope.launch {
             withContext(NonCancellable + Dispatchers.IO) {
                 sessions.forEach { runCatching { it.close() } }
+                // The part's pick-staged disc/.wua cache copy ends
+                // with the part the same way (app-private cache
+                // temp, never a user-folder file).
+                if (stagedFile != null) {
+                    runCatching { stagedFile.delete() }
+                }
+            }
+        }
+    }
+
+    // Clears the picked .wua (unpack mode) and takes back its
+    // pick-staged cache copy with it (the closePartSession rule
+    // for a bundle pick): every supersede/clear of wuaBundle
+    // funnels here so no assignment can strand the copy.
+    private fun dropWuaBundle() {
+        val stagedFile = wuaBundle?.stagedFile
+        wuaBundle = null // dropWuaBundle's own assignment
+        if (stagedFile != null) {
+            viewModelScope.launch {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { stagedFile.delete() }
+                }
             }
         }
     }
@@ -650,7 +708,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         dlcSlots.toList().forEach { resetSlot(it) }
         dlcSlots.clear()
         bundle = null
-        wuaBundle = null
+        dropWuaBundle()
         platform = null
         dropPendingStart()
         dropPendingLowSpace()
@@ -716,7 +774,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         resetSlot(updateSlot)
         dlcSlots.toList().forEach { resetSlot(it) }
         bundle = null
-        wuaBundle = null
+        dropWuaBundle()
         platform = null
         dropPendingStart()
         dropPendingLowSpace()
@@ -807,6 +865,19 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         (outcome as? PickOutcome.Part)?.let {
                             closePartSession(it.info)
                         }
+                        // A dropped .wua bundle's pick-staged copy
+                        // ends here the same way (dropWuaBundle's
+                        // rule): it was never installed.
+                        (outcome as? PickOutcome.WuaBundle)
+                            ?.bundle?.stagedFile?.let { staged ->
+                                viewModelScope.launch {
+                                    withContext(
+                                        NonCancellable + Dispatchers.IO,
+                                    ) {
+                                        runCatching { staged.delete() }
+                                    }
+                                }
+                            }
                         slot.loading = false
                         return@launch
                     }
@@ -939,7 +1010,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     dlcSlots.clear()
                 }
                 bundle = null
-                wuaBundle = null
+                dropWuaBundle()
                 // A landed part supersedes a refusal the origin
                 // slot is still showing from earlier in this
                 // batch: without this the valid selection reads
@@ -979,7 +1050,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // bundle-mode screen never renders, and clearing
                 // the bundle later would discard it unseen.
                 bundle = null
-                wuaBundle = null
+                dropWuaBundle()
                 updateSlot.error = null
                 updateSlot.part = info
                 refreshEmptyDlcSlot()
@@ -1027,7 +1098,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // a landed DLC is visible in collect mode, never
                 // trapped under a bundle picked earlier.
                 bundle = null
-                wuaBundle = null
+                dropWuaBundle()
                 dlcSlot.error = null
                 dlcSlot.part = info
                 refreshEmptyDlcSlot()
@@ -1062,6 +1133,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         resetSlot(updateSlot, exceptJob)
         dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
         dlcSlots.clear()
+        // A landed bundle supersedes a picked .wua (and its
+        // pick-staged copy) exactly as a landed part does.
+        dropWuaBundle()
         platform = PackPlatform.ThreeDs
         bundle = picked
         clearTerminalMirror()
@@ -1087,6 +1161,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         dlcSlots.clear()
         bundle = null
         platform = PackPlatform.WiiU
+        // The displaced .wua pick's staged copy ends here.
+        dropWuaBundle()
         wuaBundle = picked
         clearTerminalMirror()
         packLaunched = false
@@ -1378,6 +1454,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         fileCount: Int = 0,
         inputSizeBytes: Long = 0L,
         session: StagedArchiveSession? = null,
+        stagedFile: File? = null,
     ): PackPartInfo = PackPartInfo(
         source = source,
         displayName = displayName,
@@ -1401,19 +1478,98 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         wiiuFileCount = fileCount,
         wiiuInputSizeBytes = inputSizeBytes,
         wiiuSession = session,
+        wiiuStagedFile = stagedFile,
     )
 
+    // The pipe-backed (non-seekable) twin of the 3DS direct
+    // pick's staging rule, for the Wii U probes that pread their
+    // input: a seekable disc/.wua reads in place; a pipe-backed
+    // one (the delivery a VIEW intent forwards here) stages
+    // whole to a charged cache copy first -- preflighted at its
+    // known size against the cache's free space (wiiuPickStaging:
+    // a known oversize refuses as the stage-no-space wording,
+    // its own refusal, never as corrupt/"not a .wua" for a file
+    // no probe ever fairly read; an unknown size stages and the
+    // copy itself settles an ENOSPC the same way). The copy is
+    // the caller's to keep with the landed part/bundle
+    // (wiiuStagedFile) or delete on every refusal past this
+    // point -- a fair probe of the staged copy that still fails
+    // refuses as the caller's own fallback wording.
+    private suspend fun stageWiiuPickInput(
+        uri: Uri,
+        name: String,
+        size: Long,
+        fallbackRefusalRes: Int,
+    ): PickStage {
+        val needsStaging = runCatchingCancellable {
+            inputNeedsStaging(appContext, uri)
+        }.getOrDefault(true)
+        if (!needsStaging) return PickStage.Ready(uri, null, size)
+        val free = runCatchingCancellable {
+            StatFs(appContext.cacheDir.path).availableBytes
+        }.getOrNull()
+        if (wiiuPickStaging(true, size, free) == WiiuPickStaging.NoSpace) {
+            return PickStage.RefusedStage(
+                refused(R.string.pack_error_stage_no_space, name),
+            )
+        }
+        val staged = File(
+            appContext.cacheDir.resolve("cia3ds-pack-tmp"),
+            "pack-wiiu-${UUID.randomUUID()}.bin",
+        )
+        try {
+            val copied = stageUriToTemp(appContext, uri, staged)
+            if (copied < 0L) {
+                runCatching { staged.delete() }
+                return PickStage.RefusedStage(refused(fallbackRefusalRes))
+            }
+            return PickStage.Ready(Uri.fromFile(staged), staged, copied)
+        } catch (e: CancellationException) {
+            runCatching { staged.delete() }
+            throw e
+        } catch (t: Throwable) {
+            runCatching { staged.delete() }
+            return PickStage.RefusedStage(
+                if (isNoSpaceError(t)) {
+                    refused(R.string.pack_error_stage_no_space, name)
+                } else {
+                    refused(fallbackRefusalRes)
+                },
+            )
+        }
+    }
+
     // A .wua pick: more than one title opens the unpack list; a
-    // single title lands as a part the slots sort by its ID.
+    // single title lands as a part the slots sort by its ID. A
+    // pipe-backed .wua stages whole first (stageWiiuPickInput):
+    // the lister preads, so the pipe itself listed nothing and
+    // refused as "not a .wua" for a valid archive.
     private suspend fun resolveWuaIo(
         uri: Uri,
         name: String,
         size: Long,
     ): PickOutcome {
-        val titles = Cia3ds.get(appContext).wiiuListWua(uri)
-            ?: return refused(R.string.pack_wiiu_refuse_not_wua)
+        val stage = stageWiiuPickInput(
+            uri, name, size, R.string.pack_wiiu_refuse_not_wua,
+        )
+        if (stage is PickStage.RefusedStage) return stage.outcome
+        stage as PickStage.Ready
+        // Every refusal past here takes the staged copy back:
+        // it only stands beside a landed part/bundle.
+        fun refusedStaged(resId: Int, vararg args: Any): PickOutcome.Refused {
+            stage.stagedFile?.let { runCatching { it.delete() } }
+            return refused(resId, *args)
+        }
+        val titles = try {
+            Cia3ds.get(appContext).wiiuListWua(stage.uri)
+        } catch (t: Throwable) {
+            // A throw past the staging takes the copy back (a
+            // landed outcome below keeps it): never stranded.
+            stage.stagedFile?.let { runCatching { it.delete() } }
+            throw t
+        } ?: return refusedStaged(R.string.pack_wiiu_refuse_not_wua)
         if (titles.isEmpty()) {
-            return refused(R.string.pack_wiiu_refuse_not_wua)
+            return refusedStaged(R.string.pack_wiiu_refuse_not_wua)
         }
         // Root folder vs code/app.xml: Cemu (and the engine's
         // prepare) pack the title under the app.xml identity, so a
@@ -1428,19 +1584,22 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 appVersion = title.appVersion.takeIf { it >= 0 },
             )
         }) {
-            return refused(R.string.pack_wiiu_refuse_corrupt)
+            return refusedStaged(R.string.pack_wiiu_refuse_corrupt)
         }
         if (titles.size > 1) {
             val selected = mutableStateMapOf<Int, Boolean>()
             titles.indices.forEach { selected[it] = true }
             return PickOutcome.WuaBundle(
-                WuaPickState(uri, name, size, titles, selected),
+                WuaPickState(
+                    stage.uri, name, stage.size, titles, selected,
+                    stagedFile = stage.stagedFile,
+                ),
             )
         }
         val title = titles.single()
         return PickOutcome.Part(
             wiiuPartInfo(
-                source = BatchSource.Direct(uri),
+                source = BatchSource.Direct(stage.uri),
                 displayName = name,
                 sizeBytes = title.dataBytes,
                 titleId = title.titleId,
@@ -1449,12 +1608,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 alreadyDecrypted = true,
                 gameName = title.name.ifBlank { title.shortName },
                 kind = WiiuPackSourceKind.Wua,
-                uri = uri,
+                uri = stage.uri,
                 treeUri = null,
                 folderKind = null,
                 dataBytes = title.dataBytes,
                 fileCount = title.fileCount,
-                inputSizeBytes = if (size >= 0) size else 0L,
+                inputSizeBytes = if (stage.size >= 0) stage.size else 0L,
+                stagedFile = stage.stagedFile,
             ),
         )
     }
@@ -1462,31 +1622,55 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // A disc image pick: probe with the key store's candidates
     // (the Decrypt tab's matching); a ready one-GM disc lands as
     // the base part, every other settled state refuses with its
-    // reason instead of landing a tile the job would fail.
+    // reason instead of landing a tile the job would fail. A
+    // pipe-backed disc stages whole first (stageWiiuPickInput),
+    // as the .wua pick: the probe preads, so the pipe itself
+    // refused as corrupt for a valid image.
     private suspend fun resolveWiiuDiscIo(
         uri: Uri,
         name: String,
         size: Long,
     ): PickOutcome {
-        val engine = Cia3ds.get(appContext)
-        val candidates = WiiuKeyStore.get(appContext).candidates()
-        val info = when (
-            val probe = engine.wiiuProbe(uri, candidates.keys, candidates.titleIds)
-        ) {
-            is WiiuProbe.Parsed -> probe.info
-            is WiiuProbe.Failed -> return refused(R.string.pack_wiiu_refuse_corrupt)
+        val stage = stageWiiuPickInput(
+            uri, name, size, R.string.pack_wiiu_refuse_corrupt,
+        )
+        if (stage is PickStage.RefusedStage) return stage.outcome
+        stage as PickStage.Ready
+        // Every refusal past here takes the staged copy back:
+        // it only stands beside a landed part.
+        fun refusedStaged(resId: Int): PickOutcome.Refused {
+            stage.stagedFile?.let { runCatching { it.delete() } }
+            return refused(resId)
+        }
+        val info = try {
+            val engine = Cia3ds.get(appContext)
+            val candidates = WiiuKeyStore.get(appContext).candidates()
+            when (
+                val probe = engine.wiiuProbe(
+                    stage.uri, candidates.keys, candidates.titleIds,
+                )
+            ) {
+                is WiiuProbe.Parsed -> probe.info
+                is WiiuProbe.Failed ->
+                    return refusedStaged(R.string.pack_wiiu_refuse_corrupt)
+            }
+        } catch (t: Throwable) {
+            // A throw past the staging takes the copy back (a
+            // landed part below keeps it): never stranded.
+            stage.stagedFile?.let { runCatching { it.delete() } }
+            throw t
         }
         return when {
             info.state == WiiuProbeState.Ready && info.titles.size == 1 -> {
                 val title = info.titles.single()
                 PickOutcome.Part(
                     wiiuPartInfo(
-                        source = BatchSource.Direct(uri),
+                        source = BatchSource.Direct(stage.uri),
                         displayName = name,
                         sizeBytes = if (title.dataBytes > 0) {
                             title.dataBytes
-                        } else if (size >= 0) {
-                            size
+                        } else if (stage.size >= 0) {
+                            stage.size
                         } else {
                             info.fileSize
                         },
@@ -1496,22 +1680,27 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         alreadyDecrypted = false,
                         gameName = title.name.ifBlank { title.shortName },
                         kind = WiiuPackSourceKind.Disc,
-                        uri = uri,
+                        uri = stage.uri,
                         treeUri = null,
                         folderKind = null,
                         dataBytes = title.dataBytes,
                         fileCount = title.fileCount,
-                        inputSizeBytes = if (size >= 0) size else info.fileSize,
+                        inputSizeBytes = if (stage.size >= 0) {
+                            stage.size
+                        } else {
+                            info.fileSize
+                        },
+                        stagedFile = stage.stagedFile,
                     ),
                 )
             }
             info.state == WiiuProbeState.Ready ->
-                refused(R.string.pack_wiiu_refuse_multi_gm)
+                refusedStaged(R.string.pack_wiiu_refuse_multi_gm)
             info.state == WiiuProbeState.NoDiscKey ->
-                refused(R.string.pack_wiiu_refuse_no_disc_key)
+                refusedStaged(R.string.pack_wiiu_refuse_no_disc_key)
             info.state == WiiuProbeState.NoTitleKey ->
-                refused(R.string.pack_wiiu_refuse_no_title_key)
-            else -> refused(R.string.pack_wiiu_refuse_corrupt)
+                refusedStaged(R.string.pack_wiiu_refuse_no_title_key)
+            else -> refusedStaged(R.string.pack_wiiu_refuse_corrupt)
         }
     }
 
@@ -1650,14 +1839,16 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // engine's, once: only what the probe reads is staged into
     // app cache for it (deleted when this probe ends; the job
     // stages the whole title over the handed-off session) -- the
-    // TMD and ticket first, then contents 0 and 1 (the FST
-    // container and the first file cluster, where the meta files
-    // the probe extracts live) once the staged TMD settles which
-    // contents those indexes are; a title whose meta cluster sits
-    // later probes corrupt on that staging and is retried over
-    // the whole title staged -- through stageWiiuArchiveTitle,
-    // the job's own staging, preflighted against the cache's free
-    // space. Its title.tmd and the ticket
+    // TMD read with one bounded single-entry extract (it settles
+    // which contents index 0 and 1 are: the FST container and
+    // the first file cluster, where the meta files the probe
+    // extracts live), then the probe set (TMD, ticket, contents
+    // 0 and 1) staged in one pass; a title whose meta cluster
+    // sits later probes corrupt on that staging and is retried
+    // over the whole title staged -- through stageWiiuArchiveTitle,
+    // the job's own staging (already-staged entries skipped,
+    // only the missing bytes preflighted), preflighted against
+    // the cache's free space. Its title.tmd and the ticket
     // at the staged root (title.tik, else cetk) are read, and
     // wiiuProbeFolder settles title ID, version, key state and
     // charges -- the same probe a picked folder gets, so Kotlin
@@ -1666,9 +1857,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // hash) is the engine's job-time verification, as for folder
     // picks. Once a title is settled here every staging failure
     // refuses as itself (no space as the stage_no_space wording),
-    // never falling through to the 3DS route. The pick's session
-    // is handed off on the landed part (handedOff); every other
-    // exit closes it here.
+    // never falling through to the 3DS route. The no-title.tmd
+    // exits (the scan-not-Entries return and the None arm below,
+    // both before this function's try) hand the session back
+    // unclosed: resolveArchiveIo's finally owns it there, exactly
+    // as its handedOff contract already works for a landed part.
+    // Once a title is settled here the session is handed off on
+    // the landed part (handedOff); every other exit closes it
+    // here.
     private suspend fun resolveWiiuArchiveIo(
         uri: Uri,
         name: String,
@@ -1677,17 +1873,26 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         scan: ArchiveScan,
     ): PickOutcome? {
         val entries = (scan as? ArchiveScan.Entries)?.entries ?: return null
+        // Before the try below (whose finally closes the
+        // session): None hands the session back unclosed to
+        // resolveArchiveIo, which owns it from here; the two
+        // settled refusals close it themselves, since no caller
+        // touches it after a non-null outcome.
+        val prefix = when (val found = wiiuArchiveTitle(entries.map { it.name })) {
+            WiiuArchiveTitle.None -> return null
+            WiiuArchiveTitle.MultiTitle -> {
+                session.close()
+                return refused(R.string.pack_wiiu_refuse_archive_multi)
+            }
+            WiiuArchiveTitle.DuplicateTmd -> {
+                session.close()
+                return refused(R.string.pack_wiiu_refuse_corrupt)
+            }
+            is WiiuArchiveTitle.Title -> found.prefix
+        }
         var handedOff = false
         var stagedDir: File? = null
         try {
-            val prefix = when (val found = wiiuArchiveTitle(entries.map { it.name })) {
-                WiiuArchiveTitle.None -> return null
-                WiiuArchiveTitle.MultiTitle ->
-                    return refused(R.string.pack_wiiu_refuse_archive_multi)
-                WiiuArchiveTitle.DuplicateTmd ->
-                    return refused(R.string.pack_wiiu_refuse_corrupt)
-                is WiiuArchiveTitle.Title -> found.prefix
-            }
             val under = entries.filter {
                 wiiuArchiveRelPath(it.name, prefix) != null
             }
@@ -1710,13 +1915,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     null
                 }
             }
-            // Probe staging, in two passes over the one shared
-            // staging: the TMD and ticket first (the staged TMD
-            // settles which contents index 0 and 1 are), then those
-            // contents' .app/.h3 beside them. A refusal here is
-            // this pick's own verdict -- no space as itself,
-            // anything else as the corrupt-title refusal -- never
-            // a fall-through.
+            // Probe staging over the one shared staging: the
+            // probe set (the TMD, the ticket, and contents 0/1's
+            // .app/.h3) in one pass. A refusal here is this
+            // pick's own verdict -- no space as itself, anything
+            // else as the corrupt-title refusal -- never a
+            // fall-through.
             suspend fun stageProbe(
                 include: (rel: String) -> Boolean,
             ): PickOutcome.Refused? {
@@ -1736,18 +1940,62 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 }
                 return null
             }
-            stageProbe { rel -> wiiuArchiveProbeRel(rel, emptySet()) }
-                ?.let { return it }
-            val probeIds = stagedBytes("title.tmd")?.let {
-                wiiuTmdContentIds(it)
-            }?.let { byIndex ->
-                setOfNotNull(byIndex[0], byIndex[1])
-            } ?: emptySet()
-            if (probeIds.isNotEmpty()) {
-                stageProbe { rel ->
-                    wiiuArchiveProbeRel(rel, probeIds)
-                }?.let { return it }
+            // The TMD's contents 0 and 1, settled by one bounded
+            // single-entry extract of the title.tmd alone (its
+            // head temp deleted at once): the probe set then
+            // stages in one pass, with no pass re-extracting the
+            // TMD/ticket the old two-pass staging repeated. An
+            // unreadable or oversize TMD head settles no ids
+            // (the probe stages TMD+ticket only, and the engine
+            // settles the title -- corrupt there, or on the
+            // whole-title retry below). One TMD entry exists
+            // under the prefix (wiiuArchiveTitle settled it), so
+            // the null arm is unreachable; it stays the empty
+            // set, never a fall-through.
+            val tmdEntry = entries.firstOrNull { entry ->
+                wiiuArchiveRelPath(entry.name, prefix)
+                    ?.equals("title.tmd", ignoreCase = true) == true
             }
+            val probeIds: Set<Int> = if (tmdEntry == null) {
+                emptySet()
+            } else {
+                when (val head = extractArchiveEntryToTemp(
+                    appContext, uri, name, tmdEntry.index, tmdEntry.name,
+                    entrySize = tmdEntry.size, kind = tmdEntry.kind,
+                    session = session, maxBytes = WIIU_TMD_HEAD_BYTES,
+                )) {
+                    is ArchiveExtract.Extracted -> {
+                        try {
+                            if (head.file.length() in 1..WIIU_TMD_HEAD_BYTES) {
+                                wiiuTmdContentIds(head.file.readBytes())
+                                    ?.let { byIndex ->
+                                        setOfNotNull(byIndex[0], byIndex[1])
+                                    } ?: emptySet()
+                            } else {
+                                emptySet()
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            emptySet()
+                        } finally {
+                            runCatching { head.file.delete() }
+                        }
+                    }
+                    is ArchiveExtract.Refused -> {
+                        return if (wiiuArchiveStageFailure(
+                            head.reason,
+                        ) == WiiuArchiveStageFailure.NoSpace
+                        ) {
+                            refused(R.string.pack_error_stage_no_space, name)
+                        } else {
+                            refused(R.string.pack_wiiu_refuse_corrupt)
+                        }
+                    }
+                }
+            }
+            stageProbe { rel -> wiiuArchiveProbeRel(rel, probeIds) }
+                ?.let { return it }
             val candidates = WiiuKeyStore.get(appContext).candidates()
             // One probe over the current staging (the TMD and
             // ticket re-read each time, so the whole-title retry
@@ -1787,8 +2035,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 ?: return refused(R.string.pack_wiiu_refuse_corrupt)
             if (info.state == WiiuProbeState.Corrupt) {
                 // The meta cluster may sit past content 1: stage
-                // the whole title (preflighted like every staging
-                // here) and let the engine settle it on the
+                // the rest of the whole title (incremental: the
+                // probe set above is kept, only the missing
+                // entries extract, preflighted on those bytes
+                // alone) and let the engine settle it on the
                 // complete title, as for folder picks.
                 stageProbe { true }?.let { return it }
                 if (probeStaged()) {
@@ -2397,10 +2647,15 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     fun continueLowSpace() {
         val warning = pendingLowSpace ?: return
         pendingLowSpace = null
+        // The user's Continue rides on the request (the Decrypt
+        // tab's PendingStart.Single rule): the service skips its
+        // Low refusals for this job instead of re-refusing the
+        // charge this dialog just showed.
+        val request = warning.request.copy(ignoreLowSpace = true)
         pendingStart = if (warning.request.mode == PackJobMode.Pack) {
-            PackPendingStart.Pack(warning.request)
+            PackPendingStart.Pack(request)
         } else {
-            PackPendingStart.Unpack(warning.request)
+            PackPendingStart.Unpack(request)
         }
     }
 
@@ -2498,6 +2753,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // back to the whole-entry extract (archive) or the
         // unsupported refusal (direct).
         private const val PACK_ARCHIVE_HEAD_BYTES: Long = 8L * 1024 * 1024
+
+        // The bounded title.tmd head the archived-NUS pick
+        // extracts alone to settle contents 0 and 1 (the staged
+        // probe-set pass then extracts the whole TMD entry):
+        // a genuine TMD (0xB04 plus 0x30 per content) sits far
+        // under it, and an oversize head settles no ids, leaving
+        // the engine probe to settle the title.
+        private const val WIIU_TMD_HEAD_BYTES: Long = 1024L * 1024
     }
 }
 

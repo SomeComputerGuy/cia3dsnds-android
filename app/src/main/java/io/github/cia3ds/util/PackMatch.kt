@@ -573,12 +573,32 @@ fun wiiuArchiveProbeRel(rel: String, contentIds: Set<Int>): Boolean {
     }
 }
 
-// Whether staging `neededBytes` fits the cache's free space (null
-// free = the StatFs failed, so the staging itself settles it).
+// Whether a disc/.wua pick fits its cache free space (null free =
+// the StatFs failed, so the staging itself settles it).
 // The one preflight both the pick's probe staging and the job's
 // whole staging apply before extracting a byte.
 fun wiiuStageFits(neededBytes: Long, freeBytes: Long?): Boolean =
     freeBytes == null || neededBytes.coerceAtLeast(0L) <= freeBytes
+
+// How a disc/.wua pick reads an input that may be pipe-backed
+// (non-seekable): a seekable input probes in place (Direct); a
+// pipe-backed one is staged whole to a cache copy the probe and
+// the job then read (Stage) -- preflighted at its known size
+// (an unknown size stages and lets the copy itself settle an
+// ENOSPC), and a known size past the cache's free space refuses
+// as the stage-no-space wording (NoSpace), never as corrupt or
+// "not a .wua": the input was never given a fair read.
+enum class WiiuPickStaging { Direct, Stage, NoSpace }
+
+fun wiiuPickStaging(
+    needsStaging: Boolean,
+    knownBytes: Long,
+    freeBytes: Long?,
+): WiiuPickStaging = when {
+    !needsStaging -> WiiuPickStaging.Direct
+    wiiuStageFits(knownBytes, freeBytes) -> WiiuPickStaging.Stage
+    else -> WiiuPickStaging.NoSpace
+}
 
 // How a failed archived-title staging reports at the pick: no
 // space is its own refusal (the stage_no_space wording), every
