@@ -23,8 +23,6 @@
 
 namespace {
 
-constexpr size_t kMetaMaxBytes = 256 * 1024;
-
 /* pread-backed streambuf over an owned dup of the archive fd.
  * One fixed read-ahead window [winStart_, winStart_ + winLen_):
  * egptr is always buf_ + winLen_, and the logical position is
@@ -274,7 +272,7 @@ int wiiuListWua(int fd, std::vector<WiiuWuaTitleInfo> &out,
         for (const auto &f : files) info.dataBytes += f.size;
         std::vector<uint8_t> meta;
         bool found = false;
-        int rc = readWuaWhole(reader, root + "/meta/meta.xml", kMetaMaxBytes,
+        int rc = readWuaWhole(reader, root + "/meta/meta.xml", kWiiuMetaMaxBytes,
                               env, meta, found);
         if (rc != 0) return rc;
         if (found) {
@@ -314,7 +312,7 @@ int wiiuPrepareWuaTitle(int fd, const std::string &root,
      * the folder name. */
     std::vector<uint8_t> appData;
     bool found = false;
-    int rc = readWuaWhole(reader, wanted + "/code/app.xml", kMetaMaxBytes,
+    int rc = readWuaWhole(reader, wanted + "/code/app.xml", kWiiuMetaMaxBytes,
                           env, appData, found);
     if (rc != 0) return rc;
     if (found) {
