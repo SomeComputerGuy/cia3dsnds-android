@@ -1139,9 +1139,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 }
                 // The preview's own token polls the caller job,
                 // never g_cancel (the ndsInfo pattern): a cancelled
-                // preview kills its icon child without poisoning a
+                // preview skips its icon run without poisoning a
                 // job queued behind it, and a stale g_cancel cannot
-                // kill this preview's icon child either.
+                // skip this preview's icon run either.
                 val sniffCancel = NativeSniffCancelCallback { callerJob.isCancelled }
                 val r = nativePreview(
                     it.fd, seedDbFile().absolutePath, tmpDir, scb, sniffCancel,

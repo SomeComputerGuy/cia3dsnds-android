@@ -42,7 +42,6 @@ int makerom_main(int argc, char *argv[]);
 #include "metadata_sniff.h"
 #include "ncsd_header.h"
 #include "stdout_capture.h"
-#include "tool_child.h"
 
 int ctrtool_main(int argc, char *argv[], char *envp[]);
 
@@ -1082,16 +1081,10 @@ jint decrypt_cia_impl(
         if (!cdn_seed_hex.empty()) argv.push("--seed=" + cdn_seed_hex);
         argv.push(input_path_for_tools);
         char *empty_envp[] = {nullptr};
-        int rc = 1;
-        bool tool_done = run_tool_in_child(
-            [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp); },
-            cancelled, rc);
+        int rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
         std::string out = cap.read();
         sink.emitBlock(out);
-        if (!tool_done) {
-            sink.emit("Cancelled by user.");
-            return 13;
-        }
+        if (bail_if_cancelled()) return 13;
         sink.emitf("[ctrtool extract exit=%d]", rc);
         if (rc != 0) {
             sink.emit("ERR: ctrtool failed while extracting partitions from this file.");
@@ -1205,16 +1198,10 @@ jint decrypt_cia_impl(
         if (!cdn_seed_hex.empty()) argv.push("--seed=" + cdn_seed_hex);
         argv.push(p.path);
         char *empty_envp2[] = {nullptr};
-        int rc = 1;
-        bool tool_done = run_tool_in_child(
-            [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp2); },
-            cancelled, rc);
+        int rc = ctrtool_main(argv.size(), argv.data(), empty_envp2);
         std::string out = cap.read();
         sink.emitBlock(out);
-        if (!tool_done) {
-            sink.emit("Cancelled by user.");
-            return 13;
-        }
+        if (bail_if_cancelled()) return 13;
         sink.emitf("[ctrtool decrypt-regions exit=%d]", rc);
         if (rc != 0) {
             sink.emit("ERR: ctrtool failed while decrypting NCCH regions for this partition.");
@@ -1406,16 +1393,10 @@ jint decrypt_cia_impl(
         for (int j = 0; j < argv.size(); ++j) cmd += " " + std::string(argv.data()[j]);
         sink.emit(cmd);
         StdoutCapture cap(log_path);
-        int rc = 1;
-        bool tool_done = run_tool_in_child(
-            [&]() { return makerom_main(argv.size(), argv.data()); },
-            cancelled, rc);
+        int rc = makerom_main(argv.size(), argv.data());
         std::string out = cap.read();
         sink.emitBlock(out);
-        if (!tool_done) {
-            sink.emit("Cancelled by user.");
-            return 13;
-        }
+        if (bail_if_cancelled()) return 13;
         sink.emitf("[makerom streaming %s rebuild exit=%d]",
                    build_ncsd ? "NCSD" : "CIA", rc);
         if (rc != 0) {
@@ -1489,11 +1470,11 @@ jobject preview_impl(
     /* Never clear or poll g_cancel here: clearing would steal a stop
      * pressed for a job queued on g_process_mutex behind this
      * preview, and polling it would let a stale flag from a finished
-     * job kill this preview's icon child (and a preview cancellation
+     * job skip this preview's icon run (and a preview cancellation
      * never reaches the global flag at all). The preview polls its
      * own per-call token instead (the sniff-cancel callback, the
-     * ndsInfo pattern): the caller job's cancellation kills the
-     * ctrtool icon child early below -- the sniff fields are then
+     * ndsInfo pattern) only to skip its ctrtool icon run when the
+     * caller job has already cancelled -- the sniff fields are then
      * returned without a name/icon, exactly like a failed --exefs
      * run -- and Kotlin re-checks its job after this call and
      * propagates the cancellation. Jobs clear the global flag in
@@ -1579,11 +1560,10 @@ jobject preview_impl(
             /* A cancellation landing during the seed fetch above
              * (the Kotlin callback folds it to a null seed) skips
              * the icon run entirely; one landing during the run
-             * SIGKILLs the child through the token poll. */
+             * lets it finish in-process, and Kotlin's re-check
+             * after this call drops the result. */
             if (!sniff_cancel.cancelled()) {
-                run_tool_in_child(
-                    [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp); },
-                    [&]() { return sniff_cancel.cancelled(); }, rc);
+                rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
             }
             cap.read();
             /* A failed --exefs run (a seed missing offline, a
