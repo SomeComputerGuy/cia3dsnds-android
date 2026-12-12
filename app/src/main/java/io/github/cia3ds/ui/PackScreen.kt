@@ -1640,13 +1640,15 @@ fun PackScreen(
     PackMirror(service, state)
 
     // One engine job at a time across both tabs: while either
-    // runs (or the Decrypt tab still has a start unlaunched --
-    // prep running, a space check in flight, or a cleared start
-    // waiting unconsumed off-tab), this tab's pickers and clears
-    // are disabled (the service's Busy refusal is the backstop,
-    // and its branches here and on the Decrypt tab log it).
+    // runs (or either tab still has a start unlaunched -- this
+    // tab's own space preflight or pending start included: its
+    // check completing and launching mid-pick must not let the
+    // pick land under the job it just started), this tab's
+    // pickers and clears are disabled (the service's Busy
+    // refusal is the backstop, and its branches here and on the
+    // Decrypt tab log it).
     val inputSwitchDisabled = state.packRunning || state.decryptRunning ||
-        decryptPreStartBusy
+        state.preStartBusy || decryptPreStartBusy
 
     // Several files at once, like the Decrypt tab's picker: each
     // is resolved in pick order and sorted into its slot.
@@ -1655,7 +1657,14 @@ fun PackScreen(
     ) { uris ->
         val slotId = state.pendingPickSlotId
         state.pendingPickSlotId = null
-        if (uris.isNotEmpty() && slotId != null) {
+        // Recheck the state's live flags: a start may have
+        // begun while the picker was up (this tab's own space
+        // check completing into a job), and resolving now would
+        // rewrite slots under it (the incoming effect's
+        // recheck rule).
+        val locked = state.packRunning || state.decryptRunning ||
+            state.preStartBusy || decryptPreStartBusy
+        if (!locked && uris.isNotEmpty() && slotId != null) {
             state.resolvePicks(uris, slotId)
         }
     }
