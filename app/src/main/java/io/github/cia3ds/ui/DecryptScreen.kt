@@ -1979,6 +1979,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val prepareGeneration = inputGeneration
         preparingBatch = true
         runningJob = viewModelScope.launch {
+            // Entries prep's retry settles from Unknown, collected
+            // on the prep thread and applied to the tiles below
+            // once prep returns (their placeholder tiles rebuild
+            // from the verdict prep's sniff carried).
+            val prepSettled = mutableListOf<Pair<ArchiveEntryInfo, NdsVerdict>>()
             try {
                 val prep = withContext(Dispatchers.IO) {
                     val outDir = DocumentFile.fromTreeUri(appContext, treeUri) ?: return@withContext null
@@ -1994,6 +1999,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             archiveGrouped = capturedGrouped,
                             template = template,
                             session = capturedSession,
+                            onEntrySettled = { entry, verdict ->
+                                prepSettled.add(entry to verdict)
+                            },
                         )
                     } else {
                         buildBatchItemsForDirect(
@@ -2020,6 +2028,33 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 } catch (t: CancellationException) {
                     withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
                     throw t
+                }
+                // Refresh the tiles prep's retry settled: rebuild
+                // each from its settled verdict (a full-sniff NDS
+                // verdict carries the banner info the placeholder
+                // tile lacked), keeping the prefix only while the
+                // verdict stays Unknown, as at pick settle.
+                if (prepSettled.isNotEmpty()) {
+                    val rebuilt = withContext(Dispatchers.IO) {
+                        prepSettled.map { (entry, verdict) ->
+                            entry.index to (
+                                verdict to buildArchiveEntryTile(appContext, entry, verdict)
+                            )
+                        }
+                    }.toMap()
+                    archiveEntries = archiveEntries.map { current ->
+                        rebuilt[current.index]?.let { (verdict, tile) ->
+                            ArchiveEntryInfo(
+                                current.name,
+                                current.size,
+                                current.index,
+                                prefix = if (verdict == NdsVerdict.Unknown) current.prefix else null,
+                                tile = tile,
+                                verdict = verdict,
+                                kind = current.kind,
+                            )
+                        } ?: current
+                    }
                 }
                 // Entries prep could not prepare ride along as
                 // prep-failure items: the service records each
