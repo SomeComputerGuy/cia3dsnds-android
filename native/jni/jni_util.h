@@ -23,13 +23,25 @@
  * and log callbacks, jstring conversion, and the staging-dir helpers.
  * Kept here so a fix to any of it lands once, in both entry points. */
 
-/* Replace every invalid UTF-8 sequence with '?' so NewStringUTF
- * accepts the result: tool output can carry arbitrary bytes (a
- * Latin-1 filename in an error message), and one bad sequence used
- * to make the whole line fail and vanish. Valid UTF-8 -- including
- * 4-byte sequences -- passes through unchanged; overlong forms,
- * surrogate code points and values past U+10FFFF count as invalid.
- * Each invalid byte becomes one '?'. */
+/* Make text safe for NewStringUTF and for one log line. NewStringUTF
+ * expects modified UTF-8, not standard UTF-8: a supplementary code
+ * point must travel as a CESU-8 surrogate pair, and a raw NUL would
+ * end the C string early, so every code point at or past U+10000 is
+ * re-encoded as its surrogate pair (3 bytes a half) and every other
+ * control character is neutralised exactly the way the Kotlin log
+ * stores do it (BatchLog.panelLine / LogStream.oneLine): CR and LF
+ * become the two characters \r and \n, tab stays (it cannot forge a
+ * line), and every other C0 control and DEL becomes '?'. C1 controls
+ * (U+0080..U+009F), the bidi controls (U+061C, U+200E/U+200F,
+ * U+202A..U+202E, U+2066..U+2069) and the U+2028/U+2029 line
+ * separators also become '?': a picked filename carrying "\nMETA:
+ * already_decrypted=1" must stay one harmless line, never a forged
+ * metadata line or a reordered display string. Invalid UTF-8 (a
+ * Latin-1 filename in tool output, say) becomes '?' per bad byte, so
+ * one bad sequence cannot make the whole line fail and vanish;
+ * overlong forms, surrogate code points in the input and values past
+ * U+10FFFF count as invalid. The result is modified UTF-8 for
+ * NewStringUTF: the only NUL-free, supplementary-safe form. */
 inline std::string utf8_sanitised(const std::string &text) {
     std::string out;
     out.reserve(text.size());
@@ -37,7 +49,17 @@ inline std::string utf8_sanitised(const std::string &text) {
     while (i < text.size()) {
         unsigned char c = (unsigned char)text[i];
         if (c < 0x80) {
-            out.push_back((char)c);
+            if (c == '\t') {
+                out.push_back('\t');
+            } else if (c == '\r') {
+                out.append("\\r");
+            } else if (c == '\n') {
+                out.append("\\n");
+            } else if (c < 0x20 || c == 0x7F) {
+                out.push_back('?');
+            } else {
+                out.push_back((char)c);
+            }
             ++i;
             continue;
         }
@@ -63,7 +85,28 @@ inline std::string utf8_sanitised(const std::string &text) {
             ++i;
             continue;
         }
-        out.append(text, i, len);
+        if ((cp >= 0x80 && cp <= 0x9F) || cp == 0x061C || cp == 0x200E
+            || cp == 0x200F || cp == 0x2028 || cp == 0x2029
+            || (cp >= 0x202A && cp <= 0x202E)
+            || (cp >= 0x2066 && cp <= 0x2069)) {
+            /* C1, bidi and line-separator controls: one '?' for the
+             * whole sequence, never the bytes verbatim. */
+            out.push_back('?');
+        } else if (cp >= 0x10000) {
+            /* Modified UTF-8 (CESU-8): a supplementary code point
+             * travels as its high/low surrogate halves, 3 bytes
+             * each, so NewStringUTF accepts it instead of failing
+             * the whole string on a standard 4-byte sequence. */
+            uint32_t v = cp - 0x10000;
+            uint32_t halves[2] = {0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF)};
+            for (uint32_t half : halves) {
+                out.push_back((char)(0xE0 | (half >> 12)));
+                out.push_back((char)(0x80 | ((half >> 6) & 0x3F)));
+                out.push_back((char)(0x80 | (half & 0x3F)));
+            }
+        } else {
+            out.append(text, i, len);
+        }
         i += len;
     }
     return out;
@@ -326,12 +369,31 @@ inline bool prepare_work_dir(const std::string &tmp_dir, const std::string &work
     return stat(work.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+/* Seekability of a regular-file fd, independent of whether its
+ * /proc/self/fd path reopens: fstat says regular, an lseek(SEEK_CUR)
+ * probe says seekable (which leaves the offset alone). A caller
+ * that already sniffed through pread settles its verdict on this
+ * alone -- a seekable fd whose path will not reopen (a deleted
+ * temp, another app's private file) still had an authoritative
+ * sniff, while a pipe genuinely needs staging before it can be
+ * sniffed again. try_fd_path below builds on it, but its empty
+ * return conflates the two, so the verdict stays available here. */
+inline bool fd_is_seekable_regular(int inFd) {
+    if (inFd < 0) return false;
+    struct stat st;
+    if (fstat(inFd, &st) != 0) return false;
+    if (!S_ISREG(st.st_mode)) return false;
+    return lseek(inFd, 0, SEEK_CUR) != (off_t)-1;
+}
+
 /* Hands a tool a /proc/self/fd/<dup> path to inFd instead of a
  * staged copy, when inFd is a seekable regular file whose fd path
  * opens cleanly: the returned path works only while the dup (out
  * param) stays open -- park it in an FdGuard for the tool call.
  * Returns "" (out = -1) for pipes and anything non-seekable, where
- * the caller stages a copy instead. Opening the path is a fresh
+ * the caller stages a copy instead -- and also for a seekable
+ * regular fd whose path will not reopen, which fd_is_seekable_regular
+ * above still reports as seekable. Opening the path is a fresh
  * open of the regular file at offset 0 (a new open file
  * description, sharing neither inFd's offset nor its advise
  * state), so a tool opening it reads from the start whatever
@@ -339,11 +401,7 @@ inline bool prepare_work_dir(const std::string &tmp_dir, const std::string &work
  * seekability probe below only asks, it does not seek. */
 inline std::string try_fd_path(int inFd, int &out_dup_fd) {
     out_dup_fd = -1;
-    if (inFd < 0) return "";
-    struct stat st;
-    if (fstat(inFd, &st) != 0) return "";
-    if (!S_ISREG(st.st_mode)) return "";
-    if (lseek(inFd, 0, SEEK_CUR) == (off_t)-1) return "";
+    if (!fd_is_seekable_regular(inFd)) return "";
     int dup_fd = dup(inFd);
     char buf[64];
     snprintf(buf, sizeof(buf), "/proc/self/fd/%d", dup_fd);

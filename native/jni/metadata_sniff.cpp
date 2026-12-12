@@ -238,6 +238,16 @@ bool read_cia_records(int fd, uint64_t base, uint64_t length,
 void fill_title_fields(const CiaTmdLayout &tmd, SniffedMetadata &out) {
     out.is_twl_cia = is_twl_title_id(tmd.title_id);
     format_title_id(tmd.title_id, out.title_id);
+    /* A Simple CIA has no TMD, so its never-set layout version must
+     * not be formatted as a real "0": shown to makerom's -ver gate
+     * in a CIA container, that "0" would suppress the remaster
+     * version makerom derives from the CXI exheader (the empty
+     * version the NCSD branch reports). Leave it empty; display
+     * readers show empty as "0". */
+    if (tmd.simple) {
+        out.title_version.clear();
+        return;
+    }
     char vbuf[16];
     snprintf(vbuf, sizeof(vbuf), "%u", (unsigned)tmd.title_version);
     out.title_version = vbuf;
@@ -322,7 +332,8 @@ bool encrypted_content_needs_seed(int fd, uint64_t base, uint64_t length,
 }
 
 bool sniff_cia(int fd, uint64_t base, uint64_t length,
-               SniffedMetadata &out, bool want_needs_seed) {
+               SniffedMetadata &out, bool want_needs_seed,
+               const std::function<bool()> *cancelled) {
     auto fd_read = [&](uint8_t *dst, size_t n, uint64_t off) {
         return pread_bounded(fd, dst, n, base, length, off);
     };
@@ -334,8 +345,10 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
     if (tmd.simple) {
         /* Simple CIA: the one plain content's NCCH header is the
          * whole verdict (the layout read already checked its magic
-         * and kept its flags byte; title_version stays "0" from the
-         * zeroed layout field, as for a bare NCCH). Mirrors
+         * and kept its flags byte; fill_title_fields leaves
+         * title_version empty for a simple layout, like an NCSD --
+         * never a fabricated "0", which makerom's -ver gate would
+         * take as a real version). Mirrors
          * sniff_ncch: decrypted iff NoCrypto (0x04), seed iff
          * SeededAesKeyY (0x20). ctrtool forces mIsTwlTitle=false for
          * a Simple CIA (CiaProcess.cpp:381-394) whatever the program
@@ -393,6 +406,14 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
         if (!records_ok) any_encrypted = true;
         uint64_t content_pos = 0;
         for (uint32_t i = 0; i < num_contents && records_ok; ++i) {
+            /* Poll the caller's cancel token once per content: an
+             * all-clear crafted CIA (every content plain NoCrypto,
+             * want_needs_seed=false) never reaches the
+             * settlement break below and would pread up to 65535
+             * content headers while Stop waits. Settled nothing:
+             * return false with out untouched (the caller resets
+             * it, and its own next poll reports the cancellation). */
+            if (cancelled && (*cancelled)()) return false;
             /* Once the verdict is settled false (an encrypted
              * content, or a plain NCCH without NoCrypto / with an
              * unreadable header) and the seed OR is settled too
@@ -695,21 +716,30 @@ bool sniff_ncch(int fd, uint64_t base, uint64_t length,
 
 bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
                               uint64_t length, SniffedMetadata &out,
-                              bool want_needs_seed) {
+                              bool want_needs_seed,
+                              const std::function<bool()> *cancelled) {
     out = SniffedMetadata{};
     if (fd < 0) return false;
-    if (sniff_cia(fd, base_offset, length, out, want_needs_seed)) return true;
+    if (sniff_cia(fd, base_offset, length, out, want_needs_seed, cancelled)) return true;
     out = SniffedMetadata{};
+    /* A cancel that fired inside sniff_cia's walk settles nothing
+     * here either: do not spend the remaining container attempts
+     * (and do not let one settle a verdict) once the caller has
+     * cancelled -- it re-checks its token at its next poll point. */
+    if (cancelled && (*cancelled)()) return false;
     if (sniff_ncsd(fd, base_offset, length, out, want_needs_seed)) return true;
     out = SniffedMetadata{};
+    if (cancelled && (*cancelled)()) return false;
     if (sniff_ncch(fd, base_offset, length, out, want_needs_seed)) return true;
     out = SniffedMetadata{};
     return false;
 }
 
 bool sniff_metadata_from_fd(int fd, SniffedMetadata &out,
-                            bool want_needs_seed) {
-    return sniff_metadata_at_offset(fd, 0, UINT64_MAX, out, want_needs_seed);
+                            bool want_needs_seed,
+                            const std::function<bool()> *cancelled) {
+    return sniff_metadata_at_offset(fd, 0, UINT64_MAX, out, want_needs_seed,
+                                    cancelled);
 }
 
 CiaKind classify_kind(const std::string &title_id_hex) {
