@@ -198,27 +198,39 @@ class SpaceVolumes internal constructor(
     private val destCtx: Context? = null,
 ) {
     // The cache side of these volumes with its free space re-read
-    // from its path; the snapshot it had when the path no longer
-    // resolves.
+    // from its path; null (Unknown) when that read fails -- a
+    // failed refresh must not silently reuse the stale snapshot
+    // an earlier item's consumption has already moved past. With
+    // no snapshot or no path no refresh was attempted, and the
+    // snapshot stands as it was.
     private fun refreshedCacheVolume(): SpaceVolume? =
         if (cacheVolume == null || cachePath == null) {
             cacheVolume
         } else {
-            runCatching { StatFs(cachePath).availableBytes }.getOrNull()
-                ?.let { cacheVolume.copy(availableBytes = it) } ?: cacheVolume
+            runCatching { StatFs(cachePath).availableBytes }
+                .onFailure {
+                    Log.w(TAG, "refreshed() cache StatFs failed", it)
+                }
+                .getOrNull()
+                ?.let { cacheVolume.copy(availableBytes = it) }
         }
 
     // A copy of these volumes with free space re-read: cache from
     // its path, destination by re-opening destinationUri read-only
-    // and StatFs'ing the fd. A side that no longer resolves keeps
+    // and StatFs'ing the fd. A side whose refresh fails downgrades
+    // to null (Unknown) instead of keeping its stale snapshot;
+    // a side no refresh was attempted on (no context/path) keeps
     // the snapshot it had.
     fun refreshed(destinationUri: Uri): SpaceVolumes {
-        val freshDest = destCtx?.let { ctx ->
+        val ctx = destCtx
+        val freshDest = if (ctx == null) {
+            destVolume
+        } else {
             val pfd = runCatching { ctx.contentResolver.openFileDescriptor(destinationUri, "r") }
                 .onFailure { Log.w(TAG, "refreshed() destination fd open failed", it) }
                 .getOrNull()
             pfd?.use { volumeFromFd(it) }
-        } ?: destVolume
+        }
         return SpaceVolumes(refreshedCacheVolume(), freshDest, cachePath, destCtx)
     }
 
@@ -236,9 +248,10 @@ class SpaceVolumes internal constructor(
     // bundle fd): the destination volume's identity cannot change
     // while that fd is held, so re-resolving it per recheck would
     // only re-open the same document to re-read the same volume.
-    // A side that no longer resolves keeps the snapshot it had.
+    // A destination side that no longer resolves downgrades to
+    // null (Unknown), like refreshed()'s.
     fun refreshedFromFd(destPfd: ParcelFileDescriptor): SpaceVolumes {
-        val freshDest = volumeFromFd(destPfd) ?: destVolume
+        val freshDest = volumeFromFd(destPfd)
         return SpaceVolumes(refreshedCacheVolume(), freshDest, cachePath, destCtx)
     }
 

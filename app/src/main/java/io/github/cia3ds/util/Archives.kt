@@ -17,6 +17,7 @@ import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
@@ -609,18 +610,45 @@ internal suspend fun readArchiveHeadBytes(ctx: Context, uri: Uri, maxBytes: Int 
 internal suspend fun readArchiveHeadBytesFromFile(file: File, maxBytes: Int = 512): ByteArray =
     file.inputStream().use { stream -> readHeadBytes(stream, maxBytes) }
 
-// Up to maxBytes from stream, checking cancellation between reads.
-private suspend fun readHeadBytes(stream: InputStream, maxBytes: Int): ByteArray {
-    val buf = ByteArray(maxBytes)
-    var readTotal = 0
-    while (readTotal < maxBytes) {
+// Runs block with stream closed on cancellation: the blocking
+// reads it makes cannot be interrupted by ensureActive() between
+// chunks while a provider stalls, so the close is registered on a
+// bare child Job(parent) -- the child completes promptly when the
+// parent is cancelled, and its completion handler fires then and
+// breaks the blocked read (a handler on the caller's own job would
+// fire only at that job's completion, after the read returns).
+// The reader's IOException from the close is re-checked against
+// the job, so a cancel surfaces as CancellationException, never as
+// a copy/read failure; a normal finish disposes the handler before
+// cancelling the child, so the stream stays the caller's to close.
+private suspend fun <T> withStreamCloseOnCancel(stream: InputStream, block: suspend () -> T): T {
+    val parent = currentCoroutineContext()[Job] ?: return block()
+    val closer = Job(parent)
+    val handle = closer.invokeOnCompletion { runCatching { stream.close() } }
+    try {
+        return block()
+    } catch (e: IOException) {
         currentCoroutineContext().ensureActive()
-        val read = stream.read(buf, readTotal, maxBytes - readTotal)
-        if (read <= 0) break
-        readTotal += read
+        throw e
+    } finally {
+        handle.dispose()
+        closer.cancel()
     }
-    return buf.copyOf(readTotal)
 }
+
+// Up to maxBytes from stream, checking cancellation between reads.
+private suspend fun readHeadBytes(stream: InputStream, maxBytes: Int): ByteArray =
+    withStreamCloseOnCancel(stream) {
+        val buf = ByteArray(maxBytes)
+        var readTotal = 0
+        while (readTotal < maxBytes) {
+            currentCoroutineContext().ensureActive()
+            val read = stream.read(buf, readTotal, maxBytes - readTotal)
+            if (read <= 0) break
+            readTotal += read
+        }
+        buf.copyOf(readTotal)
+    }
 
 // The refusal these head bytes carry before any reader runs, or
 // null when they settle nothing: the spanned-zip marker refuses by
@@ -679,7 +707,7 @@ suspend fun scanArchive(
             return ArchiveScan.Refused(refusal)
         }
     }
-    val stagedFile = when (val source = session.sourceFor(ctx, uri)) {
+    val stagedFile = when (val source = session.sourceFor(ctx, uri, archiveName)) {
         is ArchiveSource.Staged -> source.file
         is ArchiveSource.Refused -> return ArchiveScan.Refused(source.reason)
         ArchiveSource.InPlace -> null
@@ -796,7 +824,7 @@ suspend fun extractArchiveEntryToTemp(
     // copy serves this extract without opening the provider, and
     // a memoized refusal for a format only seek can read (7z)
     // refuses here without reopening the pipe to re-peek.
-    when (val source = session.sourceFor(ctx, archiveUri)) {
+    when (val source = session.sourceFor(ctx, archiveUri, archiveName)) {
         is ArchiveSource.Staged, ArchiveSource.InPlace -> Unit
         is ArchiveSource.Refused -> return ArchiveExtract.Refused(source.reason)
     }
@@ -904,10 +932,14 @@ internal fun classifyArchiveEntryHead(
 
 // One entry's settle outcome: its verdict, and the extraction
 // refusal when the settling extraction itself refused (null for a
-// settled verdict and for a sniff that merely failed).
+// settled verdict and for a sniff that merely failed). tile is
+// the display tile built from a settling head's bytes while they
+// were in hand (null when no head settled the entry here, so the
+// caller builds it from the entry's retained bytes as before).
 internal data class SettledArchiveEntry(
     val verdict: NdsVerdict,
     val refused: ArchiveExtract.Refused? = null,
+    val tile: ArchiveEntryTile? = null,
 )
 
 // The settled outcome for one archive entry: the prefix
@@ -1028,7 +1060,8 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
         }
         val headTmp = (headExtracted as ArchiveExtract.Extracted).file
         try {
-            val headVerdict = runCatching { headTmp.readBytes() }.getOrNull()?.let { bytes ->
+            val headBytes = runCatching { headTmp.readBytes() }.getOrNull()
+            val headVerdict = headBytes?.let { bytes ->
                 classifyArchiveEntryPrefix(
                     ctx,
                     ArchiveEntryInfo(
@@ -1038,7 +1071,21 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
                 )
             }
             if (headVerdict != null && headVerdict != NdsVerdict.Unknown) {
-                return SettledArchiveEntry(headVerdict)
+                // The tile is built now, from the head bytes in
+                // hand: they drop with the temp, and rebuilding
+                // later from the entry's (null) prefix would read
+                // Placeholder for a settled entry.
+                val tile = headBytes?.let { bytes ->
+                    buildArchiveEntryTile(
+                        ctx,
+                        ArchiveEntryInfo(
+                            entry.name, entry.size, entry.index,
+                            prefix = bytes, kind = entry.kind,
+                        ),
+                        headVerdict,
+                    )
+                }
+                return SettledArchiveEntry(headVerdict, tile = tile)
             }
             // A head shorter than the bound (or a known-size entry
             // within it) is the whole entry already: sniff it here
@@ -1136,6 +1183,11 @@ suspend fun scanSettledArchive(
         is ArchiveScan.Entries -> {
             val out = mutableListOf<ArchiveEntryInfo>()
             for (entry in scan.entries.filter { it.name.isSupportedInputName() }) {
+                // Head-settled entries return from the settle
+                // without suspending, so without this check a
+                // cancelled scan would classify up to the entry
+                // cap before the caller's join could land.
+                currentCoroutineContext().ensureActive()
                 val settled = settleArchiveEntryVerdictDetailed(
                     ctx, uri, archiveName, entry, session,
                 )
@@ -1150,7 +1202,13 @@ suspend fun scanSettledArchive(
                     // re-check), the banner window never past
                     // the tile it built.
                     prefix = if (verdict == NdsVerdict.Unknown) entry.prefix else null,
-                    tile = buildArchiveEntryTile(ctx, entry, verdict),
+                    // A tile already built from a transient head
+                    // (see NativeArchive / ZipArchive) or from the
+                    // settle's head bytes stands: those bytes are
+                    // dropped, so rebuilding here from
+                    // entry.prefix would read Placeholder.
+                    tile = entry.tile ?: settled.tile
+                        ?: buildArchiveEntryTile(ctx, entry, verdict),
                     verdict = verdict,
                     kind = entry.kind,
                     settleTried = true,
@@ -1504,7 +1562,11 @@ class StagedArchiveSession {
     // free bytes are measured once here and passed into the
     // stager, which caps its copy by the same figures.
     // Cancellation propagates.
-    internal suspend fun sourceFor(ctx: Context, uri: Uri): ArchiveSource {
+    internal suspend fun sourceFor(
+        ctx: Context,
+        uri: Uri,
+        archiveName: String? = null,
+    ): ArchiveSource {
         val key = uri.toString()
         stagedFileForKey(key)?.let { return ArchiveSource.Staged(it) }
         stagedRefusalForKey(key)?.let { reason ->
@@ -1524,6 +1586,14 @@ class StagedArchiveSession {
         // bytes (kept for the session, see headByUri) before any
         // copy; unreadable decides InPlace (see the doc above).
         val head = headBytesFor(ctx, uri) ?: return ArchiveSource.InPlace
+        // The multi-volume refusals these head bytes settle are
+        // checked before any staging copy: a retried head that
+        // only reads now (the scan's first head read failed
+        // transiently) must not stage the whole segment only for
+        // the scan to refuse it after.
+        multiVolumeHeadRefusal(head, archiveName)?.let { refusal ->
+            return ArchiveSource.Refused(refusal)
+        }
         val reportedSize = runCatching {
             androidx.documentfile.provider.DocumentFile.fromSingleUri(ctx, uri)?.length()
         }.getOrNull() ?: -1L
@@ -1639,7 +1709,13 @@ internal fun sweepArchiveTmpDir(ctx: Context, spare: Set<File> = emptySet()) {
     for (dirName in listOf(ARCHIVE_TMP_DIR_NAME, LEGACY_ARCHIVE_TMP_DIR_NAME)) {
         val tmpRoot = File(ctx.cacheDir, dirName)
         tmpRoot.listFiles()?.forEach { file ->
-            if (file.absolutePath !in sparedPaths) {
+            // Rechecked per file, not only at the snapshot above:
+            // another tab can register a live temp between the
+            // snapshot and this file's turn, and that temp must
+            // not be unlinked under its writer.
+            val livePaths = sparedPaths +
+                LiveStagedArchiveSessions.liveFiles().map { it.absolutePath }
+            if (file.absolutePath !in livePaths) {
                 // Checked: a refused delete strands the stale
                 // temp silently otherwise.
                 if (runCatching { file.delete() }.getOrDefault(false) != true) {
@@ -1680,7 +1756,7 @@ internal suspend fun copyArchiveStage(
     input: InputStream,
     out: OutputStream,
     capBytes: Long,
-): Long {
+): Long = withStreamCloseOnCancel(input) {
     val buf = ByteArray(DEFAULT_BUFFER_SIZE)
     var written = 0L
     while (true) {
@@ -1696,7 +1772,7 @@ internal suspend fun copyArchiveStage(
         }
         written += read
     }
-    return written
+    written
 }
 
 // A pipe-backed archive is staged to one cache file for its
@@ -1770,10 +1846,22 @@ internal suspend fun stageArchiveToCache(
     return try {
         val input = ctx.contentResolver.openInputStream(uri)
             ?: throw IOException("could not open archive: $uri")
-        input.use { stream ->
+        val copied = input.use { stream ->
             stage.outputStream().use { out ->
                 copyArchiveStage(stream, out, capBytes)
             }
+        }
+        // A provider that ends early under its reported size
+        // stages a short copy: installing it as the whole archive
+        // would scan a truncated file as complete (the cap above
+        // bounds a lying-large provider; this bounds a dying one).
+        if (reportedSize > 0 && copied != reportedSize) {
+            runCatching { stage.delete() }
+            Log.w(
+                TAG,
+                "archive staging refused: provider reported $reportedSize bytes, staged $copied",
+            )
+            return ArchiveStaging.Refused(ArchiveRefusal.Unreadable)
         }
         ArchiveStaging.Staged(stage)
     } catch (t: ArchiveStageCapExceeded) {

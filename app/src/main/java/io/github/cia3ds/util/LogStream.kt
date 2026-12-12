@@ -15,6 +15,14 @@ import kotlinx.coroutines.runBlocking
 
 private const val TAG = "cia3ds-log"
 
+// The most bytes the saved log file may hold: the panel store is
+// capped line-wise (BatchLog), but the file sink flushed every
+// line unbounded, so verbose crafted-input native output (and
+// its rotated previous.log twin) could grow without limit.
+// Past this, lines drop and the drop is counted and noted once
+// in the file itself (see noteDropLocked).
+private const val MAX_LOG_FILE_BYTES = 16L * 1024 * 1024
+
 // One line's text made safe to print as one line, in the panel
 // and in the saved log alike: a display name (a provider's or an
 // archive entry's) carrying CR/LF would otherwise forge extra
@@ -52,6 +60,16 @@ private fun isPanelControl(c: Char): Boolean =
 
 object LogStream {
     @Volatile private var writer: PrintWriter? = null
+
+    // Bytes written to the current log file and lines dropped
+    // past MAX_LOG_FILE_BYTES, guarded by this object's lock like
+    // the writer: reset when a job log starts (counting any
+    // unrotated content kept under it), so the cap bounds one
+    // saved log however many lines a crafted input makes the
+    // native side print.
+    private var loggedBytes = 0L
+    private var droppedLogLines = 0L
+    private var dropNoted = false
 
     // Whether the once-per-process rotation (rotateOnceLocked)
     // has succeeded (or found provably nothing to rotate).
@@ -246,6 +264,15 @@ object LogStream {
                 )
             }
             if (writer != null) {
+                // The byte budget counts what the kept-unrotated
+                // file already holds, or starts at the truncation.
+                loggedBytes = if (keepUnrotated) {
+                    runCatching { f.length() }.getOrDefault(0L)
+                } else {
+                    0L
+                }
+                droppedLogLines = 0L
+                dropNoted = false
                 header.forEach { line -> this.append(line) }
             } else {
                 // No writer: append() would no-op and pretend the
@@ -259,6 +286,54 @@ object LogStream {
         }
     }
 
+    // One escaped line's saved size (its UTF-8 bytes plus the
+    // newline println adds), charged against MAX_LOG_FILE_BYTES.
+    private fun logLineBytes(escaped: String): Long =
+        escaped.toByteArray(Charsets.UTF_8).size.toLong() + 1L
+
+    // A line dropped past the file cap: counted, and noted once
+    // in the file itself (the marker line, while it fits) and in
+    // logcat, so the saved log says it is truncated instead of
+    // reading as complete. Call only with this object's lock held.
+    private fun noteDropLocked(currentBytes: Long, writeMarker: (String) -> Unit) {
+        droppedLogLines += 1
+        if (dropNoted) return
+        dropNoted = true
+        val marker =
+            "... log truncated: further lines dropped past the log size cap ..."
+        if (currentBytes + logLineBytes(marker) <= MAX_LOG_FILE_BYTES) {
+            writeMarker(marker)
+        }
+        Log.e(
+            TAG,
+            "ERR: saved log reached $MAX_LOG_FILE_BYTES bytes; " +
+                "further lines are dropped instead of saved",
+        )
+    }
+
+    // One line to the live writer under the byte cap. Returns
+    // false when the line dropped past it. Call only with this
+    // object's lock held.
+    private fun writeToWriterLocked(w: PrintWriter, line: String): Boolean {
+        val escaped = panelLine(line)
+        val bytes = logLineBytes(escaped)
+        if (loggedBytes + bytes > MAX_LOG_FILE_BYTES) {
+            noteDropLocked(loggedBytes) { marker ->
+                w.println(marker)
+                w.flush()
+                loggedBytes += logLineBytes(marker)
+            }
+            return false
+        }
+        w.println(escaped)
+        w.flush()
+        if (w.checkError()) {
+            error("log writer in error state")
+        }
+        loggedBytes += bytes
+        return true
+    }
+
     @Synchronized
     fun append(line: String) {
         val w = writer ?: return
@@ -267,11 +342,7 @@ object LogStream {
         // reached the file, so a failed write is logged instead
         // of vanishing silently while the UI log looks complete.
         val failure = runCatching {
-            w.println(panelLine(line))
-            w.flush()
-            if (w.checkError()) {
-                error("log writer in error state")
-            }
+            writeToWriterLocked(w, line)
         }.exceptionOrNull()
         if (failure != null) {
             Log.e(TAG, "ERR: could not append log line to the log file", failure)
@@ -409,11 +480,7 @@ object LogStream {
             // without it a failed line (ENOSPC, a dead writer)
             // vanishes from the saved log silently (see append).
             val failure = runCatching {
-                w.println(panelLine(line))
-                w.flush()
-                if (w.checkError()) {
-                    error("log writer in error state")
-                }
+                writeToWriterLocked(w, line)
             }.exceptionOrNull()
             if (failure != null) {
                 Log.e(TAG, "ERR: could not append log line to the log file", failure)
@@ -425,12 +492,30 @@ object LogStream {
             // creating it as the log a later line is saved from.
             val f = readableFile(ctx) ?: file(ctx)
             f.parentFile?.mkdirs()
-            PrintWriter(FileWriter(f, true)).use {
-                it.println(panelLine(line))
-                it.flush()
-                if (it.checkError()) {
-                    error("log writer in error state")
+            // The same byte cap on this append path, measured on
+            // the file itself so a previous log it appends to
+            // counts whole.
+            val escaped = panelLine(line)
+            val onDisk = runCatching { f.length() }.getOrDefault(0L)
+            if (onDisk + logLineBytes(escaped) > MAX_LOG_FILE_BYTES) {
+                noteDropLocked(onDisk) { marker ->
+                    PrintWriter(FileWriter(f, true)).use {
+                        it.println(marker)
+                        it.flush()
+                        if (it.checkError()) {
+                            error("log writer in error state")
+                        }
+                    }
                 }
+            } else {
+                PrintWriter(FileWriter(f, true)).use {
+                    it.println(escaped)
+                    it.flush()
+                    if (it.checkError()) {
+                        error("log writer in error state")
+                    }
+                }
+                loggedBytes = onDisk + logLineBytes(escaped)
             }
         }.exceptionOrNull()
         if (failure != null) {
@@ -451,6 +536,13 @@ object LogStream {
         synchronized(this) {
             runCatching { writer?.flush(); writer?.close() }
             writer = null
+            if (droppedLogLines > 0L) {
+                Log.e(
+                    TAG,
+                    "ERR: $droppedLogLines log lines were dropped past " +
+                        "the saved-log size cap ($MAX_LOG_FILE_BYTES bytes)",
+                )
+            }
             boundaryPending = false
             flushBufferedBoundaryLinesLocked()
         }
