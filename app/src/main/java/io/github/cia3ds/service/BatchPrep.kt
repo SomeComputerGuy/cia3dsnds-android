@@ -457,11 +457,11 @@ suspend fun buildBatchItemsForArchive(
         // left empty in the destination: nothing was written
         // into it.
         if (out.none { it.outputName != null }) {
-            createdDir?.let { runCatching { it.delete() } }
+            createdDir?.let { deleteCreatedGroupedFolder(ctx, it) }
         }
         return out
     } catch (t: Throwable) {
-        createdDir?.let { runCatching { it.delete() } }
+        createdDir?.let { deleteCreatedGroupedFolder(ctx, it) }
         throw t
     }
 }
@@ -604,6 +604,29 @@ suspend fun buildBatchItemsForDirect(
         )
     }
     return out
+}
+
+// Deletes the grouped folder prep created for an archive that
+// reserved no output name, so it is not left empty in the
+// destination. A delete() that refuses (returns false without
+// throwing) leaks the empty folder just as a throwing one does:
+// check the result and log the failure instead of discarding it
+// silently, as deleteBatchOutputs below does for outputs.
+private fun deleteCreatedGroupedFolder(ctx: Context, dir: DocumentFile) {
+    val result = runCatching { dir.delete() }
+    if (result.getOrNull() != true) {
+        val failure = result.exceptionOrNull()
+        Log.e(
+            "cia3ds-batch",
+            "could not delete empty grouped folder for ${dir.name}: " +
+                (failure?.message ?: "delete refused"),
+            failure,
+        )
+        LogStream.appendUiLine(
+            ctx,
+            "ERR: could not delete empty grouped folder for ${dir.name}",
+        )
+    }
 }
 
 // Deletes the pre-created outputs of items that will not be
