@@ -9,6 +9,9 @@ import io.github.cia3ds.util.ArchiveKind
 import io.github.cia3ds.util.StagedArchiveSession
 import io.github.cia3ds.util.isNoSpaceError
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -420,5 +423,17 @@ class PackJobTest {
             listOf(wiiuPart(sizeBytes = 10L, stagedBytes = 40L)),
         )
         assertEquals(40L, cache)
+    }
+
+    @Test
+    fun refreshedSessionIsFreshAndNullStaysNull() {
+        // The job closed the pick session at job end; the landed
+        // part must carry a fresh one into its next run, never
+        // the closed instance.
+        val pickSession = StagedArchiveSession()
+        val refreshed = refreshedArchiveSession(pickSession)
+        assertNotNull(refreshed)
+        assertNotSame(pickSession, refreshed)
+        assertNull(refreshedArchiveSession(null))
     }
 }

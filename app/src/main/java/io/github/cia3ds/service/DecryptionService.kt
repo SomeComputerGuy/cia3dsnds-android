@@ -66,6 +66,7 @@ import io.github.cia3ds.util.WiiuFolderPrep
 import io.github.cia3ds.util.wiiuSpaceDestBytes
 import io.github.cia3ds.util.wiiuSpaceRefusal
 import io.github.cia3ds.util.scanArchive
+import io.github.cia3ds.util.stageWiiuArchiveTitle
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -2231,10 +2232,16 @@ class DecryptionService : Service() {
                 val heldPfds = mutableListOf<android.os.ParcelFileDescriptor>()
                 val stagedDirs = mutableListOf<File>()
                 val stageSessions = mutableListOf<StagedArchiveSession>()
-                fun readStagedSmall(dir: File, name: String): ByteArray? =
+                // The staged root file `lowerName` (lowercase),
+                // matched case-insensitively: staging preserves
+                // the archive's own spelling ("Title.TMD").
+                fun readStagedSmall(dir: File, lowerName: String): ByteArray? =
                     try {
-                        val f = File(dir, name)
-                        if (f.isFile && f.length() in 1..1024 * 1024) {
+                        val f = dir.listFiles()?.firstOrNull {
+                            it.isFile &&
+                                it.name.lowercase(java.util.Locale.ROOT) == lowerName
+                        }
+                        if (f != null && f.length() in 1..1024 * 1024) {
                             f.readBytes()
                         } else {
                             null
@@ -2245,16 +2252,20 @@ class DecryptionService : Service() {
                         null
                     }
                 // Stage one archived title folder whole into cache
-                // (job-owned, deleted in the finally below): every
-                // entry under its prefix extracted beside its
-                // relative path. Null when the archive no longer
+                // (job-owned, deleted in the finally below) through
+                // stageWiiuArchiveTitle -- the one staging the pick's
+                // probe shares -- over the pick's handed-off session
+                // when the part carries one (its staged archive copy
+                // serves this staging; closed at job end below, the
+                // landed part having been refreshed with a fresh
+                // session at start). Null when the archive no longer
                 // scans/extracts as that title.
                 suspend fun stageArchivedTitle(part: WiiuPackPart): File? {
                     val archiveUri = part.uri ?: return null
                     val archiveName = withContext(Dispatchers.IO) {
                         DocumentFile.fromSingleUri(this@DecryptionService, archiveUri)?.name
                     } ?: part.displayName
-                    val session = StagedArchiveSession()
+                    val session = part.archiveSession ?: StagedArchiveSession()
                     stageSessions += session
                     val entries = when (
                         val scan = scanArchive(
@@ -2264,39 +2275,18 @@ class DecryptionService : Service() {
                         is ArchiveScan.Refused -> return null
                         is ArchiveScan.Entries -> scan.entries
                     }
-                    val prefix = part.archivePrefix
                     val dir = File(packTmpRoot, "wiiu-${UUID.randomUUID()}")
                         .apply { mkdirs() }
                     stagedDirs += dir
-                    for (entry in entries) {
-                        currentCoroutineContext().ensureActive()
-                        val rel = when {
-                            prefix.isEmpty() -> entry.name
-                            entry.name.startsWith("$prefix/") ->
-                                entry.name.substring(prefix.length + 1)
-                            else -> continue
-                        }
-                        if (rel.isBlank() || rel.endsWith("/")) continue
-                        val dest = File(dir, rel)
-                        dest.parentFile?.mkdirs()
-                        val extracted = extractArchiveEntryToTemp(
+                    return when (
+                        val staged = stageWiiuArchiveTitle(
                             this@DecryptionService, archiveUri, archiveName,
-                            entry.index, entry.name,
-                            entrySize = entry.size, kind = entry.kind,
-                            session = session,
-                        )
-                        val tmp = when (extracted) {
-                            is ArchiveExtract.Extracted -> extracted.file
-                            is ArchiveExtract.Refused -> return null
-                        }
-                        withContext(Dispatchers.IO) {
-                            if (!tmp.renameTo(dest)) {
-                                tmp.copyTo(dest, overwrite = true)
-                                tmp.delete()
-                            }
-                        }
+                            session, entries, part.archivePrefix, dir,
+                        ) { true }
+                    ) {
+                        is ArchiveExtract.Extracted -> dir
+                        is ArchiveExtract.Refused -> null
                     }
-                    return dir
                 }
                 try {
                     val candidates = WiiuKeyStore
@@ -2359,7 +2349,12 @@ class DecryptionService : Service() {
                                     null
                                 } else {
                                     val access = WiiuFileFolderAccess(stagedDir)
-                                    val title = if (File(stagedDir, "title.tmd").isFile) {
+                                    val hasTmd = stagedDir.listFiles()?.any {
+                                        it.isFile && it.name.lowercase(
+                                            java.util.Locale.ROOT,
+                                        ) == "title.tmd"
+                                    } == true
+                                    val title = if (hasTmd) {
                                         val tmd = readStagedSmall(stagedDir, "title.tmd")
                                         val ticket = readStagedSmall(stagedDir, "title.tik")
                                             ?: readStagedSmall(stagedDir, "cetk")

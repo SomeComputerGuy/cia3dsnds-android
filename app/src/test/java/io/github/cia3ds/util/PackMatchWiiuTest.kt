@@ -2,7 +2,10 @@
 
 package io.github.cia3ds.util
 
+import io.github.cia3ds.jni.WuaTitleInfo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PackMatchWiiuTest {
@@ -237,5 +240,184 @@ class PackMatchWiiuTest {
         )
         assertEquals(false, wiiuWuaIdentityMismatch(root, null, 16, null))
         assertEquals(true, wiiuWuaIdentityMismatch(root, root, 16, 17))
+    }
+
+    @Test
+    fun archiveRelPathSkipsDotSegments() {
+        // An entry escaping (or wandering through) the title root
+        // stages nowhere -- the one rule the pick's probe staging
+        // and the job's whole staging share.
+        assertEquals(null, wiiuArchiveRelPath("Update/../x", "Update"))
+        assertEquals(null, wiiuArchiveRelPath("Update/./title.tmd", "Update"))
+        assertEquals(null, wiiuArchiveRelPath("Update/sub/../title.tmd", "Update"))
+        assertEquals(null, wiiuArchiveRelPath("../title.tmd", ""))
+        assertEquals(null, wiiuArchiveRelPath("./title.tmd", ""))
+        assertEquals("title.tmd", wiiuArchiveRelPath("Update/title.tmd", "Update"))
+    }
+
+    @Test
+    fun mixedCaseArchiveStagesAllContentsAtPickAndJob() {
+        // The selection the shared staging applies ("Update/" in
+        // the folder's case, "update/" in the contents'): every
+        // content stages on the job (include all), and the pick's
+        // probe subset is the TMD, ticket and content 0 alone.
+        val names = listOf(
+            "Update/title.tmd", "Update/title.tik",
+            "update/00000000.app", "UPDATE/00000000.h3",
+            "update/00000001.app", "Other/title.tmd",
+        )
+        // Other/title.tmd would make this multi-title (refused by
+        // the detector above); the staging selection runs over
+        // the one title's names.
+        val titleNames = names.dropLast(1)
+        val prefix =
+            (wiiuArchiveTitle(titleNames) as WiiuArchiveTitle.Title).prefix
+        val rels = titleNames.mapNotNull { wiiuArchiveRelPath(it, prefix) }
+        assertEquals(
+            listOf(
+                "title.tmd", "title.tik",
+                "00000000.app", "00000000.h3", "00000001.app",
+            ),
+            rels,
+        )
+        val probeRels = rels.filter { wiiuArchiveProbeRel(it, setOf(0, 1)) }
+        // This toy archive's contents are exactly indexes 0 and 1,
+        // so its probe subset is every staged file.
+        assertEquals(
+            listOf(
+                "title.tmd", "title.tik",
+                "00000000.app", "00000000.h3", "00000001.app",
+            ),
+            probeRels,
+        )
+    }
+
+    @Test
+    fun probeRelSelectsOnlyRootProbeFiles() {
+        // Before the TMD settles contents 0 and 1: TMD and ticket
+        // only.
+        assertTrue(wiiuArchiveProbeRel("TITLE.TMD", emptySet()))
+        assertTrue(wiiuArchiveProbeRel("cetk", emptySet()))
+        assertFalse(wiiuArchiveProbeRel("00000000.app", emptySet()))
+        // With indexes 0/1 settled (here IDs 0x2a and 0x19): their
+        // .app/.h3 only, never a sibling content.
+        val ids = setOf(0x19, 0x2a)
+        assertTrue(wiiuArchiveProbeRel("0000002a.app", ids))
+        assertTrue(wiiuArchiveProbeRel("00000019.H3", ids))
+        assertTrue(wiiuArchiveProbeRel("00000019.app", ids))
+        assertFalse(wiiuArchiveProbeRel("00000000.app", ids))
+        assertFalse(wiiuArchiveProbeRel("0000002b.app", ids))
+        // Nested namesakes never satisfy the staged-root probe.
+        assertFalse(wiiuArchiveProbeRel("backup/title.tik", ids))
+        assertFalse(wiiuArchiveProbeRel("backup/0000002a.app", ids))
+    }
+
+    @Test
+    fun tmdContentIdsReadsEntriesByIndex() {
+        // A synthetic TMD: count 2 at +0x1DE, entries from +0xB04
+        // (index 1 first, then index 0 -- order in file is not
+        // index order).
+        val tmd = ByteArray(0xB04 + 2 * 0x30)
+        fun put16(at: Int, v: Int) {
+            tmd[at] = (v shr 8).toByte()
+            tmd[at + 1] = v.toByte()
+        }
+        fun put32(at: Int, v: Int) {
+            tmd[at] = (v shr 24).toByte()
+            tmd[at + 1] = (v shr 16).toByte()
+            tmd[at + 2] = (v shr 8).toByte()
+            tmd[at + 3] = v.toByte()
+        }
+        put16(0x1DE, 2)
+        put32(0xB04, 0x11111111)
+        put16(0xB04 + 0x04, 1)
+        put32(0xB04 + 0x30, 0x2a)
+        put16(0xB04 + 0x30 + 0x04, 0)
+        assertEquals(
+            mapOf(1 to 0x11111111, 0 to 0x2a),
+            wiiuTmdContentIds(tmd),
+        )
+        // Truncated for its own content list, count 0: no TMD for
+        // this read (the engine probe refuses it as corrupt).
+        assertEquals(null, wiiuTmdContentIds(tmd.copyOf(0xB04 + 0x30)))
+        assertEquals(null, wiiuTmdContentIds(ByteArray(0xB04)))
+        // No index 0 spelled: the map simply has no 0 (the pick
+        // stages no content 0 and the engine settles the title).
+        val noZero = tmd.copyOf()
+        noZero[0xB04 + 0x30 + 0x04] = 0
+        noZero[0xB04 + 0x30 + 0x05] = 7
+        val ids = wiiuTmdContentIds(noZero)
+        assertEquals(0x2a, ids?.get(7))
+        assertEquals(null, ids?.get(0))
+    }
+
+    @Test
+    fun stagePreflightAndFailureNaming() {
+        // Cache free space settles the probe staging before a
+        // byte is extracted; unknown free space defers to the
+        // staging itself.
+        assertTrue(wiiuStageFits(100L, 100L))
+        assertTrue(wiiuStageFits(100L, null))
+        assertFalse(wiiuStageFits(101L, 100L))
+        // ENOSPC refuses as the no-space wording, never as corrupt;
+        // every other staging failure is the corrupt refusal.
+        assertEquals(
+            WiiuArchiveStageFailure.NoSpace,
+            wiiuArchiveStageFailure(ArchiveRefusal.NotEnoughSpace),
+        )
+        assertEquals(
+            WiiuArchiveStageFailure.Failed,
+            wiiuArchiveStageFailure(ArchiveRefusal.Damaged),
+        )
+        assertEquals(
+            WiiuArchiveStageFailure.Failed,
+            wiiuArchiveStageFailure(ArchiveRefusal.Unreadable),
+        )
+    }
+
+    @Test
+    fun wuaListerAppXmlFieldsParseAndMismatchRefuses() {
+        // The lister text for a root naming the base whose app.xml
+        // names the update: the parsed pair mismatches, so the
+        // pick refuses it (resolveWuaIo's one check).
+        val text = """
+            title.0.root=0005000010101c00_v16
+            title.0.titleId=0005000010101c00
+            title.0.version=16
+            title.0.name=Game
+            title.0.shortName=Game
+            title.0.dataBytes=100
+            title.0.fileCount=2
+            title.0.appTitleId=0005000e10101c00
+            title.0.appVersion=304
+        """.trimIndent()
+        val titles = WuaTitleInfo.fromNative(text)
+        assertEquals(1, titles?.size)
+        val title = titles!!.single()
+        assertEquals("0005000e10101c00", title.appTitleId)
+        assertEquals(304, title.appVersion)
+        assertTrue(
+            wiiuWuaIdentityMismatch(
+                title.titleId,
+                title.appTitleId.ifBlank { null },
+                title.version,
+                title.appVersion.takeIf { it >= 0 },
+            ),
+        )
+        // No app.xml identity lines: blank/-1, and no mismatch.
+        val bare = WuaTitleInfo.fromNative(
+            "title.0.root=r\ntitle.0.titleId=0005000010101c00\n" +
+                "title.0.version=16\n",
+        )!!.single()
+        assertEquals("", bare.appTitleId)
+        assertEquals(-1, bare.appVersion)
+        assertFalse(
+            wiiuWuaIdentityMismatch(
+                bare.titleId,
+                bare.appTitleId.ifBlank { null },
+                bare.version,
+                bare.appVersion.takeIf { it >= 0 },
+            ),
+        )
     }
 }

@@ -22,6 +22,11 @@
 # (nativeWiiuProbe: FindClass + no-arg ctor + GetFieldID text/icon/failed).
 -keep class io.github.cia3ds.jni.Cia3ds$WiiuProbeResult { *; }
 
+# WuaTitleInfo is parsed in Kotlin from the .wua lister's text lines
+# (nativeWiiuListWua), appTitleId/appVersion included; kept whole so
+# the lister fields survive shrinking.
+-keep class io.github.cia3ds.jni.WuaTitleInfo { *; }
+
 # WiiuFolderTitle fields are read from native code (nativeWiiuProbeFolder /
 # nativeWiiuFoldersToWua: GetFieldID access/isNus/tmd/ticket/titleId/version/
 # dirs), and its WiiuFolderAccess methods are looked up by name on the

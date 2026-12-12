@@ -680,6 +680,17 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuListWua(JNIEnv *env,
         std::snprintf(buf, sizeof(buf), "title.%zu.fileCount=%u\n", i,
                       t.fileCount);
         text += buf;
+        if (t.hasAppTitleId) {
+            std::snprintf(buf, sizeof(buf),
+                          "title.%zu.appTitleId=%016llx\n", i,
+                          (unsigned long long)t.appTitleId);
+            text += buf;
+        }
+        if (t.hasAppVersion) {
+            std::snprintf(buf, sizeof(buf), "title.%zu.appVersion=%u\n", i,
+                          t.appVersion);
+            text += buf;
+        }
     }
     return makeWiiuResult(env, text, {}, false);
 }

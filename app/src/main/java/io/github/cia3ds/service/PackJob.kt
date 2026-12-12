@@ -111,8 +111,10 @@ enum class WiiuPackSourceKind { Disc, Wua, Folder, ArchivedFolder }
 // plaintext, never its compressed size. `archiveSession` is the
 // pick's one staged-archive session for an ArchivedFolder part,
 // handed to the job so its staging reuses the scan's staged
-// copy; the pack state closes it when the part is cleared or
-// replaced (close is idempotent, so a job-side close is safe).
+// copy; the job closes it at job end and the pack state refreshes
+// the landed part with a fresh session at start (see
+// refreshedArchiveSession), so a re-run never hands over the
+// closed one.
 data class WiiuPackPart(
     val label: String,
     val kind: WiiuPackSourceKind,
@@ -128,6 +130,16 @@ data class WiiuPackPart(
     val inputSizeBytes: Long = 0L,
     val archiveSession: io.github.cia3ds.util.StagedArchiveSession? = null,
 )
+
+// The session a landed archived part carries after its job
+// started: the job took the pick session on the request and
+// closes it at job end, so the part is refreshed with a fresh
+// one for its next run (a closed session refuses every stage as
+// unreadable). No session stays no session.
+fun refreshedArchiveSession(
+    current: io.github.cia3ds.util.StagedArchiveSession?,
+): io.github.cia3ds.util.StagedArchiveSession? =
+    current?.let { io.github.cia3ds.util.StagedArchiveSession() }
 
 // One checked .wua title to unpack: its archive root folder.
 data class WiiuUnpackTitleRequest(

@@ -89,6 +89,7 @@ import io.github.cia3ds.service.WiiuPackPart
 import io.github.cia3ds.service.WiiuPackSourceKind
 import io.github.cia3ds.service.WiiuUnpackTitleRequest
 import io.github.cia3ds.service.packSpaceCharges
+import io.github.cia3ds.service.refreshedArchiveSession
 import io.github.cia3ds.service.wiiuPackSpaceCharges
 import io.github.cia3ds.service.unpackSpaceCharges
 import io.github.cia3ds.util.BundleVerdict
@@ -132,6 +133,12 @@ import io.github.cia3ds.util.ARCHIVE_TMP_DIR_NAME
 import io.github.cia3ds.util.WiiuArchiveTitle
 import io.github.cia3ds.util.derivedPlatformIsWiiu
 import io.github.cia3ds.util.wiiuArchiveRelPath
+import io.github.cia3ds.util.WiiuArchiveStageFailure
+import io.github.cia3ds.util.stageWiiuArchiveTitle
+import io.github.cia3ds.util.wiiuArchiveProbeRel
+import io.github.cia3ds.util.wiiuArchiveStageFailure
+import io.github.cia3ds.util.wiiuTmdContentIds
+import io.github.cia3ds.util.wiiuWuaIdentityMismatch
 import io.github.cia3ds.util.wiiuArchiveTitle
 import io.github.cia3ds.wiiu.WiiuKeyStore
 import io.github.cia3ds.util.resolveSpaceVolumes
@@ -1161,10 +1168,30 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             } catch (_: Throwable) {
                 null
             }
-            val wiiuArchive = scan?.let {
-                runCatchingCancellable {
-                    resolveWiiuArchiveIo(uri, name, size, session, it)
-                }.getOrNull()
+            // A null verdict means no NUS title in this archive
+            // (the 3DS route's business). Once the Wii U route has
+            // settled a title, its failures refuse as themselves
+            // from inside resolveWiiuArchiveIo; a throw escaping it
+            // here refuses the same way rather than falling through
+            // to the 3DS route over a settled Wii U archive.
+            val wiiuArchive = if (scan == null) {
+                null
+            } else {
+                try {
+                    resolveWiiuArchiveIo(uri, name, size, session, scan)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    session.close()
+                    return refused(
+                        if (isNoSpaceError(t)) {
+                            R.string.pack_error_stage_no_space
+                        } else {
+                            R.string.pack_wiiu_refuse_corrupt
+                        },
+                        name,
+                    )
+                }
             }
             if (wiiuArchive != null) return wiiuArchive
             return resolveArchiveIo(uri, name, session, scan)
@@ -1388,6 +1415,21 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         if (titles.isEmpty()) {
             return refused(R.string.pack_wiiu_refuse_not_wua)
         }
+        // Root folder vs code/app.xml: Cemu (and the engine's
+        // prepare) pack the title under the app.xml identity, so a
+        // title whose root names a different title/version is
+        // corrupt or mislabelled -- refused here, once, for the
+        // single-title slot and every unpack row alike.
+        if (titles.any { title ->
+            wiiuWuaIdentityMismatch(
+                rootTitleId = title.titleId,
+                appTitleId = title.appTitleId.ifBlank { null },
+                rootVersion = title.version,
+                appVersion = title.appVersion.takeIf { it >= 0 },
+            )
+        }) {
+            return refused(R.string.pack_wiiu_refuse_corrupt)
+        }
         if (titles.size > 1) {
             val selected = mutableStateMapOf<Int, Boolean>()
             titles.indices.forEach { selected[it] = true }
@@ -1605,17 +1647,28 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // are NUS contents, never 3DS ROM candidates (there is
     // exactly that fall-through bug to not repeat); no title.tmd
     // anywhere returns null to the 3DS route. Identity is the
-    // engine's, once: the candidate title is staged whole into
-    // app cache (deleted when this probe ends; the job restages
-    // it beside its own work), its title.tmd and the ticket at
-    // the staged root (title.tik, else cetk) are read, and
+    // engine's, once: only what the probe reads is staged into
+    // app cache for it (deleted when this probe ends; the job
+    // stages the whole title over the handed-off session) -- the
+    // TMD and ticket first, then contents 0 and 1 (the FST
+    // container and the first file cluster, where the meta files
+    // the probe extracts live) once the staged TMD settles which
+    // contents those indexes are; a title whose meta cluster sits
+    // later probes corrupt on that staging and is retried over
+    // the whole title staged -- through stageWiiuArchiveTitle,
+    // the job's own staging, preflighted against the cache's free
+    // space. Its title.tmd and the ticket
+    // at the staged root (title.tik, else cetk) are read, and
     // wiiuProbeFolder settles title ID, version, key state and
     // charges -- the same probe a picked folder gets, so Kotlin
     // and native cannot drift on caps, ticket depth or identity.
     // Content completeness past the probe (a missing .app, a bad
     // hash) is the engine's job-time verification, as for folder
-    // picks. The pick's session is handed off on the landed part
-    // (handedOff); every other exit closes it here.
+    // picks. Once a title is settled here every staging failure
+    // refuses as itself (no space as the stage_no_space wording),
+    // never falling through to the 3DS route. The pick's session
+    // is handed off on the landed part (handedOff); every other
+    // exit closes it here.
     private suspend fun resolveWiiuArchiveIo(
         uri: Uri,
         name: String,
@@ -1643,38 +1696,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 "$ARCHIVE_TMP_DIR_NAME/wiiu-${UUID.randomUUID()}",
             ).apply { mkdirs() }
             stagedDir = dir
-            // Stage the title beside its relative paths (the job
-            // staging's shape); a path escaping the staged root
-            // stages nowhere and the probe reads the title as
-            // incomplete, as a picked folder with no such file.
-            for (entry in under) {
-                currentCoroutineContext().ensureActive()
-                val rel = wiiuArchiveRelPath(entry.name, prefix) ?: continue
-                if (rel.isBlank() || rel.endsWith("/")) continue
-                if (rel.split('/').any { it == ".." || it == "." }) continue
-                val dest = File(dir, rel)
-                dest.parentFile?.mkdirs()
-                val extracted = extractArchiveEntryToTemp(
-                    appContext, uri, name, entry.index, entry.name,
-                    entrySize = entry.size, kind = entry.kind,
-                    session = session,
-                )
-                val tmp = when (extracted) {
-                    is ArchiveExtract.Extracted -> extracted.file
-                    is ArchiveExtract.Refused ->
-                        return refused(R.string.pack_wiiu_refuse_corrupt)
-                }
-                withContext(Dispatchers.IO) {
-                    if (!tmp.renameTo(dest)) {
-                        tmp.copyTo(dest, overwrite = true)
-                        tmp.delete()
-                    }
-                }
-            }
-            fun stagedBytes(name: String): ByteArray? {
+            fun stagedBytes(fileName: String): ByteArray? {
                 val file = dir.listFiles()?.firstOrNull {
                     it.isFile &&
-                        it.name.lowercase(Locale.ROOT) == name
+                        it.name.lowercase(Locale.ROOT) == fileName
                 } ?: return null
                 if (file.length() !in 1..1024 * 1024L) return null
                 return try {
@@ -1685,24 +1710,96 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     null
                 }
             }
-            val tmd = stagedBytes("title.tmd")
-                ?: return refused(R.string.pack_wiiu_refuse_corrupt)
-            val ticket = stagedBytes("title.tik") ?: stagedBytes("cetk")
-            val access = WiiuFileFolderAccess(dir)
-            val candidates = WiiuKeyStore.get(appContext).candidates()
-            val info = when (
-                val probe = Cia3ds.get(appContext).wiiuProbeFolder(
-                    WiiuFolderTitle.nus(access, tmd, ticket),
-                    candidates.keys, candidates.titleIds,
+            // Probe staging, in two passes over the one shared
+            // staging: the TMD and ticket first (the staged TMD
+            // settles which contents index 0 and 1 are), then those
+            // contents' .app/.h3 beside them. A refusal here is
+            // this pick's own verdict -- no space as itself,
+            // anything else as the corrupt-title refusal -- never
+            // a fall-through.
+            suspend fun stageProbe(
+                include: (rel: String) -> Boolean,
+            ): PickOutcome.Refused? {
+                val staged = stageWiiuArchiveTitle(
+                    appContext, uri, name, session, entries, prefix, dir,
+                    include,
                 )
-            ) {
-                is WiiuProbe.Parsed -> probe.info
-                is WiiuProbe.Failed ->
+                if (staged is ArchiveExtract.Refused) {
+                    return if (wiiuArchiveStageFailure(
+                        staged.reason,
+                    ) == WiiuArchiveStageFailure.NoSpace
+                    ) {
+                        refused(R.string.pack_error_stage_no_space, name)
+                    } else {
+                        refused(R.string.pack_wiiu_refuse_corrupt)
+                    }
+                }
+                return null
+            }
+            stageProbe { rel -> wiiuArchiveProbeRel(rel, emptySet()) }
+                ?.let { return it }
+            val probeIds = stagedBytes("title.tmd")?.let {
+                wiiuTmdContentIds(it)
+            }?.let { byIndex ->
+                setOfNotNull(byIndex[0], byIndex[1])
+            } ?: emptySet()
+            if (probeIds.isNotEmpty()) {
+                stageProbe { rel ->
+                    wiiuArchiveProbeRel(rel, probeIds)
+                }?.let { return it }
+            }
+            val candidates = WiiuKeyStore.get(appContext).candidates()
+            // One probe over the current staging (the TMD and
+            // ticket re-read each time, so the whole-title retry
+            // below probes the completed title). True means the
+            // engine probe itself failed; a null probedInfo with
+            // false means the staged TMD is unreadable here.
+            var probedInfo: io.github.cia3ds.jni.WiiuInfo? = null
+            var probedTicket: ByteArray? = null
+            suspend fun probeStaged(): Boolean {
+                val tmdBytes = stagedBytes("title.tmd")
+                if (tmdBytes == null) {
+                    probedInfo = null
+                    return false
+                }
+                val ticketBytes = stagedBytes("title.tik")
+                    ?: stagedBytes("cetk")
+                probedTicket = ticketBytes
+                return when (
+                    val probe = Cia3ds.get(appContext).wiiuProbeFolder(
+                        WiiuFolderTitle.nus(
+                            WiiuFileFolderAccess(dir), tmdBytes, ticketBytes,
+                        ),
+                        candidates.keys, candidates.titleIds,
+                    )
+                ) {
+                    is WiiuProbe.Parsed -> {
+                        probedInfo = probe.info
+                        false
+                    }
+                    is WiiuProbe.Failed -> true
+                }
+            }
+            if (probeStaged()) {
+                return refused(R.string.wiiu_folder_probe_failed)
+            }
+            var info = probedInfo
+                ?: return refused(R.string.pack_wiiu_refuse_corrupt)
+            if (info.state == WiiuProbeState.Corrupt) {
+                // The meta cluster may sit past content 1: stage
+                // the whole title (preflighted like every staging
+                // here) and let the engine settle it on the
+                // complete title, as for folder picks.
+                stageProbe { true }?.let { return it }
+                if (probeStaged()) {
                     return refused(R.string.wiiu_folder_probe_failed)
+                }
+                info = probedInfo
+                    ?: return refused(R.string.pack_wiiu_refuse_corrupt)
             }
             if (info.state != WiiuProbeState.Ready || info.titles.isEmpty()) {
                 if (info.state == WiiuProbeState.NoTitleKey &&
-                    (ticket == null || ticket.isEmpty())
+                    (probedTicket == null || probedTicket!!.isEmpty())
                 ) {
                     val tid = info.titles.firstOrNull()?.titleId
                     if (!tid.isNullOrBlank()) return wiiuTicketRefusal(tid)
@@ -1746,11 +1843,25 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             )
             handedOff = true
             return part
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            // A staging failure past the settled title refuses as
+            // itself -- no space by name, anything else corrupt --
+            // never a fall-through to the 3DS route.
+            return refused(
+                if (isNoSpaceError(t)) {
+                    R.string.pack_error_stage_no_space
+                } else {
+                    R.string.pack_wiiu_refuse_corrupt
+                },
+                name,
+            )
         } finally {
             // The probe's staging is pick-time cache only: the
-            // job restages the title beside its own work (over
-            // the handed-off session), so the staged folder goes
-            // here on every exit.
+            // job stages the whole title over the handed-off
+            // session beside its own work, so the staged folder
+            // goes here on every exit.
             stagedDir?.let { runCatching { it.deleteRecursively() } }
             if (!handedOff) session.close()
         }
@@ -2304,11 +2415,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // The job took each archive part's staged-copy
                 // session on the request it was handed and owns
                 // it from here (closing it at job end): refresh
-                // every landed part's source with a fresh
-                // session, so the next run of this selection
-                // stages again instead of handing over the
-                // closed session (every stage of which refuses
-                // as unreadable) -- the Decrypt tab's
+                // every landed part's source and archived-title
+                // session with fresh ones, so the next run of
+                // this selection stages again instead of handing
+                // over the closed session (every stage of which
+                // refuses as unreadable) -- the Decrypt tab's
                 // dropArchiveSession rule, per part here. A
                 // refused dispatch never reaches this branch, so
                 // the request's sessions stay the parts' own for
@@ -2317,7 +2428,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     (source as? BatchSource.ArchiveEntry)
                         ?.copy(session = StagedArchiveSession()) ?: source
                 listOf(baseSlot, updateSlot).plus(dlcSlots).forEach { slot ->
-                    slot.part?.let { slot.part = it.copy(source = freshSource(it.source)) }
+                    slot.part?.let { part ->
+                        slot.part = part.copy(
+                            source = freshSource(part.source),
+                            wiiuSession = refreshedArchiveSession(
+                                part.wiiuSession,
+                            ),
+                        )
+                    }
                 }
                 packLaunched = true
                 runningPackMode = request.mode

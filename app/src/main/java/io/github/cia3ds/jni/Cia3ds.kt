@@ -2585,7 +2585,10 @@ class WiiuBundleSource(
 
 /* One title of a listed .wua (Bundle unpack rows): the archive
  * root folder, its title ID (16 lowercase hex) and version, the
- * meta.xml names, and the tree's total size and file count. */
+ * meta.xml names, and the tree's total size and file count.
+ * `appTitleId`/`appVersion` are the code/app.xml identity (blank /
+ * -1 when app.xml carried none): the ID the engine packs the
+ * title under, which a mismatching root can disagree with. */
 data class WuaTitleInfo(
     val root: String,
     val titleId: String,
@@ -2594,6 +2597,8 @@ data class WuaTitleInfo(
     val shortName: String,
     val dataBytes: Long,
     val fileCount: Int,
+    val appTitleId: String = "",
+    val appVersion: Int = -1,
 ) {
     companion object {
         fun fromNative(raw: String?): List<WuaTitleInfo>? {
@@ -2616,6 +2621,8 @@ data class WuaTitleInfo(
                     shortName = kv["title.$i.shortName"] ?: "",
                     dataBytes = kv["title.$i.dataBytes"]?.toLongOrNull() ?: 0L,
                     fileCount = kv["title.$i.fileCount"]?.toIntOrNull() ?: 0,
+                    appTitleId = kv["title.$i.appTitleId"] ?: "",
+                    appVersion = kv["title.$i.appVersion"]?.toIntOrNull() ?: -1,
                 )
                 i++
             }
