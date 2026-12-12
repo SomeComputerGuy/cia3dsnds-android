@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -4007,6 +4008,12 @@ private fun JobActionBar(
         if (state.packRunning) R.string.stop_action else R.string.stop_decrypting,
     )
     val tapToStop = stringResource(R.string.tap_to_stop)
+    // The batch arm's name and the running arms' status strings can
+    // carry a provider-controlled name (an archive entry's, a bundle
+    // part's): panelLine-mask those arguments here, as the tiles and
+    // the log do -- ProgressPill draws its label verbatim, and a
+    // crafted name's bidi/line controls would otherwise reorder or
+    // break the one line that is always on screen.
     val pill: ProgressPillState = when {
         // A stopped job whose native call is still returning is
         // still Running in the service: its bar says so, without
@@ -4031,7 +4038,7 @@ private fun JobActionBar(
             fillColor = scheme.primary,
             label = stringResource(
                 R.string.batch_running,
-                bs.index + 1, bs.total, bs.currentPercent, bs.currentName,
+                bs.index + 1, bs.total, bs.currentPercent, panelLine(bs.currentName),
             ),
             trailingHint = tapToStop,
             onClick = onStopTap,
@@ -4067,7 +4074,13 @@ private fun JobActionBar(
             fill = state.packPercent / 100f,
             fillColor = scheme.primary,
             label = state.packStatus.takeIf { it.isNotEmpty() }
-                ?.let { stringResource(R.string.progress_percent_status, state.packPercent, it) }
+                ?.let {
+                    stringResource(
+                        R.string.progress_percent_status,
+                        state.packPercent,
+                        panelLine(it),
+                    )
+                }
                 ?: stringResource(R.string.progress_percent, state.packPercent),
             trailingHint = tapToStop,
             onClick = onStopTap,
@@ -4077,7 +4090,13 @@ private fun JobActionBar(
             fill = state.percent.coerceIn(0, 100) / 100f,
             fillColor = scheme.primary,
             label = bs?.statusMessage?.takeIf { it.isNotEmpty() }
-                ?.let { stringResource(R.string.progress_percent_status, state.percent, it) }
+                ?.let {
+                    stringResource(
+                        R.string.progress_percent_status,
+                        state.percent,
+                        panelLine(it),
+                    )
+                }
                 ?: stringResource(R.string.progress_percent, state.percent),
             trailingHint = tapToStop,
             onClick = onStopTap,
@@ -4516,15 +4535,22 @@ private fun <T> TileGroupList(
 }
 
 // A tile group's viewport height: its tiles at their estimated
-// height -- PreviewCard's 48dp icon slot plus its 8dp vertical
-// padding is 64dp of every tile, and a two-line title over a
-// subtitle and badge reaches past it, so 68dp a tile, plus the
-// 4dp spacing between them -- capped at the share the portrait
-// card itself is capped at, past which the group scrolls inside
-// the viewport instead of growing the measured content.
+// height, capped at the share the portrait card itself is capped
+// at, past which the group scrolls inside the viewport instead of
+// growing the measured content. The estimate is PreviewCard's real
+// maximum, so a tallest tile (two-line title over a subtitle and
+// badge, or over a two-line subtitle) is never clipped at the
+// viewport's edge: 16dp of vertical padding around the text
+// column -- two titleSmall lines (2 x 20sp) plus two bodySmall
+// lines (2 x 16sp), 72sp of text that scales with the font scale
+// while the padding does not -- or around the 48dp icon slot beside
+// a shorter column, whichever is taller.
+@Composable
 private fun tileGroupHeight(count: Int, cap: Dp): Dp {
     if (count <= 0) return 0.dp
-    val estimated = 68.dp * count + 4.dp * (count - 1)
+    val textHeight = 72.dp * LocalDensity.current.fontScale
+    val perTile = 16.dp + maxOf(textHeight, 48.dp)
+    val estimated = perTile * count + 4.dp * (count - 1)
     return if (estimated.value < cap.value) estimated else cap
 }
 
@@ -4935,7 +4961,20 @@ internal fun HelpDialog(
         },
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Bounded and scrollable: the dialog measures its
+            // buttons and title first and gives the text only the
+            // remaining window height, so the longest help (the
+            // accepted-formats list) would clip its last lines
+            // unreachable in landscape without the bound -- the
+            // cap (400dp, past the longest text at the default
+            // font scale) is what the column scrolls inside, and
+            // a shorter window binds it tighter still.
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 400.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 help.forEach { line ->
                     if (hangingIndent && line.startsWith("• ")) {
                         Row {

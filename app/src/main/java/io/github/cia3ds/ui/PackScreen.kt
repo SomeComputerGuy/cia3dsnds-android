@@ -2670,10 +2670,12 @@ private fun PackActionBar(
         state.packRunning -> ProgressPillState(
             fill = state.packPercent / 100f,
             fillColor = scheme.primary,
+            // panelLine: the status embeds a bundle part's name,
+            // as on the Decrypt tab's running pill.
             label = stringResource(
                 R.string.progress_percent_status,
                 state.packPercent,
-                state.packStatus,
+                panelLine(state.packStatus),
             ),
             trailingHint = stringResource(R.string.tap_to_stop),
             onClick = { state.showStopDialog = true },
