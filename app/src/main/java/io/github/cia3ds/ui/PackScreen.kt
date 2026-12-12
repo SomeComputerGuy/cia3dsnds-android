@@ -421,19 +421,25 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // under NonCancellable so clearing this ViewModel in the
     // queued window cannot strand it, with the outcome logged
     // rather than discarded (a refused delete strands the empty
-    // output the same way a thrown one does).
-    private fun deleteOutputAsync(uri: Uri) {
-        viewModelScope.launch {
-            val result = withContext(NonCancellable + Dispatchers.IO) {
-                runCatching { DocumentFile.fromSingleUri(appContext, uri)?.delete() }
-            }
-            result.exceptionOrNull()?.let {
-                Log.e(TAG, "pack output delete failed", it)
-            }
-            if (result.getOrNull() == false) {
-                Log.e(TAG, "pack output delete refused")
-            }
+    // output the same way a thrown one does). Suspends: callers
+    // already inside a coroutine (the space check's finally)
+    // run it inline, because launching into viewModelScope from
+    // a coroutine that ViewModel clearing just cancelled would
+    // be born cancelled and never enter the NonCancellable.
+    private suspend fun deleteOutput(uri: Uri) {
+        val result = withContext(NonCancellable + Dispatchers.IO) {
+            runCatching { DocumentFile.fromSingleUri(appContext, uri)?.delete() }
         }
+        val failure = result.exceptionOrNull()
+        if (failure != null) {
+            Log.e(TAG, "pack output delete failed", failure)
+        } else if (result.getOrNull() != true) {
+            Log.e(TAG, "pack output delete refused")
+        }
+    }
+
+    private fun deleteOutputAsync(uri: Uri) {
+        viewModelScope.launch { deleteOutput(uri) }
     }
 
     private fun dropPendingStart() {
@@ -1444,7 +1450,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         .checkFreeSpace(cacheBytes, destBytes)
                 }
                 if (selectionGeneration != checkGeneration) {
-                    deleteOutputAsync(outUri)
+                    deleteOutput(outUri)
                     tookBack = true
                     return@launch
                 }
@@ -1462,8 +1468,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 }
                 produced = true
             } finally {
+                // Inline, not deleteOutputAsync: in the
+                // ViewModel-cleared case this coroutine is
+                // cancelled, so a launched child in its scope
+                // would never run; deleteOutput's own
+                // NonCancellable context is what carries the
+                // take-back through.
                 if (!produced && !tookBack) {
-                    deleteOutputAsync(outUri)
+                    deleteOutput(outUri)
                 }
             }
         }.invokeOnCompletion {
