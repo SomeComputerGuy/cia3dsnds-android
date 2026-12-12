@@ -801,7 +801,8 @@ bool sniff_tile_prefix(const uint8_t *data, size_t len, SniffedMetadata &out) {
         return true;
     };
     CiaTmdLayout tmd;
-    if (read_cia_tmd_layout(buf_read, tmd)) {
+    if (read_cia_tmd_layout(buf_read, tmd) == CiaTmdLayoutStatus::Ok) {
+        out.container = "cia";
         fill_title_fields(tmd, out);
         out.valid = true;
         return true;
@@ -815,7 +816,7 @@ bool sniff_tile_prefix(const uint8_t *data, size_t len, SniffedMetadata &out) {
         for (int i = 0; i < 8; ++i) {
             title_id_le |= (uint64_t)data[0x108 + i] << (i * 8);
         }
-        out.is_3ds = true;
+        out.container = "ncsd";
         format_title_id(title_id_le, out.title_id);
         out.valid = true;
         return true;
