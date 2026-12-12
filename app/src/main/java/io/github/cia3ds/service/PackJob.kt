@@ -273,11 +273,11 @@ fun unpackSpaceCharges(selectedBytes: Long): Pair<Long, Long> =
 // provider stream dying mid-copy) throws IOException for the
 // caller to settle cleanly -- isNoSpaceError tells an ENOSPC
 // failure from any other -- and a cancellation propagates and the
-// caller deletes the partial temp. A 0-byte read is transient
-// (the provider has no chunk ready yet), never EOF: retry it
-// (cancellation is still honoured between retries); only a
-// negative read ends the copy. onCopied, when given, hears the
-// running byte count for the job's percent.
+// caller deletes the partial temp. A read of 0 or less is EOF,
+// like every other copy loop here (the InputStream contract):
+// retrying a 0-byte read would spin at full CPU on a provider
+// stream that ended without signalling -1. onCopied, when given,
+// hears the running byte count for the job's percent.
 suspend fun stageUriToTemp(
     ctx: Context,
     uri: Uri,
@@ -293,8 +293,7 @@ suspend fun stageUriToTemp(
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val read = ins.read(buf)
-                if (read < 0) break
-                if (read == 0) continue
+                if (read <= 0) break
                 out.write(buf, 0, read)
                 copied += read
                 onCopied(copied)
