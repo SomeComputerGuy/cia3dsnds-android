@@ -58,6 +58,7 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDelete by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
+    var showKeysHelp by remember { mutableStateOf(false) }
     var storeResult by remember { mutableStateOf<KeyStoreMessage?>(null) }
 
     LaunchedEffect(revision) {
@@ -187,11 +188,21 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(stringResource(R.string.wiiu_keys_empty), style = MaterialTheme.typography.bodyLarge)
-                Text(
-                    stringResource(R.string.wiiu_keys_empty_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        stringResource(R.string.wiiu_keys_empty_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    HelpButton(
+                        contentDescription = stringResource(R.string.wiiu_keys_screen_title),
+                        onClick = { showKeysHelp = true },
+                    )
+                }
             }
         } else if (filtered.isEmpty()) {
             Text(
@@ -264,6 +275,17 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                 }
             }
         }
+    }
+
+    if (showKeysHelp) {
+        HelpDialog(
+            title = stringResource(R.string.wiiu_keys_screen_title),
+            help = listOf(
+                stringResource(R.string.wiiu_keys_help_disc),
+                stringResource(R.string.wiiu_keys_help_title),
+            ),
+            onDismiss = { showKeysHelp = false },
+        )
     }
 
     if (confirmDelete) {

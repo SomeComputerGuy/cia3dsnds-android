@@ -20,13 +20,13 @@
     <string name="space_low_continue">Continue</string>
     <string name="space_low_cancel">Cancel</string>
 
-    <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl/.wud/.wux or .zip.</string>
+    <string name="incoming_unsupported">That isn\'t a supported game or archive.</string>
 
     <string name="single_pick">Choose a file</string>
     <string name="action_clear">Clear</string>
     <string name="action_back">Back</string>
     <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl/.wud/.wux file, several files at once, or a .zip containing them.</string>
-    <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl/.wud/.wux or .zip file.</string>
+    <string name="single_pick_rejected_other">That isn\'t a supported game or archive.</string>
     <string name="single_save_as">Decrypt and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
     <string name="single_done">Done. Decrypted file ready.</string>
@@ -73,16 +73,23 @@
     <string name="batch_done_summary">Done: %1$d ok / %2$d skipped / %3$d failed</string>
     <string name="multi_pick_no_convertible">None of the picked files can be converted.</string>
     <string name="multi_pick_skipped_zip_reason">Skipped — pick a .zip on its own instead.</string>
-    <string name="multi_pick_skipped_unsupported_reason">Skipped — isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl file.</string>
+    <string name="multi_pick_skipped_unsupported_reason">Not a supported game or archive</string>
+    <string name="unsupported_file">Unsupported file</string>
+    <string name="wiiu_not_supported">Not a supported game or archive</string>
     <string name="wiiu_skipped_reason">Wii U images: pick one at a time</string>
     <string name="wiiu_cant_decrypt">Can\'t decrypt: check Wii U key setup</string>
     <string name="wiiu_still_no_key">Still no matching key</string>
-    <string name="wiiu_no_disc_key">No key in the key database matches disc %1$s</string>
-    <string name="wiiu_no_title_key">No title key matches title %1$s yet; if the disc data is corrupt, no key will match</string>
+    <string name="wiiu_no_disc_key">No disc key matches</string>
+    <string name="wiiu_no_disc_key_detail">No key in the key database matches disc %1$s</string>
+    <string name="wiiu_no_title_key">No title key matches</string>
+    <string name="wiiu_no_title_key_detail">No key in the key database matches title %1$s</string>
+    <string name="wiiu_help_add_disc_keys">• Add disc keys in Settings &gt; Decryption settings.</string>
+    <string name="wiiu_help_add_title_keys">• Add title keys in Settings &gt; Decryption settings.</string>
+    <string name="wiiu_help_corrupt">• If the disc data is corrupt, no key will match.</string>
     <string name="wiiu_key_status_ready">Keys match this disc</string>
     <string name="wiiu_format_wux">WUX · %1$s of the disc image size</string>
     <string name="wiiu_image_size">Image size: %1$s</string>
-    <string name="wiiu_probe_failed">Could not read this file as a Wii U disc image.</string>
+    <string name="wiiu_probe_failed">Could not read this disc image.</string>
     <string name="multi_pick_verdict_unsettled">Not identified yet</string>
     <string name="multi_pick_unsettled_all">Could not tell what type any picked file is, so decrypting is not available.</string>
 
@@ -147,7 +154,8 @@
     <string name="settings_decryption_title">Decryption settings</string>
     <string name="wiiu_section_title">Wii U</string>
     <string name="wiiu_keys_label">Keys</string>
-    <string name="wiiu_keys_help">Only disc keys are needed. Title keys are read from the disc itself.</string>
+    <string name="wiiu_keys_help_disc">• Only disc keys are needed.</string>
+    <string name="wiiu_keys_help_title">• Title keys are read from the disc itself.</string>
     <plurals name="wiiu_keys_stored_count">
         <item quantity="one">%1$d key stored</item>
         <item quantity="other">%1$d keys stored</item>
@@ -161,7 +169,8 @@
     <string name="wiiu_action_cancel">Cancel</string>
     <string name="wiiu_download">Download</string>
     <string name="wiiu_url_label">Key file URL</string>
-    <string name="wiiu_url_https_only">Only https:// URLs can be used, so credentials are never sent in clear.</string>
+    <string name="wiiu_https_only">HTTPS only.</string>
+    <string name="wiiu_https_only_help">• Only https:// URLs can be used, so credentials are never sent in clear.</string>
     <string name="wiiu_auth_none">None</string>
     <string name="wiiu_auth_basic">Basic (username and password)</string>
     <string name="wiiu_auth_bearer">Bearer token</string>
@@ -191,11 +200,11 @@
         <item quantity="other">%1$d tickets skipped (personalized)</item>
     </plurals>
     <string name="wiiu_import_too_large">That file is too large to import.</string>
-    <string name="wiiu_vault_unreadable">Could not read that file. It may be damaged.</string>
-    <string name="wiiu_store_failed">Could not save the keys. Storage may be full.</string>
+    <string name="wiiu_vault_unreadable">Could not read that file.</string>
+    <string name="wiiu_store_failed">Could not save the keys.</string>
     <string name="wiiu_key_file_too_large">That file is too large to be a key file.</string>
     <string name="wiiu_key_file_read_failed">Could not read that file.</string>
-    <string name="wiiu_download_failed">Download failed. Check the URL and your connection, then try again.</string>
+    <string name="wiiu_download_failed">Download failed.</string>
     <string name="wiiu_source_pasted">Pasted</string>
     <string name="wiiu_source_url">URL</string>
     <string name="wiiu_keys_screen_title">Wii U keys</string>
@@ -217,5 +226,5 @@
     <string name="wiiu_keys_no_match">No keys match your search.</string>
     <string name="wiiu_keys_loading">Loading keys…</string>
     <string name="wiiu_keys_empty">No keys stored yet.</string>
-    <string name="wiiu_keys_empty_hint">Add keys in Settings under Decryption settings.</string>
+    <string name="wiiu_keys_empty_hint">Add keys in Settings.</string>
 </resources>
