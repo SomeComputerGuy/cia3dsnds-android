@@ -69,8 +69,12 @@ struct WiiuTicket {
 struct WiiuTmdContent {
     uint32_t contentId = 0;
     uint16_t index = 0;
-    uint16_t type = 0; /* 0x2000 flag = hashed content */
+    /* TMD type bits (Cemu ncrypto.h TMDContentFlags; JNUSLib
+     * Content.java): 0x0002 hashed (.app uses hashed format),
+     * 0x2000 the content hash is SHA-1 (otherwise SHA-256). */
+    uint16_t type = 0;
     uint64_t size = 0; /* plaintext size in bytes */
+    uint8_t hash[32] = {}; /* +0x10: SHA-1 (first 20) or SHA-256 */
 };
 
 struct WiiuTmd {
@@ -234,6 +238,12 @@ int wiiuClusterFirstBlock(const WiiuClusterSource &source,
                           uint32_t clusterIndex, uint8_t hashMode,
                           const WiiuKey &key, uint8_t plain[16]);
 bool wiiuFstPlainIsMagic(const uint8_t plain[16]);
+
+/* AES-128-CBC decrypt in place over whole blocks (len multiple of
+ * 16), exposed for the NUS .h3 check in wiiu_folders.cpp, which
+ * decrypts hashed-block hash areas outside a cluster read. */
+bool wiiuAesCbcDecryptInPlace(uint8_t *data, size_t len, const WiiuKey &key,
+                              const uint8_t iv[16]);
 
 /* Read [offset, offset+len) of one file (len already clamped to the
  * file size by the caller), decrypting raw or hashed clusters and

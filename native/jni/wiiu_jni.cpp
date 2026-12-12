@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "../wiiu/wiiu_folders.h"
+#include "../wiiu/wiiu_wua.h"
 #include "../wiiu/wiiu_ops.h"
 #include "cancel_flag.h"
 #include "jni_util.h"
@@ -215,6 +216,8 @@ struct FolderAccessAdapter {
     jobject access = nullptr; /* kept alive by the titles array */
     bool failed = false;      /* a callback threw (provider/IO) */
     jmethodID openContent = nullptr;
+    jmethodID openH3 = nullptr; /* optional: accesses predating it */
+
     jmethodID openFile = nullptr;
     jmethodID fileCount = nullptr;
     jmethodID filePath = nullptr;
@@ -228,6 +231,12 @@ struct FolderAccessAdapter {
     int callOpenContent(uint32_t contentId) {
         if (!usable()) return -1;
         jint r = env->CallIntMethod(access, openContent, (jint)contentId);
+        if (consumeCallbackException(env, failed)) return -2;
+        return (int)r;
+    }
+    int callOpenH3(uint32_t contentId) {
+        if (!openH3) return -1;
+        jint r = env->CallIntMethod(access, openH3, (jint)contentId);
         if (consumeCallbackException(env, failed)) return -2;
         return (int)r;
     }
@@ -278,6 +287,8 @@ bool initFolderAdapter(JNIEnv *env, jobject access,
         return false;
     }
     adapter.openContent = env->GetMethodID(cls, "openContent", "(I)I");
+    adapter.openH3 = env->GetMethodID(cls, "openH3", "(I)I");
+    clearJniException(env);
     adapter.openFile = env->GetMethodID(cls, "openFile", "(I)I");
     adapter.fileCount = env->GetMethodID(cls, "fileCount", "()I");
     adapter.filePath =
@@ -361,6 +372,9 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
         FolderAccessAdapter *adapterPtr = &adapter;
         nus.openContent = [adapterPtr](uint32_t contentId) {
             return adapterPtr->callOpenContent(contentId);
+        };
+        nus.openH3 = [adapterPtr](uint32_t contentId) {
+            return adapterPtr->callOpenH3(contentId);
         };
         out = std::move(nus);
         return true;
@@ -614,5 +628,195 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
     }
 
     wipeCandidates(candidates);
+    return rc;
+}
+
+/* List one .wua's titles (Bundle unpack rows) in the probe's
+ * key=value text shape. Lock-free like the probes: pure reads
+ * over the input fd, Kotlin clears the cancel flag under
+ * nativeJobMutex before calling. A file that is no ZArchive is
+ * a settled empty list, never a failure. */
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuListWua(JNIEnv *env,
+                                                   jobject /*thiz*/,
+                                                   jint inFd) {
+    WiiuEnv wenv;
+    wenv.cancelled = []() -> bool {
+        return g_cancel.load(std::memory_order_relaxed);
+    };
+    std::vector<WiiuWuaTitleInfo> titles;
+    int rc = wiiuListWua((int)inFd, titles, wenv);
+    if (rc == kWiiuNotWiiu) {
+        return makeWiiuResult(env, "titles=0\n", {}, false);
+    }
+    if (rc != 0) {
+        return makeWiiuResult(env, "", {}, true);
+    }
+    std::string text;
+    char buf[1024];
+    for (size_t i = 0; i < titles.size(); i++) {
+        const WiiuWuaTitleInfo &t = titles[i];
+        std::snprintf(buf, sizeof(buf),
+                      "title.%zu.root=%s\n", i, t.root.c_str());
+        text += buf;
+        std::snprintf(buf, sizeof(buf), "title.%zu.titleId=%016llx\n", i,
+                      (unsigned long long)t.titleId);
+        text += buf;
+        std::snprintf(buf, sizeof(buf), "title.%zu.version=%u\n", i,
+                      t.version);
+        text += buf;
+        std::snprintf(buf, sizeof(buf), "title.%zu.name=%s\n", i,
+                      t.name.c_str());
+        text += buf;
+        std::snprintf(buf, sizeof(buf), "title.%zu.shortName=%s\n", i,
+                      t.shortName.c_str());
+        text += buf;
+        std::snprintf(buf, sizeof(buf), "title.%zu.dataBytes=%llu\n", i,
+                      (unsigned long long)t.dataBytes);
+        text += buf;
+        std::snprintf(buf, sizeof(buf), "title.%zu.fileCount=%u\n", i,
+                      t.fileCount);
+        text += buf;
+    }
+    return makeWiiuResult(env, text, {}, false);
+}
+
+/* Write one .wua holding every source in `sources` (disc, folder
+ * and single-title .wua sources mixed, in list order): the
+ * Bundle job's one engine call. Same staging/progress/cancel and
+ * key-wiping rules as the folders entry point; source fds stay
+ * the caller's (native never closes them). */
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuBundleToWua(
+    JNIEnv *env, jobject /*thiz*/, jint outFd, jobjectArray sources,
+    jbyteArray candidateKeys, jlongArray candidateTitleIds,
+    jobject progressCallback, jobject logCallback) {
+    std::lock_guard<std::mutex> lock(g_process_mutex);
+
+    ProgressReporter progress = progress_reporter(env, progressCallback);
+    LogSink sink = log_sink(env, logCallback);
+    sink.emitf("== cia3ds: process Wii U bundle ==");
+
+    std::vector<WiiuCandidate> candidates =
+        readCandidates(env, candidateKeys, candidateTitleIds);
+
+    WiiuEnv wenv;
+    wenv.log = &sink;
+    wenv.cancelled = []() -> bool {
+        return g_cancel.load(std::memory_order_relaxed);
+    };
+    wenv.progress = makeWiiuProgress(progress);
+
+    int rc = kWiiuNotWiiu;
+    std::deque<FolderAccessAdapter> adapters;
+    std::vector<WiiuTitleSource> titleSources;
+    bool ok = sources != nullptr;
+    if (ok) {
+        jsize n = env->GetArrayLength(sources);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            ok = false;
+        } else {
+            /* WiiuBundleSource field IDs, looked up once on the
+             * concrete class (proguard-kept). */
+            jfieldID fKind = nullptr;
+            jfieldID fFd = nullptr;
+            jfieldID fFolder = nullptr;
+            titleSources.reserve((size_t)n);
+            for (jsize i = 0; i < n && ok; i++) {
+                jobject elem = env->GetObjectArrayElement(sources, i);
+                clearJniException(env);
+                if (!elem) {
+                    ok = false;
+                    break;
+                }
+                if (!fKind) {
+                    jclass cls = env->GetObjectClass(elem);
+                    if (cls) {
+                        fKind = env->GetFieldID(cls, "kind", "I");
+                        fFd = env->GetFieldID(cls, "fd", "I");
+                        fFolder = env->GetFieldID(
+                            cls, "folder",
+                            "Lio/github/cia3ds/jni/WiiuFolderTitle;");
+                        env->DeleteLocalRef(cls);
+                    }
+                    clearJniException(env);
+                    ok = fKind && fFd && fFolder;
+                    if (!ok) {
+                        env->DeleteLocalRef(elem);
+                        break;
+                    }
+                }
+                jint kind = env->GetIntField(elem, fKind);
+                jint fd = env->GetIntField(elem, fFd);
+                jobject folderObj = env->GetObjectField(elem, fFolder);
+                clearJniException(env);
+                if (kind == 0) {
+                    titleSources.push_back(WiiuDiscTitle{(int)fd});
+                } else if (kind == 2) {
+                    titleSources.push_back(WiiuWuaTitle{(int)fd});
+                } else if (kind == 1 && folderObj) {
+                    adapters.emplace_back();
+                    WiiuFolderTitle folderTitle;
+                    ok = readFolderTitle(env, folderObj, adapters.back(),
+                                         folderTitle);
+                    if (ok) {
+                        titleSources.push_back(std::move(folderTitle));
+                    }
+                } else {
+                    ok = false;
+                }
+                if (folderObj) env->DeleteLocalRef(folderObj);
+                env->DeleteLocalRef(elem);
+            }
+            if (titleSources.empty()) ok = false;
+        }
+    }
+    if (ok) {
+        rc = wiiuBundleToWua((int)outFd, titleSources, candidates,
+                             wiiuBundledCommonKey(), wenv);
+    } else {
+        for (const auto &adapter : adapters) {
+            if (adapter.failed) {
+                rc = kWiiuIo;
+                break;
+            }
+        }
+    }
+
+    wipeCandidates(candidates);
+    return rc;
+}
+
+/* Unpack one .wua title into its own single-title .wua. Same
+ * staging rules as the disc process entry point. */
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnpackWua(
+    JNIEnv *env, jobject /*thiz*/, jint inFd, jint outFd, jstring root,
+    jobject progressCallback, jobject logCallback) {
+    std::lock_guard<std::mutex> lock(g_process_mutex);
+
+    ProgressReporter progress = progress_reporter(env, progressCallback);
+    LogSink sink = log_sink(env, logCallback);
+    sink.emitf("== cia3ds: unpack Wii U title ==");
+
+    std::string rootText;
+    if (root) {
+        const char *u = env->GetStringUTFChars(root, nullptr);
+        clearJniException(env);
+        if (u) {
+            rootText = u;
+            env->ReleaseStringUTFChars(root, u);
+        }
+    }
+
+    WiiuEnv wenv;
+    wenv.log = &sink;
+    wenv.cancelled = []() -> bool {
+        return g_cancel.load(std::memory_order_relaxed);
+    };
+    wenv.progress = makeWiiuProgress(progress);
+
+    int rc = wiiuUnpackWuaTitle((int)inFd, (int)outFd, rootText, wenv);
     return rc;
 }

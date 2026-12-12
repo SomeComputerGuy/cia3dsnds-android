@@ -73,6 +73,7 @@ bool aesCbcDecrypt(const uint8_t *in, uint8_t *out, size_t len,
     return aesCbcDecryptInPlace(out, len, key, ivIn);
 }
 
+
 std::string xmlUnescape(const std::string &s) {
     std::string out;
     out.reserve(s.size());
@@ -200,6 +201,11 @@ int decryptHashedBlock(const WiiuClusterSource &source, const WiiuFst &fst,
 }
 
 } // namespace
+
+bool wiiuAesCbcDecryptInPlace(uint8_t *data, size_t len, const WiiuKey &key,
+                              const uint8_t iv[16]) {
+    return aesCbcDecryptInPlace(data, len, key, iv);
+}
 
 WiiuDetect wiiuDetect(WudImage &image, std::string &productCode,
                       std::string &regionHint) {
@@ -509,6 +515,7 @@ bool wiiuParseTmd(const uint8_t *data, size_t len, WiiuTmd &out) {
         c.index = be16(e + 0x04);
         c.type = be16(e + 0x06);
         c.size = be64(e + 0x08);
+        std::memcpy(c.hash, e + 0x10, sizeof(c.hash));
         out.contents.push_back(c);
     }
     return true;

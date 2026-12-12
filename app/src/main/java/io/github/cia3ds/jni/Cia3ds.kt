@@ -182,6 +182,27 @@ class Cia3ds private constructor(private val appCtx: Context) {
         log: NativeLogCallback?,
     ): Int
 
+    private external fun nativeWiiuBundleToWua(
+        outFd: Int,
+        sources: Array<WiiuBundleSource>,
+        flatKeys: ByteArray,
+        candidateTitleIds: LongArray,
+        progress: NativeProgressCallback?,
+        log: NativeLogCallback?,
+    ): Int
+
+    private external fun nativeWiiuListWua(
+        inFd: Int,
+    ): WiiuProbeResult?
+
+    private external fun nativeWiiuUnpackWua(
+        inFd: Int,
+        outFd: Int,
+        root: String,
+        progress: NativeProgressCallback?,
+        log: NativeLogCallback?,
+    ): Int
+
     private external fun nativeCancel()
 
     private external fun nativeClearCancel()
@@ -1006,6 +1027,90 @@ class Cia3ds private constructor(private val appCtx: Context) {
         titleIds: LongArray,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         processWiiuFolders(output, titles, candidates, titleIds, progressEmit, logEmit)
+    }
+
+    // List one .wua's titles (Bundle unpack): a settled list is
+    // the titles (empty when the file is no .wua), null only when
+    // the listing could not settle (unreadable input). The stale
+    // cancel flag is dropped under nativeJobMutex exactly as in
+    // wiiuProbe; the listing is pure reads over the input fd.
+    suspend fun wiiuListWua(input: Uri): List<WuaTitleInfo>? =
+        withContext(Dispatchers.IO) {
+            try {
+                val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
+                    ?: return@withContext null
+                pfd.use { pfd ->
+                    clearStaleCancel()
+                    val result = nativeWiiuListWua(pfd.fd)
+                        ?: return@use null
+                    if (result.failed) {
+                        return@use null
+                    }
+                    WuaTitleInfo.fromNative(result.text)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                null
+            }
+        }
+
+    // Write one .wua holding every source (disc images, title
+    // folders and single-title .wuas mixed, in list order) -- the
+    // Bundle job's one engine call. Source fds (disc/.wua kinds)
+    // are detached by the caller, who closes them after this
+    // flow ends; native never closes them.
+    private suspend fun processWiiuBundle(
+        output: Uri,
+        sources: List<WiiuBundleSource>,
+        candidates: List<ByteArray>,
+        titleIds: LongArray,
+        progressEmit: (Int, String) -> Unit,
+        logEmit: (String) -> Unit = {},
+    ): DecryptResult = runNativeNoInput(
+        input = null,
+        output = output,
+        errorLabel = "Native Wii U bundle process threw",
+        progressEmit = progressEmit,
+        logEmit = logEmit,
+        nativeCall = { _, outFd, pcb, lcb ->
+            nativeWiiuBundleToWua(
+                outFd,
+                sources.toTypedArray(),
+                flattenKeys(candidates),
+                titleIds,
+                pcb,
+                lcb,
+            )
+        },
+    ) { rc -> wiiuResultFor(rc) }
+
+    fun wiiuBundleToWuaAsFlow(
+        output: Uri,
+        sources: List<WiiuBundleSource>,
+        candidates: List<ByteArray>,
+        titleIds: LongArray,
+    ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
+        processWiiuBundle(output, sources, candidates, titleIds, progressEmit, logEmit)
+    }
+
+    // Unpack one title of a .wua into its own single-title .wua
+    // (the Bundle unpack job writes one title per call).
+    fun wiiuUnpackWuaAsFlow(
+        input: Uri,
+        output: Uri,
+        root: String,
+    ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
+        runNative(
+            input = input,
+            output = output,
+            errorLabel = "Native Wii U unpack threw",
+            progressEmit = progressEmit,
+            logEmit = logEmit,
+            nativeCall = { inFd, outFd, pcb, lcb ->
+                nativeWiiuUnpackWua(inFd, outFd, root, pcb, lcb)
+            },
+        ) { rc -> wiiuResultFor(rc) }
     }
 
     // Runs one blocking native job on an IO thread. Cancelling the
@@ -2140,6 +2245,12 @@ interface WiiuFolderAccess {
      * fd or -1. */
     fun openContent(contentId: Int): Int
 
+    /* Open one content's `<contentId>.h3`, detached fd or -1.
+     * Only the Bundle verification reads these; the default (-1)
+     * is an access that cannot supply them, which that check
+     * refuses for hashed contents. */
+    fun openH3(contentId: Int): Int = -1
+
     fun fileCount(): Int
 
     /* Relative path of file `index`, '/'-separated (installed
@@ -2282,6 +2393,16 @@ class WiiuTreeFolderAccess(
         return openDocument(docId)
     }
 
+    override fun openH3(contentId: Int): Int {
+        val map = ensureRootMap()
+        if (rootFailed) {
+            throw WiiuFolderAccessException("cannot list title folder")
+        }
+        val docId = map["%08x.h3".format(Locale.ROOT, contentId)]
+            ?: return -1
+        return openDocument(docId)
+    }
+
     private fun ensurePlain() {
         if (plainEntries != null) return
         synchronized(lock) {
@@ -2366,6 +2487,187 @@ class WiiuTreeFolderAccess(
         }
         val entry = plainEntries?.getOrNull(index) ?: return -1
         return openDocument(entry.id)
+    }
+}
+
+/* One Bundle title source for nativeWiiuBundleToWua: a disc
+ * image (kind 0, its GM title), a title folder (kind 1, through
+ * its WiiuFolderTitle), or a single-title .wua (kind 2). The fd
+ * kinds carry a detached fd the caller owns and closes after the
+ * job; native never closes it. The fields are read from native
+ * code, so they are @JvmField and proguard-kept. */
+class WiiuBundleSource(
+    @JvmField val kind: Int,
+    @JvmField val fd: Int,
+    @JvmField val folder: WiiuFolderTitle?,
+) {
+    companion object {
+        fun disc(fd: Int): WiiuBundleSource = WiiuBundleSource(0, fd, null)
+        fun folder(title: WiiuFolderTitle): WiiuBundleSource =
+            WiiuBundleSource(1, -1, title)
+        fun wua(fd: Int): WiiuBundleSource = WiiuBundleSource(2, fd, null)
+    }
+}
+
+/* One title of a listed .wua (Bundle unpack rows): the archive
+ * root folder, its title ID (16 lowercase hex) and version, the
+ * meta.xml names, and the tree's total size and file count. */
+data class WuaTitleInfo(
+    val root: String,
+    val titleId: String,
+    val version: Int,
+    val name: String,
+    val shortName: String,
+    val dataBytes: Long,
+    val fileCount: Int,
+) {
+    companion object {
+        fun fromNative(raw: String?): List<WuaTitleInfo>? {
+            if (raw.isNullOrBlank()) return null
+            val kv = mutableMapOf<String, String>()
+            for (line in raw.lines()) {
+                val cut = line.indexOf('=')
+                if (cut <= 0) continue
+                kv[line.substring(0, cut).trim()] = line.substring(cut + 1).trim()
+            }
+            val titles = mutableListOf<WuaTitleInfo>()
+            var i = 0
+            while (true) {
+                val root = kv["title.$i.root"] ?: break
+                titles += WuaTitleInfo(
+                    root = root,
+                    titleId = kv["title.$i.titleId"] ?: "",
+                    version = kv["title.$i.version"]?.toIntOrNull() ?: 0,
+                    name = kv["title.$i.name"] ?: "",
+                    shortName = kv["title.$i.shortName"] ?: "",
+                    dataBytes = kv["title.$i.dataBytes"]?.toLongOrNull() ?: 0L,
+                    fileCount = kv["title.$i.fileCount"]?.toIntOrNull() ?: 0,
+                )
+                i++
+            }
+            return titles
+        }
+    }
+}
+
+/* WiiuFolderAccess over a plain directory (a title folder staged
+ * into app cache from an archive): content and .h3 files by
+ * their `%08x` names in the directory root, installed files by a
+ * recursive walk of code/ content/ meta/. Openers return
+ * detached mid-file descriptors (FileInputStream's fd, detached
+ * exactly as the tree access detaches provider fds). */
+class WiiuFileFolderAccess(private val root: java.io.File) : WiiuFolderAccess {
+    private data class PlainEntry(val path: String, val file: java.io.File)
+
+    private val lock = Any()
+    private var plainEntries: List<PlainEntry>? = null
+    private var plainDirs: List<String> = emptyList()
+    private var plainFailed = false
+
+    private fun openNamed(lowerName: String): Int {
+        val direct = java.io.File(root, lowerName)
+        val target = when {
+            direct.isFile -> direct
+            else -> {
+                val upper = java.io.File(
+                    root,
+                    lowerName.uppercase(Locale.ROOT),
+                )
+                if (upper.isFile) upper else return -1
+            }
+        }
+        return try {
+            ParcelFileDescriptor.open(
+                target, ParcelFileDescriptor.MODE_READ_ONLY,
+            ).detachFd()
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw WiiuFolderAccessException("cannot open staged file", t)
+        }
+    }
+
+    override fun openContent(contentId: Int): Int =
+        openNamed("%08x.app".format(Locale.ROOT, contentId))
+
+    override fun openH3(contentId: Int): Int =
+        openNamed("%08x.h3".format(Locale.ROOT, contentId))
+
+    private fun ensurePlain() {
+        if (plainEntries != null) return
+        synchronized(lock) {
+            if (plainEntries != null) return@synchronized
+            val files = mutableListOf<PlainEntry>()
+            val dirs = mutableListOf<String>()
+            var failed = !root.isDirectory
+            if (!failed) {
+                fun walk(dir: java.io.File, rel: String) {
+                    dirs += rel
+                    val children = dir.listFiles()
+                    if (children == null) {
+                        failed = true
+                        return
+                    }
+                    for (child in children) {
+                        val childRel = "$rel/${child.name}"
+                        if (child.isDirectory) {
+                            walk(child, childRel)
+                        } else {
+                            files += PlainEntry(childRel, child)
+                        }
+                        if (failed) return
+                    }
+                }
+                for (name in listOf("code", "content", "meta")) {
+                    val sub = java.io.File(root, name)
+                    if (sub.isDirectory) walk(sub, name)
+                    if (failed) break
+                }
+            }
+            plainFailed = failed
+            if (!failed) {
+                files.sortBy { it.path }
+                plainDirs = dirs
+                plainEntries = files
+            }
+        }
+    }
+
+    /* Relative directories under code/ content/ meta/ (empty
+     * ones included), for WiiuFolderTitle.plain. */
+    fun dirs(): Array<String> {
+        ensurePlain()
+        return if (plainFailed) emptyArray() else plainDirs.toTypedArray()
+    }
+
+    override fun fileCount(): Int {
+        ensurePlain()
+        return if (plainFailed) -1 else plainEntries?.size ?: 0
+    }
+
+    override fun filePath(index: Int): String {
+        ensurePlain()
+        return plainEntries?.getOrNull(index)?.path ?: ""
+    }
+
+    override fun fileSize(index: Int): Long {
+        ensurePlain()
+        return plainEntries?.getOrNull(index)?.file?.length() ?: -1L
+    }
+
+    override fun openFile(index: Int): Int {
+        ensurePlain()
+        if (plainFailed) {
+            throw WiiuFolderAccessException("cannot list staged folder")
+        }
+        val entry = plainEntries?.getOrNull(index) ?: return -1
+        return try {
+            ParcelFileDescriptor.open(
+                entry.file, ParcelFileDescriptor.MODE_READ_ONLY,
+            ).detachFd()
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            throw WiiuFolderAccessException("cannot open staged file", t)
+        }
     }
 }
 

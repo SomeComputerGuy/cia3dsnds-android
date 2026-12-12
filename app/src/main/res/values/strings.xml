@@ -246,6 +246,29 @@
     <string name="pack_refuse_bundle_too_many">This bundle has too many files to list here.</string>
     <string name="pack_refuse_encrypted_cxi">An encrypted .cxi/.app base can\'t be packed — the pack job reads .cia and .cci/.3ds files. Pick the .cia, .cci or .3ds instead.</string>
     <string name="pack_refuse_bundle_empty">This bundle has no ROM files to unpack.</string>
+    <string name="pack_refuse_wiiu_base_not_game">The base must be a Wii U game title — this is %1$s (%2$s).</string>
+    <string name="pack_refuse_wiiu_update_kind">The update slot needs a Wii U update (0005000E…); this is %1$s (%2$s).</string>
+    <string name="pack_refuse_wiiu_dlc_kind">The DLC slot needs Wii U DLC (0005000C…); this is %1$s (%2$s).</string>
+    <string name="pack_wiiu_refuse_no_disc_key">No disc key in Settings matches this disc — add the disc key, then pick it again.</string>
+    <string name="pack_wiiu_refuse_no_title_key">No title key matches this title — add its title key in Settings, or pick it with its title.tik.</string>
+    <string name="pack_wiiu_refuse_ticket_base">This game has no title.tik — pick the title folder with its ticket, or add its title key in Settings.</string>
+    <string name="pack_wiiu_refuse_ticket_update">This update has no title.tik — pick the update folder with its ticket, or add its title key in Settings.</string>
+    <string name="pack_wiiu_refuse_ticket_dlc">This DLC has no title.tik — pick the DLC folder with its ticket, or add its title key in Settings.</string>
+    <string name="pack_wiiu_refuse_corrupt">This Wii U title is corrupt, or not a complete title.</string>
+    <string name="pack_wiiu_refuse_not_wua">This .wua has no title to bundle or unpack.</string>
+    <string name="pack_wiiu_refuse_multi_gm">This disc holds more than one game — use the Decrypt tab for it.</string>
+    <string name="pack_wiiu_refuse_mixed">3DS and Wii U titles can\'t mix in one bundle — clear the other titles first.</string>
+    <string name="pack_wiiu_refuse_second_dlc">Already has DLC (%1$s) — a Wii U bundle carries one DLC title.</string>
+    <string name="pack_wiiu_refuse_second_dlc_not_added">Already has DLC (%1$s) — not added. A Wii U bundle carries one DLC title.</string>
+    <string name="pack_wiiu_refuse_archive_multi">This archive holds more than one Wii U title — pick one title folder.</string>
+    <string name="pack_wiiu_refuse_missing_content">This title is missing content %1$s — pick the complete folder.</string>
+    <string name="pack_choose_wiiu_folder">Choose Wii U folder or archive…</string>
+    <string name="pack_accepted_formats_wiiu">• Wii U: a .wud/.wux disc or a .wua as the base; updates and DLC as a NUS folder (title.tmd + title.tik + .app files), an installed folder (code/content/meta), a one-title .wua, or an archive holding one such folder. Loose .app/.tmd/.tik files need their folder — pick the folder. Nothing is downloaded.</string>
+    <string name="pack_wiiu_unpack_label">Titles in this .wua</string>
+    <plurals name="pack_wiiu_titles_count">
+        <item quantity="one">%1$d title</item>
+        <item quantity="other">%1$d titles</item>
+    </plurals>
 
     <string name="pack_action_pack">Create bundle</string>
     <string name="pack_action_unpack">Unpack</string>

@@ -31,6 +31,9 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.PackPart
 import io.github.cia3ds.jni.PackPartSource
 import io.github.cia3ds.jni.NdsSniffResult
+import io.github.cia3ds.jni.WiiuBundleSource
+import io.github.cia3ds.jni.WiiuFileFolderAccess
+import io.github.cia3ds.jni.WiiuFolderTitle
 import io.github.cia3ds.jni.WiiuOp
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
@@ -56,7 +59,9 @@ import io.github.cia3ds.util.spaceChargeBytes
 import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.wiiuChargedDestBytes
 import io.github.cia3ds.util.WiiuFolderKind
+import io.github.cia3ds.util.ArchiveScan
 import io.github.cia3ds.util.buildWiiuFolderTitle
+import io.github.cia3ds.util.scanArchive
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -1818,11 +1823,18 @@ class DecryptionService : Service() {
             ok <= 0 -> getString(R.string.progress_failed)
             request.mode == PackJobMode.Pack ->
                 getString(R.string.pack_done_name, outputLabel)
-            else -> resources.getQuantityString(
-                R.plurals.pack_unpack_done,
-                request.unpackEntries.size,
-                request.unpackEntries.size,
-            )
+            else -> {
+                val count = if (request.platform == PackPlatform.WiiU) {
+                    request.wiiuUnpackTitles.size
+                } else {
+                    request.unpackEntries.size
+                }
+                resources.getQuantityString(
+                    R.plurals.pack_unpack_done,
+                    count,
+                    count,
+                )
+            }
         }
     }
 
@@ -2135,6 +2147,359 @@ class DecryptionService : Service() {
         }
 
         try {
+            if (request.platform == PackPlatform.WiiU &&
+                request.mode == PackJobMode.Pack) {
+                // The Wii U bundle: one engine call over every
+                // part's title source (disc, folder, archived NUS
+                // folder staged into cache, or single-title .wua),
+                // in slot order. NUS contents verify against their
+                // TMD natively before a byte is written; a refusal
+                // settles as the engine's failure (its log line
+                // names the content). Nothing is downloaded and
+                // keys come from the store at run time.
+                val output = request.output
+                    ?: throw IllegalStateException("bundle job without output")
+                val (cacheBytes, destBytes) =
+                    wiiuPackSpaceCharges(request.wiiuParts)
+                val volumes = resolveSpaceVolumes(this@DecryptionService, output)
+                val spaceCheck = volumes.checkFreeSpace(cacheBytes, destBytes)
+                if (spaceCheck is SpaceCheckResult.Low) {
+                    val err = "space preflight failed: " +
+                        "neededBytes=${spaceCheck.needed} availableBytes=${spaceCheck.available}"
+                    android.util.Log.e(TAG, err)
+                    addLog("ERR: $err")
+                    LogStream.append("ERR: $err")
+                    settleFailure(
+                        DecryptResult.Failure(
+                            getString(
+                                R.string.pack_space_low_error,
+                                formatBytes(spaceCheck.needed),
+                                formatBytes(spaceCheck.available),
+                            ),
+                        ),
+                    )
+                    return
+                }
+                val heldPfds = mutableListOf<android.os.ParcelFileDescriptor>()
+                val stagedDirs = mutableListOf<File>()
+                val stageSessions = mutableListOf<StagedArchiveSession>()
+                fun readStagedSmall(dir: File, name: String): ByteArray? =
+                    try {
+                        val f = File(dir, name)
+                        if (f.isFile && f.length() in 1..1024 * 1024) {
+                            f.readBytes()
+                        } else {
+                            null
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                // Stage one archived title folder whole into cache
+                // (job-owned, deleted in the finally below): every
+                // entry under its prefix extracted beside its
+                // relative path. Null when the archive no longer
+                // scans/extracts as that title.
+                suspend fun stageArchivedTitle(part: WiiuPackPart): File? {
+                    val archiveUri = part.uri ?: return null
+                    val archiveName = withContext(Dispatchers.IO) {
+                        DocumentFile.fromSingleUri(this@DecryptionService, archiveUri)?.name
+                    } ?: part.displayName
+                    val session = StagedArchiveSession()
+                    stageSessions += session
+                    val entries = when (
+                        val scan = scanArchive(
+                            this@DecryptionService, archiveUri, archiveName, session,
+                        )
+                    ) {
+                        is ArchiveScan.Refused -> return null
+                        is ArchiveScan.Entries -> scan.entries
+                    }
+                    val prefix = part.archivePrefix
+                    val dir = File(packTmpRoot, "wiiu-${UUID.randomUUID()}")
+                        .apply { mkdirs() }
+                    stagedDirs += dir
+                    for (entry in entries) {
+                        currentCoroutineContext().ensureActive()
+                        val rel = when {
+                            prefix.isEmpty() -> entry.name
+                            entry.name.startsWith("$prefix/") ->
+                                entry.name.substring(prefix.length + 1)
+                            else -> continue
+                        }
+                        if (rel.isBlank() || rel.endsWith("/")) continue
+                        val dest = File(dir, rel)
+                        dest.parentFile?.mkdirs()
+                        val extracted = extractArchiveEntryToTemp(
+                            this@DecryptionService, archiveUri, archiveName,
+                            entry.index, entry.name,
+                            entrySize = entry.size, kind = entry.kind,
+                            session = session,
+                        )
+                        val tmp = when (extracted) {
+                            is ArchiveExtract.Extracted -> extracted.file
+                            is ArchiveExtract.Refused -> return null
+                        }
+                        withContext(Dispatchers.IO) {
+                            if (!tmp.renameTo(dest)) {
+                                tmp.copyTo(dest, overwrite = true)
+                                tmp.delete()
+                            }
+                        }
+                    }
+                    return dir
+                }
+                try {
+                    val candidates = WiiuKeyStore
+                        .get(this@DecryptionService).candidates()
+                    val sources = mutableListOf<WiiuBundleSource>()
+                    var buildFailure: DecryptResult.Failure? = null
+                    for (part in request.wiiuParts) {
+                        currentCoroutineContext().ensureActive()
+                        addLog("packing ${part.displayName}")
+                        LogStream.append("packing ${part.displayName}")
+                        val source = when (part.kind) {
+                            WiiuPackSourceKind.Disc, WiiuPackSourceKind.Wua -> {
+                                val uri = part.uri
+                                val pfd = uri?.let {
+                                    runCatching {
+                                        contentResolver.openFileDescriptor(it, "r")
+                                    }.getOrNull()
+                                }
+                                if (pfd == null) {
+                                    buildFailure = DecryptResult.Failure(
+                                        "Cannot open input",
+                                    )
+                                    null
+                                } else {
+                                    heldPfds += pfd
+                                    if (part.kind == WiiuPackSourceKind.Disc) {
+                                        WiiuBundleSource.disc(pfd.fd)
+                                    } else {
+                                        WiiuBundleSource.wua(pfd.fd)
+                                    }
+                                }
+                            }
+                            WiiuPackSourceKind.Folder -> {
+                                val treeUri = part.treeUri
+                                val folderKind = part.folderKind
+                                val title = if (treeUri == null || folderKind == null) {
+                                    null
+                                } else {
+                                    withContext(Dispatchers.IO) {
+                                        buildWiiuFolderTitle(
+                                            this@DecryptionService, treeUri, folderKind,
+                                        )
+                                    }
+                                }
+                                if (title == null) {
+                                    buildFailure = DecryptResult.Failure(
+                                        getString(R.string.wiiu_folder_not_title),
+                                    )
+                                    null
+                                } else {
+                                    WiiuBundleSource.folder(title)
+                                }
+                            }
+                            WiiuPackSourceKind.ArchivedFolder -> {
+                                val stagedDir = stageArchivedTitle(part)
+                                if (stagedDir == null) {
+                                    buildFailure = DecryptResult.Failure(
+                                        getString(R.string.pack_wiiu_refuse_corrupt),
+                                    )
+                                    null
+                                } else {
+                                    val access = WiiuFileFolderAccess(stagedDir)
+                                    val title = if (File(stagedDir, "title.tmd").isFile) {
+                                        val tmd = readStagedSmall(stagedDir, "title.tmd")
+                                        val ticket = readStagedSmall(stagedDir, "title.tik")
+                                            ?: readStagedSmall(stagedDir, "cetk")
+                                        if (tmd == null) {
+                                            null
+                                        } else {
+                                            WiiuFolderTitle.nus(access, tmd, ticket)
+                                        }
+                                    } else {
+                                        WiiuFolderTitle.plain(access, dirs = access.dirs())
+                                    }
+                                    if (title == null) {
+                                        buildFailure = DecryptResult.Failure(
+                                            getString(R.string.pack_wiiu_refuse_corrupt),
+                                        )
+                                        null
+                                    } else {
+                                        WiiuBundleSource.folder(title)
+                                    }
+                                }
+                            }
+                        }
+                        if (buildFailure != null) break
+                        source?.let { sources += it }
+                    }
+                    val failure = buildFailure
+                    if (failure != null) {
+                        settleFailure(failure)
+                        return
+                    }
+                    val totalWeight = request.wiiuParts.sumOf {
+                        it.sizeBytes.coerceAtLeast(0L)
+                    }.coerceAtLeast(1L)
+                    val (result, _) = collectFlow(
+                        engine.wiiuBundleToWuaAsFlow(
+                            output = output,
+                            sources = sources,
+                            candidates = candidates.keys,
+                            titleIds = candidates.titleIds,
+                        ),
+                    ) { pct, _ ->
+                        publishPack(
+                            pct,
+                            getString(R.string.pack_packing_part, request.displayName),
+                        )
+                    }
+                    when (result) {
+                        is DecryptResult.Success -> {
+                            val label = DocumentFile.fromSingleUri(
+                                this@DecryptionService, output,
+                            )?.name ?: request.displayName
+                            settleSuccess(label)
+                        }
+                        is DecryptResult.Cancelled ->
+                            throw CancellationException()
+                        else -> settleFailure(result)
+                    }
+                } finally {
+                    for (pfd in heldPfds) {
+                        runCatching { pfd.close() }
+                    }
+                    for (dir in stagedDirs) {
+                        dir.deleteRecursively()
+                    }
+                    stageSessions.forEach { runCatching { it.close() } }
+                }
+                return
+            }
+            if (request.platform == PackPlatform.WiiU &&
+                request.mode == PackJobMode.Unpack) {
+                // The Wii U unpack: each checked title written as
+                // its own single-title .wua into the picked tree,
+                // one engine call per title (finished files kept
+                // on any failure; only the title being written is
+                // taken back -- the 3DS unpack's rule).
+                val bundleUri = request.bundleUri
+                val treeUri = request.tree
+                if (bundleUri == null || treeUri == null) {
+                    settleFailure(
+                        DecryptResult.Failure(
+                            getString(R.string.pack_error_create_file),
+                        ),
+                    )
+                    return
+                }
+                run {
+                    val selectedBytes = request.wiiuUnpackTitles.fold(0L) { acc, t ->
+                        saturatingAdd(acc, t.dataBytes.coerceAtLeast(0L))
+                    }
+                    val volumes = resolveSpaceVolumes(this@DecryptionService, treeUri)
+                    val check = volumes.checkFreeSpace(0L, selectedBytes)
+                    if (check is SpaceCheckResult.Low) {
+                        settleFailure(
+                            DecryptResult.Failure(
+                                getString(
+                                    R.string.pack_unpack_space_low_error,
+                                    formatBytes(check.needed),
+                                    formatBytes(check.available),
+                                ),
+                            ),
+                        )
+                        return
+                    }
+                }
+                val treeDoc = DocumentFile.fromTreeUri(this@DecryptionService, treeUri)
+                if (treeDoc == null) {
+                    settleFailure(
+                        DecryptResult.Failure(
+                            getString(R.string.pack_error_create_file),
+                        ),
+                    )
+                    return
+                }
+                val existingNames = listedOutNames(this@DecryptionService, treeDoc)
+                val usedNames = mutableSetOf<String>()
+                val totalWeight = request.wiiuUnpackTitles.fold(0L) { acc, t ->
+                    saturatingAdd(acc, t.dataBytes.coerceAtLeast(0L))
+                }.coerceAtLeast(1L)
+                var weightsDone = 0L
+                fun unpackPercent(sliceDone: Long): Int {
+                    val pct = (saturatingMul(
+                        saturatingAdd(weightsDone, sliceDone), 100L,
+                    ) / totalWeight).coerceIn(0L, 100L).toInt()
+                    return pct.coerceAtLeast(lastPercent.coerceAtLeast(0))
+                }
+                for (titleReq in request.wiiuUnpackTitles) {
+                    currentCoroutineContext().ensureActive()
+                    val fileName = resolveBatchOutputName(
+                        sanitiseUnpackFileName("${titleReq.root}.wua"),
+                        usedNames,
+                        existingNames,
+                    )
+                    val outFile = treeDoc.createFile(
+                        "application/octet-stream", fileName,
+                    )
+                    if (outFile == null) {
+                        settleFailure(
+                            DecryptResult.Failure(
+                                getString(R.string.pack_error_create_file),
+                            ),
+                        )
+                        return
+                    }
+                    val actualName = outFile.name ?: fileName
+                    actualName.lowercase(Locale.ROOT).let { usedNames.add(it) }
+                    currentUnpackUri = outFile.uri
+                    addLog("unpacking $actualName")
+                    LogStream.append("unpacking $actualName")
+                    publishPack(
+                        unpackPercent(0),
+                        getString(R.string.pack_unpacking_entry, actualName),
+                    )
+                    val entrySize = titleReq.dataBytes.coerceAtLeast(0L)
+                    val (result, _) = collectFlow(
+                        engine.wiiuUnpackWuaAsFlow(
+                            input = bundleUri,
+                            output = outFile.uri,
+                            root = titleReq.root,
+                        ),
+                    ) { pct, _ ->
+                        publishPack(
+                            unpackPercent(
+                                saturatingMul(
+                                    entrySize,
+                                    pct.coerceIn(0, 100).toLong(),
+                                ) / 100,
+                            ),
+                            getString(R.string.pack_unpacking_entry, actualName),
+                        )
+                    }
+                    when (result) {
+                        is DecryptResult.Success -> {
+                            completedUnpackNames += actualName
+                            currentUnpackUri = null
+                            weightsDone = saturatingAdd(weightsDone, entrySize)
+                            currentCoroutineContext().ensureActive()
+                        }
+                        is DecryptResult.Cancelled ->
+                            throw CancellationException()
+                        else -> {
+                            settleFailure(result)
+                            return
+                        }
+                    }
+                }
+                settleSuccess(request.displayName)
+                return
+            }
             if (request.mode == PackJobMode.Pack) {
                 val output = request.output
                     ?: throw IllegalStateException("bundle job without output")

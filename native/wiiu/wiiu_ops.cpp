@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <memory>
 #include <utility>
 
 #include <mbedtls/sha256.h>
@@ -551,82 +552,12 @@ void wuaWrite(const void *data, size_t length, void *ctxPtr) {
 int processWua(int inFd, int outFd,
                const std::vector<WiiuCandidate> &candidates,
                const WiiuKey &commonKey, const WiiuEnv &env) {
-    OpenDisc disc;
-    WiiuReadStatus st = disc.image.open(inFd);
-    if (st == WiiuReadStatus::IoError) return kWiiuIo;
-    if (st == WiiuReadStatus::Corrupt) return kWiiuCorrupt;
-
-    /* Match keys exactly as the probe does, on this one image:
-     * detect, prove a disc key candidate (keeping its partition
-     * table), then load SI + tickets and a title key for every GM
-     * title (32 when any title has none). */
-    WiiuDetect det = wiiuDetect(disc.image, disc.productCode,
-                                disc.regionHint);
-    if (det == WiiuDetect::NotWiiu) return kWiiuNotWiiu;
-    if (det == WiiuDetect::Corrupt) return kWiiuCorrupt;
-
-    int discIdx = -1;
-    std::vector<WiiuPartition> partitions;
-    int rc = findDiscKey(disc.image, candidates, env, discIdx, &partitions);
-    if (rc != 0) return rc; /* 31 no disc key, 34 proven-but-malformed */
-
-    rc = loadProvenDisc(disc, candidates[discIdx].key,
-                        std::move(partitions), env);
+    WiiuPreparedBundle bundle;
+    int rc = wiiuPrepareDisc(inFd, candidates, commonKey, env, bundle);
     if (rc != 0) return rc;
-    for (size_t gi = 0; gi < disc.gms.size(); gi++) {
-        GmVolume &gm = disc.gms[gi];
-        GmKeyMatch match;
-        int mrc = matchGmTitle(disc, gm, candidates, commonKey, env, match);
-        if (mrc != 0) return mrc; /* 32 no key for this title, 13/33/34 */
-        int lrc = loadMatchedGm(disc, gm, match.titleKey);
-        if (lrc != 0) return lrc;
-    }
-
-    /* Prepare every GM title for the one WUA writer. The folder
-     * name comes from code/app.xml (title_id/title_version as hex,
-     * Cemu TitleInfo.cpp), falling back to TMD then ticket. */
-    std::vector<WiiuPreparedTitle> prepared;
-    prepared.reserve(disc.gms.size());
-    for (auto &gm : disc.gms) {
-        if (env.isCancelled()) return kWiiuCancelled;
-        WiiuPreparedTitle title;
-        title.folderId = gm.hasTmd ? gm.tmd.titleId : gm.ticket.titleId;
-        title.folderVersion =
-            gm.hasTmd ? gm.tmd.version : gm.ticket.version;
-        title.dataBytes = wiiuFstDataBytes(gm.fst, nullptr);
-        WiiuClusterSource source =
-            wiiuDiscClusterSource(disc.image, gm.fst);
-        std::vector<uint8_t> appData;
-        bool found = false;
-        int erc = wiiuExtractFile(source, gm.fst, "code/app.xml",
-                                  256 * 1024, env, appData, found);
-        if (erc == kWiiuCancelled) return kWiiuCancelled;
-        if (erc == 0 && found) {
-            WiiuAppXmlIdentity appIds = wiiuParseAppXml(appData);
-            if (appIds.hasTitleId) title.folderId = appIds.titleId;
-            if (appIds.hasVersion) title.folderVersion = appIds.version;
-        }
-
-        /* Each file's stream binds its FST entry here, where the
-         * entry is in hand; the writer never searches by path. */
-        GmVolume *gmPtr = &gm;
-        for (const WiiuFileEntry *entry : wiiuSortedFiles(gm.fst)) {
-            WiiuPreparedFile file;
-            file.path = entry->path;
-            file.stream = [source, gmPtr, entry](
-                              const WiiuEnv &streamEnv,
-                              const std::function<bool(const uint8_t *,
-                                                       size_t)> &sink) {
-                return wiiuStreamFile(source, gmPtr->fst, *entry, streamEnv,
-                                      sink);
-            };
-            title.files.push_back(std::move(file));
-        }
-        prepared.push_back(std::move(title));
-    }
-
-    return wiiuWriteWua(outFd, prepared, env);
+    return wiiuWriteWua(outFd, bundle.titles, env);
 }
+
 
 /* ---------------- WUD -> WUX ---------------- */
 
@@ -849,6 +780,93 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
 }
 
 } // namespace
+
+int wiiuPrepareDisc(int inFd,
+                    const std::vector<WiiuCandidate> &candidates,
+                    const WiiuKey &commonKey, const WiiuEnv &env,
+                    WiiuPreparedBundle &out) {
+    auto discOwned = std::make_unique<OpenDisc>();
+    OpenDisc &disc = *discOwned;
+    WiiuReadStatus st = disc.image.open(inFd);
+    if (st == WiiuReadStatus::IoError) return kWiiuIo;
+    if (st == WiiuReadStatus::Corrupt) return kWiiuCorrupt;
+
+    /* Match keys exactly as the probe does, on this one image:
+     * detect, prove a disc key candidate (keeping its partition
+     * table), then load SI + tickets and a title key for every GM
+     * title (32 when any title has none). */
+    WiiuDetect det = wiiuDetect(disc.image, disc.productCode,
+                                disc.regionHint);
+    if (det == WiiuDetect::NotWiiu) return kWiiuNotWiiu;
+    if (det == WiiuDetect::Corrupt) return kWiiuCorrupt;
+
+    int discIdx = -1;
+    std::vector<WiiuPartition> partitions;
+    int rc = findDiscKey(disc.image, candidates, env, discIdx, &partitions);
+    if (rc != 0) return rc; /* 31 no disc key, 34 proven-but-malformed */
+
+    rc = loadProvenDisc(disc, candidates[discIdx].key,
+                        std::move(partitions), env);
+    if (rc != 0) return rc;
+    for (size_t gi = 0; gi < disc.gms.size(); gi++) {
+        GmVolume &gm = disc.gms[gi];
+        GmKeyMatch match;
+        int mrc = matchGmTitle(disc, gm, candidates, commonKey, env, match);
+        if (mrc != 0) return mrc; /* 32 no key for this title, 13/33/34 */
+        int lrc = loadMatchedGm(disc, gm, match.titleKey);
+        if (lrc != 0) return lrc;
+    }
+
+    /* Prepare every GM title for the one WUA writer. The folder
+     * name comes from code/app.xml (title_id/title_version as hex,
+     * Cemu TitleInfo.cpp), falling back to TMD then ticket. */
+    out.titles.reserve(disc.gms.size());
+    for (auto &gm : disc.gms) {
+        if (env.isCancelled()) return kWiiuCancelled;
+        WiiuPreparedTitle title;
+        title.folderId = gm.hasTmd ? gm.tmd.titleId : gm.ticket.titleId;
+        title.folderVersion =
+            gm.hasTmd ? gm.tmd.version : gm.ticket.version;
+        title.dataBytes = wiiuFstDataBytes(gm.fst, nullptr);
+        WiiuClusterSource source =
+            wiiuDiscClusterSource(disc.image, gm.fst);
+        std::vector<uint8_t> appData;
+        bool found = false;
+        int erc = wiiuExtractFile(source, gm.fst, "code/app.xml",
+                                  256 * 1024, env, appData, found);
+        if (erc == kWiiuCancelled) return kWiiuCancelled;
+        if (erc == 0 && found) {
+            WiiuAppXmlIdentity appIds = wiiuParseAppXml(appData);
+            if (appIds.hasTitleId) title.folderId = appIds.titleId;
+            if (appIds.hasVersion) title.folderVersion = appIds.version;
+        }
+
+        /* Each file's stream binds its FST entry here, where the
+         * entry is in hand; the writer never searches by path. */
+        GmVolume *gmPtr = &gm;
+        for (const WiiuFileEntry *entry : wiiuSortedFiles(gm.fst)) {
+            WiiuPreparedFile file;
+            file.path = entry->path;
+            file.stream = [source, gmPtr, entry](
+                              const WiiuEnv &streamEnv,
+                              const std::function<bool(const uint8_t *,
+                                                       size_t)> &sink) {
+                return wiiuStreamFile(source, gmPtr->fst, *entry, streamEnv,
+                                      sink);
+            };
+            title.files.push_back(std::move(file));
+        }
+        out.titles.push_back(std::move(title));
+    }
+
+    /* The opened disc must outlive every stream callback bound
+     * above (each borrows its GmVolume by pointer); the bundle
+     * carries it until the write is done. */
+    std::shared_ptr<OpenDisc> owned(discOwned.release());
+    out.keepAlive.push_back([owned] {});
+    return 0;
+}
+
 
 /* The one WUA writer (see wiiu_ops.h): every prepared title under
  * its own `<titleId>_v<version>/` root, files streamed in the

@@ -80,7 +80,14 @@ import io.github.cia3ds.service.PackPartRequest
 import io.github.cia3ds.service.PackPlatform
 import io.github.cia3ds.service.PackState
 import io.github.cia3ds.service.UnpackEntryRequest
+import io.github.cia3ds.jni.WiiuProbe
+import io.github.cia3ds.jni.WiiuProbeState
+import io.github.cia3ds.jni.WuaTitleInfo
+import io.github.cia3ds.service.WiiuPackPart
+import io.github.cia3ds.service.WiiuPackSourceKind
+import io.github.cia3ds.service.WiiuUnpackTitleRequest
 import io.github.cia3ds.service.packSpaceCharges
+import io.github.cia3ds.service.wiiuPackSpaceCharges
 import io.github.cia3ds.service.unpackSpaceCharges
 import io.github.cia3ds.util.BundleVerdict
 import io.github.cia3ds.util.ChooseKind
@@ -111,7 +118,15 @@ import io.github.cia3ds.util.isDsiWareTitleId
 import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isNoSpaceError
 import io.github.cia3ds.util.isPackRomName
+import io.github.cia3ds.util.WiiuFolderKind
+import io.github.cia3ds.util.WiiuFolderPrep
+import io.github.cia3ds.util.classifyWiiuPartSlot
+import io.github.cia3ds.util.isWiiuImageName
 import io.github.cia3ds.util.matchParts
+import io.github.cia3ds.util.matchWiiuParts
+import io.github.cia3ds.util.prepareWiiuFolder
+import io.github.cia3ds.util.wiiuTitleKind
+import io.github.cia3ds.wiiu.WiiuKeyStore
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.scanArchive
 import io.github.cia3ds.util.suggestedBundleFileName
@@ -165,6 +180,16 @@ data class PackPartInfo(
     // copy the native engine stages. False for archive parts
     // and regular-file parts.
     val inputNeedsStaging: Boolean = false,
+    // The Wii U source this part rebuilds its title from at run
+    // time (null on every 3DS part): its kind, the document or
+    // tree behind it, and for an archived title folder the entry
+    // prefix and staged byte charge the job's preflight uses.
+    val wiiuKind: WiiuPackSourceKind? = null,
+    val wiiuUri: Uri? = null,
+    val wiiuTreeUri: Uri? = null,
+    val wiiuFolderKind: WiiuFolderKind? = null,
+    val wiiuArchivePrefix: String = "",
+    val wiiuStagedBytes: Long = 0L,
 ) {
     fun toMatchPart(): MatchPart = MatchPart(
         titleId = titleId,
@@ -227,6 +252,32 @@ data class BundlePickState(
     }
 }
 
+// A picked .wua (unpack mode): its listed titles (one row per
+// title root) and the checked map over them, all checked at
+// first. Each checked title unpacks into its own single-title
+// .wua (the 3DS bundle unpack's per-entry shape, per title).
+data class WuaPickState(
+    val uri: Uri,
+    val displayName: String,
+    val sizeBytes: Long,
+    val titles: List<WuaTitleInfo>,
+    val selected: SnapshotStateMap<Int, Boolean>,
+) {
+    var selectedCount by mutableStateOf(selected.values.count { it })
+        private set
+
+    val allSelected: Boolean get() = titles.isNotEmpty() &&
+        selectedCount == titles.size
+
+    fun setSelected(index: Int, checked: Boolean) {
+        val was = selected[index] == true
+        selected[index] = checked
+        if (was != checked) {
+            selectedCount += if (checked) 1 else -1
+        }
+    }
+}
+
 // A low-space warning's charge snapshot: the built request is
 // kept whole, so Continue starts exactly what was charged.
 data class PackPendingSpace(
@@ -248,6 +299,7 @@ sealed interface PackPendingStart {
 private sealed interface PickOutcome {
     data class Part(val info: PackPartInfo) : PickOutcome
     data class Bundle(val bundle: BundlePickState) : PickOutcome
+    data class WuaBundle(val bundle: WuaPickState) : PickOutcome
     data class Refused(val message: String) : PickOutcome
 }
 
@@ -269,6 +321,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
 
     // Non-null in unpack mode (a bundle pick replaces collect).
     var bundle by mutableStateOf<BundlePickState?>(null)
+
+    // Non-null in Wii U unpack mode (a multi-title .wua pick
+    // replaces collect the same way).
+    var wuaBundle by mutableStateOf<WuaPickState?>(null)
 
     // The selection generation: bumped on every change to what
     // a start would pack or unpack (a part landing in any slot,
@@ -345,11 +401,29 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     val preStartBusy: Boolean
         get() = checkingSpace || pendingStart != null
 
-    fun matchOutcome(): MatchOutcome = matchParts(
-        baseSlot.part?.toMatchPart(),
-        updateSlot.part?.toMatchPart(),
-        dlcSlots.mapNotNull { it.part?.toMatchPart() },
-    )
+    fun matchOutcome(): MatchOutcome =
+        if (platform == PackPlatform.WiiU) {
+            val dlcs = dlcSlots.mapNotNull { it.part }
+            if (dlcs.size > 1) {
+                MatchOutcome.Refused(
+                    io.github.cia3ds.util.Refusal(
+                        RefusalKind.WiiuSecondDlc, dlcs[1].titleId,
+                    ),
+                )
+            } else {
+                matchWiiuParts(
+                    baseSlot.part?.titleId,
+                    updateSlot.part?.titleId,
+                    dlcs.firstOrNull()?.titleId,
+                )
+            }
+        } else {
+            matchParts(
+                baseSlot.part?.toMatchPart(),
+                updateSlot.part?.toMatchPart(),
+                dlcSlots.mapNotNull { it.part?.toMatchPart() },
+            )
+        }
 
     private fun slotById(id: Int): PackSlotState? =
         listOf(baseSlot, updateSlot).plus(dlcSlots).firstOrNull { it.id == id }
@@ -519,6 +593,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         dlcSlots.toList().forEach { resetSlot(it) }
         dlcSlots.clear()
         bundle = null
+        wuaBundle = null
         platform = null
         dropPendingStart()
         dropPendingLowSpace()
@@ -553,6 +628,19 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         packLaunched = false
     }
 
+    fun clearWuaBundle() {
+        clearBundle()
+    }
+
+    fun setWuaSelected(index: Int, checked: Boolean) {
+        wuaBundle?.setSelected(index, checked)
+        dropPendingStart()
+        dropPendingLowSpace()
+        bumpSelectionGeneration()
+        clearTerminalMirror()
+        packLaunched = false
+    }
+
     fun clearBundle() {
         bumpSelectionGeneration()
         slotJobs.values.forEach { it.cancel() }
@@ -567,6 +655,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         resetSlot(updateSlot)
         dlcSlots.toList().forEach { resetSlot(it) }
         bundle = null
+        wuaBundle = null
         platform = null
         dropPendingStart()
         dropPendingLowSpace()
@@ -679,6 +768,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                             installPart(slot, outcome.info, coroutineContext[Job])
                         is PickOutcome.Bundle ->
                             installBundle(outcome.bundle, coroutineContext[Job])
+                        is PickOutcome.WuaBundle ->
+                            installWuaBundle(outcome.bundle, coroutineContext[Job])
                     }
                     // Adopt this job's own landing bumps (a fresh
                     // base or bundle superseding): the next file in
@@ -716,6 +807,22 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // because a landed part changes what a start would pack
         // even though an update/DLC landing must not bump any
         // slot's pick generation.
+        // One platform per selection: a Wii U part over a 3DS
+        // selection (or the reverse) refuses on its origin slot
+        // instead of landing beside titles it can never bundle
+        // with. The platform null case (first part) takes the
+        // part's own platform below.
+        val partIsWiiu = info.wiiuKind != null
+        val platformClash = (platform == PackPlatform.WiiU && !partIsWiiu) ||
+            (platform == PackPlatform.ThreeDs && partIsWiiu)
+        if (platformClash) {
+            val msg = appContext.getString(R.string.pack_wiiu_refuse_mixed)
+            slot.error = msg
+            appendPackLogLine(msg)
+            closePartSession(info)
+            return
+        }
+        if (partIsWiiu) platform = PackPlatform.WiiU
         dropPendingStart()
         dropPendingLowSpace()
         bumpSelectionGeneration()
@@ -725,7 +832,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // part whose high classifies to nothing (a demo, a
         // missing ID, ...) stays in the slot it was picked for,
         // where the matcher's refusal already reads for it.
-        val target = classifyPartSlot(info.titleId) ?: when (slot) {
+        val classifier = if (partIsWiiu) {
+            classifyWiiuPartSlot(info.titleId)
+        } else {
+            classifyPartSlot(info.titleId)
+        }
+        val target = classifier ?: when (slot) {
             baseSlot -> PartSlot.Base
             updateSlot -> PartSlot.Update
             else -> PartSlot.Dlc
@@ -756,7 +868,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     dlcSlots.clear()
                 }
                 bundle = null
-                platform = PackPlatform.ThreeDs
+                wuaBundle = null
+                platform = if (partIsWiiu) PackPlatform.WiiU else PackPlatform.ThreeDs
                 // A landed part supersedes a refusal the origin
                 // slot is still showing from earlier in this
                 // batch: without this the valid selection reads
@@ -796,11 +909,28 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // bundle-mode screen never renders, and clearing
                 // the bundle later would discard it unseen.
                 bundle = null
+                wuaBundle = null
                 updateSlot.error = null
                 updateSlot.part = info
                 refreshEmptyDlcSlot()
             }
             PartSlot.Dlc -> {
+                // Wii U carries one DLC title (Cemu mounts only
+                // the first AOC title): a second DLC landing
+                // beside a filled one refuses on its origin slot
+                // instead of landing as a tile nothing reads.
+                if (partIsWiiu &&
+                    dlcSlots.any { it.part != null }) {
+                    val existing = dlcSlots.firstNotNullOf { it.part }
+                    val msg = appContext.getString(
+                        R.string.pack_wiiu_refuse_second_dlc_not_added,
+                        upperTitleId(existing.titleId),
+                    )
+                    slot.error = msg
+                    appendPackLogLine(msg)
+                    closePartSession(info)
+                    return
+                }
                 // Several DLC selectors stay: a landed DLC fills
                 // the trailing empty selector (the one it was
                 // picked from when that is where it lands; its
@@ -827,6 +957,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // a landed DLC is visible in collect mode, never
                 // trapped under a bundle picked earlier.
                 bundle = null
+                wuaBundle = null
                 dlcSlot.error = null
                 dlcSlot.part = info
                 refreshEmptyDlcSlot()
@@ -863,6 +994,30 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         packLaunched = false
     }
 
+    // A multi-title .wua pick replaces collect with its unpack
+    // list, the bundle twin: slots reset, platform Wii U.
+    private fun installWuaBundle(picked: WuaPickState, exceptJob: Job? = null) {
+        dropPendingStart()
+        dropPendingLowSpace()
+        bumpSelectionGeneration()
+        val selfSlotId = slotJobs.entries
+            .firstOrNull { it.value === exceptJob }?.key
+        slotJobs.values.forEach { if (it !== exceptJob) it.cancel() }
+        slotJobs.clear()
+        if (selfSlotId != null && exceptJob != null) {
+            slotJobs[selfSlotId] = exceptJob
+        }
+        resetSlot(baseSlot, exceptJob)
+        resetSlot(updateSlot, exceptJob)
+        dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
+        dlcSlots.clear()
+        bundle = null
+        platform = PackPlatform.WiiU
+        wuaBundle = picked
+        clearTerminalMirror()
+        packLaunched = false
+    }
+
     private fun refused(resId: Int, vararg args: Any): PickOutcome.Refused =
         PickOutcome.Refused(appContext.getString(resId, *args))
 
@@ -880,6 +1035,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             doc?.length()?.takeIf { it > 0 } ?: -1L
         }.getOrDefault(-1L)
 
+        // A .wua before the bundle-name route below: an incoming
+        // delivery forwards here with knownBundle set, and a .wua
+        // must still reach its own lister, never the 3DS one.
+        if (name.lowercase(Locale.ROOT).endsWith(".wua")) {
+            return resolveWuaIo(uri, name, size)
+        }
         // A bundle opens the unpack list whatever chooser picked
         // it: every chooser accepts every part type (installPart
         // sorts parts into their slots; a bundle has no slot).
@@ -903,7 +1064,21 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             engine.isBundlePrefix(uri)
         }.getOrDefault(false)
         if (prefix) return resolveBundleIo(uri, name, size)
-        if (name.isArchiveName()) return resolveArchiveIo(uri, name)
+        // Wii U picks by name before the 3DS routes: a .wua lists
+        // (or lands as a one-title part), a disc image probes as a
+        // disc, and an archive holding one NUS title folder lands
+        // as that title (staged whole by the job). None of them
+        // reaches the 3DS preview/sniff below.
+        if (name.isWiiuImageName()) {
+            return resolveWiiuDiscIo(uri, name, size)
+        }
+        if (name.isArchiveName()) {
+            val wiiuArchive = runCatchingCancellable {
+                resolveWiiuArchiveIo(uri, name, size)
+            }.getOrNull()
+            if (wiiuArchive != null) return wiiuArchive
+            return resolveArchiveIo(uri, name)
+        }
         if (name.isNdsRomName()) return refused(R.string.pack_refuse_nds)
 
         // One preview sniff settles the part: its native side runs
@@ -1065,6 +1240,373 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // A session still owned by a landed part is closed when the
     // part is replaced or cleared (closePartSession), or here when
     // its pick lands stale and is dropped (resolvePicks).
+    // The no-ticket refusal for one Wii U slot kind (the brief's
+    // wording): a NUS title with neither its ticket nor a
+    // TID-matched title key in the store can never decrypt.
+    private fun wiiuTicketRefusal(titleId: String): PickOutcome.Refused =
+        refused(
+            when (classifyWiiuPartSlot(titleId)) {
+                PartSlot.Update -> R.string.pack_wiiu_refuse_ticket_update
+                PartSlot.Dlc -> R.string.pack_wiiu_refuse_ticket_dlc
+                else -> R.string.pack_wiiu_refuse_ticket_base
+            },
+        )
+
+    private fun wiiuPartInfo(
+        source: BatchSource,
+        displayName: String,
+        sizeBytes: Long,
+        titleId: String,
+        version: Int,
+        container: String,
+        alreadyDecrypted: Boolean,
+        gameName: String?,
+        kind: WiiuPackSourceKind,
+        uri: Uri?,
+        treeUri: Uri?,
+        folderKind: WiiuFolderKind?,
+        archivePrefix: String = "",
+        stagedBytes: Long = 0L,
+    ): PackPartInfo = PackPartInfo(
+        source = source,
+        displayName = displayName,
+        sizeBytes = sizeBytes,
+        titleId = titleId,
+        kind = wiiuTitleKind(titleId),
+        version = version.toString(),
+        alreadyDecrypted = alreadyDecrypted,
+        container = container,
+        ncchVersion = 0,
+        contentSize = sizeBytes,
+        gameName = gameName?.takeIf { it.isNotBlank() },
+        icon = null,
+        wiiuKind = kind,
+        wiiuUri = uri,
+        wiiuTreeUri = treeUri,
+        wiiuFolderKind = folderKind,
+        wiiuArchivePrefix = archivePrefix,
+        wiiuStagedBytes = stagedBytes,
+    )
+
+    // A .wua pick: more than one title opens the unpack list; a
+    // single title lands as a part the slots sort by its ID.
+    private suspend fun resolveWuaIo(
+        uri: Uri,
+        name: String,
+        size: Long,
+    ): PickOutcome {
+        val titles = Cia3ds.get(appContext).wiiuListWua(uri)
+            ?: return refused(R.string.pack_wiiu_refuse_not_wua)
+        if (titles.isEmpty()) {
+            return refused(R.string.pack_wiiu_refuse_not_wua)
+        }
+        if (titles.size > 1) {
+            val selected = mutableStateMapOf<Int, Boolean>()
+            titles.indices.forEach { selected[it] = true }
+            return PickOutcome.WuaBundle(
+                WuaPickState(uri, name, size, titles, selected),
+            )
+        }
+        val title = titles.single()
+        return PickOutcome.Part(
+            wiiuPartInfo(
+                source = BatchSource.Direct(uri),
+                displayName = name,
+                sizeBytes = title.dataBytes,
+                titleId = title.titleId,
+                version = title.version,
+                container = "wua",
+                alreadyDecrypted = true,
+                gameName = title.name.ifBlank { title.shortName },
+                kind = WiiuPackSourceKind.Wua,
+                uri = uri,
+                treeUri = null,
+                folderKind = null,
+            ),
+        )
+    }
+
+    // A disc image pick: probe with the key store's candidates
+    // (the Decrypt tab's matching); a ready one-GM disc lands as
+    // the base part, every other settled state refuses with its
+    // reason instead of landing a tile the job would fail.
+    private suspend fun resolveWiiuDiscIo(
+        uri: Uri,
+        name: String,
+        size: Long,
+    ): PickOutcome {
+        val engine = Cia3ds.get(appContext)
+        val candidates = WiiuKeyStore.get(appContext).candidates()
+        val info = when (
+            val probe = engine.wiiuProbe(uri, candidates.keys, candidates.titleIds)
+        ) {
+            is WiiuProbe.Parsed -> probe.info
+            is WiiuProbe.Failed -> return refused(R.string.pack_wiiu_refuse_corrupt)
+        }
+        return when {
+            info.state == WiiuProbeState.Ready && info.titles.size == 1 -> {
+                val title = info.titles.single()
+                PickOutcome.Part(
+                    wiiuPartInfo(
+                        source = BatchSource.Direct(uri),
+                        displayName = name,
+                        sizeBytes = if (size >= 0) size else info.fileSize,
+                        titleId = title.titleId,
+                        version = title.version,
+                        container = info.container.name.lowercase(Locale.ROOT),
+                        alreadyDecrypted = false,
+                        gameName = title.name.ifBlank { title.shortName },
+                        kind = WiiuPackSourceKind.Disc,
+                        uri = uri,
+                        treeUri = null,
+                        folderKind = null,
+                    ),
+                )
+            }
+            info.state == WiiuProbeState.Ready ->
+                refused(R.string.pack_wiiu_refuse_multi_gm)
+            info.state == WiiuProbeState.NoDiscKey ->
+                refused(R.string.pack_wiiu_refuse_no_disc_key)
+            info.state == WiiuProbeState.NoTitleKey ->
+                refused(R.string.pack_wiiu_refuse_no_title_key)
+            else -> refused(R.string.pack_wiiu_refuse_corrupt)
+        }
+    }
+
+    // A picked title folder (the folder chooser's twin of
+    // resolvePickIo): detect, probe with the store's candidates,
+    // land the same part shape. Installed folders need no keys;
+    // a NUS folder without ticket or TID-matched key refuses
+    // with the ticket wording for its slot.
+    fun resolveWiiuFolder(treeUri: Uri, slotId: Int) {
+        val slot = slotById(slotId) ?: return
+        val pickGeneration = slot.generation
+        slot.error = null
+        slot.loading = true
+        clearTerminalMirror()
+        packLaunched = false
+        slotJobs[slotId]?.cancel()
+        slotJobs[slotId] = viewModelScope.launch {
+            try {
+                val outcome = try {
+                    withContext(Dispatchers.IO) {
+                        resolveWiiuFolderIo(treeUri)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Wii U folder pick resolution failed", t)
+                    null
+                }
+                if (slot.generation != pickGeneration) return@launch
+                when (outcome) {
+                    null -> {
+                        val msg = appContext.getString(
+                            R.string.wiiu_folder_probe_failed,
+                        )
+                        slot.error = msg
+                        appendPackLogLine(msg)
+                    }
+                    is PickOutcome.Refused -> {
+                        slot.error = outcome.message
+                        appendPackLogLine(outcome.message)
+                    }
+                    is PickOutcome.Part ->
+                        installPart(slot, outcome.info, coroutineContext[Job])
+                    else -> Unit
+                }
+            } finally {
+                if (slotJobs[slotId] === coroutineContext[Job]) {
+                    slot.loading = false
+                }
+            }
+        }
+    }
+
+    private suspend fun resolveWiiuFolderIo(treeUri: Uri): PickOutcome {
+        val engine = Cia3ds.get(appContext)
+        val prep = runCatchingCancellable {
+            prepareWiiuFolder(appContext, treeUri)
+        }.getOrNull() ?: return refused(R.string.wiiu_folder_probe_failed)
+        val title = when (prep) {
+            is WiiuFolderPrep.Title -> prep
+            WiiuFolderPrep.NotTitle ->
+                return refused(R.string.wiiu_folder_not_title)
+            WiiuFolderPrep.SeveralTitles ->
+                return refused(R.string.wiiu_folder_pick_one)
+            WiiuFolderPrep.Failed ->
+                return refused(R.string.wiiu_folder_probe_failed)
+        }
+        val candidates = WiiuKeyStore.get(appContext).candidates()
+        val info = when (
+            val probe = engine.wiiuProbeFolder(
+                title.title, candidates.keys, candidates.titleIds,
+            )
+        ) {
+            is WiiuProbe.Parsed -> probe.info
+            is WiiuProbe.Failed ->
+                return refused(R.string.wiiu_folder_probe_failed)
+        }
+        if (info.state != WiiuProbeState.Ready || info.titles.isEmpty()) {
+            if (info.state == WiiuProbeState.NoTitleKey &&
+                title.kind == WiiuFolderKind.Nus) {
+                val ticket = title.title.ticket
+                if (ticket == null || ticket.isEmpty()) {
+                    val tid = info.titles.firstOrNull()?.titleId
+                    if (!tid.isNullOrBlank()) return wiiuTicketRefusal(tid)
+                }
+            }
+            return refused(
+                if (info.state == WiiuProbeState.NoTitleKey) {
+                    R.string.pack_wiiu_refuse_no_title_key
+                } else {
+                    R.string.pack_wiiu_refuse_corrupt
+                },
+            )
+        }
+        val probed = info.titles.first()
+        val displayName = io.github.cia3ds.util.wiiuTreeDisplayName(
+            appContext, treeUri,
+        )
+        return PickOutcome.Part(
+            wiiuPartInfo(
+                source = BatchSource.Folder(treeUri, title.kind),
+                displayName = displayName,
+                sizeBytes = if (info.dataBytes > 0) {
+                    info.dataBytes
+                } else {
+                    title.sizeBytes
+                },
+                titleId = probed.titleId,
+                version = probed.version,
+                container = info.container.name.lowercase(Locale.ROOT),
+                alreadyDecrypted = title.kind == WiiuFolderKind.Installed,
+                gameName = probed.name.ifBlank { probed.shortName },
+                kind = WiiuPackSourceKind.Folder,
+                uri = null,
+                treeUri = treeUri,
+                folderKind = title.kind,
+            ),
+        )
+    }
+
+    // An archive holding one NUS title folder: scan once, settle
+    // by its title.tmd (identity parsed in Kotlin, every TMD
+    // content's .app present, ticket or store key required).
+    // Null falls through to the 3DS archive route (no NUS title
+    // here, or a 3DS ROM candidate beside it); a present but
+    // broken title refuses with its reason.
+    private suspend fun resolveWiiuArchiveIo(
+        uri: Uri,
+        name: String,
+        @Suppress("UNUSED_PARAMETER") size: Long,
+    ): PickOutcome? {
+        val session = StagedArchiveSession()
+        try {
+            val scan = try {
+                scanArchive(appContext, uri, name, session)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                return null
+            }
+            val entries = when (scan) {
+                is ArchiveScan.Refused -> return null
+                is ArchiveScan.Entries -> scan.entries
+            }
+            if (entries.any { it.name.isPackRomName() }) return null
+            val tmdEntries = entries.filter {
+                it.name.lowercase(Locale.ROOT).let { lower ->
+                    lower == "title.tmd" || lower.endsWith("/title.tmd")
+                }
+            }
+            if (tmdEntries.isEmpty()) return null
+            val prefixes = tmdEntries.mapTo(HashSet()) {
+                it.name.substringBeforeLast('/', "")
+            }
+            if (prefixes.size > 1) {
+                return refused(R.string.pack_wiiu_refuse_archive_multi)
+            }
+            val prefix = prefixes.single()
+            val under = entries.filter { entry ->
+                prefix.isEmpty() || entry.name.startsWith("$prefix/")
+            }
+            val tmdEntry = tmdEntries.single()
+            val tmdFile = when (
+                val extracted = extractArchiveEntryToTemp(
+                    appContext, uri, name, tmdEntry.index, tmdEntry.name,
+                    entrySize = tmdEntry.size, kind = tmdEntry.kind,
+                    session = session,
+                    maxBytes = 1024 * 1024L,
+                )
+            ) {
+                is ArchiveExtract.Extracted -> extracted.file
+                is ArchiveExtract.Refused -> return null
+            }
+            val parsed = try {
+                parseNusTmdIdentity(tmdFile.readBytes())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { tmdFile.delete() }
+            } ?: return refused(R.string.pack_wiiu_refuse_corrupt)
+            val (titleId, version, contentIds) = parsed
+            val names = under.mapTo(HashSet()) {
+                it.name.lowercase(Locale.ROOT)
+            }
+            for (cid in contentIds) {
+                val lower = "%08x.app".format(Locale.ROOT, cid)
+                val upper = "%08X.app".format(Locale.ROOT, cid)
+                val present = if (prefix.isEmpty()) {
+                    lower in names || upper.lowercase(Locale.ROOT) in names
+                } else {
+                    "$prefix/$lower" in names ||
+                        "$prefix/${upper.lowercase(Locale.ROOT)}" in names
+                }
+                if (!present) {
+                    return refused(
+                        R.string.pack_wiiu_refuse_missing_content,
+                        "%08X".format(Locale.ROOT, cid),
+                    )
+                }
+            }
+            val hasTicket = under.any { entry ->
+                val base = entry.name.substringAfterLast('/').lowercase(Locale.ROOT)
+                base == "title.tik" || base == "cetk"
+            }
+            if (!hasTicket) {
+                val candidates = WiiuKeyStore.get(appContext).candidates()
+                val tidValue = titleId.toLongOrNull(16) ?: 0L
+                if (candidates.titleIds.none { it == tidValue }) {
+                    return wiiuTicketRefusal(titleId)
+                }
+            }
+            val staged = under.sumOf { it.size.coerceAtLeast(0L) }
+            return PickOutcome.Part(
+                wiiuPartInfo(
+                    source = BatchSource.Direct(uri),
+                    displayName = name,
+                    sizeBytes = staged,
+                    titleId = titleId,
+                    version = version,
+                    container = "nus",
+                    alreadyDecrypted = false,
+                    gameName = null,
+                    kind = WiiuPackSourceKind.ArchivedFolder,
+                    uri = uri,
+                    treeUri = null,
+                    folderKind = null,
+                    archivePrefix = prefix,
+                    stagedBytes = staged,
+                ),
+            )
+        } finally {
+            session.close()
+        }
+    }
+
     private suspend fun resolveArchiveIo(uri: Uri, archiveName: String): PickOutcome {
         val engine = Cia3ds.get(appContext)
         val session = StagedArchiveSession()
@@ -1314,7 +1856,38 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // pick-time base sniff), or null when the match no longer
     // passes. Pure + fast: safe to build at output-pick time.
     fun buildPackRequest(output: Uri): PackJobRequest? {
-        val ok = matchOutcome() as? MatchOutcome.Ok ?: return null
+        val match = matchOutcome() as? MatchOutcome.Ok ?: return null
+        if (platform == PackPlatform.WiiU) {
+            val ordered = listOfNotNull(
+                baseSlot.part?.let { "base" to it },
+                updateSlot.part?.let { "update" to it },
+                dlcSlots.firstNotNullOfOrNull { it.part }?.let { "dlc" to it },
+            )
+            if (ordered.isEmpty() || ordered.first().first != "base") {
+                return null
+            }
+            val wiiuParts = ordered.map { (label, info) ->
+                WiiuPackPart(
+                    label = label,
+                    kind = info.wiiuKind ?: return null,
+                    uri = info.wiiuUri,
+                    treeUri = info.wiiuTreeUri,
+                    folderKind = info.wiiuFolderKind,
+                    archivePrefix = info.wiiuArchivePrefix,
+                    displayName = info.displayName,
+                    sizeBytes = info.sizeBytes,
+                    stagedBytes = info.wiiuStagedBytes,
+                )
+            }
+            return PackJobRequest(
+                mode = PackJobMode.Pack,
+                output = output,
+                displayName = suggestedOutputName() ?: ordered.first().second.displayName,
+                platform = PackPlatform.WiiU,
+                wiiuParts = wiiuParts,
+            )
+        }
+        val ok = match
         val base = baseSlot.part ?: return null
         val taken = mutableSetOf<String>()
         val ordered = mutableListOf<Pair<String, PackPartInfo>>()
@@ -1383,6 +1956,22 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun buildUnpackRequest(tree: Uri): PackJobRequest? {
+        wuaBundle?.let { picked ->
+            return PackJobRequest(
+                mode = PackJobMode.Unpack,
+                tree = tree,
+                displayName = picked.displayName,
+                platform = PackPlatform.WiiU,
+                bundleUri = picked.uri,
+                wiiuUnpackTitles = picked.titles.mapIndexedNotNull { index, title ->
+                    if (picked.selected[index] == true) {
+                        WiiuUnpackTitleRequest(title.root, title.dataBytes)
+                    } else {
+                        null
+                    }
+                },
+            )
+        }
         val picked = bundle ?: return null
         return PackJobRequest(
             mode = PackJobMode.Unpack,
@@ -1431,15 +2020,20 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     // charge the copy the native engine stages beside
                     // its decrypt work (needsEngineStaging), as the
                     // service's own preflight and rechecks do.
-                    val (cacheBytes, destBytes) = packSpaceCharges(
-                        request.parts,
-                        request.metadata.size,
-                    ) { part ->
-                        part.needsDecrypt && part.sizeBytes >= 0L &&
-                            (part.source as? BatchSource.Direct)?.let {
-                                inputNeedsStaging(appContext, it.uri)
-                            } == true
-                    }
+                    val (cacheBytes, destBytes) =
+                        if (request.platform == PackPlatform.WiiU) {
+                            wiiuPackSpaceCharges(request.wiiuParts)
+                        } else {
+                            packSpaceCharges(
+                                request.parts,
+                                request.metadata.size,
+                            ) { part ->
+                                part.needsDecrypt && part.sizeBytes >= 0L &&
+                                    (part.source as? BatchSource.Direct)?.let {
+                                        inputNeedsStaging(appContext, it.uri)
+                                    } == true
+                            }
+                        }
                     resolveSpaceVolumes(appContext, outUri)
                         .checkFreeSpace(cacheBytes, destBytes)
                 }
@@ -1491,7 +2085,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         checkingSpace = true
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
-                val selectedBytes = request.unpackEntries.sumOf { it.size }
+                val selectedBytes = if (request.platform == PackPlatform.WiiU) {
+                    request.wiiuUnpackTitles.sumOf { it.dataBytes }
+                } else {
+                    request.unpackEntries.sumOf { it.size }
+                }
                 val (cacheBytes, destBytes) = unpackSpaceCharges(
                     selectedBytes = selectedBytes,
                 )
@@ -1659,6 +2257,21 @@ fun PackScreen(
             state.resolvePicks(uris, slotId)
         }
     }
+    val pickWiiuFolder = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        val slotId = state.pendingPickSlotId
+        state.pendingPickSlotId = null
+        if (uri != null && slotId != null) {
+            state.resolveWiiuFolder(uri, slotId)
+        }
+    }
+    fun launchFolderPick(slotId: Int) {
+        if (inputSwitchDisabled) return
+        state.pendingPickSlotId = slotId
+        pickWiiuFolder.launch(null)
+    }
+
     fun launchPick(slotId: Int) {
         if (inputSwitchDisabled) return
         state.pendingPickSlotId = slotId
@@ -1789,7 +2402,7 @@ fun PackScreen(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val singleColumn = maxWidth < 600.dp
-        val bundleMode = state.bundle != null
+        val bundleMode = state.bundle != null || state.wuaBundle != null
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -1810,6 +2423,7 @@ fun PackScreen(
                             state = state,
                             inputSwitchDisabled = inputSwitchDisabled,
                             launchPick = ::launchPick,
+                            launchFolderPick = ::launchFolderPick,
                         )
                     }
                     PackLogPanel(state, Modifier.fillMaxWidth().weight(1f))
@@ -1828,6 +2442,7 @@ fun PackScreen(
                             state = state,
                             inputSwitchDisabled = inputSwitchDisabled,
                             launchPick = ::launchPick,
+                            launchFolderPick = ::launchFolderPick,
                         )
                     }
                     PackLogPanel(state, Modifier.weight(1.4f).fillMaxHeight())
@@ -2019,8 +2634,70 @@ private fun PackControlsContent(
     state: PackUiState,
     inputSwitchDisabled: Boolean,
     launchPick: (Int) -> Unit,
+    launchFolderPick: (Int) -> Unit,
 ) {
     var showAcceptedFormatsHelp by remember { mutableStateOf(false) }
+    val wuaBundle = state.wuaBundle
+    if (wuaBundle != null) {
+        // The .wua unpack list: one row per title (name from
+        // meta.xml, kind, title ID, version, size), all checked;
+        // each checked title unpacks into its own .wua.
+        val loadingWua = state.baseSlot.loading
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            item {
+                Text(
+                    stringResource(R.string.pack_wiiu_unpack_label),
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+            item {
+                PreviewCard(
+                    title = wuaBundle.displayName,
+                    subtitle = listOf(
+                        pluralStringResource(
+                            R.plurals.pack_wiiu_titles_count,
+                            wuaBundle.titles.size,
+                            wuaBundle.titles.size,
+                        ),
+                        wuaBundle.sizeBytes.takeIf { it >= 0 }?.let { formatBytes(it) },
+                    ).filterNotNull().joinToString("  ·  "),
+                    icon = null,
+                    scanning = loadingWua,
+                    reserveIconSlot = false,
+                    clear = ClearAction(
+                        onClick = { state.clearWuaBundle() },
+                        enabled = !inputSwitchDisabled,
+                    ),
+                )
+            }
+            if (state.baseSlot.error != null) {
+                item { PackSlotError(state.baseSlot) }
+            }
+            if (!loadingWua) {
+                itemsIndexed(wuaBundle.titles) { index, title ->
+                    WuaTitleRow(
+                        title = title,
+                        checked = wuaBundle.selected[index] == true,
+                        enabled = !inputSwitchDisabled,
+                        onCheckedChange = { state.setWuaSelected(index, it) },
+                    )
+                }
+            }
+            if (!loadingWua && wuaBundle.selectedCount == 0) {
+                item {
+                    Text(
+                        stringResource(R.string.pack_select_none_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        }
+        return
+    }
     val bundle = state.bundle
     if (bundle != null) {
         // Lazy rows: a foreign bundle can hold thousands of
@@ -2130,6 +2807,13 @@ private fun PackControlsContent(
         ) {
             Text(stringResource(R.string.pack_choose_game_or_bundle))
         }
+        Button(
+            enabled = !inputSwitchDisabled,
+            onClick = { launchFolderPick(state.baseSlot.id) },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(stringResource(R.string.pack_choose_wiiu_folder))
+        }
         PackSlotError(state.baseSlot)
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2153,6 +2837,7 @@ private fun PackControlsContent(
                     stringResource(R.string.pack_accepted_formats_game),
                     stringResource(R.string.pack_accepted_formats_zip),
                     stringResource(R.string.pack_accepted_formats_bundle),
+                    stringResource(R.string.pack_accepted_formats_wiiu),
                 ),
                 onDismiss = { showAcceptedFormatsHelp = false },
                 // The accepted-formats lines are bullets: hanging
@@ -2265,6 +2950,13 @@ private fun PackControlsContent(
             ),
         )
     }
+    Button(
+        enabled = !inputSwitchDisabled && !anyLoading,
+        onClick = { launchFolderPick(chooseSlot.id) },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(stringResource(R.string.pack_choose_wiiu_folder))
+    }
 }
 
 // The picked part's tile: the shared PreviewCard with the title
@@ -2302,6 +2994,30 @@ private fun PackPartTile(
     )
 }
 
+// The identity of one NUS title.tmd, parsed at pick time for an
+// archived title folder (the engine parses the same fields
+// natively; this settles only the pick's tile and refusals):
+// title ID (16 lowercase hex), version, and every content ID.
+internal fun parseNusTmdIdentity(bytes: ByteArray): Triple<String, Int, List<Int>>? {
+    if (bytes.size < 0xB04 + 0x30) return null
+    fun u16(at: Int): Int =
+        ((bytes[at].toInt() and 0xFF) shl 8) or (bytes[at + 1].toInt() and 0xFF)
+    fun u32(at: Int): Long =
+        ((bytes[at].toLong() and 0xFF) shl 24) or
+            ((bytes[at + 1].toLong() and 0xFF) shl 16) or
+            ((bytes[at + 2].toLong() and 0xFF) shl 8) or
+            (bytes[at + 3].toLong() and 0xFF)
+    val titleId = (0x18C until 0x194).joinToString("") {
+        "%02x".format(Locale.ROOT, bytes[it].toInt() and 0xFF)
+    }
+    val version = u16(0x1DC)
+    val count = u16(0x1DE)
+    if (count == 0 || count > 4096) return null
+    if (0xB04 + count * 0x30 > bytes.size) return null
+    val contentIds = (0 until count).map { u32(0xB04 + it * 0x30).toInt() }
+    return Triple(titleId, version, contentIds)
+}
+
 // Azahar's main-ROM selection, mirrored exactly for display:
 // GetFileList stops at its first 50 listed entries
 // (tar_file.cpp MAX_FILES) and NCCHContainer::Load picks the
@@ -2330,6 +3046,49 @@ internal fun packEntrySubtitleParts(entry: BundleEntry): List<String> = buildLis
         if (!entry.name.contains(upper, ignoreCase = true)) add(upper)
     }
     if (entry.size >= 0) add(formatBytes(entry.size))
+}
+
+@Composable
+private fun WuaTitleRow(
+    title: WuaTitleInfo,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            val heading = title.name.ifBlank { title.shortName }
+                .ifBlank { title.root }
+            Text(
+                text = heading,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val subtitle = buildList {
+                add(wiiuTitleKind(title.titleId).display)
+                if (title.version != 0) add("v${title.version}")
+                add(upperTitleId(title.titleId))
+                if (title.dataBytes >= 0) add(formatBytes(title.dataBytes))
+            }.joinToString("  ·  ")
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
 }
 
 @Composable
@@ -2451,6 +3210,26 @@ private fun refusalMessage(refusal: Refusal): String {
             stringResource(R.string.pack_refuse_too_many)
         RefusalKind.BaseEncryptedNcch ->
             stringResource(R.string.pack_refuse_encrypted_cxi)
+        RefusalKind.WiiuBaseNotGame ->
+            stringResource(
+                R.string.pack_refuse_wiiu_base_not_game,
+                refusal.partKind.display,
+                tid,
+            )
+        RefusalKind.WiiuUpdateWrongKind ->
+            stringResource(
+                R.string.pack_refuse_wiiu_update_kind,
+                refusal.partKind.display,
+                tid,
+            )
+        RefusalKind.WiiuDlcWrongKind ->
+            stringResource(
+                R.string.pack_refuse_wiiu_dlc_kind,
+                refusal.partKind.display,
+                tid,
+            )
+        RefusalKind.WiiuSecondDlc ->
+            stringResource(R.string.pack_wiiu_refuse_second_dlc, tid)
     }
 }
 
@@ -2496,9 +3275,11 @@ private fun PackActionBar(
     // bundle would then mirror over (the bundle tile carries the
     // loading bar and the bar below says so; the old entries are
     // hidden until the new list is ready).
+    val wuaBundle = state.wuaBundle
     val canUnpack = !inputSwitchDisabled && serviceBound && !anyLoading &&
         !state.checkingSpace &&
-        bundle != null && bundle.selectedCount > 0
+        ((bundle != null && bundle.selectedCount > 0) ||
+            (wuaBundle != null && wuaBundle.selectedCount > 0))
 
     val pill: ProgressPillState = when {
         state.packRunning && state.packStopping -> ProgressPillState(

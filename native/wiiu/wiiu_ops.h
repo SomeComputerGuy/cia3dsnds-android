@@ -135,3 +135,21 @@ struct WiiuPreparedTitle {
  * Returns 0, 13/33/34 as the streams and the writer fail. */
 int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
                  const WiiuEnv &env);
+
+/* Prepared titles plus the owners their stream callbacks borrow
+ * (an opened disc, NUS volumes, a WUA reader): destroying the
+ * bundle destroys the owners, so a bundle is written before it
+ * goes out of scope. wiiuWriteWua itself owns nothing. */
+struct WiiuPreparedBundle {
+    std::vector<std::function<void()>> keepAlive;
+    std::vector<WiiuPreparedTitle> titles;
+};
+
+/* Open the disc on `inFd` (detected, disc key proven, every GM
+ * title's key matched and loaded, exactly as the disc WUA export
+ * matched them) and prepare its GM titles into `out`. The fd stays
+ * the caller's; the opened disc rides in out.keepAlive. Returns 0,
+ * or 13/30/31/32/33/34 as the disc and key matching fail. */
+int wiiuPrepareDisc(int inFd, const std::vector<WiiuCandidate> &candidates,
+                    const WiiuKey &commonKey, const WiiuEnv &env,
+                    WiiuPreparedBundle &out);

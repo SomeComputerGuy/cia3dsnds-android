@@ -44,6 +44,10 @@ enum class RefusalKind {
     DuplicateTitle,
     TooManyEntries,
     BaseEncryptedNcch,
+    WiiuBaseNotGame,
+    WiiuUpdateWrongKind,
+    WiiuDlcWrongKind,
+    WiiuSecondDlc,
 }
 
 data class Refusal(
@@ -329,5 +333,89 @@ fun chooseOriginSlot(hasBase: Boolean, hasUpdate: Boolean): PartSlot = when {
     !hasBase -> PartSlot.Base
     !hasUpdate -> PartSlot.Update
     else -> PartSlot.Dlc
+}
+
+// The Wii U twin of the rules above (RESEARCH-WIIU.md section 3):
+// base 00050000, update 0005000E and DLC 0005000C over the same
+// low 32 bits (Cemu joins them by title ID across a .wua, only a
+// base title may carry update/DLC). One update slot and one DLC
+// slot: Cemu keeps the highest version per title ID and mounts
+// only the first AOC title, so a second pick for a filled slot
+// is never used (the UI refuses it at landing, this matcher is
+// the backstop for a present pair). Versions never refuse.
+
+/** The slot a Wii U title ID belongs in, from its high word. */
+fun classifyWiiuPartSlot(titleId: String): PartSlot? = when (tidHigh(titleId)) {
+    "00050000" -> PartSlot.Base
+    "0005000e" -> PartSlot.Update
+    "0005000c" -> PartSlot.Dlc
+    else -> null
+}
+
+/** Display kind for a Wii U title ID (the tile/refusal wording). */
+fun wiiuTitleKind(titleId: String): TitleKind = when (tidHigh(titleId)) {
+    "00050000" -> TitleKind.Game
+    "0005000e" -> TitleKind.Patch
+    "0005000c" -> TitleKind.DLC
+    "00050002" -> TitleKind.Demo
+    else -> TitleKind.Unknown
+}
+
+fun matchWiiuParts(
+    baseTitleId: String?,
+    updateTitleId: String?,
+    dlcTitleId: String?,
+): MatchOutcome {
+    if (baseTitleId == null && updateTitleId == null && dlcTitleId == null) {
+        return MatchOutcome.Empty
+    }
+    val reference = baseTitleId ?: updateTitleId ?: dlcTitleId!!
+
+    if (baseTitleId != null) {
+        if (!isValidTitleId(baseTitleId)) {
+            return refused(RefusalKind.BaseMissingId)
+        }
+        if (tidHigh(baseTitleId) != "00050000") {
+            return refused(
+                RefusalKind.WiiuBaseNotGame, baseTitleId,
+                partKind = wiiuTitleKind(baseTitleId),
+            )
+        }
+    }
+    if (updateTitleId != null) {
+        if (!isValidTitleId(updateTitleId)) {
+            return refused(RefusalKind.PartMissingId)
+        }
+        if (tidHigh(updateTitleId) != "0005000e") {
+            return refused(
+                RefusalKind.WiiuUpdateWrongKind, updateTitleId,
+                partKind = wiiuTitleKind(updateTitleId),
+            )
+        }
+        if (tidLow32(updateTitleId) != tidLow32(reference)) {
+            return refused(
+                RefusalKind.UpdateMismatch, updateTitleId, reference,
+            )
+        }
+    }
+    if (dlcTitleId != null) {
+        if (!isValidTitleId(dlcTitleId)) {
+            return refused(RefusalKind.PartMissingId)
+        }
+        if (tidHigh(dlcTitleId) != "0005000c") {
+            return refused(
+                RefusalKind.WiiuDlcWrongKind, dlcTitleId,
+                partKind = wiiuTitleKind(dlcTitleId),
+            )
+        }
+        if (tidLow32(dlcTitleId) != tidLow32(reference)) {
+            return refused(
+                RefusalKind.DlcMismatch, dlcTitleId, reference,
+            )
+        }
+    }
+    // Present parts agree, but a bundle needs its base title.
+    if (baseTitleId == null) return MatchOutcome.Empty
+    return MatchOutcome.Ok("wua")
 }
 
