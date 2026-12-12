@@ -217,7 +217,7 @@ target_compile_options(ndstool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 
 
 #-----------------------------------------------------------------------------
-# zstd (facebook/zstd v1.5.7, BSD-3-Clause; see NOTICE) and ZArchive
+# zstd (facebook/zstd v1.6.0, BSD-3-Clause; see NOTICE) and ZArchive
 # (Exzap/ZArchive, MIT-0; see NOTICE), vendored unmodified under
 # third_party/. The Android library builds only the ZArchive writer
 # (the WUA export path) plus sha_256: nothing on device reads a WUA
@@ -241,7 +241,6 @@ target_include_directories(zstd_static PUBLIC
     ${ZSTD_ROOT}/common
     ${ZSTD_ROOT}/compress
     ${ZSTD_ROOT}/decompress
-    ${ZSTD_ROOT}/dictBuilder
 )
 target_compile_options(zstd_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 # The x86_64 BMI2 assembly fast loop is not built; the C loop is.

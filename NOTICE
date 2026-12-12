@@ -19,8 +19,6 @@ This product includes software developed by:
   in the app as LICENSE-libarchive)
 - liblzma from xz 5.8.5 (https://github.com/tukaani-project/xz), 0BSD
   (vendored under native/third_party/liblzma/; full text as LICENSE-xz)
-- zstd 1.6.0 (https://github.com/facebook/zstd), BSD-3-Clause
-  (vendored under native/third_party/zstd/; full text as LICENSE-zstd)
 - bzip2 1.0.8 (https://sourceware.org/pub/bzip2/), bzip2 licence
   (vendored under native/third_party/bzip2/; full text as LICENSE-bzip2)
 - file-icon-vectors (https://github.com/dmhendricks/file-icon-vectors),
@@ -34,9 +32,10 @@ This product includes software developed by:
   by Rafael Vuijk (DarkFader) and devkitPro contributors (vendored under
   native/third_party/ndstool/; the vendored files carry no copyright
   line, crc.cpp/crc.h name Rafael Vuijk as author)
-- zstd (https://github.com/facebook/zstd, release v1.5.7), BSD 3-Clause
+- zstd (https://github.com/facebook/zstd, release v1.6.0), BSD 3-Clause
   license (the BSD-3 part of its dual BSD-3/GPL-2 licensing; vendored
-  under native/third_party/zstd/, lib/ only, unmodified)
+  under native/third_party/zstd/, lib/ common/compress/decompress only,
+  unmodified; full text as LICENSE-zstd)
 - ZArchive (https://github.com/Exzap/ZArchive, commit
   965b66c8d67b6b7e30fd63b3b75aa91a99ff303b), MIT No Attribution license
   (vendored under native/third_party/zarchive/, unmodified; its
