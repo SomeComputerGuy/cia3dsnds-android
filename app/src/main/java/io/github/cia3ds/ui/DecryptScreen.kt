@@ -117,6 +117,7 @@ import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.CancelReason
 import io.github.cia3ds.service.DecryptionService
 import io.github.cia3ds.service.MultiPickEntryInfo
+import io.github.cia3ds.service.PackState
 import io.github.cia3ds.service.buildBatchItemsForDirect
 import io.github.cia3ds.service.buildBatchItemsForArchive
 import io.github.cia3ds.service.deleteBatchOutputs
@@ -136,6 +137,7 @@ import io.github.cia3ds.util.classifyPickedName
 import io.github.cia3ds.util.detectArchiveKind
 import io.github.cia3ds.util.formatBytes
 import io.github.cia3ds.util.inputNeedsStaging
+import io.github.cia3ds.util.isBundleName
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.multiPickSplit
@@ -387,6 +389,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // re-arms "Decrypt all" -- for a new input, never the same
     // finished one.
     var jobRunning by mutableStateOf(false)
+    // True while a Pack job runs in the service (mirrored by
+    // ServiceMirror from packState): Decrypt inputs are disabled
+    // then exactly as during a decrypt job -- one engine job at a
+    // time across both tabs, and the service refuses either start
+    // while the other runs regardless.
+    var packRunning by mutableStateOf(false)
     var runningBatch by mutableStateOf<BatchState.Running?>(null)
     var finishedBatchResults by mutableStateOf<List<BatchResult>?>(null)
     var batchCancelled by mutableStateOf(false)
@@ -427,7 +435,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // this (plus its own scan/sniff window), never re-lists it.
     val inputLocked: Boolean
         get() = isRunning || jobRunning || preparingBatch || checkingSpace ||
-            additionalAccepting
+            additionalAccepting || packRunning
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     // A start the space preflight cleared (or a batch prep that
     // finished) while this coroutine could not call the
@@ -2147,7 +2155,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 }
 
 @Composable
-fun DecryptScreen(state: DecryptUiState) {
+fun DecryptScreen(state: DecryptUiState, onBundleIncoming: () -> Unit = {}) {
     val ctx = LocalContext.current
     val service = rememberBoundService(ctx)
     val outputTemplateState = LocalOutputTemplate.current
@@ -3198,7 +3206,8 @@ fun DecryptScreen(state: DecryptUiState) {
     LaunchedEffect(
         incomingUriState.value, service, state.serviceMirrorSettled, inputSwitchDisabled,
     ) {
-        val uri = incomingUriState.value ?: return@LaunchedEffect
+        val incoming = incomingUriState.value ?: return@LaunchedEffect
+        val uri = incoming.uri
         // Do not consume against a fresh state before the bound
         // service's first state has been mirrored: jobRunning /
         // singleJob / batchJob all read false in a fresh ViewModel
@@ -3220,10 +3229,63 @@ fun DecryptScreen(state: DecryptUiState) {
         if (state.inputLocked) {
             return@LaunchedEffect
         }
+        // A bundle (by name, or tar content under any name) belongs
+        // to the Pack tab: switch to it and leave the uri pending
+        // for PackScreen's own incoming effect to consume as its
+        // bundle pick, instead of refusing it here as unsupported.
+        // The verdict this probe settles travels with the uri
+        // (IncomingFile.isBundle), so the Pack pick routes straight
+        // to its one list without opening the file for the same
+        // 512-byte answer again; a verdict the Pack tab already
+        // settled (not a bundle, forwarded here) is consumed
+        // without probing at all. Anything else keeps the Decrypt
+        // behaviour below.
+        when (incoming.isBundle) {
+            true -> {
+                onBundleIncoming()
+                return@LaunchedEffect
+            }
+            false -> {
+                incomingUriState.value = null
+                state.acceptPickedUris(listOf(uri), R.string.single_pick_rejected_other)
+                return@LaunchedEffect
+            }
+            null -> {}
+        }
+        val bundle = withContext(Dispatchers.IO) {
+            runCatchingCancellable { isIncomingBundle(ctx, uri) }.getOrDefault(false)
+        }
+        if (bundle) {
+            incomingUriState.value = incoming.copy(isBundle = true)
+            onBundleIncoming()
+            return@LaunchedEffect
+        }
         // Forward only: the name lookup and install run on
         // IO in the state (acceptPickedUris), generation-guarded.
         incomingUriState.value = null
         state.acceptPickedUris(listOf(uri), R.string.single_pick_rejected_other)
+    }
+}
+
+// Only a log seen under this tab's Running state may be caught
+// up: a held Done/Cancelled must never adopt the other tab's job
+// log (the service holds its one BatchLog per job and its
+// terminal state indefinitely, so a Pack job's log can be the
+// current one while this tab's Done is still held), so the final
+// catch-up requires the very instance already mirrored while
+// the job ran here.
+internal fun mayCatchUpDecryptLog(
+    bs: BatchState?,
+    isBatchJob: Boolean,
+    jobLog: BatchLog?,
+    mirroredBatchLog: BatchLog?,
+    mirroredSingleLog: BatchLog?,
+): Boolean {
+    if (jobLog == null) return false
+    return when {
+        bs is BatchState.Running -> true
+        isBatchJob -> jobLog === mirroredBatchLog
+        else -> jobLog === mirroredSingleLog
     }
 }
 
@@ -3253,6 +3315,13 @@ fun DecryptScreen(state: DecryptUiState) {
 private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
     val ctx = LocalContext.current
     val bs = service?.state?.collectAsState()?.value
+    // The Pack tab's job mirror twin: a running pack job disables
+    // Decrypt inputs (inputLocked) and stops an incoming
+    // delivery from being consumed here while it runs.
+    val ps = service?.packState?.collectAsState()?.value
+    LaunchedEffect(ps) {
+        state.packRunning = ps is PackState.Running
+    }
     val jobLog = service?.batchLog?.collectAsState()?.value
     val logVersion = jobLog?.version?.collectAsState()?.value ?: 0
     LaunchedEffect(bs, jobLog, logVersion) {
@@ -3275,21 +3344,21 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
             BatchState.Idle -> false
         }
         if (bs is BatchState.Running && isBatchJob) state.batchJob = true
-        val ownsJob = when (bs) {
-            is BatchState.Running -> true
-            is BatchState.Done -> if (isBatchJob) state.batchJob else state.singleJob
-            is BatchState.Cancelled -> if (isBatchJob) state.batchJob else state.singleJob
-            BatchState.Idle -> false
-        }
         // Catch the log mirrors up first (cursor reads, a no-op
         // when already current), so terminal branches below see
         // every line -- including ones emitted between the last
-        // Running pass and this Done/Cancelled.
-        if (ownsJob && jobLog != null) {
+        // Running pass and this Done/Cancelled. Gated to a log
+        // seen under Running (mayCatchUpDecryptLog): a held
+        // terminal must not pull the other tab's job log in.
+        if (mayCatchUpDecryptLog(
+                bs, isBatchJob, jobLog,
+                state.mirroredBatchLog, state.mirroredSingleLog,
+            )
+        ) {
             if (isBatchJob) {
-                state.catchUpBatchLog(jobLog)
+                state.catchUpBatchLog(jobLog!!)
             } else {
-                state.catchUpSingleLog(jobLog)
+                state.catchUpSingleLog(jobLog!!)
             }
         }
         when (bs) {
@@ -3338,7 +3407,7 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 // replaceLogBody nor add it again.
                 val outcomeKey: Any = bs
                 if (state.singleOutcomeLoggedFor !== outcomeKey) {
-                    if (jobLog != null) {
+                    if (jobLog != null && jobLog === state.mirroredSingleLog) {
                         val body = jobLog.bodyFrom(0, 0)
                         if (body.found) {
                             state.replaceLogBody(body.lines)
@@ -3637,7 +3706,7 @@ private fun MetadataLine(metadata: DecryptMetadata) {
 }
 
 @Composable
-private fun PreviewCard(
+internal fun PreviewCard(
     title: String,
     subtitle: String,
     icon: Bitmap?,
@@ -3932,7 +4001,7 @@ private fun NdsPreviewCard(
 // A data class so a tile's params compare equal across
 // recompositions (with a remembered onClick): without equality
 // every service tick would recompose and re-wrap every tile.
-private data class ClearAction(val onClick: () -> Unit, val enabled: Boolean)
+internal data class ClearAction(val onClick: () -> Unit, val enabled: Boolean)
 
 @Composable
 private fun FormatFallbackWarning(requested: OutputFormat, metadata: DecryptMetadata) {
@@ -3955,7 +4024,7 @@ private fun FormatFallbackWarning(requested: OutputFormat, metadata: DecryptMeta
 }
 
 @Composable
-private fun rememberBoundService(ctx: Context): DecryptionService? {
+internal fun rememberBoundService(ctx: Context): DecryptionService? {
     var service by remember { mutableStateOf<DecryptionService?>(null) }
     DisposableEffect(ctx) {
         val conn = object : ServiceConnection {
@@ -3973,7 +4042,7 @@ private fun rememberBoundService(ctx: Context): DecryptionService? {
     return service
 }
 
-private fun titleSubtitleParts(
+internal fun titleSubtitleParts(
     kind: TitleKind?,
     version: String?,
     titleId: String?,
@@ -3993,7 +4062,7 @@ private fun DecryptMetadata.subtitleText(alreadyDecryptedLabel: String): String 
 // runCatching for async callers: a CancellationException from the block
 // propagates instead of being swallowed, so a superseded launch/effect
 // stops instead of writing its stale result into state.
-private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
+internal inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
     try {
         Result.success(block())
     } catch (t: CancellationException) {
@@ -4059,6 +4128,22 @@ private fun queryPickedNameAndSize(ctx: Context, uri: Uri): Pair<String?, Long> 
 private suspend fun sniffDirectNds(ctx: Context, uri: Uri): NdsSniffResult =
     runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(uri) }
         .getOrElse { NdsSniffResult.Failed(it.message ?: "NDS sniff failed") }
+
+// Whether an incoming VIEW delivery is a ROM bundle bound for the
+// Pack tab (Q3): by bundle name when the provider gives one, else
+// by content -- a renamed bundle (tar content, any extension) is
+// settled by its first 512-byte tar header alone (a ROM/container
+// file's first block does not parse as one), so the probe never
+// lists or sniffs-enriches the whole archive the Pack pick then
+// lists exactly once. A failed probe reads as not a bundle, so
+// the Decrypt path below keeps its old behaviour for everything
+// this cannot settle.
+internal suspend fun isIncomingBundle(ctx: Context, uri: Uri): Boolean {
+    val name = DocumentFile.fromSingleUri(ctx, uri)?.name ?: uri.lastPathSegment
+    if (name != null && name.isBundleName()) return true
+    return runCatchingCancellable { Cia3ds.get(ctx).isBundlePrefix(uri) }
+        .getOrDefault(false)
+}
 
 sealed interface PendingSpaceWarning {
     val available: Long
@@ -4146,7 +4231,7 @@ private const val TAG = "cia3ds-ui"
 // icon at 20.dp inside a standard IconButton (its 48.dp touch
 // target), labelled for accessibility by the caller.
 @Composable
-private fun HelpButton(contentDescription: String, onClick: () -> Unit) {
+internal fun HelpButton(contentDescription: String, onClick: () -> Unit) {
     IconButton(onClick = onClick) {
         Icon(
             imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
@@ -4162,7 +4247,7 @@ private fun HelpButton(contentDescription: String, onClick: () -> Unit) {
 // text after it wraps under itself, not under the bullet, at a
 // narrow width.
 @Composable
-private fun HelpDialog(
+internal fun HelpDialog(
     title: String,
     help: List<String>,
     onDismiss: () -> Unit,

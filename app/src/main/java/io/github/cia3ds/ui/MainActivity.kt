@@ -13,9 +13,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,6 +35,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -52,6 +55,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
@@ -64,7 +68,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-val LocalIncomingUri = compositionLocalOf<MutableState<Uri?>> {
+// A VIEW delivery awaiting the active tab: the uri plus, once a
+// tab has probed it, the bundle verdict that probe settled (null
+// while unprobed), so the tab it forwards to does not open the
+// file again for the same 512-byte answer -- and a probed bundle
+// goes straight to the Pack pick's one list, never a preview.
+data class IncomingFile(val uri: Uri, val isBundle: Boolean? = null)
+
+val LocalIncomingUri = compositionLocalOf<MutableState<IncomingFile?>> {
     error("LocalIncomingUri not provided")
 }
 
@@ -74,7 +85,7 @@ val LocalOutputTemplate = compositionLocalOf<MutableState<String>> {
 
 class MainActivity : ComponentActivity() {
 
-    private var incomingUriState: MutableState<Uri?>? = null
+    private var incomingUriState: MutableState<IncomingFile?>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -87,7 +98,7 @@ class MainActivity : ComponentActivity() {
         // Later opens arrive through onNewIntent.
         val initial = if (savedInstanceState == null) extractUri(intent) else null
         setContent {
-            val incoming = remember { mutableStateOf(initial) }
+            val incoming = remember { mutableStateOf(initial?.let { IncomingFile(it) }) }
             incomingUriState = incoming
             Cia3dsApp(incoming)
         }
@@ -97,7 +108,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         extractUri(intent)?.let { uri ->
-            incomingUriState?.value = uri
+            incomingUriState?.value = IncomingFile(uri)
         }
     }
 
@@ -111,7 +122,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
+fun Cia3dsApp(incomingUri: MutableState<IncomingFile?>) {
     val themePref = rememberThemePrefState()
     val outputTemplate = rememberOutputTemplateState()
     CompositionLocalProvider(
@@ -121,7 +132,18 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
     ) {
         Cia3dsTheme(pref = themePref.value) {
             var screen by rememberSaveable { mutableStateOf(Screen.Decrypt) }
+            // The persistent Decrypt | Pack tabs inside the 48dp
+            // top bar (no extra row: landscape handhelds have
+            // little height). Decrypt is the default, also after
+            // process death (saveable). Screen.Settings/About
+            // return here -- back from a sub-screen lands on the
+            // active tab, because `tab` is untouched by sub-screen
+            // navigation (the BackHandler and SubScreenTopBar
+            // below both keep setting screen = Screen.Decrypt for
+            // exactly that meaning).
+            var tab by rememberSaveable { mutableStateOf(PackTab.Decrypt) }
             val decryptState = viewModel<DecryptUiState>()
+            val packState = viewModel<PackUiState>()
             BackHandler(enabled = screen != Screen.Decrypt) {
                 screen = Screen.Decrypt
             }
@@ -129,7 +151,9 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
                 containerColor = MaterialTheme.colorScheme.background,
                 topBar = {
                     when (screen) {
-                        Screen.Decrypt -> DecryptTopBar(
+                        Screen.Decrypt -> MainTabTopBar(
+                            tab = tab,
+                            onTab = { tab = it },
                             onSettings = { screen = Screen.Settings },
                             onAbout = { screen = Screen.About },
                         )
@@ -155,7 +179,28 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
                         .padding(innerPadding),
                 ) {
                     when (screen) {
-                        Screen.Decrypt -> DecryptScreen(decryptState)
+                        Screen.Decrypt -> if (tab == PackTab.Pack) {
+                            PackScreen(
+                                packState,
+                                // The Decrypt tab's pre-start phase
+                                // also holds the mutual one-job gate.
+                                decryptState.preparingBatch,
+                                // A non-bundle VIEW delivery on
+                                // the Pack tab switches to Decrypt
+                                // (the inverse of Q3); PackScreen
+                                // leaves it pending for
+                                // DecryptScreen there.
+                                onNonBundleIncoming = { tab = PackTab.Decrypt },
+                            )
+                        } else {
+                            DecryptScreen(
+                                decryptState,
+                                // A bundle VIEW delivery switches to
+                                // the Pack tab (Q3); DecryptScreen
+                                // leaves it pending for PackScreen.
+                                onBundleIncoming = { tab = PackTab.Pack },
+                            )
+                        }
                         Screen.Settings -> SettingsScreen()
                         Screen.About -> AboutScreen()
                     }
@@ -167,12 +212,16 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
 
 private enum class Screen { Decrypt, Settings, About }
 
+// The two tabs inside the main top bar. Decrypt is the default;
+// each tab keeps its own ViewModel state across switches.
+internal enum class PackTab { Decrypt, Pack }
+
 // Clipboard payloads travel through a binder transaction (about 1 MiB
 // in total), so a long log is copied from its tail.
 private const val MAX_CLIPBOARD_LOG_BYTES = 256 * 1024
 
 // The top bar's log icon: a menu to save or copy the latest job
-// log. Save runs the picker DecryptTopBar registered once above
+// log. Save runs the picker MainTabTopBar registered once above
 // its width branch (see LogDropdownMenu); Save/Copy themselves
 // live in LogDropdownMenu below, shared with the overflow menu a
 // narrow top bar shows instead of the separate actions
@@ -202,7 +251,7 @@ private fun LogMenu(onSaveLog: () -> Unit) {
 // the items; Copy then re-resolves when it runs, so it copies the
 // log current at the tap rather than the file judged when the menu
 // opened. Save launches the picker registered once in
-// DecryptTopBar, above its width branch (onSaveLog), so a
+// MainTabTopBar, above its width branch (onSaveLog), so a
 // recreation that flips the branch while the picker is open
 // still delivers the result;
 // the save itself re-resolves the log file when the result
@@ -289,7 +338,7 @@ private fun LogDropdownMenu(
 }
 
 // The one overflow button a narrow top bar shows instead of the
-// three separate actions (DecryptTopBar): Settings, Log and About
+// three separate actions (MainTabTopBar): Settings, Log and About
 // in a dropdown, in the same order as the icons. Picking Log
 // closes this menu and opens the log dropdown in its place,
 // anchored to the same button, so Save and Copy stay behind it.
@@ -341,7 +390,12 @@ private val TOP_BAR_HEIGHT = 48.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
+internal fun MainTabTopBar(
+    tab: PackTab,
+    onTab: (PackTab) -> Unit,
+    onSettings: () -> Unit,
+    onAbout: () -> Unit,
+) {
     // The log Save picker, registered once here, above the width
     // branch in the bar below: registering it inside either menu
     // would key the result to that menu's place in the tree, and
@@ -412,6 +466,56 @@ internal fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
             },
             expandedHeight = TOP_BAR_HEIGHT,
             actions = {
+                // Material3 Tab: proper tab semantics (role, selected,
+                // position) for accessibility, standalone in the
+                // actions row. No underline: a standalone Tab draws
+                // none (the indicator belongs to TabRow), which is
+                // what the 48dp bar needs. A Tab sizes to the width
+                // its parent offers (TabRow divides its row between
+                // tabs), so standalone it must be pinned to its
+                // content width, or the first tab takes the whole
+                // actions row and pushes the title, the other tab
+                // and the icons off screen.
+                Tab(
+                    selected = tab == PackTab.Decrypt,
+                    onClick = { onTab(PackTab.Decrypt) },
+                    modifier = Modifier.width(IntrinsicSize.Max).height(40.dp),
+                    text = {
+                        Text(
+                            text = stringResource(R.string.tab_decrypt),
+                            fontWeight = if (tab == PackTab.Decrypt) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Normal
+                            },
+                            color = if (tab == PackTab.Decrypt) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    },
+                )
+                Tab(
+                    selected = tab == PackTab.Pack,
+                    onClick = { onTab(PackTab.Pack) },
+                    modifier = Modifier.width(IntrinsicSize.Max).height(40.dp),
+                    text = {
+                        Text(
+                            text = stringResource(R.string.tab_pack),
+                            fontWeight = if (tab == PackTab.Pack) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Normal
+                            },
+                            color = if (tab == PackTab.Pack) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    },
+                )
                 if (compactTitle) {
                     TopBarOverflowMenu(
                         onSettings = onSettings,
