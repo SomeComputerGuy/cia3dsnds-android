@@ -832,11 +832,21 @@ bool sniff_tile_prefix(const uint8_t *data, size_t len, SniffedMetadata &out) {
         return true;
     };
     CiaTmdLayout tmd;
-    if (read_cia_tmd_layout(buf_read, tmd) == CiaTmdLayoutStatus::Ok) {
+    CiaTmdLayoutStatus layout = read_cia_tmd_layout(buf_read, tmd);
+    if (layout == CiaTmdLayoutStatus::Ok) {
         out.container = "cia";
         fill_title_fields(tmd, out);
         out.valid = true;
         return true;
+    }
+    /* Short means the retained prefix ends before the TMD walk can
+     * settle: the bytes at 0x100 are still CIA header/cert space, so
+     * probing them for NCSD could mislabel a truncated CIA. Leave
+     * the tile unsettled (the fd sniff decides); only a settled
+     * Invalid earns the NCSD probe. */
+    if (layout == CiaTmdLayoutStatus::Short) {
+        out = SniffedMetadata{};
+        return false;
     }
     /* NCSD: the header sits at 0x100 with the title id little-endian
      * at its +0x08 (sniff_ncsd reads the same fields from the fd).

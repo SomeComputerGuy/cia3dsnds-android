@@ -12,6 +12,7 @@ import io.github.cia3ds.seed.SeedFetcher
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.inputExtensionOf
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
@@ -890,10 +891,18 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // stolen by that job's own entry clear. The trailing
     // isCancelled check covers a cancel after native returned
     // without seeing the flag. nativeJobMutex is held across all
-    // of this. This is the one runner core: the runNative
-    // overloads below differ only in how their input/output fds
-    // are opened (and, for a borrowed fd on either side, whether
-    // the core closes it).
+    // of this -- and across the cancel-handler latch in the finally
+    // below: dispose() alone cannot prove the handler will never
+    // run (it is already selected on the canceller thread, merely
+    // preempted before nativeCancel()), so the finally cancels the
+    // child and awaits the handler's own completion latch under
+    // NonCancellable before the unlock; no late handler can then
+    // land inside the next job's native call and abort it. The
+    // handler's nativeCancel on a normally-finished job only sets
+    // the flag the next entry clears under this same mutex. This
+    // is the one runner core: the runNative overloads below differ
+    // only in how their input/output fds are opened (and, for a
+    // borrowed fd on either side, whether the core closes it).
     private suspend fun runNativeJob(
         output: Uri?,
         errorLabel: String,
@@ -927,7 +936,17 @@ class Cia3ds private constructor(private val appCtx: Context) {
         try {
             val callerJob = currentCoroutineContext().job
             val cancelJob = Job(callerJob)
-            val cancelHandle = cancelJob.invokeOnCompletion { runCatching { nativeCancel() } }
+            // Latch the handler: completing it only after
+            // nativeCancel() has run lets the finally below wait
+            // until no late handler can still set the flag.
+            val handlerDone = CompletableDeferred<Unit>()
+            val cancelHandle = cancelJob.invokeOnCompletion {
+                try {
+                    runCatching { nativeCancel() }
+                } finally {
+                    handlerDone.complete(Unit)
+                }
+            }
             try {
                 return withContext(NonCancellable + Dispatchers.IO) {
                     val cr = appCtx.contentResolver
@@ -990,8 +1009,16 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     }
                 }
             } finally {
-                cancelHandle.dispose()
+                // Cancel first, then await the handler latch, and
+                // only then dispose: dispose() before the handler
+                // runs would leave the latch uncompleted (and a
+                // selected-but-preempted handler still free to set
+                // the flag inside the next job). NonCancellable so
+                // this job's own cancellation cannot short-circuit
+                // the wait; the outer finally unlocks after it.
                 cancelJob.cancel()
+                withContext(NonCancellable) { handlerDone.await() }
+                cancelHandle.dispose()
             }
         } finally {
             nativeJobMutex.unlock()

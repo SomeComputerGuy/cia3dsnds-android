@@ -347,13 +347,23 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
              * Stop -- the loop-top check above is only reached once
              * a read returns. Range (pread) copies read regular
              * files only, where a stalled provider cannot park the
-             * read the same way, and keep the plain call. */
-            if (!wait_ready(in_fd, POLLIN, opts, out, CopyPhase::Read)) {
-                return false;
+             * read the same way, and keep the plain call. A
+             * non-blocking source (or a spurious POLLIN on a FUSE
+             * fd) can still answer EAGAIN after the wait said
+             * ready; loop back to the wait instead of failing the
+             * copy, mirroring write_all's EAGAIN handling. */
+            for (;;) {
+                if (!wait_ready(in_fd, POLLIN, opts, out, CopyPhase::Read)) {
+                    return false;
+                }
+                do {
+                    n = read(in_fd, buf.get(), want);
+                } while (n < 0 && errno == EINTR);
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    continue;
+                }
+                break;
             }
-            do {
-                n = read(in_fd, buf.get(), want);
-            } while (n < 0 && errno == EINTR);
         } else {
             do {
                 n = read(in_fd, buf.get(), want);

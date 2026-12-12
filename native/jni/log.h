@@ -26,6 +26,16 @@ struct Log {
         emit(buf);
     }
 
+    /* Replays captured tool output (ctrtool/makerom stdout) a line at
+     * a time. A replayed line may never mint a META: line -- Kotlin
+     * parses trimmed META: lines as engine metadata, so a tool
+     * printing a file-controlled string containing a newline plus
+     * "META: ..." would forge title/kind/decrypted state. Only
+     * direct emit()/emitf() callers may emit META: lines; replayed
+     * ones are dropped. The leading-byte skip mirrors Kotlin trim():
+     * ASCII whitespace, plus non-ASCII bytes (a UTF-8 encoded space
+     * Kotlin would also trim) -- dropping a stray log line costs
+     * nothing. */
     virtual void emitBlock(const std::string &text) const {
         size_t start = 0;
         while (start < text.size()) {
@@ -36,7 +46,15 @@ struct Log {
             while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
                 line.pop_back();
             }
-            if (!line.empty()) emit(line);
+            size_t first = 0;
+            while (first < line.size()
+                   && ((unsigned char)line[first] <= ' '
+                       || (unsigned char)line[first] >= 0x80)) {
+                ++first;
+            }
+            if (!line.empty() && line.compare(first, 5, "META:") != 0) {
+                emit(line);
+            }
             if (nl == std::string::npos) break;
             start = nl + 1;
         }
