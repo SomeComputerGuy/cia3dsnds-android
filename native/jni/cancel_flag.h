@@ -25,9 +25,10 @@
  * not lost to an entry-point clear after the lock. No native entry
  * point clears it itself; nativePreview neither clears nor polls it
  * -- it polls its own per-call token (the caller job's cancellation,
- * passed like nativeNdsInfo's sniff token) to kill its ctrtool icon
- * child early, so a stale flag can never poison a preview and a
- * cancelled preview never sets the flag a queued job polls. Defined
+ * passed like nativeNdsInfo's sniff token) only to skip its ctrtool
+ * icon run when the caller job has already cancelled, so a stale
+ * flag can never poison a preview and a cancelled preview never
+ * sets the flag a queued job polls. Defined
  * in cia3ds_jni.cpp. */
 extern std::atomic<bool> g_cancel;
 

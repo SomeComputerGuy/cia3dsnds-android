@@ -12,7 +12,6 @@
 
 #include "argv.h"
 #include "stdout_capture.h"
-#include "tool_child.h"
 
 int ctrtool_main(int argc, char *argv[], char *envp[]);
 
@@ -71,23 +70,16 @@ int twl_cia_extract_srl(const std::string &cia_path,
      * crypto never applies (ctrtool only reads a seeddb when the
      * flag is given, and fails the extraction when it is missing). */
     sink.emit("twl: $ ctrtool " + contents_arg + " " + cia_path);
-    int rc = 1;
-    bool tool_done;
+    int rc;
     std::string captured;
     {
         StdoutCapture cap(work_dir + "/tool.log");
         Argv argv({"ctrtool", contents_arg, cia_path});
         char *empty_envp[] = {nullptr};
-        /* Forked like every other tool run (tool_child.h): a Stop
-         * pressed during the extraction SIGKILLs the child within
-         * 100 ms instead of waiting out the run in-process. */
-        tool_done = run_tool_in_child(
-            [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp); },
-            cancelled_now, rc);
+        rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
         captured = cap.read();
     }
     sink.emitBlock(captured);
-    if (!tool_done) return 13;
     sink.emit("twl: [ctrtool --contents exit=" + std::to_string(rc) + "]");
     if (rc != 0) {
         sink.emit("ERR: ctrtool could not extract the title from this DSiWare CIA.");

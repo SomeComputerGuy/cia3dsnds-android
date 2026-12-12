@@ -8,9 +8,10 @@
 #include "log.h"
 
 /* Extracts the SRL (content 0) from a DSiWare (TWL) CIA at cia_path by
- * running the vendored ctrtool in a forked child (--contents; it
- * titlekey-decrypts the content while extracting; tool_child.h), so a
- * cancel kills the extraction instead of waiting it out in-process.
+ * running the vendored ctrtool in-process (--contents; it
+ * titlekey-decrypts the content while extracting). The tool runs to
+ * completion: a cancel pressed during the extraction is reported
+ * (13) only after it returns, as at every other tool run.
  * The extracted file is verified against expected_sha256_hex (the
  * TMD content-0 hash from metadata_sniff, selected by its index
  * field) and left at work_dir + "/content.srl", whose path is
