@@ -54,7 +54,15 @@ import kotlinx.coroutines.flow.asStateFlow
 // held exactly once, here: a finished item's lines are its
 // section's body, read on demand with bodyFrom -- BatchResult
 // carries no second copy.
-class BatchLog(header: List<String>, private val maxLinesPerItem: Int = DEFAULT_MAX_LINES_PER_ITEM) {
+class BatchLog(
+    header: List<String>,
+    private val maxLinesPerItem: Int = DEFAULT_MAX_LINES_PER_ITEM,
+    // True for a Pack-tab (bundle create/unpack) job, false for a
+    // Decrypt-tab job: the Decrypt mirror reads this to tell its
+    // own job's log from a pack job's when a held terminal state
+    // outlives a Running pass it never saw (see mayCatchUpDecryptLog).
+    val isPackJob: Boolean = false,
+) {
 
     // One item's section: its title lines (the blank separator and
     // the "== n/total name ==" line, never dropped) followed by the

@@ -112,7 +112,9 @@ class PackUiLogicTest {
 
     // -- mayCatchUpPackLog / mayCatchUpDecryptLog: a held
     // terminal adopts only a log seen under Running (or that
-    // same instance again), never the other tab's job log.
+    // same instance again) -- for Decrypt, also this tab's own
+    // launched job's log by ownership -- never the other tab's
+    // job log.
 
     private fun log() = BatchLog(listOf("header"))
 
@@ -153,22 +155,45 @@ class PackUiLogicTest {
             isBatch = false,
         )
         assertTrue(
-            mayCatchUpDecryptLog(running, false, foreign, seenBatch, seenSingle),
+            mayCatchUpDecryptLog(running, false, foreign, seenBatch, seenSingle, false, false),
         )
         assertTrue(
-            mayCatchUpDecryptLog(done, false, seenSingle, seenBatch, seenSingle),
+            mayCatchUpDecryptLog(done, false, seenSingle, seenBatch, seenSingle, false, false),
         )
         assertTrue(
-            mayCatchUpDecryptLog(done, true, seenBatch, seenBatch, seenSingle),
+            mayCatchUpDecryptLog(done, true, seenBatch, seenBatch, seenSingle, false, false),
         )
         assertFalse(
-            mayCatchUpDecryptLog(done, false, foreign, seenBatch, seenSingle),
+            mayCatchUpDecryptLog(done, false, foreign, seenBatch, seenSingle, false, false),
         )
         assertFalse(
-            mayCatchUpDecryptLog(done, true, foreign, seenBatch, seenSingle),
+            mayCatchUpDecryptLog(done, true, foreign, seenBatch, seenSingle, false, false),
         )
         assertFalse(
-            mayCatchUpDecryptLog(running, false, null, seenBatch, seenSingle),
+            mayCatchUpDecryptLog(running, false, null, seenBatch, seenSingle, false, false),
+        )
+        // Ownership admits a never-seen-Running log of the job kind
+        // this state launched (a conflated instant-fail), and only
+        // that kind.
+        assertTrue(
+            mayCatchUpDecryptLog(done, false, foreign, seenBatch, seenSingle, false, true),
+        )
+        assertTrue(
+            mayCatchUpDecryptLog(done, true, foreign, seenBatch, seenSingle, true, false),
+        )
+        assertFalse(
+            mayCatchUpDecryptLog(done, true, foreign, seenBatch, seenSingle, false, true),
+        )
+        assertFalse(
+            mayCatchUpDecryptLog(done, false, foreign, seenBatch, seenSingle, true, false),
+        )
+        // A pack job's log never qualifies, ownership or not.
+        val packLog = BatchLog(listOf("header"), isPackJob = true)
+        assertFalse(
+            mayCatchUpDecryptLog(done, false, packLog, seenBatch, seenSingle, false, true),
+        )
+        assertFalse(
+            mayCatchUpDecryptLog(running, false, packLog, seenBatch, seenSingle, false, false),
         )
     }
 }
