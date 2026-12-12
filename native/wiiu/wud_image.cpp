@@ -64,8 +64,20 @@ WiiuReadStatus WudImage::open(int fd) {
     }
     if (uncompressedSize == 0) return WiiuReadStatus::Corrupt;
 
+    /* Checked ceiling division: a crafted uncompressedSize near
+     * 2^64 wraps the naive (size + sector - 1) / sector to a small
+     * count that passes the truncated-index check below and leaves
+     * an empty index the first readAt then indexes into. */
+    if (uncompressedSize > UINT64_MAX - (sectorSize - 1)) {
+        return WiiuReadStatus::Corrupt;
+    }
     uint64_t count = (uncompressedSize + sectorSize - 1) / sectorSize;
     if (count > 0xFFFFFFFFull) return WiiuReadStatus::Corrupt;
+    /* A phone cannot usefully hold more index than this (64 MiB of
+     * u32 entries: 512 GiB of disc at the usual 0x8000 sector), and
+     * the allocation must never be sized by the header alone. */
+    constexpr uint64_t kMaxIndexEntries = 1ull << 24;
+    if (count > kMaxIndexEntries) return WiiuReadStatus::Corrupt;
     if (count > (UINT64_MAX - kWuxHeaderSize) / 4) {
         return WiiuReadStatus::Corrupt;
     }
@@ -74,6 +86,9 @@ WiiuReadStatus WudImage::open(int fd) {
         return WiiuReadStatus::Corrupt; /* truncated index table */
     }
     uint64_t rawArrayStart = kWuxHeaderSize + indexBytes;
+    if (rawArrayStart > UINT64_MAX - (sectorSize - 1)) {
+        return WiiuReadStatus::Corrupt;
+    }
     uint64_t arrayStart = (rawArrayStart + sectorSize - 1) /
                           sectorSize * sectorSize;
     if (arrayStart > fileSize_) return WiiuReadStatus::Corrupt;
@@ -149,7 +164,11 @@ WiiuReadStatus WudImage::readAt(uint64_t offset, uint8_t *buf, size_t len) {
         uint64_t cur = offset + done;
         uint32_t sectorIdx = (uint32_t)(cur / sectorSize_);
         uint32_t within = (uint32_t)(cur % sectorSize_);
-        // index_ covers every logical sector by construction.
+        /* index_ covers every logical sector by construction
+         * (the checked count in open); check anyway -- indexing an
+         * empty/short index on a crafted header is a crash, not a
+         * corrupt verdict. */
+        if (sectorIdx >= index_.size()) return WiiuReadStatus::Corrupt;
         uint32_t physIdx = index_[sectorIdx];
         if (physIdx >= storedSectors) return WiiuReadStatus::Corrupt;
         size_t chunk = std::min<size_t>(len - done, sectorSize_ - within);

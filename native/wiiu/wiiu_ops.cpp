@@ -19,6 +19,7 @@
 #include <cstring>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <mbedtls/sha256.h>
@@ -319,30 +320,6 @@ int loadMatchedGm(OpenDisc &disc, GmVolume &gm, const WiiuKey &titleKey) {
     return rc;
 }
 
-uint64_t gmDataBytes(const WiiuFst &fst, uint32_t *fileCountOut) {
-    uint64_t total = 0;
-    uint32_t count = 0;
-    for (const auto &e : fst.entries) {
-        if (!e.isDir && !e.isLink) {
-            total += e.size;
-            count++;
-        }
-    }
-    if (fileCountOut) *fileCountOut = count;
-    return total;
-}
-
-std::string metaField(const std::vector<uint8_t> &xmlData, const char *tag) {
-    if (xmlData.empty()) return "";
-    std::string xml((const char *)xmlData.data(), xmlData.size());
-    std::string value;
-    if (!wiiuXmlTag(xml, tag, value)) return "";
-    for (char &c : value) {
-        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
-    }
-    return value;
-}
-
 /* ---------------- probe ---------------- */
 
 int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
@@ -476,7 +453,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
     for (size_t gi = 0; gi < disc.gms.size(); gi++) {
         GmVolume &gm = disc.gms[gi];
         uint32_t count = 0;
-        uint64_t bytes = gmDataBytes(gm.fst, &count);
+        uint64_t bytes = wiiuFstDataBytes(gm.fst, &count);
         out.titles[gi].dataBytes = bytes;
         out.titles[gi].fileCount = count;
         totalData += bytes;
@@ -504,9 +481,9 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
             return 0;
         }
         if (found) {
-            out.titles[gi].name = metaField(metaData, "longname_en");
-            out.titles[gi].shortName = metaField(metaData, "shortname_en");
-            out.titles[gi].publisher = metaField(metaData, "publisher_en");
+            out.titles[gi].name = wiiuMetaField(metaData, "longname_en");
+            out.titles[gi].shortName = wiiuMetaField(metaData, "shortname_en");
+            out.titles[gi].publisher = wiiuMetaField(metaData, "publisher_en");
             if (out.titles[gi].name.empty()) {
                 out.titles[gi].name = out.titles[gi].shortName;
             }
@@ -616,7 +593,7 @@ int processWua(int inFd, int outFd,
         title.folderId = gm.hasTmd ? gm.tmd.titleId : gm.ticket.titleId;
         title.folderVersion =
             gm.hasTmd ? gm.tmd.version : gm.ticket.version;
-        title.dataBytes = gmDataBytes(gm.fst, nullptr);
+        title.dataBytes = wiiuFstDataBytes(gm.fst, nullptr);
         WiiuClusterSource source =
             wiiuDiscClusterSource(disc.image, gm.fst);
         std::vector<uint8_t> appData;
@@ -625,46 +602,26 @@ int processWua(int inFd, int outFd,
                                   256 * 1024, env, appData, found);
         if (erc == kWiiuCancelled) return kWiiuCancelled;
         if (erc == 0 && found) {
-            std::string xml((const char *)appData.data(), appData.size());
-            std::string idText, verText;
-            uint64_t parsedId = 0, parsedVer = 0;
-            if (wiiuXmlTag(xml, "title_id", idText) &&
-                wiiuParseHexU64(idText, parsedId) && parsedId != 0) {
-                title.folderId = parsedId;
-            }
-            if (wiiuXmlTag(xml, "title_version", verText) &&
-                wiiuParseHexU64(verText, parsedVer)) {
-                title.folderVersion = (uint32_t)(parsedVer & 0xFFFF);
-            }
+            WiiuAppXmlIdentity appIds = wiiuParseAppXml(appData);
+            if (appIds.hasTitleId) title.folderId = appIds.titleId;
+            if (appIds.hasVersion) title.folderVersion = appIds.version;
         }
 
-        std::vector<const WiiuFileEntry *> files;
-        for (const auto &e : gm.fst.entries) {
-            if (!e.isDir && !e.isLink) files.push_back(&e);
-        }
-        /* Disc order: reads stay sequential down the clusters. */
-        std::sort(files.begin(), files.end(),
-                  [](const WiiuFileEntry *a, const WiiuFileEntry *b) {
-                      if (a->clusterIndex != b->clusterIndex) {
-                          return a->clusterIndex < b->clusterIndex;
-                      }
-                      if (a->offset != b->offset) return a->offset < b->offset;
-                      return a->index < b->index;
-                  });
-        for (const WiiuFileEntry *entry : files) {
-            title.files.push_back(entry->path);
-        }
+        /* Each file's stream binds its FST entry here, where the
+         * entry is in hand; the writer never searches by path. */
         GmVolume *gmPtr = &gm;
-        title.streamFile = [source, gmPtr](
-                               const WiiuEnv &streamEnv,
-                               const std::string &path,
-                               const std::function<bool(const uint8_t *,
-                                                        size_t)> &sink) {
-            const WiiuFileEntry *entry = gmPtr->fst.find(path);
-            if (!entry) return kWiiuCorrupt;
-            return wiiuStreamFile(source, gmPtr->fst, *entry, streamEnv,
-                                  sink);
-        };
+        for (const WiiuFileEntry *entry : wiiuSortedFiles(gm.fst)) {
+            WiiuPreparedFile file;
+            file.path = entry->path;
+            file.stream = [source, gmPtr, entry](
+                              const WiiuEnv &streamEnv,
+                              const std::function<bool(const uint8_t *,
+                                                       size_t)> &sink) {
+                return wiiuStreamFile(source, gmPtr->fst, *entry, streamEnv,
+                                      sink);
+            };
+            title.files.push_back(std::move(file));
+        }
         prepared.push_back(std::move(title));
     }
 
@@ -943,23 +900,31 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
                       title.folderVersion);
         std::string folder(folderBuf);
         if (!writer.MakeDir(folder.c_str(), true)) return kWiiuIo;
+        /* Parent dirs already made (the root, the title's own
+         * dirs, and each file's parent once) are not re-made per
+         * file: MakeDir re-walks every component in the writer. */
+        std::unordered_set<std::string> madeDirs;
+        madeDirs.insert(folder);
         for (const auto &dir : title.dirs) {
-            if (!writer.MakeDir((folder + "/" + dir).c_str(), true)) {
-                return kWiiuIo;
-            }
+            std::string full = folder + "/" + dir;
+            if (!writer.MakeDir(full.c_str(), true)) return kWiiuIo;
+            madeDirs.insert(std::move(full));
         }
-        for (const auto &path : title.files) {
+        for (const auto &file : title.files) {
             if (env.isCancelled()) return kWiiuCancelled;
-            std::string archivePath = folder + "/" + path;
+            std::string archivePath = folder + "/" + file.path;
             size_t slash = archivePath.rfind('/');
             if (slash != std::string::npos) {
                 std::string parent = archivePath.substr(0, slash);
-                if (!writer.MakeDir(parent.c_str(), true)) return kWiiuIo;
+                if (madeDirs.insert(parent).second &&
+                    !writer.MakeDir(parent.c_str(), true)) {
+                    return kWiiuIo;
+                }
             }
             if (!writer.StartNewFile(archivePath.c_str())) return kWiiuIo;
             postProgress(archivePath);
-            int src = title.streamFile(
-                env, path, [&](const uint8_t *data, size_t len) {
+            int src = file.stream(
+                env, [&](const uint8_t *data, size_t len) {
                     writer.AppendData(data, len);
                     if (ctx.error) return false;
                     doneBytes += len;

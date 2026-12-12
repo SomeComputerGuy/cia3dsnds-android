@@ -18,6 +18,7 @@
 #include <memory>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <unordered_set>
 
 namespace {
 
@@ -51,17 +52,6 @@ int readFdWhole(int fd, size_t maxBytes, const WiiuEnv &env,
         if ((size_t)n > maxBytes - out.size()) return kWiiuCorrupt;
         out.insert(out.end(), buf, buf + n);
     }
-}
-
-std::string metaField(const std::vector<uint8_t> &xmlData, const char *tag) {
-    if (xmlData.empty()) return "";
-    std::string xml((const char *)xmlData.data(), xmlData.size());
-    std::string value;
-    if (!wiiuXmlTag(xml, tag, value)) return "";
-    for (char &c : value) {
-        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
-    }
-    return value;
 }
 
 bool parseMetaVersion(const std::string &text, uint32_t &out) {
@@ -110,11 +100,13 @@ public:
                    uint8_t *buf, size_t len) {
                 return readCluster(clusterIndex, offsetInCluster, buf, len);
             };
-        source.clusterDiscSize = [this](uint32_t clusterIndex) {
-            return discSize(clusterIndex);
-        };
         return source;
     }
+
+    /* True once an opener reported a provider/IO failure (-2)
+     * rather than a merely missing .app (-1): reads then surface
+     * as I/O (33), not corrupt (34). */
+    bool ioFailed() const { return ioFailed_; }
 
     /* Stored byte size of one content's .app; 0 when there is no
      * such content or it cannot be opened. */
@@ -138,6 +130,7 @@ private:
         if (fd_ >= 0 && fdIndex_ == clusterIndex) return fd_;
         closeFd();
         int fd = openContent_ ? openContent_(ids_[clusterIndex]) : -1;
+        if (fd == -2) ioFailed_ = true;
         if (fd < 0) return -1;
         fd_ = fd;
         fdIndex_ = clusterIndex;
@@ -151,7 +144,10 @@ private:
     WiiuReadStatus readCluster(uint32_t clusterIndex, uint64_t off,
                                uint8_t *buf, size_t len) {
         if (len == 0) return WiiuReadStatus::Ok;
-        if (fdFor(clusterIndex) < 0) return WiiuReadStatus::Corrupt;
+        if (fdFor(clusterIndex) < 0) {
+            return ioFailed_ ? WiiuReadStatus::IoError
+                             : WiiuReadStatus::Corrupt;
+        }
         const uint64_t knownSize = sizes_[clusterIndex];
         if (knownSize != UINT64_MAX && off >= knownSize) {
             return WiiuReadStatus::OutOfBounds;
@@ -189,6 +185,7 @@ private:
     std::vector<uint64_t> sizes_;
     int fd_ = -1;
     uint32_t fdIndex_ = UINT32_MAX;
+    bool ioFailed_ = false;
 };
 
 struct NusVolume {
@@ -312,6 +309,10 @@ int openNusVolume(const WiiuNusTitle &title,
     uint64_t readSize = c0.size;
     if (mode == 2) {
         uint64_t stored = vol.sourceImpl->discSize(0);
+        if (vol.sourceImpl->ioFailed()) {
+            wiiuZeroize(titleKey);
+            return kWiiuIo;
+        }
         uint64_t blocks = (stored + 0xFFFF) / 0x10000;
         readSize = std::min<uint64_t>(c0.size, blocks * 0xFC00ull);
         if (readSize < 0x20) {
@@ -349,12 +350,14 @@ int openNusVolume(const WiiuNusTitle &title,
                 return false;
             }
             if (cluster.sizeSectors == 0) return true;
-            /* The content must exist and be openable; its exact
-             * stored size is enforced by the reads themselves
-             * (an .app raw tail is padded to 16 bytes, not to a
-             * disc sector, so a sector-exact check would reject
-             * real folders). */
-            return vol.sourceImpl->discSize(clusterIndex) > 0;
+            /* Validate against the TMD record, not by opening the
+             * .app: opening every content here costs a provider
+             * round-trip each to learn nothing the TMD does not
+             * say, and a missing .app surfaces as corrupt on the
+             * read that needs it. (An exact stored-size check
+             * would also reject real folders: an .app raw tail is
+             * padded to 16 bytes, not to a disc sector.) */
+            return vol.byIndex[clusterIndex]->size > 0;
         },
         0, vol.fst);
     wiiuZeroize(titleKey);
@@ -363,19 +366,6 @@ int openNusVolume(const WiiuNusTitle &title,
     /* One FST cluster per TMD content (Cemu OpenFST). */
     if (vol.fst.clusters.size() != count) return kWiiuCorrupt;
     return 0;
-}
-
-uint64_t fstDataBytes(const WiiuFst &fst, uint32_t *fileCountOut) {
-    uint64_t total = 0;
-    uint32_t count = 0;
-    for (const auto &e : fst.entries) {
-        if (!e.isDir && !e.isLink) {
-            total += e.size;
-            count++;
-        }
-    }
-    if (fileCountOut) *fileCountOut = count;
-    return total;
 }
 
 int probeNus(const WiiuNusTitle &title,
@@ -414,7 +404,7 @@ int probeNus(const WiiuNusTitle &title,
     t.keySource = vol.keySource;
     t.keyIndex = vol.keyIndex;
     uint32_t count = 0;
-    t.dataBytes = fstDataBytes(vol.fst, &count);
+    t.dataBytes = wiiuFstDataBytes(vol.fst, &count);
     t.fileCount = count;
 
     /* Same rule as the disc probe: a present but corrupt
@@ -432,9 +422,9 @@ int probeNus(const WiiuNusTitle &title,
         return 0;
     }
     if (found) {
-        t.name = metaField(metaData, "longname_en");
-        t.shortName = metaField(metaData, "shortname_en");
-        t.publisher = metaField(metaData, "publisher_en");
+        t.name = wiiuMetaField(metaData, "longname_en");
+        t.shortName = wiiuMetaField(metaData, "shortname_en");
+        t.publisher = wiiuMetaField(metaData, "publisher_en");
         if (t.name.empty()) t.name = t.shortName;
     }
     std::vector<uint8_t> iconData;
@@ -510,23 +500,31 @@ int validatePlain(const WiiuPlainTitle &title) {
         if (!pathComponentsOk(dir, true)) return kWiiuCorrupt;
         noteRoot(dir);
     }
-    std::vector<std::string> seen;
+    std::unordered_set<std::string> seen;
     for (const auto &f : title.files) {
         if (!pathComponentsOk(f.path, false)) return kWiiuCorrupt;
-        for (const auto &s : seen) {
-            if (s == f.path) return kWiiuCorrupt;
-        }
-        seen.push_back(f.path);
+        if (!seen.insert(f.path).second) return kWiiuCorrupt;
         noteRoot(f.path);
     }
     if (!hasMeta || !hasCodeOrContent) return kWiiuNotWiiu;
     return 0;
 }
 
+bool equalLower(const std::string &a, const char *b) {
+    size_t i = 0;
+    for (; b[i] != '\0'; i++) {
+        if (i >= a.size()) return false;
+        char ca = a[i], cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return i == a.size();
+}
+
 int findPlainFile(const WiiuPlainTitle &title, const char *path) {
-    std::string wanted = lowerOf(path);
     for (size_t i = 0; i < title.files.size(); i++) {
-        if (lowerOf(title.files[i].path) == wanted) return (int)i;
+        if (equalLower(title.files[i].path, path)) return (int)i;
     }
     return -1;
 }
@@ -554,13 +552,21 @@ int readPlainFile(const WiiuPlainTitle &title, const char *path,
 /* Title identity for the WUA root: code/app.xml (title_id and
  * title_version as hex, Cemu TitleInfo.cpp), falling back to
  * meta/meta.xml (title_id hex, title_version decimal), then to
- * the caller-supplied fallback. */
+ * the caller-supplied fallback. Supplied-ness is tracked per
+ * field: `version` is -1 when the caller supplied none (0 is a
+ * real version), so a supplied title ID alone still lets
+ * meta.xml supply the version. When the meta fallback read
+ * meta/meta.xml, its bytes are handed back through metaOut /
+ * metaFound so the probe does not open the same file twice. */
 int resolvePlainIds(const WiiuPlainTitle &title, const WiiuEnv &env,
-                    uint64_t &folderId, uint32_t &folderVersion) {
+                    uint64_t &folderId, uint32_t &folderVersion,
+                    std::vector<uint8_t> &metaOut, bool &metaFound) {
     folderId = title.titleId;
-    folderVersion = title.version;
+    folderVersion = title.version >= 0 ? (uint32_t)title.version : 0;
     bool haveId = folderId != 0;
-    bool haveVer = haveId;
+    bool haveVer = title.version >= 0;
+    metaOut.clear();
+    metaFound = false;
 
     std::vector<uint8_t> data;
     bool found = false;
@@ -568,17 +574,13 @@ int resolvePlainIds(const WiiuPlainTitle &title, const WiiuEnv &env,
                            found);
     if (rc != 0) return rc;
     if (found) {
-        std::string xml((const char *)data.data(), data.size());
-        std::string idText, verText;
-        uint64_t parsed = 0;
-        if (wiiuXmlTag(xml, "title_id", idText) &&
-            wiiuParseHexU64(idText, parsed) && parsed != 0) {
-            folderId = parsed;
+        WiiuAppXmlIdentity appIds = wiiuParseAppXml(data);
+        if (appIds.hasTitleId) {
+            folderId = appIds.titleId;
             haveId = true;
         }
-        if (wiiuXmlTag(xml, "title_version", verText) &&
-            wiiuParseHexU64(verText, parsed)) {
-            folderVersion = (uint32_t)(parsed & 0xFFFF);
+        if (appIds.hasVersion) {
+            folderVersion = appIds.version;
             haveVer = true;
         }
     }
@@ -586,7 +588,9 @@ int resolvePlainIds(const WiiuPlainTitle &title, const WiiuEnv &env,
         rc = readPlainFile(title, "meta/meta.xml", kMetaMaxBytes, env, data,
                            found);
         if (rc != 0) return rc;
+        metaFound = found;
         if (found) {
+            metaOut = data;
             std::string xml((const char *)data.data(), data.size());
             std::string idText, verText;
             uint64_t parsed = 0;
@@ -598,7 +602,10 @@ int resolvePlainIds(const WiiuPlainTitle &title, const WiiuEnv &env,
             uint32_t parsedVer = 0;
             if (wiiuXmlTag(xml, "title_version", verText) &&
                 parseMetaVersion(verText, parsedVer)) {
-                folderVersion = parsedVer;
+                /* A title version is a u16 everywhere else (TMD,
+                 * app.xml masked in wiiuParseAppXml); mask the
+                 * decimal meta value the same way. */
+                folderVersion = parsedVer & 0xFFFF;
                 haveVer = true;
             }
         }
@@ -624,7 +631,10 @@ int probePlain(const WiiuPlainTitle &title, const WiiuEnv &env,
     }
     uint64_t folderId = 0;
     uint32_t folderVersion = 0;
-    int rc = resolvePlainIds(title, env, folderId, folderVersion);
+    std::vector<uint8_t> resolvedMeta;
+    bool resolvedMetaFound = false;
+    int rc = resolvePlainIds(title, env, folderId, folderVersion,
+                             resolvedMeta, resolvedMetaFound);
     if (rc == kWiiuCancelled || rc == kWiiuIo) {
         out.probeFailed = true;
         return rc;
@@ -645,10 +655,17 @@ int probePlain(const WiiuPlainTitle &title, const WiiuEnv &env,
     t.dataBytes = total;
     t.fileCount = (uint32_t)title.files.size();
 
-    std::vector<uint8_t> metaData;
-    bool found = false;
-    rc = readPlainFile(title, "meta/meta.xml", kMetaMaxBytes, env, metaData,
-                       found);
+    /* Reuse the meta.xml resolvePlainIds already read for the
+     * identity fallback; only read it here when app.xml supplied
+     * both fields and the fallback never opened it. */
+    std::vector<uint8_t> metaData = resolvedMeta;
+    bool found = resolvedMetaFound;
+    if (!found) {
+        rc = readPlainFile(title, "meta/meta.xml", kMetaMaxBytes, env,
+                           metaData, found);
+    } else {
+        rc = 0;
+    }
     if (rc == kWiiuCancelled || rc == kWiiuIo) {
         out.probeFailed = true;
         return rc;
@@ -658,9 +675,9 @@ int probePlain(const WiiuPlainTitle &title, const WiiuEnv &env,
         return 0;
     }
     if (found) {
-        t.name = metaField(metaData, "longname_en");
-        t.shortName = metaField(metaData, "shortname_en");
-        t.publisher = metaField(metaData, "publisher_en");
+        t.name = wiiuMetaField(metaData, "longname_en");
+        t.shortName = wiiuMetaField(metaData, "shortname_en");
+        t.publisher = wiiuMetaField(metaData, "publisher_en");
         if (t.name.empty()) t.name = t.shortName;
     }
     std::vector<uint8_t> iconData;
@@ -744,53 +761,36 @@ int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
             WiiuPreparedTitle preparedTitle;
             preparedTitle.folderId = vol->tmd.titleId;
             preparedTitle.folderVersion = vol->tmd.version;
-            preparedTitle.dataBytes = fstDataBytes(vol->fst, nullptr);
+            preparedTitle.dataBytes = wiiuFstDataBytes(vol->fst, nullptr);
             std::vector<uint8_t> appData;
             bool found = false;
             int erc = wiiuExtractFile(vol->source, vol->fst, "code/app.xml",
                                       kMetaMaxBytes, env, appData, found);
             if (erc == kWiiuCancelled) return kWiiuCancelled;
             if (erc == 0 && found) {
-                std::string xml((const char *)appData.data(), appData.size());
-                std::string idText, verText;
-                uint64_t parsed = 0;
-                if (wiiuXmlTag(xml, "title_id", idText) &&
-                    wiiuParseHexU64(idText, parsed) && parsed != 0) {
-                    preparedTitle.folderId = parsed;
+                WiiuAppXmlIdentity appIds = wiiuParseAppXml(appData);
+                if (appIds.hasTitleId) {
+                    preparedTitle.folderId = appIds.titleId;
                 }
-                if (wiiuXmlTag(xml, "title_version", verText) &&
-                    wiiuParseHexU64(verText, parsed)) {
-                    preparedTitle.folderVersion =
-                        (uint32_t)(parsed & 0xFFFF);
+                if (appIds.hasVersion) {
+                    preparedTitle.folderVersion = appIds.version;
                 }
             }
-            std::vector<const WiiuFileEntry *> files;
-            for (const auto &e : vol->fst.entries) {
-                if (!e.isDir && !e.isLink) files.push_back(&e);
-            }
-            std::sort(files.begin(), files.end(),
-                      [](const WiiuFileEntry *a, const WiiuFileEntry *b) {
-                          if (a->clusterIndex != b->clusterIndex) {
-                              return a->clusterIndex < b->clusterIndex;
-                          }
-                          if (a->offset != b->offset) {
-                              return a->offset < b->offset;
-                          }
-                          return a->index < b->index;
-                      });
-            for (const WiiuFileEntry *entry : files) {
-                preparedTitle.files.push_back(entry->path);
-            }
+            /* Each file's stream binds its FST entry here; the
+             * writer never searches by path. */
             NusVolume *volPtr = vol.get();
-            preparedTitle.streamFile =
-                [volPtr](const WiiuEnv &streamEnv, const std::string &path,
-                         const std::function<bool(const uint8_t *, size_t)>
-                             &sink) {
-                    const WiiuFileEntry *entry = volPtr->fst.find(path);
-                    if (!entry) return kWiiuCorrupt;
+            for (const WiiuFileEntry *entry : wiiuSortedFiles(vol->fst)) {
+                WiiuPreparedFile file;
+                file.path = entry->path;
+                file.stream = [volPtr, entry](
+                                  const WiiuEnv &streamEnv,
+                                  const std::function<bool(const uint8_t *,
+                                                           size_t)> &sink) {
                     return wiiuStreamFile(volPtr->source, volPtr->fst,
                                           *entry, streamEnv, sink);
                 };
+                preparedTitle.files.push_back(std::move(file));
+            }
             prepared.push_back(std::move(preparedTitle));
             nusVolumes.push_back(std::move(vol));
             continue;
@@ -801,7 +801,10 @@ int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
         if (vrc != 0) return vrc;
         uint64_t folderId = 0;
         uint32_t folderVersion = 0;
-        int rc = resolvePlainIds(plain, env, folderId, folderVersion);
+        std::vector<uint8_t> resolvedMeta;
+        bool resolvedMetaFound = false;
+        int rc = resolvePlainIds(plain, env, folderId, folderVersion,
+                                 resolvedMeta, resolvedMetaFound);
         if (rc != 0) return rc;
         if (folderId == 0) return kWiiuNotWiiu;
 
@@ -809,20 +812,22 @@ int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
         preparedTitle.folderId = folderId;
         preparedTitle.folderVersion = folderVersion;
         preparedTitle.dirs = plain.dirs;
-        for (const auto &f : plain.files) {
-            if (f.size != UINT64_MAX) preparedTitle.dataBytes += f.size;
-            preparedTitle.files.push_back(f.path);
-        }
         /* The plain title is captured by value: its file list and
-         * opener outlive the caller's variant for this write. */
-        preparedTitle.streamFile =
-            [plain](const WiiuEnv &streamEnv, const std::string &path,
-                    const std::function<bool(const uint8_t *, size_t)> &sink) {
-                int index = findPlainFile(plain, path.c_str());
-                if (index < 0) return kWiiuCorrupt;
-                return streamPlainFile(plain, (size_t)index, streamEnv,
-                                       sink);
+         * opener outlive the caller's variant for this write. Each
+         * file's stream binds its enumerated index here; the
+         * writer never searches the list by path. */
+        for (size_t i = 0; i < plain.files.size(); i++) {
+            const WiiuPlainFile &f = plain.files[i];
+            if (f.size != UINT64_MAX) preparedTitle.dataBytes += f.size;
+            WiiuPreparedFile file;
+            file.path = f.path;
+            file.stream = [plain, i](const WiiuEnv &streamEnv,
+                                     const std::function<bool(
+                                         const uint8_t *, size_t)> &sink) {
+                return streamPlainFile(plain, i, streamEnv, sink);
             };
+            preparedTitle.files.push_back(std::move(file));
+        }
         prepared.push_back(std::move(preparedTitle));
     }
 

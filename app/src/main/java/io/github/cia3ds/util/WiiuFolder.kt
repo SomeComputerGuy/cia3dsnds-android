@@ -84,45 +84,17 @@ sealed interface WiiuFolderPrep {
 
 private data class TreeChild(val name: String, val id: String, val isDir: Boolean, val size: Long)
 
-// One directory of a picked tree, listed with a single
-// DocumentsContract child query (RESEARCH.md 10.3 -- never
-// DocumentFile.listFiles, which queries per property). Null when
-// the query itself fails, empty when the directory is empty.
+// One directory of a picked tree, listed with the shared one-query
+// SAF listing (util/listSafChildren). Null when the query itself
+// fails, empty when the directory is empty.
 private fun treeChildren(
     ctx: Context,
     treeUri: Uri,
     parentId: String,
-): List<TreeChild>? {
-    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
-    val projection = arrayOf(
-        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-        DocumentsContract.Document.COLUMN_MIME_TYPE,
-        DocumentsContract.Document.COLUMN_SIZE,
-    )
-    return try {
-        ctx.contentResolver.query(childrenUri, projection, null, null, null)
-            ?.use { cursor ->
-                val idCol = cursor.getColumnIndexOrThrow(projection[0])
-                val nameCol = cursor.getColumnIndexOrThrow(projection[1])
-                val mimeCol = cursor.getColumnIndexOrThrow(projection[2])
-                val sizeCol = cursor.getColumnIndexOrThrow(projection[3])
-                val out = mutableListOf<TreeChild>()
-                while (cursor.moveToNext()) {
-                    val name = cursor.getString(nameCol) ?: continue
-                    val id = cursor.getString(idCol) ?: continue
-                    val isDir =
-                        cursor.getString(mimeCol) == DocumentsContract.Document.MIME_TYPE_DIR
-                    val size = if (cursor.isNull(sizeCol)) -1L else cursor.getLong(sizeCol)
-                    out += TreeChild(name, id, isDir, size)
-                }
-                out
-            } ?: null
-    } catch (t: Throwable) {
-        if (t is CancellationException) throw t
-        null
+): List<TreeChild>? =
+    listSafChildren(ctx, treeUri, parentId)?.map {
+        TreeChild(it.name, it.id, it.isDir, it.size)
     }
-}
 
 // Read one small root file of a NUS folder (its TMD or ticket)
 // through the tree, capped: a TMD or ticket larger than the cap

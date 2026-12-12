@@ -13,6 +13,7 @@ import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.util.ZipEntryInfo
+import io.github.cia3ds.util.listSafChildren
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.settleZipEntryVerdict
@@ -97,42 +98,18 @@ private fun treePartsOf(uri: Uri): Pair<Uri, String>? {
 }
 
 // The children of targetDir in ONE DocumentsContract query on its
-// child-documents uri, projecting only the columns the listing
-// needs. DocumentFile.listFiles() instead issues a separate
-// resolver query per child just to read each name -- thousands of
-// binder calls on a big folder before the first item starts.
-// Null when targetDir is not a tree document (or the query fails);
-// callers fall back to DocumentFile then.
+// child-documents uri (util/listSafChildren -- never
+// DocumentFile.listFiles(), which queries per child). Null when
+// targetDir is not a tree document (or the query fails); callers
+// fall back to DocumentFile then.
 private fun listChildren(ctx: Context, targetDir: DocumentFile): List<ListedChild>? {
     val (treeUri, parentId) = treePartsOf(targetDir.uri) ?: return null
-    val childrenUri =
-        DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
-    val projection = arrayOf(
-        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-        DocumentsContract.Document.COLUMN_MIME_TYPE,
-    )
-    return try {
-        ctx.contentResolver.query(childrenUri, projection, null, null, null)
-            ?.use { cursor ->
-                val idCol = cursor.getColumnIndexOrThrow(projection[0])
-                val nameCol = cursor.getColumnIndexOrThrow(projection[1])
-                val mimeCol = cursor.getColumnIndexOrThrow(projection[2])
-                val out = mutableListOf<ListedChild>()
-                while (cursor.moveToNext()) {
-                    val name = cursor.getString(nameCol) ?: continue
-                    val id = cursor.getString(idCol) ?: continue
-                    val isDirectory =
-                        cursor.getString(mimeCol) == DocumentsContract.Document.MIME_TYPE_DIR
-                    out += ListedChild(name, id, isDirectory)
-                }
-                out
-            }
-    } catch (t: Throwable) {
-        if (t is CancellationException) throw t
-        Log.w("cia3ds-batch", "child listing query failed; falling back", t)
-        null
+    val children = listSafChildren(ctx, treeUri, parentId)
+    if (children == null) {
+        Log.w("cia3ds-batch", "child listing query failed; falling back")
+        return null
     }
+    return children.map { ListedChild(it.name, it.id, it.isDir) }
 }
 
 // The names already in the output folder (lowercased), listed once

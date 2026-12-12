@@ -53,8 +53,6 @@ struct WiiuPartition {
 };
 
 struct WiiuPartitionHeader {
-    uint32_t magic = 0;
-    uint32_t sectorSize = 0;
     uint32_t fstSize = 0;
     uint32_t fstSector = 0; /* relative to partition start, 0x8000 units */
     uint64_t partitionByteOffset = 0;
@@ -73,7 +71,6 @@ struct WiiuTmdContent {
     uint16_t index = 0;
     uint16_t type = 0; /* 0x2000 flag = hashed content */
     uint64_t size = 0; /* plaintext size in bytes */
-    uint8_t hash[16] = {};
 };
 
 struct WiiuTmd {
@@ -93,7 +90,6 @@ struct WiiuFileEntry {
     uint32_t index = 0;
     bool isDir = false;
     bool isLink = false;
-    std::string name;
     std::string path; /* full path from the root, dirs without trailing '/' */
     uint32_t offset = 0; /* files: in offsetFactor units; dirs: parent index */
     uint32_t size = 0;   /* files: bytes; dirs: end index */
@@ -102,7 +98,6 @@ struct WiiuFileEntry {
 
 struct WiiuFst {
     uint32_t offsetFactor = 0;
-    bool hashDisabled = false;
     uint64_t partitionByteOffset = 0;
     std::vector<WiiuCluster> clusters;
     std::vector<WiiuFileEntry> entries;
@@ -141,7 +136,6 @@ struct WiiuFst {
 private:
     void moveFrom(WiiuFst &other) {
         offsetFactor = other.offsetFactor;
-        hashDisabled = other.hashDisabled;
         partitionByteOffset = other.partitionByteOffset;
         clusters = std::move(other.clusters);
         entries = std::move(other.entries);
@@ -216,13 +210,12 @@ void wiiuUnwrapTitleKey(const WiiuTicket &ticket, const WiiuKey &commonKey,
  * offset inside its image; a NUS volume reads inside the .app file
  * of the content with that index. `offsetInCluster` is a disc-byte
  * offset inside the cluster's stored data (0x8000 raw sectors,
- * 0x10000 hashed blocks). clusterDiscSize is the stored byte size
- * of a cluster's backing store, UINT64_MAX when unbounded here. */
+ * 0x10000 hashed blocks); the image/.app readers bound every read
+ * themselves. */
 struct WiiuClusterSource {
     std::function<WiiuReadStatus(uint32_t clusterIndex,
                                  uint64_t offsetInCluster, uint8_t *buf,
                                  size_t len)> readCluster;
-    std::function<uint64_t(uint32_t clusterIndex)> clusterDiscSize;
 };
 
 /* The disc image as a cluster source for one loaded volume. The
@@ -276,3 +269,28 @@ bool wiiuXmlTag(const std::string &xml, const char *tag, std::string &out);
 
 /* Hex parse for app.xml title_id/title_version (both hex there). */
 bool wiiuParseHexU64(const std::string &text, uint64_t &out);
+
+/* Total plaintext bytes and count of a volume's regular files
+ * (dirs and links excluded) -- the probe/space-charge sum. */
+uint64_t wiiuFstDataBytes(const WiiuFst &fst, uint32_t *fileCountOut);
+
+/* A volume's regular files in disc order (cluster, then offset,
+ * then entry index), so reads stay sequential down the clusters. */
+std::vector<const WiiuFileEntry *> wiiuSortedFiles(const WiiuFst &fst);
+
+/* One meta.xml/app.xml tag value with CR/LF/TAB flattened to
+ * spaces (probe display fields); "" when absent. */
+std::string wiiuMetaField(const std::vector<uint8_t> &xmlData,
+                          const char *tag);
+
+/* Title identity parsed from code/app.xml (title_id and
+ * title_version as hex, Cemu TitleInfo.cpp; the version is a
+ * u16 on every other source, so it is masked to 16 bits). Each
+ * field reports whether app.xml actually supplied it. */
+struct WiiuAppXmlIdentity {
+    bool hasTitleId = false;
+    bool hasVersion = false;
+    uint64_t titleId = 0;
+    uint32_t version = 0;
+};
+WiiuAppXmlIdentity wiiuParseAppXml(const std::vector<uint8_t> &appXml);

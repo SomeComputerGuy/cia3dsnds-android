@@ -12,6 +12,8 @@
 
 #include <deque>
 #include <mutex>
+#include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -39,22 +41,26 @@ bool readKey(JNIEnv *env, jbyteArray array, WiiuKey &out) {
     return true;
 }
 
-/* Copy the caller's candidate keys and their parallel title IDs
- * into native memory. Indices must stay aligned with the caller's
- * lists: a malformed key entry becomes a zero key that simply never
- * matches, and a missing/short title-ID array pads with 0 (no
- * title ID), which can only lose the direct title-key trial, never
- * the common-key one. */
+/* Copy the caller's candidate keys into native memory. The keys
+ * arrive as one flat blob (16 bytes per candidate, in list order)
+ * plus the parallel title-ID array, so staging is two bulk region
+ * reads however many candidates there are (a full key database is
+ * ~5,400 rows, probed and again processed). Indices must stay
+ * aligned with the caller's lists: a trailing partial key is
+ * dropped, and a missing/short title-ID array pads with 0 (no
+ * title ID), which can only lose the direct title-key trial,
+ * never the common-key one. */
 std::vector<WiiuCandidate> readCandidates(JNIEnv *env,
-                                          jobjectArray candidateKeys,
+                                          jbyteArray flatKeys,
                                           jlongArray candidateTitleIds) {
     std::vector<WiiuCandidate> candidates;
-    if (!candidateKeys) return candidates;
-    jsize n = env->GetArrayLength(candidateKeys);
+    if (!flatKeys) return candidates;
+    jsize flatLen = env->GetArrayLength(flatKeys);
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         return candidates;
     }
+    jsize n = flatLen / 16;
     jsize tidCount = 0;
     if (candidateTitleIds) {
         tidCount = env->GetArrayLength(candidateTitleIds);
@@ -63,31 +69,33 @@ std::vector<WiiuCandidate> readCandidates(JNIEnv *env,
             tidCount = 0;
         }
     }
-    candidates.reserve((size_t)n);
-    for (jsize i = 0; i < n; i++) {
-        jobject elem = env->GetObjectArrayElement(candidateKeys, i);
+    std::vector<uint8_t> blob((size_t)flatLen);
+    if (flatLen > 0) {
+        env->GetByteArrayRegion(flatKeys, 0, flatLen, (jbyte *)blob.data());
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
-            break;
+            return candidates;
         }
+    }
+    std::vector<jlong> tids;
+    if (tidCount > 0) {
+        tids.assign((size_t)tidCount, 0);
+        env->GetLongArrayRegion(candidateTitleIds, 0, tidCount, tids.data());
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            tids.clear();
+        }
+    }
+    candidates.reserve((size_t)n);
+    for (jsize i = 0; i < n; i++) {
         WiiuCandidate candidate;
-        if (elem && readKey(env, (jbyteArray)elem, candidate.key)) {
-            /* keep the key as read */
-        } else {
-            wiiuZeroize(candidate.key);
-        }
-        if (elem) env->DeleteLocalRef(elem);
-        if (i < tidCount) {
-            jlong tid = 0;
-            env->GetLongArrayRegion(candidateTitleIds, i, 1, &tid);
-            if (env->ExceptionCheck()) {
-                env->ExceptionClear();
-            } else {
-                candidate.titleId = (uint64_t)tid;
-            }
+        std::memcpy(candidate.key.data(), blob.data() + (size_t)i * 16, 16);
+        if (i < (jsize)tids.size()) {
+            candidate.titleId = (uint64_t)tids[(size_t)i];
         }
         candidates.push_back(candidate);
     }
+    wiiuZeroize(blob.data(), blob.size());
     return candidates;
 }
 
@@ -147,6 +155,23 @@ jobject makeWiiuResult(JNIEnv *env, const std::string &text,
     return obj;
 }
 
+/* The one done/total -> percent adapter both process entries
+ * share (100 when total is 0 or done reaches it), so the two
+ * cannot drift. The reporter must outlive the returned lambda. */
+std::function<void(uint64_t, uint64_t, const std::string &)>
+makeWiiuProgress(ProgressReporter &progress) {
+    return [&progress](uint64_t done, uint64_t total, const std::string &msg) {
+        int pct = 100;
+        if (total > 0 && done < total) {
+            uint64_t q = done / total * 100;
+            uint64_t r = done % total;
+            pct = (int)(q + r * 100 / total);
+            if (pct > 100) pct = 100;
+        }
+        progress.post(pct, msg);
+    };
+}
+
 void clearJniException(JNIEnv *env) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
@@ -155,13 +180,40 @@ void clearJniException(JNIEnv *env) {
  * app/proguard-rules.pro): native calls these methods on the
  * caller's access object, one file at a time. Every call is
  * exception-checked and cleared: a throwing provider reads as
- * -1 / empty, never as a pending exception crossing into further
- * JNI work. Implementations must be thread-safe (they run on the
- * native job thread) and must return detached fds that native
- * closes. */
+ * -2 (openers) / -1 (counts) with `failed` set, so native maps a
+ * provider failure to rc 33 instead of mistaking it for a missing
+ * file (-1 / corrupt) or an empty folder; a CancellationException
+ * also sets the shared cancel flag so the job stops as cancelled.
+ * No pending exception ever crosses into further JNI work.
+ * Implementations must be thread-safe (they run on the native job
+ * thread) and must return detached fds that native closes. */
+bool consumeCallbackException(JNIEnv *env, bool &failed) {
+    if (!env->ExceptionCheck()) return false;
+    failed = true;
+    jobject exc = env->ExceptionOccurred();
+    if (exc) {
+        for (const char *name : {"kotlinx/coroutines/CancellationException",
+                                 "java/util/concurrent/CancellationException"}) {
+            jclass cls = env->FindClass(name);
+            if (cls) {
+                bool isCancel = env->IsInstanceOf(exc, cls) == JNI_TRUE;
+                env->DeleteLocalRef(cls);
+                if (isCancel) {
+                    g_cancel.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+        env->DeleteLocalRef(exc);
+    }
+    env->ExceptionClear();
+    return true;
+}
+
 struct FolderAccessAdapter {
     JNIEnv *env = nullptr;
-    jobject access = nullptr; /* local ref owned by the JNI frame */
+    jobject access = nullptr; /* kept alive by the titles array */
+    bool failed = false;      /* a callback threw (provider/IO) */
     jmethodID openContent = nullptr;
     jmethodID openFile = nullptr;
     jmethodID fileCount = nullptr;
@@ -176,25 +228,25 @@ struct FolderAccessAdapter {
     int callOpenContent(uint32_t contentId) {
         if (!usable()) return -1;
         jint r = env->CallIntMethod(access, openContent, (jint)contentId);
-        clearJniException(env);
+        if (consumeCallbackException(env, failed)) return -2;
         return (int)r;
     }
     int callOpenFile(int index) {
         if (!usable()) return -1;
         jint r = env->CallIntMethod(access, openFile, index);
-        clearJniException(env);
+        if (consumeCallbackException(env, failed)) return -2;
         return (int)r;
     }
     int callFileCount() {
         if (!usable()) return 0;
         jint r = env->CallIntMethod(access, fileCount);
-        clearJniException(env);
+        if (consumeCallbackException(env, failed)) return -1;
         return (int)r;
     }
     std::string callFilePath(int index) {
         if (!usable()) return "";
         jstring s = (jstring)env->CallObjectMethod(access, filePath, index);
-        clearJniException(env);
+        consumeCallbackException(env, failed);
         if (!s) return "";
         const char *u = env->GetStringUTFChars(s, nullptr);
         clearJniException(env);
@@ -206,7 +258,7 @@ struct FolderAccessAdapter {
     int64_t callFileSize(int index) {
         if (!usable()) return -1;
         jlong r = env->CallLongMethod(access, fileSize, index);
-        clearJniException(env);
+        consumeCallbackException(env, failed);
         return (int64_t)r;
     }
 };
@@ -216,7 +268,11 @@ bool initFolderAdapter(JNIEnv *env, jobject access,
     adapter.env = env;
     adapter.access = access;
     if (!access) return false;
-    jclass cls = env->FindClass("io/github/cia3ds/jni/WiiuFolderAccess");
+    /* Method IDs are looked up on the object's own class, the
+     * pattern progress_reporter/log_sink in jni_util.h use for
+     * every other callback: the concrete class is what Call*
+     * Method dispatches on, and it is the class proguard keeps. */
+    jclass cls = env->GetObjectClass(access);
     if (!cls) {
         clearJniException(env);
         return false;
@@ -280,18 +336,28 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
     }
     jobject access = env->GetObjectField(titleObj, fAccess);
     clearJniException(env);
-    if (!initFolderAdapter(env, access, adapter)) return false;
+    bool adapterOk = initFolderAdapter(env, access, adapter);
+    /* The access object stays reachable through the title (itself
+     * held by the caller's titles array), so this local ref can go
+     * once the adapter has it: keeping one ref per title in the
+     * local table is what overflows it on multi-title calls. */
+    if (access) env->DeleteLocalRef(access);
+    if (!adapterOk) return false;
 
     if (env->GetBooleanField(titleObj, fIsNus) == JNI_TRUE) {
         clearJniException(env);
         WiiuNusTitle nus;
         jbyteArray tmd = (jbyteArray)env->GetObjectField(titleObj, fTmd);
         clearJniException(env);
-        if (!tmd || !copyByteArray(env, tmd, nus.tmd)) return false;
+        bool tmdOk = tmd && copyByteArray(env, tmd, nus.tmd);
+        if (tmd) env->DeleteLocalRef(tmd);
+        if (!tmdOk) return false;
         jbyteArray ticket =
             (jbyteArray)env->GetObjectField(titleObj, fTicket);
         clearJniException(env);
-        if (ticket && !copyByteArray(env, ticket, nus.ticket)) return false;
+        bool ticketOk = !ticket || copyByteArray(env, ticket, nus.ticket);
+        if (ticket) env->DeleteLocalRef(ticket);
+        if (!ticketOk) return false;
         FolderAccessAdapter *adapterPtr = &adapter;
         nus.openContent = [adapterPtr](uint32_t contentId) {
             return adapterPtr->callOpenContent(contentId);
@@ -302,7 +368,7 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
 
     WiiuPlainTitle plain;
     plain.titleId = (uint64_t)env->GetLongField(titleObj, fTitleId);
-    plain.version = (uint32_t)env->GetIntField(titleObj, fVersion);
+    plain.version = (int32_t)env->GetIntField(titleObj, fVersion);
     clearJniException(env);
     jobjectArray dirs =
         (jobjectArray)env->GetObjectField(titleObj, fDirs);
@@ -322,8 +388,12 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
             }
             env->DeleteLocalRef(s);
         }
+        env->DeleteLocalRef(dirs);
     }
     int count = adapter.callFileCount();
+    /* -1 is the adapter's provider-failure signal, distinct from
+     * a folder that genuinely listed no files (0). */
+    if (count < 0) return false;
     if (count > 0) {
         plain.files.reserve((size_t)count);
         for (int i = 0; i < count; i++) {
@@ -346,7 +416,7 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
 
 extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbe(
-    JNIEnv *env, jobject /*thiz*/, jint inFd, jobjectArray candidateKeys,
+    JNIEnv *env, jobject /*thiz*/, jint inFd, jbyteArray candidateKeys,
     jlongArray candidateTitleIds) {
     /* Pure pread probing (headers, SI files, FSTs, two meta files):
      * touches none of the shared job state, so it stays lock-free
@@ -376,7 +446,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbe(
 extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProcess(
     JNIEnv *env, jobject /*thiz*/, jint inFd, jint outFd, jint op,
-    jobjectArray candidateKeys, jlongArray candidateTitleIds,
+    jbyteArray candidateKeys, jlongArray candidateTitleIds,
     jobject progressCallback, jobject logCallback) {
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
@@ -392,16 +462,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProcess(
     wenv.cancelled = []() -> bool {
         return g_cancel.load(std::memory_order_relaxed);
     };
-    wenv.progress = [&](uint64_t done, uint64_t total, const std::string &msg) {
-        int pct = 100;
-        if (total > 0 && done < total) {
-            uint64_t q = done / total * 100;
-            uint64_t r = done % total;
-            pct = (int)(q + r * 100 / total);
-            if (pct > 100) pct = 100;
-        }
-        progress.post(pct, msg);
-    };
+    wenv.progress = makeWiiuProgress(progress);
 
     /* The entry point never clears g_cancel itself: Kotlin clears
      * it in runNative under nativeJobMutex immediately before this
@@ -459,7 +520,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnwrapTicketKey(
  * key trials. */
 extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbeFolder(
-    JNIEnv *env, jobject /*thiz*/, jobject title, jobjectArray candidateKeys,
+    JNIEnv *env, jobject /*thiz*/, jobject title, jbyteArray candidateKeys,
     jlongArray candidateTitleIds) {
     std::vector<WiiuCandidate> candidates =
         readCandidates(env, candidateKeys, candidateTitleIds);
@@ -496,7 +557,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbeFolder(
 extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
     JNIEnv *env, jobject /*thiz*/, jint outFd, jobjectArray titles,
-    jobjectArray candidateKeys, jlongArray candidateTitleIds,
+    jbyteArray candidateKeys, jlongArray candidateTitleIds,
     jobject progressCallback, jobject logCallback) {
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
@@ -512,16 +573,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
     wenv.cancelled = []() -> bool {
         return g_cancel.load(std::memory_order_relaxed);
     };
-    wenv.progress = [&](uint64_t done, uint64_t total, const std::string &msg) {
-        int pct = 100;
-        if (total > 0 && done < total) {
-            uint64_t q = done / total * 100;
-            uint64_t r = done % total;
-            pct = (int)(q + r * 100 / total);
-            if (pct > 100) pct = 100;
-        }
-        progress.post(pct, msg);
-    };
+    wenv.progress = makeWiiuProgress(progress);
 
     int rc = kWiiuNotWiiu;
     std::deque<FolderAccessAdapter> adapters;
@@ -550,6 +602,15 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
     if (ok) {
         rc = wiiuFoldersToWua((int)outFd, folderTitles, candidates,
                               wiiuBundledCommonKey(), wenv);
+    } else {
+        /* A callback that threw while staging (provider failure)
+         * is rc 33, not "not a title folder". */
+        for (const auto &adapter : adapters) {
+            if (adapter.failed) {
+                rc = kWiiuIo;
+                break;
+            }
+        }
     }
 
     wipeCandidates(candidates);
