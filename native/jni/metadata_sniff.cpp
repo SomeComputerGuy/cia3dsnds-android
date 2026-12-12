@@ -188,24 +188,20 @@ bool aes128_cbc_decrypt(const uint8_t *in, size_t len,
     return rc == 0;
 }
 
-/* Seed-crypto flag of a TMD-encrypted content, from just its first
- * 0x200 bytes decrypted the way ctrtool decrypts a CIA content
- * (CiaProcess.cpp:313-332 for the title key, :528-533 with the IV
- * from createContentIv :830-834 for the content): the ticket's
- * title key (offset 0x1BF in the ESTicket layout, es_ticket.h:95)
- * under the common key its key index selects (0x1F1, es_ticket.h:107;
- * the built-in table is ctrtool's, KeyBag.cpp:96-151, reached
- * through KeyBagInitializer's common_key map -- no second copy
- * here), IV = ticket title id (0x1DC, es_ticket.h:99) as 8 big-endian
- * bytes + 8 zero bytes; then the content under that title key, IV =
- * content index (u16 BE) + 14 zero bytes. On success needs_seed
- * takes the NCCH other_flag byte at 0x18F, bit 0x20; false (the
- * caller stays unknown) when the ticket or content cannot be read,
- * the key index is not in the table, or the decrypted header is
- * not an NCCH. One read of each region, no second pass. */
-bool encrypted_needs_seed(int fd, uint64_t base, uint64_t length,
-                          const CiaTmdLayout &tmd, uint64_t off,
-                          uint16_t index, int &needs_seed) {
+/* The ticket title key a TMD-encrypted CIA content's first 0x200
+ * bytes decrypt under, the way ctrtool decrypts a CIA content
+ * (CiaProcess.cpp:313-332 for the title key: the ticket's title key
+ * at offset 0x1BF in the ESTicket layout, es_ticket.h:95, under the
+ * common key its key index selects, 0x1F1, es_ticket.h:107 -- the
+ * built-in table is ctrtool's, KeyBag.cpp:96-151, reached through
+ * KeyBagInitializer's common_key map, no second copy here -- IV =
+ * ticket title id, 0x1DC, es_ticket.h:99, as 8 big-endian bytes +
+ * 8 zero bytes). Split out so the sniff decrypts it once, however
+ * many encrypted contents it then sample-reads for their seed
+ * flags. False when the ticket cannot be read, the key index is
+ * not in the table, or the decrypt fails. */
+bool cia_title_key(int fd, uint64_t base, uint64_t length,
+                   const CiaTmdLayout &tmd, uint8_t *title_key) {
     uint8_t ticket[0x1F2];
     if (!pread_bounded(fd, ticket, sizeof(ticket), base, length,
                        tmd.ticket_off)) {
@@ -218,11 +214,22 @@ bool encrypted_needs_seed(int fd, uint64_t base, uint64_t length,
     if (kit == key_bag.common_key.end()) return false;
     uint8_t iv[16] = {0};
     memcpy(iv, ticket + 0x1DC, 8);
-    uint8_t title_key[16];
-    if (!aes128_cbc_decrypt(ticket + 0x1BF, sizeof(title_key),
-                            kit->second.data(), iv, title_key)) {
-        return false;
-    }
+    return aes128_cbc_decrypt(ticket + 0x1BF, 16, kit->second.data(), iv,
+                              title_key);
+}
+
+/* Seed-crypto flag of one TMD-encrypted content, from just its
+ * first 0x200 bytes decrypted header-only under the title key
+ * (CiaProcess.cpp:528-533 with the IV from createContentIv
+ * :830-834 for the content: IV = content index, u16 BE, + 14 zero
+ * bytes). On success needs_seed takes the NCCH other_flag byte at
+ * 0x18F, bit 0x20; false (the caller stays unknown for this
+ * content) when the content cannot be read, the decrypt fails, or
+ * the decrypted header is not an NCCH. One read. */
+bool encrypted_content_needs_seed(int fd, uint64_t base, uint64_t length,
+                                  uint64_t off, uint16_t index,
+                                  const uint8_t *title_key,
+                                  int &needs_seed) {
     uint8_t enc[0x200];
     if (!pread_bounded(fd, enc, sizeof(enc), base, length, off)) {
         return false;
@@ -266,7 +273,21 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
     bool ncch_decrypted = true;
     bool saw_ncch = false;
     bool saw_content = false;
-    int content0_needs_seed = -1;
+    /* The seed flag OR-ed over every included content (see
+     * SniffedMetadata::needs_seed): any content settled set, any
+     * settled clear, any could not settle -- the last two only
+     * decide together, at the end. */
+    bool any_seed = false;
+    bool seed_known_clear = false;
+    bool seed_unknown = false;
+    const bool is_twl = is_twl_title_id(tmd.title_id);
+    /* The ticket title key encrypted contents' seed flags decrypt
+     * under, derived lazily once (cia_title_key) -- contents after
+     * the first would otherwise re-read and re-decrypt the ticket
+     * each. */
+    bool title_key_tried = false;
+    bool title_key_ok = false;
+    uint8_t title_key[16] = {0};
     {
         /* The record table is read in one bulk pread (read_cia_records);
          * the bitarray is the layout's header read above. A failed bulk
@@ -277,26 +298,68 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
         if (!records_ok) any_encrypted = true;
         uint64_t content_pos = 0;
         for (uint32_t i = 0; i < num_contents && records_ok; ++i) {
+            /* Once the verdict is settled false (an encrypted
+             * content, or a plain NCCH without NoCrypto / with an
+             * unreadable header) and the seed OR is settled too
+             * (some content carries the bit, or a TWL title whose
+             * SRL content never consults one), later contents
+             * cannot change any output: stop instead of pread-ing
+             * their headers over FUSE/SAF for nothing. The record
+             * scan itself is in memory, but each header read is a
+             * provider round trip. */
+            if ((any_encrypted || (!is_twl && !ncch_decrypted))
+                && (any_seed || is_twl)) {
+                break;
+            }
             const uint8_t *cmd = records.data() + (size_t)i * 48;
             uint16_t index = rd_u16_be(cmd + 0x04);
             uint16_t type = rd_u16_be(cmd + 0x06);
             uint64_t size = rd_u64_be(cmd + 0x08);
             if ((tmd.content_bitarray[index / 8] & (1u << (7 - (index % 8)))) == 0) continue;
+            /* Checked offsets: content_pos is the sum of attacker-
+             * controlled TMD sizes, so the align-up and both sums
+             * are overflow-checked before anything is read at the
+             * result -- a wrapped offset would land on planted
+             * in-file bytes and could settle a verdict (decrypted,
+             * seed) on them. An offset that cannot be computed
+             * settles not-decrypted and unknown-seed and ends the
+             * walk (every later offset is past it too); a size sum
+             * that wraps is only acted on after this content's own
+             * header (at a still-valid offset) was read, below. */
+            if (content_pos > UINT64_MAX - 15
+                || align_up(content_pos, 16) > UINT64_MAX - tmd.content_off) {
+                any_encrypted = true;
+                seed_unknown = true;
+                break;
+            }
             uint64_t off = tmd.content_off + align_up(content_pos, 16);
-            content_pos += size;
+            bool advance_overflow = size > UINT64_MAX - content_pos;
             if (size == 0) continue;
             saw_content = true;
             if ((type & 0x1) != 0) {
                 any_encrypted = true;
-                /* Content 0's seed flag from its first 0x200 bytes
-                 * decrypted header-only (encrypted_needs_seed);
-                 * stays unknown when that decrypt cannot be done. */
-                if (index == 0 && size >= 0x200
-                    && !is_twl_title_id(tmd.title_id)) {
-                    int ns;
-                    if (encrypted_needs_seed(fd, base, length, tmd, off,
-                                             index, ns)) {
-                        content0_needs_seed = ns;
+                /* This content's seed flag from its first 0x200
+                 * bytes decrypted header-only
+                 * (encrypted_content_needs_seed), OR-ed in like
+                 * every other content's; skipped once the OR is
+                 * settled set, and for TWL titles (no NCCH seed
+                 * crypto). Stays unknown for this content when
+                 * the decrypt cannot be done. */
+                if (!is_twl && !any_seed && size >= 0x200) {
+                    if (!title_key_tried) {
+                        title_key_tried = true;
+                        title_key_ok = cia_title_key(fd, base, length,
+                                                     tmd, title_key);
+                    }
+                    int ns = 0;
+                    if (title_key_ok
+                        && encrypted_content_needs_seed(fd, base, length,
+                                                        off, index,
+                                                        title_key, ns)) {
+                        if (ns) any_seed = true;
+                        else seed_known_clear = true;
+                    } else {
+                        seed_unknown = true;
                     }
                 }
             } else if (size >= 0x200) {
@@ -305,39 +368,49 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
                  * non-NCCH content: only a successful read whose
                  * magic is not NCCH is ignored, a failed pread
                  * settles not-decrypted exactly as a failed record
-                 * read above does (and as sniff_ncsd does). */
-                if (!pread_bounded(fd, ncch, sizeof(ncch), base, length,
-                                   off + 0x100)) {
+                 * read above does (and as sniff_ncsd does). The
+                 * +0x100 is checked too, so it cannot wrap onto
+                 * in-file bytes either. */
+                if (off > UINT64_MAX - 0x100
+                    || !pread_bounded(fd, ncch, sizeof(ncch), base, length,
+                                      off + 0x100)) {
                     ncch_decrypted = false;
+                    seed_unknown = true;
                 } else if (ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
                         && ncch[3] == 'H') {
                     saw_ncch = true;
                     if ((ncch[0x88 + 7] & 0x04) == 0) ncch_decrypted = false;
-                    /* Content 0's seed-crypto flag (other_flag byte
-                     * 0x88+7 of the header read here -- partition
-                     * offset 0x18F -- bit 0x20 SeededAesKeyY): stays
-                     * unknown (-1) when content 0 is unreadable or
-                     * not an NCCH (a TMD-encrypted content 0 takes
-                     * the decrypt path above instead, and likewise
-                     * stays unknown when that cannot be done). */
-                    if (index == 0) {
-                        content0_needs_seed =
-                            (ncch[0x88 + 7] & 0x20) ? 1 : 0;
-                    }
+                    /* This content's seed-crypto flag (other_flag
+                     * byte 0x88+7 of the header read here --
+                     * partition offset 0x18F -- bit 0x20
+                     * SeededAesKeyY), OR-ed in like every other
+                     * content's. */
+                    if (ncch[0x88 + 7] & 0x20) any_seed = true;
+                    else seed_known_clear = true;
                 }
             }
+            if (advance_overflow) {
+                any_encrypted = true;
+                seed_unknown = true;
+                break;
+            }
+            content_pos += size;
         }
     }
 
-    out.is_3ds = false;
     out.container = "cia";
     // TWL titles carry bit 47 of the title id (fill_title_fields);
     // their content is an SRL with no NCCH header, so the NCCH check
     // below cannot tell a decrypted one apart. For TWL the TMD
     // record decides.
     fill_title_fields(tmd, out);
-    /* A TWL CIA's content is an SRL, not an NCCH: no seed crypto. */
-    out.needs_seed = out.is_twl_cia ? 0 : content0_needs_seed;
+    /* A TWL CIA's content is an SRL, not an NCCH: no seed crypto.
+     * Otherwise the OR over the included contents: set if any
+     * carried the bit, clear only when every content that could
+     * settle it did and none was left unknown, unknown else. */
+    out.needs_seed = out.is_twl_cia ? 0
+        : any_seed ? 1
+        : (seed_known_clear && !seed_unknown ? 0 : -1);
     out.already_decrypted = out.is_twl_cia
         ? (saw_content && !any_encrypted)
         : (saw_content && saw_ncch && !any_encrypted && ncch_decrypted);
@@ -380,7 +453,13 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
      * partition that cannot be read as an NCCH settles the verdict
      * as not decrypted (the ctrtool fallback stays available). */
     bool ncch_decrypted = false;
-    int partition0_needs_seed = -1;
+    /* The seed flag OR-ed over every partition's NCCH header (see
+     * SniffedMetadata::needs_seed): any partition settled set, any
+     * settled clear, any unreadable -- the last two only decide
+     * together, at the end. */
+    bool any_seed = false;
+    bool seed_known_clear = false;
+    bool seed_unknown = false;
     NcsdHeader header;
     if (parse_ncsd_header(ncsd, header)) {
         bool any = false;
@@ -388,20 +467,36 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
         for (int i = 0; i < 8; ++i) {
             if (header.partitions[i].size_blocks == 0) continue;
             any = true;
-            uint64_t off = (uint64_t)header.partitions[i].offset_blocks
-                         * header.block_size;
+            /* Checked extent (ncsd_partition_extent): an
+             * overflowing offset/size (media-unit exponent 24
+             * with large u32 counts) names no place in the file,
+             * so the partition is unreadable here -- never read
+             * at the wrapped offset, which could land on planted
+             * in-file bytes. The +0x100 header offset is checked
+             * the same way. */
+            uint64_t off = 0;
+            uint64_t len = 0;
+            bool extent_ok = ncsd_partition_extent(
+                header, header.partitions[i], off, len);
             uint8_t ncch[0x100];
-            bool readable = pread_bounded(fd, ncch, sizeof(ncch), base,
-                                          length, off + 0x100)
+            bool readable = extent_ok && off <= UINT64_MAX - 0x100
+                    && pread_bounded(fd, ncch, sizeof(ncch), base,
+                                     length, off + 0x100)
                     && ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
                     && ncch[3] == 'H';
-            /* Partition 0's seed-crypto flag (other_flag byte 0x88+7
-             * of its plain NCCH header, bit 0x20 SeededAesKeyY),
-             * captured whether or not the partition is NoCrypto --
-             * an encrypted NCSD still carries a plain header. Stays
-             * unknown (-1) when partition 0 is absent or unreadable. */
+            /* Every readable partition's seed-crypto flag
+             * (other_flag byte 0x88+7 of its plain NCCH header,
+             * bit 0x20 SeededAesKeyY), OR-ed in whether or not the
+             * partition is NoCrypto -- an encrypted NCSD still
+             * carries a plain header. An unreadable partition
+             * settles nothing (unknown below). */
+            if (readable) {
+                if (ncch[0x88 + 7] & 0x20) any_seed = true;
+                else seed_known_clear = true;
+            } else {
+                seed_unknown = true;
+            }
             if (i == 0 && readable) {
-                partition0_needs_seed = (ncch[0x88 + 7] & 0x20) ? 1 : 0;
                 /* Partition 0's NCCH version/content size, captured
                  * for the bundle metadata (partition 0 is the base
                  * NCCH Azahar's TitleInfo reads -- its NCCHContainer
@@ -419,14 +514,14 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
         ncch_decrypted = any && all;
     }
 
-    out.is_3ds = true;
     out.container = "ncsd";
     format_title_id(title_id_le, out.title_id);
     /* No TMD in an NCSD, so no title version to report: leave it
      * empty. Callers must not invent one (a fake "0" passed to
      * makerom's -ver would suppress its remaster-version default);
      * display readers show the empty value as "0". */
-    out.needs_seed = partition0_needs_seed;
+    out.needs_seed = any_seed ? 1
+        : (seed_known_clear && !seed_unknown ? 0 : -1);
     out.already_decrypted = ncch_decrypted;
     out.valid = true;
     return true;
@@ -457,7 +552,6 @@ bool sniff_ncch(int fd, uint64_t base, uint64_t length,
     }
     uint16_t version = rd_u16_le(ncch + 0x12);
 
-    out.is_3ds = true;
     out.container = "ncch";
     format_title_id(program_id, out.title_id);
     out.title_version = "0";
@@ -468,6 +562,11 @@ bool sniff_ncch(int fd, uint64_t base, uint64_t length,
      * never a CIA, and the TWL question is the title-id test the
      * callers already apply (classify_kind, isDsiWareTitleId). */
     out.already_decrypted = (ncch[0x8F] & 0x04) != 0;
+    /* The same byte's SeededAesKeyY bit (0x20), the bare NCCH's own
+     * seed-crypto need -- without it the value stays at the -1
+     * unknown default and every caller pays the seeddb scan and
+     * CDN fallback for a seed this header says is not needed. */
+    out.needs_seed = (ncch[0x8F] & 0x20) ? 1 : 0;
     out.valid = true;
     return true;
 }

@@ -45,7 +45,6 @@ struct SniffedMetadata {
     // Readers that display a version show an empty one as "0".
     std::string title_version;
     bool already_decrypted = false;
-    bool is_3ds = false;
     bool valid = false;
     // DSiWare (TWL) CIA: is_twl_title_id on the TMD title id. Its
     // single content is an SRL, not an NCCH, so callers handle it
@@ -53,18 +52,23 @@ struct SniffedMetadata {
     bool is_twl_cia = false;
     std::string content0_sha256;  // lowercase hex of TMD content 0's hash;
                                   // only sniff_cia_twl_fd fills it
-    /* NCCH seed-crypto need, from the NCCH header of content 0
-     * (CIA) or partition 0 (NCSD): 1 =
-     * OtherFlag_SeededAesKeyY (other_flag byte at partition offset
-     * 0x18F, bit 0x20 -- ctrtool's NcchProcess.cpp tests it before
-     * consulting any seed) is set, 0 = clear, or a TWL CIA (its SRL
-     * content has no NCCH seed crypto), -1 = unknown (the header
-     * could not be read: for a TMD-encrypted CIA content 0 only its
-     * first 0x200 bytes are decrypted header-only, ticket title key
-     * and all, and a failure there -- unknown common key index,
-     * short read, no NCCH magic -- stays unknown). Callers fetch a
-     * CDN seed only when this is not 0 and the bundled seeddb.bin
-     * lacks the title, mirroring ctrtool's seeddb-first order. */
+    /* NCCH seed-crypto need, OR-ed over every included content
+     * (CIA) or partition (NCSD), and the bare NCCH's own header:
+     * 1 = OtherFlag_SeededAesKeyY (other_flag byte at NCCH offset
+     * 0x8F -- partition offset 0x18F -- bit 0x20; ctrtool's
+     * NcchProcess.cpp tests it before consulting any seed) is set
+     * on at least one, 0 = clear on every content whose header
+     * could be read, or a TWL CIA (its SRL content has no NCCH
+     * seed crypto), -1 = unknown (no content settled the bit: a
+     * header could not be read -- for a TMD-encrypted content only
+     * its first 0x200 bytes are decrypted header-only, ticket
+     * title key and all, and a failure there -- unknown common key
+     * index, short read, no NCCH magic -- settles nothing). One
+     * content carrying the bit is enough for ctrtool to consult a
+     * seed for it, so a clear bit on content 0 alone never settles
+     * 0 while a later content is unread. Callers fetch a CDN seed
+     * only when this is not 0 and the bundled seeddb.bin lacks the
+     * title, mirroring ctrtool's seeddb-first order. */
     int needs_seed = -1;
     // Container the sniff settled on: "cia", "ncsd" (CCI/3DS) or
     // "ncch" (bare CXI/APP); empty while invalid. CIA is the only

@@ -45,3 +45,24 @@ inline bool parse_ncsd_header(const uint8_t *hdr, NcsdHeader &out) {
     }
     return true;
 }
+
+/* Byte extent of one partition: blocks * block_size for its offset
+ * and size, checked. With exponent 24 the media unit is 2^33 bytes,
+ * so a u32 block count past 2^31 wraps a plain u64 multiply (to 0,
+ * or onto the NCSD header) instead of naming a place in the file;
+ * the carve and the sniff both go through here and reject a false
+ * return instead of copying or reading at the wrapped offset. The
+ * offset+size sum is checked too. Bounding the extent against the
+ * input file (or sniff window) size stays with the callers, which
+ * are the ones holding the fd. */
+inline bool ncsd_partition_extent(const NcsdHeader &hdr,
+                                  const NcsdPartitionEntry &entry,
+                                  uint64_t &off, uint64_t &len) {
+    uint64_t block_size = hdr.block_size;
+    if (block_size == 0) return false;
+    if ((uint64_t)entry.offset_blocks > UINT64_MAX / block_size) return false;
+    if ((uint64_t)entry.size_blocks > UINT64_MAX / block_size) return false;
+    off = (uint64_t)entry.offset_blocks * block_size;
+    len = (uint64_t)entry.size_blocks * block_size;
+    return len <= UINT64_MAX - off;
+}
