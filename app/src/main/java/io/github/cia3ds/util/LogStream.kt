@@ -15,6 +15,41 @@ import kotlinx.coroutines.runBlocking
 
 private const val TAG = "cia3ds-log"
 
+// One line's text made safe to print as one line, in the panel
+// and in the saved log alike: a display name (a provider's or an
+// archive entry's) carrying CR/LF would otherwise forge extra
+// lines -- a fake "== ... result ==" line in the saved log --
+// and other control characters (ESC among them) would ride along
+// verbatim. CR and LF are escaped (backslash-r / backslash-n,
+// two characters) so the name still reads as written, on this one
+// line; every other control character -- the C0 set, DEL, the C1
+// set, the U+2028/U+2029 line and paragraph separators, and the
+// bidi embedding/override controls that reorder a displayed
+// line -- becomes '?'. Tab stays: it cannot forge a line, and
+// columnar engine output uses it. The one shared escape for
+// every store (the BatchLog panel store, the UI append choke
+// points and this object's file writes), so panel and saved log
+// agree line for line.
+internal fun panelLine(line: String): String {
+    if (line.none { isPanelControl(it) }) return line
+    return buildString(line.length) {
+        for (c in line) {
+            when {
+                c == '\r' -> append("\\r")
+                c == '\n' -> append("\\n")
+                c == '\t' -> append(c)
+                isPanelControl(c) -> append('?')
+                else -> append(c)
+            }
+        }
+    }
+}
+
+private fun isPanelControl(c: Char): Boolean =
+    c.code < 0x20 || c.code == 0x7F || c.code in 0x80..0x9F ||
+        c.code == 0x2028 || c.code == 0x2029 ||
+        c.code in 0x202A..0x202E || c.code in 0x2066..0x2069
+
 object LogStream {
     @Volatile private var writer: PrintWriter? = null
 
@@ -217,39 +252,10 @@ object LogStream {
                 // header landed in the log file. Put the header in
                 // logcat instead, so it is kept somewhere and the
                 // loss to the file is explicit (see the Log.e above).
-                header.forEach { line -> Log.e(TAG, oneLine(line)) }
+                header.forEach { line -> Log.e(TAG, panelLine(line)) }
             }
             boundaryPending = false
             flushBufferedBoundaryLinesLocked()
-        }
-    }
-
-    // One line's text made safe to print as a line: a display
-    // name (a provider's or an archive entry's) carrying CR/LF
-    // would otherwise forge extra lines in the saved log --
-    // a fake "== ... result ==" line included -- and other
-    // control characters (ESC among them) would ride along
-    // verbatim into the file. CR and LF are escaped (backslash-r
-    // / backslash-n, two characters) so the name still reads as
-    // written, on this one line; every other control character
-    // and DEL becomes '?'. Tab stays: it cannot forge a line,
-    // and columnar engine output uses it. Applied at every
-    // print in this object (the file writer, the append-to-file
-    // path and the no-writer logcat fallback in start), so no
-    // caller -- service, UI or native sink -- can smuggle a line
-    // break past this choke point.
-    private fun oneLine(line: String): String {
-        if (line.none { it.code < 0x20 || it.code == 0x7F }) return line
-        return buildString(line.length) {
-            for (c in line) {
-                when {
-                    c == '\r' -> append("\\r")
-                    c == '\n' -> append("\\n")
-                    c == '\t' -> append(c)
-                    c.code < 0x20 || c.code == 0x7F -> append('?')
-                    else -> append(c)
-                }
-            }
         }
     }
 
@@ -261,7 +267,7 @@ object LogStream {
         // reached the file, so a failed write is logged instead
         // of vanishing silently while the UI log looks complete.
         val failure = runCatching {
-            w.println(oneLine(line))
+            w.println(panelLine(line))
             w.flush()
             if (w.checkError()) {
                 error("log writer in error state")
@@ -375,7 +381,7 @@ object LogStream {
             Log.e(
                 TAG,
                 "ERR: dropping UI log line queued for a previous job " +
-                    "after the log boundary: ${oneLine(line)}",
+                    "after the log boundary: ${panelLine(line)}",
             )
             return
         }
@@ -403,7 +409,7 @@ object LogStream {
             // without it a failed line (ENOSPC, a dead writer)
             // vanishes from the saved log silently (see append).
             val failure = runCatching {
-                w.println(oneLine(line))
+                w.println(panelLine(line))
                 w.flush()
                 if (w.checkError()) {
                     error("log writer in error state")
@@ -420,7 +426,7 @@ object LogStream {
             val f = readableFile(ctx) ?: file(ctx)
             f.parentFile?.mkdirs()
             PrintWriter(FileWriter(f, true)).use {
-                it.println(oneLine(line))
+                it.println(panelLine(line))
                 it.flush()
                 if (it.checkError()) {
                     error("log writer in error state")

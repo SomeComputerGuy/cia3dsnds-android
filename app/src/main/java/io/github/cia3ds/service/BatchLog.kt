@@ -3,38 +3,18 @@
 package io.github.cia3ds.service
 
 import io.github.cia3ds.jni.DecryptResult
+import io.github.cia3ds.util.panelLine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-// The panel-store twin of LogStream.oneLine: every line stored
-// here is made safe to print as one panel line. A display name
-// carrying CR/LF (a provider or archive-entry name) would
-// otherwise forge extra visual panel lines, and other control
-// characters (ESC among them) would ride along verbatim. CR and
-// LF are escaped (backslash-r / backslash-n, two characters) so
-// the name still reads as written, on this one line; every other
-// control character and DEL becomes '?'. Tab stays: it cannot
-// forge a line, and columnar engine output uses it. Applied at
-// every store in this class (the header, item titles, appended
-// lines and the finish summary), so no caller -- service or UI
-// mirror feeding this store -- can smuggle a line break past
-// this choke point. The saved file takes the same escaping in
-// LogStream, so panel and file agree.
-private fun panelLine(line: String): String {
-    if (line.none { it.code < 0x20 || it.code == 0x7F }) return line
-    return buildString(line.length) {
-        for (c in line) {
-            when {
-                c == '\r' -> append("\\r")
-                c == '\n' -> append("\\n")
-                c == '\t' -> append(c)
-                c.code < 0x20 || c.code == 0x7F -> append('?')
-                else -> append(c)
-            }
-        }
-    }
-}
+// Every line stored here is made safe to print as one panel
+// line by the shared util.panelLine (see LogStream.kt), applied
+// at every store in this class (the header, item titles,
+// appended lines and the finish summary), so no caller --
+// service or UI mirror feeding this store -- can smuggle a line
+// break past this choke point. The saved file takes the same
+// escaping from the same function, so panel and file agree.
 
 // The whole-batch log: the session header, then one section per
 // item ("== n/total name ==" followed by that item's log lines),
