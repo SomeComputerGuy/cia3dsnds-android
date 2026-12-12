@@ -21,9 +21,9 @@ import kotlinx.coroutines.ensureActive
 // BatchState's single-job shape without BatchItems.
 
 // Which console family a Pack job targets. The platform follows
-// the base pick (a 3DS base today); slot and unpack-row models are
-// platform-neutral so a later platform's tot slot can set this
-// without reshaping them. No other platform packs yet.
+// the base pick (a 3DS base packs a .bcci bundle, a Wii U base
+// one .wua); slot and unpack-row models are platform-neutral so
+// a platform's slot can set this without reshaping them.
 enum class PackPlatform { ThreeDs, WiiU }
 
 enum class PackJobMode { Pack, Unpack }
@@ -101,7 +101,18 @@ enum class WiiuPackSourceKind { Disc, Wua, Folder, ArchivedFolder }
 // archive root); the job stages that title's entries into cache
 // (space preflight on `stagedBytes`) and deletes them at job end.
 // `sizeBytes` is the part's estimated decrypted size (the
-// destination charge), `stagedBytes` its cache charge.
+// destination charge basis and the job's progress weight),
+// `stagedBytes` its cache charge. The destination charge itself
+// is wiiuPackSpaceCharges' business: it bounds `dataBytes` (the
+// probe's plaintext bytes, 0 when unknown) at the WUA layout via
+// wiiuSpaceDestBytes, falling back to `inputSizeBytes` (the
+// picked input's own size) through wiiuChargedDestBytes -- the
+// Decrypt tab's charge, so a compressed .wux is charged for its
+// plaintext, never its compressed size. `archiveSession` is the
+// pick's one staged-archive session for an ArchivedFolder part,
+// handed to the job so its staging reuses the scan's staged
+// copy; the pack state closes it when the part is cleared or
+// replaced (close is idempotent, so a job-side close is safe).
 data class WiiuPackPart(
     val label: String,
     val kind: WiiuPackSourceKind,
@@ -112,6 +123,10 @@ data class WiiuPackPart(
     val displayName: String,
     val sizeBytes: Long,
     val stagedBytes: Long = 0L,
+    val dataBytes: Long = 0L,
+    val fileCount: Int = 0,
+    val inputSizeBytes: Long = 0L,
+    val archiveSession: io.github.cia3ds.util.StagedArchiveSession? = null,
 )
 
 // One checked .wua title to unpack: its archive root folder.
@@ -364,17 +379,32 @@ fun packRemainingSpaceCharges(
 fun unpackSpaceCharges(selectedBytes: Long): Pair<Long, Long> =
     0L to selectedBytes.coerceAtLeast(0L)
 
-// Wii U pack charges: destination is the parts' estimated
-// decrypted bytes (the WUA holds plaintext), cache is what the
-// job stages for archived title folders (deleted at job end).
-// Unknown (-1) sizes charge 0, the pack rule above; sums
-// saturate like every charge here.
+// Wii U pack charges: destination is the bounded WUA size of
+// the parts' plaintext (wiiuSpaceDestBytes over each part's
+// probed dataBytes/fileCount, the Decrypt tab's bound), with the
+// picked input's own size as the unknown-probe fallback through
+// wiiuChargedDestBytes; cache is what the job stages for
+// archived title folders (deleted at job end). Unknown (-1)
+// sizes charge 0, the pack rule above; sums saturate like every
+// charge here.
 fun wiiuPackSpaceCharges(parts: List<WiiuPackPart>): Pair<Long, Long> {
     var cache = 0L
     var dest = 0L
     for (part in parts) {
         cache = saturatingAdd(cache, part.stagedBytes.coerceAtLeast(0L))
-        dest = saturatingAdd(dest, part.sizeBytes.coerceAtLeast(0L))
+        val fallback = if (part.inputSizeBytes > 0L) {
+            part.inputSizeBytes
+        } else {
+            part.sizeBytes.coerceAtLeast(0L)
+        }
+        val charge = io.github.cia3ds.util.wiiuChargedDestBytes(
+            io.github.cia3ds.util.wiiuSpaceDestBytes(
+                io.github.cia3ds.jni.WiiuOp.Wua,
+                part.dataBytes, 0L, part.fileCount,
+            ),
+            fallback,
+        )
+        dest = saturatingAdd(dest, charge)
     }
     return cache to dest
 }

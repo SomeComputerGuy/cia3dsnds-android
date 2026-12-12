@@ -358,4 +358,67 @@ class PackJobTest {
             unpackSpaceCharges(selectedBytes = -1L),
         )
     }
+
+    private fun wiiuPart(
+        sizeBytes: Long,
+        dataBytes: Long = 0L,
+        fileCount: Int = 0,
+        inputSizeBytes: Long = 0L,
+        stagedBytes: Long = 0L,
+    ): WiiuPackPart = WiiuPackPart(
+        label = "base",
+        kind = WiiuPackSourceKind.Disc,
+        displayName = "game.wux",
+        sizeBytes = sizeBytes,
+        stagedBytes = stagedBytes,
+        dataBytes = dataBytes,
+        fileCount = fileCount,
+        inputSizeBytes = inputSizeBytes,
+    )
+
+    @Test
+    fun wiiuChargesBoundPlaintextNotCompressedInput() {
+        // A .wux far smaller compressed than its plaintext: the
+        // destination charge is the WUA bound over the probe's
+        // dataBytes (the Decrypt tab's charge), never the
+        // compressed file size that used to sail the preflight.
+        val plaintext = 25L * 1024 * 1024 * 1024
+        val (_, dest) = wiiuPackSpaceCharges(
+            listOf(
+                wiiuPart(
+                    sizeBytes = plaintext,
+                    dataBytes = plaintext,
+                    fileCount = 1018,
+                    inputSizeBytes = 100L * 1024 * 1024,
+                ),
+            ),
+        )
+        val bound = io.github.cia3ds.util.wiiuSpaceDestBytes(
+            io.github.cia3ds.jni.WiiuOp.Wua, plaintext, 0L, 1018,
+        )
+        assertEquals(bound, dest)
+        assertTrue(dest > plaintext)
+    }
+
+    @Test
+    fun wiiuChargesFallbackToInputSizeWhenUnknown() {
+        // No probe bytes: the picked input's own size charges,
+        // and a legacy sizeBytes-only part charges its sizeBytes.
+        val (cache, dest) = wiiuPackSpaceCharges(
+            listOf(
+                wiiuPart(sizeBytes = 500L, inputSizeBytes = 700L),
+                wiiuPart(sizeBytes = 300L),
+            ),
+        )
+        assertEquals(0L, cache)
+        assertEquals(1000L, dest)
+    }
+
+    @Test
+    fun wiiuChargesCacheIsStagedBytes() {
+        val (cache, _) = wiiuPackSpaceCharges(
+            listOf(wiiuPart(sizeBytes = 10L, stagedBytes = 40L)),
+        )
+        assertEquals(40L, cache)
+    }
 }

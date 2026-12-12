@@ -341,8 +341,11 @@ fun chooseOriginSlot(hasBase: Boolean, hasUpdate: Boolean): PartSlot = when {
 // base title may carry update/DLC). One update slot and one DLC
 // slot: Cemu keeps the highest version per title ID and mounts
 // only the first AOC title, so a second pick for a filled slot
-// is never used (the UI refuses it at landing, this matcher is
-// the backstop for a present pair). Versions never refuse.
+// is never used. This matcher takes a single DLC title ID, so it
+// cannot see a second DLC pair: the second-DLC backstop for parts
+// already present lives in PackUiState.matchOutcome (PackScreen),
+// which refuses WiiUSecondDlc before calling here. Versions
+// never refuse.
 
 /** The slot a Wii U title ID belongs in, from its high word. */
 fun classifyWiiuPartSlot(titleId: String): PartSlot? = when (tidHigh(titleId)) {
@@ -417,5 +420,90 @@ fun matchWiiuParts(
     // Present parts agree, but a bundle needs its base title.
     if (baseTitleId == null) return MatchOutcome.Empty
     return MatchOutcome.Ok("wua")
+}
+
+// The platform the present parts imply, in base / update / DLC
+// order (the same reference order matchParts uses): each argument
+// is that slot's part-is-Wii-U flag, or null when the slot holds
+// no part. True = Wii U, false = 3DS, null = no part yet. Derived
+// at every landing and clear so a refused pick (which lands
+// nothing) can never flip it and clearing the last part clears
+// it -- a stored latch set mid-landing deadlocked the tab
+// against itself after a refused Wii U pick.
+fun derivedPlatformIsWiiu(
+    baseIsWiiu: Boolean?,
+    updateIsWiiu: Boolean?,
+    dlcIsWiiu: Boolean?,
+): Boolean? = baseIsWiiu ?: updateIsWiiu ?: dlcIsWiiu
+
+// Whether a .wua title's code/app.xml identity disagrees with its
+// root-folder identity (RESEARCH-WIIU.md section 3: "app.xml
+// title_id must equal the TMD/folder TID (else corrupt or
+// mislabelled)"). Cemu mounts by app.xml, so a title packed
+// under a root that names a different title/version would land
+// as that other title. Null app fields mean app.xml carried no
+// identity (or none was read): the root identity stands, as in
+// the native prepare. Title IDs compare case-insensitively.
+fun wiiuWuaIdentityMismatch(
+    rootTitleId: String,
+    appTitleId: String?,
+    rootVersion: Int,
+    appVersion: Int?,
+): Boolean {
+    if (!appTitleId.isNullOrBlank() &&
+        !appTitleId.equals(rootTitleId, ignoreCase = true)
+    ) {
+        return true
+    }
+    return appVersion != null && appVersion != rootVersion
+}
+
+// Where one NUS title sits inside a picked archive, settled from
+// the scanned entry names alone (the archive stays format-blind:
+// zip, 7z and tar scans all feed this one rule). A title.tmd at
+// one prefix makes the archive a Wii U title archive -- its
+// {contentId}.app contents are NUS contents, never 3DS ROM
+// candidates, whatever their suffixes say. No title.tmd anywhere
+// is the 3DS route's business (None). Title folders spelled in
+// any case ("Update/Title.TMD") are one folder: grouping is by
+// the lowercased prefix, while Title keeps the spelling the
+// scan recorded for staging. Two title.tmd entries under one
+// prefix (a case-variant duplicate) refuse explicitly instead
+// of picking one arbitrarily.
+sealed interface WiiuArchiveTitle {
+    data object None : WiiuArchiveTitle
+    data class Title(val prefix: String) : WiiuArchiveTitle
+    data object MultiTitle : WiiuArchiveTitle
+    data object DuplicateTmd : WiiuArchiveTitle
+}
+
+fun wiiuArchiveTitle(entryNames: List<String>): WiiuArchiveTitle {
+    val tmds = entryNames.filter { name ->
+        name.substringAfterLast('/').lowercase(Locale.ROOT) == "title.tmd"
+    }
+    if (tmds.isEmpty()) return WiiuArchiveTitle.None
+    val prefixes = tmds.mapTo(HashSet()) { name ->
+        name.substringBeforeLast('/', "").lowercase(Locale.ROOT)
+    }
+    if (prefixes.size > 1) return WiiuArchiveTitle.MultiTitle
+    if (tmds.size > 1) return WiiuArchiveTitle.DuplicateTmd
+    return WiiuArchiveTitle.Title(tmds.single().substringBeforeLast('/', ""))
+}
+
+// The path of one archive entry relative to its title's prefix,
+// for staging the title folder: null when the entry is not under
+// that prefix (compared case-insensitively, in the one place, so
+// a mixed-case folder name can never falsely read as missing).
+// The prefix's own directory entry reads "".
+fun wiiuArchiveRelPath(entryName: String, prefix: String): String? {
+    if (prefix.isEmpty()) return entryName
+    if (entryName.equals(prefix, ignoreCase = true)) return ""
+    val head = "$prefix/"
+    if (entryName.length > head.length &&
+        entryName.regionMatches(0, head, 0, head.length, ignoreCase = true)
+    ) {
+        return entryName.substring(head.length)
+    }
+    return null
 }
 
