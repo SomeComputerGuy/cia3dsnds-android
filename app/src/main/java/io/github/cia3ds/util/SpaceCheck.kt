@@ -272,6 +272,20 @@ class SpaceVolumes internal constructor(
         val cache = cacheVolume
         val dest = destVolume
 
+        // A side carrying a nonzero charge that did not resolve --
+        // its StatFs read failed, or a refreshed() re-read
+        // downgraded it to null above -- reads Unknown, never the
+        // summed total charged against the one known pool: the
+        // known side's free space says nothing about the other
+        // volume, so the single-pool gate below would refuse a
+        // job neither side is short for. A side carrying no charge
+        // needs no measurement and falls through to that gate.
+        if ((cache == null && cacheNeededBytes > 0L) ||
+            (dest == null && destNeededBytes > 0L)
+        ) {
+            return SpaceCheckResult.Unknown
+        }
+
         // The two sides on different volumes (both fsids known and
         // unequal) are gated against their own pools: the staging
         // peak against cache, the output against the destination.

@@ -143,4 +143,31 @@ class SpaceCheckTest {
             volumes.checkFreeSpace(Long.MAX_VALUE, Long.MAX_VALUE),
         )
     }
+
+    @Test
+    fun unmeasuredSideWithAChargeReadsUnknown() {
+        // A failed refresh downgrades its side to null: with a
+        // nonzero charge on that side the summed total must not
+        // be charged against the one known pool.
+        val noDest = SpaceVolumes(SpaceVolume(10_000L, 1L), null)
+        assertEquals(
+            SpaceCheckResult.Unknown,
+            noDest.checkFreeSpace(8_000L, 4_000L),
+        )
+        val noCache = SpaceVolumes(null, SpaceVolume(10_000L, 2L))
+        assertEquals(
+            SpaceCheckResult.Unknown,
+            noCache.checkFreeSpace(8_000L, 4_000L),
+        )
+        // A missing side carrying no charge needs no measurement:
+        // the known pool gates the total (here, cache only).
+        assertEquals(
+            SpaceCheckResult.Ok(10_000L, 4_000L),
+            noDest.checkFreeSpace(4_000L, 0L),
+        )
+        assertEquals(
+            SpaceCheckResult.Low(10_000L, 12_000L),
+            noDest.checkFreeSpace(12_000L, 0L),
+        )
+    }
 }
