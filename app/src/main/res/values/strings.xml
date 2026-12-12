@@ -270,6 +270,8 @@
     <string name="pack_unpack_space_low_error">Not enough free space to unpack: estimated need %1$s, available %2$s.</string>
     <string name="pack_error_base_convert">Could not convert the base game to a .cci bundle entry.</string>
     <string name="pack_error_create_file">Could not create an unpacked file in the chosen folder.</string>
+    <string name="pack_error_open_output">Could not open the bundle output file.</string>
+    <string name="pack_error_open_input">Could not open the bundle input file.</string>
     <string name="pack_error_bundle_not_regular">Can\'t unpack this bundle from here. Pick the bundle file itself.</string>
     <string name="pack_error_stage_no_space">Not enough free space to stage %1$s. Free space or choose another source, then try again.</string>
     <plurals name="pack_unpack_cancelled_kept">

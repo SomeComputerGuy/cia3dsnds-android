@@ -4,11 +4,17 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.SystemClock
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -20,6 +26,7 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
@@ -80,8 +87,19 @@ class SeedFetcher(private val appCtx: Context) {
                 }
                 when (cachedBytes?.size) {
                     16 -> {
-                        log("seed: cache hit for $tid")
-                        return@withContext cachedBytes
+                        // An all-zero entry is a torn write or a
+                        // bogus body cached by an older build, never
+                        // a usable seed: exactly-16-bytes alone must
+                        // not make it a permanent cache hit (there
+                        // is no TTL on positive entries), so drop it
+                        // and re-fetch like any corrupt entry.
+                        if (cachedBytes.all { it == 0.toByte() }) {
+                            log("seed: zero cache for $tid, re-fetching")
+                            cached.delete()
+                        } else {
+                            log("seed: cache hit for $tid")
+                            return@withContext cachedBytes
+                        }
                     }
                     0 -> {
                         // The negative cache expires: the CDN can
@@ -175,69 +193,129 @@ class SeedFetcher(private val appCtx: Context) {
                         }
                     }
                     try {
-                        val code = conn.responseCode
-                        when (code) {
-                            200 -> {
-                                // Read at most 17 bytes, never to
-                                // EOF: a seed is exactly 16 bytes,
-                                // so a 17th byte already proves an
-                                // oversized body (an error page, a
-                                // captive portal) that the size
-                                // judge below rejects -- without
-                                // allocating however large a body
-                                // the host sends, and without a
-                                // slow drip of body bytes keeping
-                                // this read (and the user's Stop,
-                                // polled between countries and,
-                                // by the deadline and cancellation
-                                // checks inside readAtMost, within
-                                // one country's read too) waiting
-                                // past the bytes a seed could ever
-                                // need.
-                                val bytes = conn.inputStream.use {
-                                    it.readAtMost(
-                                        17,
-                                        isCancelled,
-                                        System.nanoTime() + SEED_READ_BUDGET_NS,
-                                    )
+                        // Bound the whole connect+headers phase the
+                        // way readAtMost bounds the body: the 5 s
+                        // timeouts above are per connect and per
+                        // recv, so a header drip just inside each
+                        // recv timeout (or a cancel landing during
+                        // DNS/connect/TLS/headers, where isCancelled
+                        // was never polled) could hold the fetch
+                        // indefinitely. The watchdog disconnects the
+                        // connection at the phase deadline or on
+                        // cancel, which breaks the blocking
+                        // responseCode read with an IOException; the
+                        // catch below re-checks isCancelled so a
+                        // cancel still surfaces as
+                        // CancellationException. The deadline fires
+                        // like the body read's: a connection-level
+                        // failure for this country.
+                        val headerDeadlineNs =
+                            System.nanoTime() + SEED_HEADER_BUDGET_NS
+                        val headerDone = AtomicBoolean(false)
+                        // Detached and NonCancellable on purpose: the
+                        // cancel this watchdog watches for may be
+                        // this fetch's own job, and a child of it
+                        // would die before disconnecting.
+                        val watchdog = CoroutineScope(
+                            currentCoroutineContext() + Dispatchers.IO +
+                                NonCancellable,
+                        ).launch {
+                            while (!headerDone.get()) {
+                                if (isCancelled() ||
+                                    System.nanoTime() > headerDeadlineNs
+                                ) {
+                                    conn.disconnect()
+                                    break
                                 }
-                                if (bytes.size == 16) {
-                                    log("seed: got per-title seed from CDN ($country)")
-                                    // Caching is best-effort and its
-                                    // failure is its own, not the
-                                    // fetch's: the seeds dir may have
-                                    // been cleared mid-job or the
-                                    // cache may be full, and neither
-                                    // may discard a seed already in
-                                    // hand, pose as a fetch failure,
-                                    // or note the CDN unreachable
-                                    // (only a connection-level error
-                                    // in the catch below does that).
-                                    try {
-                                        writeCachedSeed(cached, bytes)
-                                    } catch (t: Throwable) {
-                                        if (t is CancellationException) throw t
-                                        Log.w("SeedFetcher", "could not cache seed for $tid", t)
-                                        log("seed: could not cache seed for $tid; using the fetched seed")
+                                delay(50)
+                            }
+                        }
+                        try {
+                            val code = conn.responseCode
+                            headerDone.set(true)
+                            watchdog.cancel()
+                            when (code) {
+                                200 -> {
+                                    // Read at most 17 bytes, never to
+                                    // EOF: a seed is exactly 16 bytes,
+                                    // so a 17th byte already proves an
+                                    // oversized body (an error page, a
+                                    // captive portal) that the size
+                                    // judge below rejects -- without
+                                    // allocating however large a body
+                                    // the host sends, and without a
+                                    // slow drip of body bytes keeping
+                                    // this read (and the user's Stop,
+                                    // polled between countries and,
+                                    // by the deadline and cancellation
+                                    // checks inside readAtMost, within
+                                    // one country's read too) waiting
+                                    // past the bytes a seed could ever
+                                    // need.
+                                    val bytes = conn.inputStream.use {
+                                        it.readAtMost(
+                                            17,
+                                            isCancelled,
+                                            System.nanoTime() + SEED_READ_BUDGET_NS,
+                                        )
                                     }
-                                    return@withContext bytes
+                                    if (bytes.size == 16 &&
+                                        !bytes.all { it == 0.toByte() }
+                                    ) {
+                                        log("seed: got per-title seed from CDN ($country)")
+                                        // Caching is best-effort and its
+                                        // failure is its own, not the
+                                        // fetch's: the seeds dir may have
+                                        // been cleared mid-job or the
+                                        // cache may be full, and neither
+                                        // may discard a seed already in
+                                        // hand, pose as a fetch failure,
+                                        // or note the CDN unreachable
+                                        // (only a connection-level error
+                                        // in the catch below does that).
+                                        try {
+                                            writeCachedSeed(cached, bytes)
+                                        } catch (t: Throwable) {
+                                            if (t is CancellationException) throw t
+                                            Log.w("SeedFetcher", "could not cache seed for $tid", t)
+                                            log("seed: could not cache seed for $tid; using the fetched seed")
+                                        }
+                                        return@withContext bytes
+                                    }
+                                    // An all-zero 16-byte body is a bogus
+                                    // answer, never a seed: reject it like
+                                    // a bad size (not cached, not returned,
+                                    // next country still tried).
+                                    if (bytes.size == 16) {
+                                        Log.w("SeedFetcher", "zero seed from $country")
+                                    } else {
+                                        Log.w("SeedFetcher", "bad response size ${bytes.size} from $country")
+                                    }
+                                    allCountriesReturned404 = false
                                 }
-                                Log.w("SeedFetcher", "bad response size ${bytes.size} from $country")
-                                allCountriesReturned404 = false
+                                404 -> {
+                                    Log.d("SeedFetcher", "404 from $country")
+                                }
+                                else -> {
+                                    Log.w("SeedFetcher", "HTTP $code from $country")
+                                    allCountriesReturned404 = false
+                                }
                             }
-                            404 -> {
-                                Log.d("SeedFetcher", "404 from $country")
-                            }
-                            else -> {
-                                Log.w("SeedFetcher", "HTTP $code from $country")
-                                allCountriesReturned404 = false
-                            }
+                        } finally {
+                            headerDone.set(true)
+                            watchdog.cancel()
                         }
                     } finally {
                         conn.disconnect()
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
+                    // A watchdog disconnect on cancel lands here as
+                    // an IOException, not a CancellationException:
+                    // honour the caller's cancel all the same.
+                    if (isCancelled()) {
+                        throw CancellationException("seed fetch cancelled")
+                    }
                     Log.w("SeedFetcher", "fetch failed for $tid ($country)", t)
                     allCountriesReturned404 = false
                     // Every country is the same host (only the
@@ -316,12 +394,15 @@ class SeedFetcher(private val appCtx: Context) {
     }
 
     // Writes one cached seed by writing a temp file in the seeds
-    // dir and renaming it over the cache file, the way
-    // ensureSeedDb writes seeddb.bin: a concurrent reader only
+    // dir, fsyncing it, and renaming it over the cache file, the
+    // way ensureSeedDb writes seeddb.bin: a concurrent reader only
     // ever opens the old file or the complete new one, never a
-    // half-written one. The temp name is unique per write because
-    // two fetches of the same title can race, and the seeds dir
-    // is re-created first because Clear cache can remove it after
+    // half-written one. The fsyncs (file before the rename, then
+    // the directory, best-effort) keep a power loss from leaving
+    // a zero/torn entry the cache-hit read would otherwise trust
+    // forever. The temp name is unique per write because two
+    // fetches of the same title can race, and the seeds dir is
+    // re-created first because Clear cache can remove it after
     // this fetcher was constructed. Throws on failure (and drops
     // the temp file); the caller logs it and uses the fetched
     // bytes anyway.
@@ -329,9 +410,27 @@ class SeedFetcher(private val appCtx: Context) {
         seedDir.mkdirs()
         val tmp = File(seedDir, "${cached.name}.${UUID.randomUUID()}.tmp")
         try {
-            tmp.writeBytes(bytes)
+            tmp.outputStream().use {
+                it.write(bytes)
+                it.fd.sync()
+            }
             if (!tmp.renameTo(cached)) {
                 throw IOException("could not rename ${tmp.name} over ${cached.name}")
+            }
+            // Sync the directory so the rename itself survives the
+            // power loss the file fsync above covers. Best-effort:
+            // the rename already landed, so a failure here must
+            // not pose as a failed cache write.
+            try {
+                val dirFd = Os.open(
+                    seedDir.absolutePath, OsConstants.O_RDONLY, 0,
+                )
+                try {
+                    Os.fsync(dirFd)
+                } finally {
+                    Os.close(dirFd)
+                }
+            } catch (_: Throwable) {
             }
         } catch (t: Throwable) {
             runCatching { tmp.delete() }
@@ -415,6 +514,15 @@ class SeedFetcher(private val appCtx: Context) {
         // given up on (and noted unreachable like any other
         // connection failure).
         private const val SEED_READ_BUDGET_NS = 10_000_000_000L
+
+        // Total budget for one country's connect+headers phase
+        // (DNS, connect, TLS, status line and headers -- everything
+        // responseCode blocks through): the same 10 s the body read
+        // gets, for the same reason. The watchdog in fetch()
+        // disconnects the connection when it expires (or on
+        // cancel), so a header drip inside each 5 s recv timeout
+        // cannot hold the fetch past it.
+        private const val SEED_HEADER_BUDGET_NS = 10_000_000_000L
 
         // How long a 0-byte "no CDN seed" cache entry is trusted
         // (see the cache read in fetch()): long, because a title

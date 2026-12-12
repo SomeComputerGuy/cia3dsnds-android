@@ -1102,10 +1102,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // The batch twin of deleteOutputAsync: prep-created outputs a
     // dispatch will never own (a superseded pending start, a
     // service refusal at dispatch) are taken back on IO, under
-    // NonCancellable for the same reason.
+    // NonCancellable for the same reason. The grouped folder is
+    // NOT taken back here: this launch is unordered against the
+    // next prep, which may have adopted that still-empty folder
+    // and reserved live names into it -- deleting it by uri would
+    // fail every live item. The generation-checked inline
+    // cleanup in prepareBatch keeps the folder take-back.
     private fun deleteOutputsAsync(items: List<BatchItem>) {
         viewModelScope.launch {
-            withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
+            withContext(NonCancellable + Dispatchers.IO) {
+                deleteBatchOutputs(
+                    appContext, items, deleteGroupedFolders = false,
+                )
+            }
         }
     }
 
@@ -2162,6 +2171,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             archiveGrouped = capturedGrouped,
                             template = template,
                             session = requireNotNull(capturedSession),
+                            // The scan-time staged-copy charge this
+                            // pick recorded: on a re-run the captured
+                            // session is fresh (the last job took the
+                            // scan's), so prep stamps this snapshot
+                            // beside the session's own record.
+                            stagedArchiveBytes = archiveStagedBytes,
                             onEntrySettled = { entry, verdict ->
                                 prepSettled.add(entry to verdict)
                             },

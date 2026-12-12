@@ -10,6 +10,8 @@ import android.system.OsConstants
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.OutputFormat
 import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
@@ -108,7 +110,14 @@ sealed interface PackState {
         val unpackedCount: Int = 0,
     ) : PackState
 
-    data class Cancelled(val mode: PackJobMode) : PackState
+    // Carries the cancel reason like BatchState.Cancelled: a ward
+    // pack job killed by Android's foreground-service time limit
+    // must not read as a plain user cancel after relaunch. The
+    // default keeps the existing publish sites' shape.
+    data class Cancelled(
+        val mode: PackJobMode,
+        val reason: CancelReason = CancelReason.User,
+    ) : PackState
 }
 
 // Saturating add/multiply for every space charge in this file
@@ -351,18 +360,34 @@ suspend fun stageUriToTemp(
     val input = ctx.contentResolver.openInputStream(uri) ?: return -1L
     dest.parentFile?.mkdirs()
     var copied = 0L
-    input.use { ins ->
-        dest.outputStream().use { out ->
-            val buf = ByteArray(DEFAULT_BUFFER_SIZE)
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val read = ins.read(buf)
-                if (read <= 0) break
-                out.write(buf, 0, read)
-                copied += read
-                onCopied(copied)
+    // Close the tracked input on cancellation: ensureActive()
+    // below only runs between reads, so a stalled SAF pipe wedges
+    // this read forever and Stop never lands (the pack job never
+    // clears). Closing from the job's completion handler breaks
+    // the blocked read; the IOException it throws is re-checked
+    // with ensureActive() so a cancel surfaces as
+    // CancellationException, never as a copy failure.
+    val cancelClose = currentCoroutineContext()[Job]
+        ?.invokeOnCompletion { runCatching { input.close() } }
+    try {
+        input.use { ins ->
+            dest.outputStream().use { out ->
+                val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = ins.read(buf)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    copied += read
+                    onCopied(copied)
+                }
             }
         }
+    } catch (e: IOException) {
+        currentCoroutineContext().ensureActive()
+        throw e
+    } finally {
+        cancelClose?.dispose()
     }
     return copied
 }
