@@ -24,9 +24,13 @@ object ArchiveStatus {
 
 // Per-call callback into Kotlin, polled by the native reader while
 // it works: prefixBytesFor(name) is asked once per entry during a
-// scan how many of its leading bytes to retain (0 keeps none), and
-// keepGoing(bytesDone) about every MiB whether the caller is still
-// interested -- false aborts the call with ArchiveStatus.CANCELLED.
+// scan how many of its leading bytes to retain (0 keeps none),
+// tileWindowFor(name, prefix) once the prefix is in hand for one
+// extra byte window to keep (intArrayOf(offset, length) into the
+// entry, or null for none -- the offset is usually read out of the
+// prefix itself), and keepGoing(bytesDone) about every MiB whether
+// the caller is still interested -- false aborts the call with
+// ArchiveStatus.CANCELLED.
 // bytesDone is the compressed input bytes served so far (bytes a
 // seek passes over are not served and not counted). The callback
 // travels with the call and touches no engine global, so an archive
@@ -34,6 +38,7 @@ object ArchiveStatus {
 // it.
 interface ArchiveCallback {
     fun prefixBytesFor(name: ByteArray): Int
+    fun tileWindowFor(name: ByteArray, prefix: ByteArray): IntArray?
     fun keepGoing(bytesDone: Long): Boolean
 }
 
@@ -52,7 +57,8 @@ interface ArchiveCallback {
 // prefixes[i] the retained leading bytes (null when 0 were asked
 // for or the full ask exceeds the scan's remaining prefix budget
 // -- no partial prefixes --, the short bytes themselves when the
-// entry is shorter).
+// entry is shorter). windows[i] is the tile window tileWindowFor
+// asked for, on the same terms.
 class ArchiveScanResult {
     @JvmField var status: Int = ArchiveStatus.IO_ERROR
     @JvmField var message: String? = null
@@ -61,6 +67,7 @@ class ArchiveScanResult {
     @JvmField var names: Array<ByteArray> = emptyArray()
     @JvmField var sizes: LongArray = LongArray(0)
     @JvmField var prefixes: Array<ByteArray?> = emptyArray()
+    @JvmField var windows: Array<ByteArray?> = emptyArray()
 }
 
 // One native extraction: status is an ArchiveStatus code and

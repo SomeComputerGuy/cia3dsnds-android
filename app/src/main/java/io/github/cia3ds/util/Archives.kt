@@ -4,11 +4,14 @@ package io.github.cia3ds.util
 
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.util.Log
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.ArchiveStatus
 import io.github.cia3ds.jni.Cia3ds
+import io.github.cia3ds.jni.GamePreview
+import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import kotlinx.coroutines.CancellationException
@@ -42,6 +45,37 @@ const val CIA_PREFIX_BYTES = 16 * 1024
 // header-only ROM test: the logo CRC and unitcode the sniff checks
 // first live inside the first 0x160 bytes (native nds_core.h).
 const val NDS_HEADER_PREFIX_BYTES = 0x160
+
+// The banner block a per-entry tile reads (native nds_core.cpp
+// sniff_banner: icon needs 0x240, title 0x440 at the header's banner
+// offset): the window a scan captures for a plain-ROM entry beyond
+// its retained header prefix.
+const val NDS_BANNER_BYTES = 0x440
+
+// The furthest banner end (offset + NDS_BANNER_BYTES) a tile capture
+// reads to: real dumps end within ~3.1 MiB (measured on the project
+// dumps), so 16 MiB bounds a pathological offset's read-ahead while
+// never refusing an ordinary ROM. Past it the entry keeps a
+// header-only tile.
+const val MAX_TILE_BANNER_END_BYTES = 16 * 1024 * 1024
+
+// Aggregate decompressed bytes one scan reads for tile captures
+// beyond what the scan itself reads (a seekable entry re-read to its
+// banner end, a native scan's read-ahead to its window end): ~20
+// ordinary ROMs' worth (the dumps' banner ends sum ~7.8 MiB for
+// four), and well under a second of local decompression. Captures
+// during a pass the scan already makes (streaming read-through,
+// solid skip) charge nothing here -- they read no extra bytes.
+const val MAX_TILE_EXTRA_BYTES = 64L * 1024 * 1024
+
+// Case-B (proxy fd) capture time budgets, from the measured cost of
+// reaching a banner end over 64 KiB round trips (23-48 trips/entry
+// on the dumps): a first prefix read past the limit is one round
+// trip that slow, so every capture would cost seconds per entry and
+// all are refused; cumulative measured capture time past the total
+// refuses the rest.
+const val TILE_FIRST_READ_LIMIT_MS = 50L
+const val TILE_PROXY_TIME_BUDGET_MS = 1000L
 
 // The most entries one archive scan indexes, whichever reader serves
 // it: past this the whole archive refuses TooManyEntries instead of
@@ -86,6 +120,23 @@ const val ARCHIVE_TMP_DIR_NAME = "cia3ds-archive-tmp"
 // dir too (its contents, then the dir itself).
 const val LEGACY_ARCHIVE_TMP_DIR_NAME = "cia3ds-zip-tmp"
 
+// One entry's display tile, built at settle from the bytes the scan
+// retained (see buildArchiveEntryTile): an NDS tile's info is
+// display-only when it came from the retained header/banner bytes
+// (its area fields are unknown -- the verdict's carried info, from
+// the full sniff, is the one process decisions read), marked by a
+// blank banner title and no icon when only the header was captured.
+// A 3DS tile carries the prefix preview's title fields and no icon
+// (the SMDH is not in a retained prefix). Placeholder is the
+// file-list tile (name + suffix family) for an entry whose bytes no
+// capture read; the UI replaces it when a later sniff settles the
+// entry with real info.
+sealed interface ArchiveEntryTile {
+    data class Nds(val info: NdsInfo) : ArchiveEntryTile
+    data class ThreeDs(val preview: GamePreview) : ArchiveEntryTile
+    data object Placeholder : ArchiveEntryTile
+}
+
 // One non-directory archive entry from a pick-time scan: its name,
 // its uncompressed size in bytes (from the reader's header where it
 // has one, counted while reading where it has not, so entries
@@ -95,7 +146,10 @@ const val LEGACY_ARCHIVE_TMP_DIR_NAME = "cia3ds-zip-tmp"
 // names stay distinct and entries the UI filters out keep the index
 // extraction counts to -- and, for .cia entries CIA_PREFIX_BYTES of
 // leading bytes, for plain-ROM entries NDS_HEADER_PREFIX_BYTES,
-// otherwise null. verdict is the classification the pick-time settle
+// otherwise null; banner is the NDS banner window a scan captured
+// for the tile (see TileCaptureBudget), dropped with the prefix once
+// the tile is built, and tile is that built tile (null on a raw scan).
+// verdict is the classification the pick-time settle
 // stamps on the entry (see scanSettledArchive); the raw scan leaves
 // it Unknown, as does any prefix that settles nothing. The entry
 // keeps the prefix bytes only while the verdict is Unknown, for the
@@ -108,6 +162,8 @@ class ArchiveEntryInfo(
     val size: Long,
     val index: Int,
     val prefix: ByteArray? = null,
+    val banner: ByteArray? = null,
+    val tile: ArchiveEntryTile? = null,
     val verdict: NdsVerdict = NdsVerdict.Unknown,
     val kind: ArchiveKind? = null,
 )
@@ -178,8 +234,111 @@ enum class ArchiveKind { Zip, Native }
 // name the verdict does not read.
 internal fun keepBytesFor(entryName: String): Int = when {
     entryName.isCiaName() -> CIA_PREFIX_BYTES
+    // An NCSD's title id sits in its first 0x200 bytes (the NCSD
+    // header at 0x100), inside the same retained span a CIA's TMD
+    // fields take: kept so its tile can show them. The verdict
+    // classification is unchanged (only .cia names take the TWL
+    // prefix test).
+    entryName.isThreeDsRomName() -> CIA_PREFIX_BYTES
     entryName.isNdsRomName() -> NDS_HEADER_PREFIX_BYTES
     else -> 0
+}
+
+// The banner offset in a plain-ROM header prefix (little-endian at
+// 0x68, the field native sniff_banner reads), or null when the
+// prefix is short or carries no banner (offset 0).
+internal fun ndsBannerOffset(headerPrefix: ByteArray): Int? {
+    if (headerPrefix.size < NDS_HEADER_PREFIX_BYTES) return null
+    val offset = (headerPrefix[0x68].toInt() and 0xFF) or
+        ((headerPrefix[0x69].toInt() and 0xFF) shl 8) or
+        ((headerPrefix[0x6A].toInt() and 0xFF) shl 16) or
+        ((headerPrefix[0x6B].toInt() and 0xFF) shl 24)
+    return offset.takeIf { it > 0 }
+}
+
+// How a picked archive's fd serves reads, for the tile-capture
+// budgets: a local regular file (random reads are cheap), a proxy
+// fd (StorageManager.openProxyFileDescriptor: a regular-looking fd
+// under an appfuse mount whose every read is a provider round trip),
+// or a pipe (non-seekable: streaming scans and staged copies serve
+// it, never random reads).
+internal enum class PickFdKind { Local, Proxy, Pipe }
+
+// The kind of an open picked fd, from its /proc/self/fd target: a
+// non-regular target (a pipe) is Pipe; a regular target under an
+// appfuse mount is Proxy; anything else regular is Local. An
+// unreadable target reads Local -- the byte budgets still bound
+// every capture, only the proxy time budget goes ungated.
+internal fun classifyPickFd(pfd: ParcelFileDescriptor): PickFdKind {
+    val file = File("/proc/self/fd/${pfd.fd}")
+    if (!file.isFile) return PickFdKind.Pipe
+    val target = runCatching { file.canonicalPath }.getOrNull() ?: return PickFdKind.Local
+    return if (target.contains("appfuse")) PickFdKind.Proxy else PickFdKind.Local
+}
+
+// One scan's tile-capture budget: which banner windows may still be
+// captured, under the byte and (proxy only) time caps at the
+// MAX_TILE_* constants. windowFor asks for one entry (its retained
+// header prefix and declared size, -1 when the reader has none) and
+// charges the read-ahead past the prefix unless chargeExtra is
+// false (a capture inside a pass the scan already makes). A refusal
+// is sticky: once any cap trips, no later entry in the scan
+// captures either, so a slow provider costs one bounded look, not
+// one per entry. One budget serves one scan on one thread (the
+// readers' own), so no synchronisation: the native callback is
+// polled from the scan thread that owns the budget.
+internal class TileCaptureBudget(
+    val proxy: Boolean,
+    private val extraBytesCap: Long = MAX_TILE_EXTRA_BYTES,
+    private val timeBudgetMs: Long = TILE_PROXY_TIME_BUDGET_MS,
+) {
+    private var extraBytesUsed = 0L
+    private var captureMs = 0L
+    private var refused = false
+
+    // The {offset, length} banner window to capture for one entry,
+    // or null when no capture is allowed (no sane banner offset, a
+    // cap tripped, or already refused).
+    fun windowFor(
+        headerPrefix: ByteArray,
+        entrySize: Long,
+        chargeExtra: Boolean = true,
+    ): IntArray? {
+        if (refused) return null
+        if (proxy && captureMs > timeBudgetMs) {
+            refused = true
+            return null
+        }
+        val offset = ndsBannerOffset(headerPrefix) ?: return null
+        val end = offset.toLong() + NDS_BANNER_BYTES
+        if (end > MAX_TILE_BANNER_END_BYTES) return null
+        if (entrySize >= 0 && offset >= entrySize) return null
+        if (chargeExtra) {
+            val extra = (end - headerPrefix.size).coerceAtLeast(0L)
+            if (extra > extraBytesCap - extraBytesUsed) {
+                refused = true
+                return null
+            }
+            extraBytesUsed += extra
+        }
+        return intArrayOf(offset, NDS_BANNER_BYTES)
+    }
+
+    // One capture's measured duration (proxy scans only charge
+    // time): past the total budget, the rest of the scan captures
+    // nothing.
+    fun noteCaptureTime(ms: Long) {
+        if (!proxy) return
+        captureMs += ms
+        if (captureMs > timeBudgetMs) refused = true
+    }
+
+    // Refuse every later capture (the proxy first-read latency gate).
+    fun refuseAll() {
+        refused = true
+    }
+
+    internal fun extraBytes(): Long = extraBytesUsed
 }
 
 // The reader for a picked file, from its first bytes and its name:
@@ -355,7 +514,8 @@ suspend fun scanArchive(
             if (entry.kind == null) {
                 ArchiveEntryInfo(
                     entry.name, entry.size, entry.index,
-                    prefix = entry.prefix, verdict = entry.verdict, kind = kind,
+                    prefix = entry.prefix, banner = entry.banner,
+                    tile = entry.tile, verdict = entry.verdict, kind = kind,
                 )
             } else {
                 entry
@@ -518,6 +678,37 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     }
 }
 
+// The display tile for one settled entry, from the bytes its scan
+// retained: a full-sniff verdict's info mirrors onto the tile; a
+// prefix-settled plain ROM builds its header/banner tile info from
+// the retained bytes (banner possibly null -- a header-only tile);
+// a settled 3DS entry builds its title fields from the retained
+// prefix; anything else (no bytes kept, a sniff that settled
+// nothing) is the placeholder the UI later replaces when a sniff
+// settles the entry with real info. Display only: see
+// ArchiveEntryTile.
+fun buildArchiveEntryTile(
+    ctx: Context,
+    entry: ArchiveEntryInfo,
+    verdict: NdsVerdict,
+): ArchiveEntryTile {
+    (verdict as? NdsVerdict.Nds)?.info?.let { return ArchiveEntryTile.Nds(it) }
+    if (entry.name.isNdsRomName() && verdict is NdsVerdict.Nds) {
+        val info = entry.prefix?.let { prefix ->
+            runCatching { Cia3ds.get(ctx).ndsTileInfo(prefix, entry.banner) }
+                .getOrNull()
+        }
+        if (info != null) return ArchiveEntryTile.Nds(info)
+    }
+    if (verdict == NdsVerdict.NotNds) {
+        val preview = entry.prefix?.let { prefix ->
+            runCatching { Cia3ds.get(ctx).ciaTileInfo(prefix) }.getOrNull()
+        }
+        if (preview != null) return ArchiveEntryTile.ThreeDs(preview)
+    }
+    return ArchiveEntryTile.Placeholder
+}
+
 // Pick-time archive index: one scan of the archive, kept in UI state
 // so batch prep never re-scans the archive per entry. Only supported
 // inputs are indexed, matching what the pickers accept. Each
@@ -554,7 +745,13 @@ suspend fun scanSettledArchive(
                         entry.name,
                         entry.size,
                         entry.index,
+                        // The tile is built from the retained bytes
+                        // before they drop: they stay only on an
+                        // unsettled entry (the settling sniff's
+                        // re-check), the banner window never past
+                        // the tile it built.
                         prefix = if (verdict == NdsVerdict.Unknown) entry.prefix else null,
+                        tile = buildArchiveEntryTile(ctx, entry, verdict),
                         verdict = verdict,
                         kind = entry.kind,
                     )

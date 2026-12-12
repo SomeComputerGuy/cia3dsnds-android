@@ -7,8 +7,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -487,6 +489,7 @@ class ArchivesTest {
         maxEntries: Int = MAX_ARCHIVE_ENTRIES,
         prefixBudgetBytes: Int = MAX_RETAINED_PREFIX_BYTES,
         maxEntryBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
+        tileBudget: TileCaptureBudget = TileCaptureBudget(proxy = false),
     ): List<ArchiveEntryInfo> {
         val file = File.createTempFile("arc-zip-test", ".zip")
         try {
@@ -503,7 +506,10 @@ class ArchivesTest {
             }
             return zip.use {
                 runBlocking {
-                    scanSeekableZipEntries(it, fallbackBase, maxEntries, prefixBudgetBytes, maxEntryBytes)
+                    scanSeekableZipEntries(
+                        it, fallbackBase, maxEntries, prefixBudgetBytes,
+                        maxEntryBytes, tileBudget,
+                    )
                 }
             }
         } finally {
@@ -520,6 +526,99 @@ class ArchivesTest {
         assertEquals(300L, entry.size)
         assertEquals(0, entry.index)
         assertEquals(300, entry.prefix?.size)
+    }
+
+    // --- per-entry tile captures: banner windows and their budgets ---
+
+    // A synthetic ROM: patterned bytes with the banner offset
+    // (little-endian at 0x68) pointing at a distinct banner span.
+    private fun syntheticRom(bannerOff: Int = 0x400): ByteArray {
+        val data = ByteArray(bannerOff + NDS_BANNER_BYTES + 100) { (it % 251).toByte() }
+        data[0x68] = (bannerOff and 0xFF).toByte()
+        data[0x69] = ((bannerOff shr 8) and 0xFF).toByte()
+        data[0x6A] = ((bannerOff shr 16) and 0xFF).toByte()
+        data[0x6B] = ((bannerOff shr 24) and 0xFF).toByte()
+        return data
+    }
+
+    @Test
+    fun bannerOffsetReadsHeaderFieldOrNull() {
+        assertNull(ndsBannerOffset(ByteArray(0x100)))
+        assertEquals(0x400, ndsBannerOffset(syntheticRom().copyOf(NDS_HEADER_PREFIX_BYTES)))
+        val noBanner = syntheticRom(bannerOff = 0x400).copyOf(NDS_HEADER_PREFIX_BYTES)
+        noBanner[0x68] = 0; noBanner[0x69] = 0; noBanner[0x6A] = 0; noBanner[0x6B] = 0
+        assertNull(ndsBannerOffset(noBanner))
+    }
+
+    @Test
+    fun streamingScanCapturesBannerWindow() {
+        val rom = syntheticRom()
+        val entries = runBlocking {
+            scanZipEntries(ByteArrayInputStream(zipBytesOf("game.nds" to rom)))
+        }
+        val entry = entries.single()
+        assertEquals(NDS_HEADER_PREFIX_BYTES, entry.prefix?.size)
+        assertArrayEquals(
+            rom.copyOfRange(0x400, 0x400 + NDS_BANNER_BYTES),
+            entry.banner,
+        )
+    }
+
+    @Test
+    fun seekableScanCapturesBannerWindow() {
+        val rom = syntheticRom()
+        val entry = scanSeekable(zipBytesOf("game.nds" to rom)).single()
+        assertEquals(NDS_HEADER_PREFIX_BYTES, entry.prefix?.size)
+        assertArrayEquals(
+            rom.copyOfRange(0x400, 0x400 + NDS_BANNER_BYTES),
+            entry.banner,
+        )
+    }
+
+    @Test
+    fun seekableCaptureStopsWhenExtraBudgetSpent() {
+        val rom = syntheticRom()
+        val bytes = zipBytesOf("game.nds" to rom)
+        val entry = scanSeekable(
+            bytes,
+            tileBudget = TileCaptureBudget(proxy = false, extraBytesCap = 0L),
+        ).single()
+        assertEquals(NDS_HEADER_PREFIX_BYTES, entry.prefix?.size)
+        assertNull(entry.banner)
+    }
+
+    @Test
+    fun streamingScanWithoutBannerOffsetKeepsHeaderOnly() {
+        val rom = syntheticRom()
+        rom[0x68] = 0; rom[0x69] = 0; rom[0x6A] = 0; rom[0x6B] = 0
+        val entry = runBlocking {
+            scanZipEntries(ByteArrayInputStream(zipBytesOf("game.nds" to rom)))
+        }.single()
+        assertEquals(NDS_HEADER_PREFIX_BYTES, entry.prefix?.size)
+        assertNull(entry.banner)
+    }
+
+    @Test
+    fun tileBudgetRefusesPastEndCapAndProxyTime() {
+        val header = syntheticRom().copyOf(NDS_HEADER_PREFIX_BYTES)
+        // A banner ending past the per-entry cap is never asked for.
+        val far = header.copyOf()
+        val farOff = MAX_TILE_BANNER_END_BYTES
+        far[0x68] = (farOff and 0xFF).toByte()
+        far[0x69] = ((farOff shr 8) and 0xFF).toByte()
+        far[0x6A] = ((farOff shr 16) and 0xFF).toByte()
+        far[0x6B] = ((farOff shr 24) and 0xFF).toByte()
+        assertNull(TileCaptureBudget(proxy = false).windowFor(far, -1L))
+        // Proxy time: one slow capture past the total refuses the rest.
+        val proxyBudget = TileCaptureBudget(proxy = true)
+        assertNotNull(proxyBudget.windowFor(header, -1L))
+        proxyBudget.noteCaptureTime(TILE_PROXY_TIME_BUDGET_MS + 1)
+        assertNull(proxyBudget.windowFor(header, -1L))
+        // Local scans charge no time.
+        val localBudget = TileCaptureBudget(proxy = false)
+        assertNotNull(localBudget.windowFor(header, -1L))
+        localBudget.noteCaptureTime(TILE_PROXY_TIME_BUDGET_MS + 1)
+        assertNotNull(localBudget.windowFor(header, -1L))
     }
 
     @Test

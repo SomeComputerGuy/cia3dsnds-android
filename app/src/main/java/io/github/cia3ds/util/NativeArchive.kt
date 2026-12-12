@@ -45,23 +45,44 @@ private fun sanitizedNativeEntryName(nameBytes: ByteArray, archiveName: String?)
 
 // The scan callback: prefixBytesFor is asked once per entry with
 // its raw name bytes, and answers from the same name policy the
-// zip scan uses (a raw entry derives its name first); keepGoing
-// polls the calling coroutine's job, about every MiB.
+// zip scan uses (a raw entry derives its name first);
+// tileWindowFor answers the same entry's banner window from its
+// retained prefix under the scan's tile budget (see Archives.kt);
+// keepGoing polls the calling coroutine's job, about every MiB.
 private class NativeScanCallback(
     private val job: Job?,
     private val archiveName: String?,
+    private val tileBudget: TileCaptureBudget,
 ) : ArchiveCallback {
+    // The previous window ask's time: the elapsed since it (this
+    // entry's window read-ahead inside the native scan, plus the
+    // next prefix read) is what a proxy capture cost, charged to
+    // the budget here since the native loop cannot be timed from
+    // inside. Local scans charge nothing (noteCaptureTime no-ops).
+    private var lastWindowAskNanos = 0L
+
     override fun prefixBytesFor(name: ByteArray): Int =
         keepBytesFor(decodeNativeEntryName(name, archiveName))
+
+    override fun tileWindowFor(name: ByteArray, prefix: ByteArray): IntArray? {
+        val now = System.nanoTime()
+        if (lastWindowAskNanos != 0L) {
+            tileBudget.noteCaptureTime((now - lastWindowAskNanos) / 1_000_000L)
+        }
+        lastWindowAskNanos = now
+        if (!decodeNativeEntryName(name, archiveName).isNdsRomName()) return null
+        return tileBudget.windowFor(prefix, -1L)
+    }
 
     override fun keepGoing(bytesDone: Long): Boolean = job?.isActive ?: true
 }
 
 // The extract callback: no prefixes are read while extracting, so
-// prefixBytesFor answers 0; keepGoing is the calling job, as on a
-// scan.
+// prefixBytesFor answers 0 and no tile window is asked; keepGoing
+// is the calling job, as on a scan.
 private class NativeExtractCallback(private val job: Job?) : ArchiveCallback {
     override fun prefixBytesFor(name: ByteArray): Int = 0
+    override fun tileWindowFor(name: ByteArray, prefix: ByteArray): IntArray? = null
     override fun keepGoing(bytesDone: Long): Boolean = job?.isActive ?: true
 }
 
@@ -80,11 +101,18 @@ internal suspend fun scanNativeArchive(
     session: StagedArchiveSession? = null,
 ): ArchiveScan {
     val job = currentCoroutineContext()[Job]
-    val callback = NativeScanCallback(job, archiveName)
-    fun scanFd(fd: Int): ArchiveScanResult = ArchiveNative.nativeScan(
-        fd, callback, MAX_ARCHIVE_ENTRIES.toLong(), MAX_ARCHIVE_ENTRY_BYTES,
-        MAX_RETAINED_PREFIX_BYTES.toLong(),
-    )
+    // One tile budget per scan pass: a proxy fd takes the time
+    // budget, a staged local copy never does (its reads are the
+    // cache's own).
+    fun scanFd(fd: Int, proxy: Boolean): ArchiveScanResult {
+        val callback = NativeScanCallback(
+            job, archiveName, TileCaptureBudget(proxy = proxy),
+        )
+        return ArchiveNative.nativeScan(
+            fd, callback, MAX_ARCHIVE_ENTRIES.toLong(), MAX_ARCHIVE_ENTRY_BYTES,
+            MAX_RETAINED_PREFIX_BYTES.toLong(),
+        )
+    }
     var stagedArchiveBytes = 0L
     var stageRefusal: ArchiveRefusal? = null
     // A session that already holds the staged copy for this uri
@@ -101,7 +129,7 @@ internal suspend fun scanNativeArchive(
         } catch (_: Throwable) {
             null
         } ?: return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
-        stagedPfd.use { scanFd(it.fd) }
+        stagedPfd.use { scanFd(it.fd, proxy = false) }
     } else {
         val pfd = try {
             ctx.contentResolver.openFileDescriptor(uri, "r")
@@ -111,7 +139,10 @@ internal suspend fun scanNativeArchive(
             null
         } ?: return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
         pfd.use { descriptor ->
-            var scan = scanFd(descriptor.fd)
+            var scan = scanFd(
+                descriptor.fd,
+                proxy = classifyPickFd(descriptor) == PickFdKind.Proxy,
+            )
             if (scan.status == ArchiveStatus.NEEDS_SEEK) {
                 val staged = session?.stageFor(ctx, uri) ?: stageArchiveToCache(ctx, uri)
                 when (staged) {
@@ -121,7 +152,7 @@ internal suspend fun scanNativeArchive(
                             val stagedPfd = ctx.contentResolver.openFileDescriptor(
                                 Uri.fromFile(file), "r",
                             ) ?: return null
-                            return stagedPfd.use { scanFd(it.fd) }
+                            return stagedPfd.use { scanFd(it.fd, proxy = false) }
                         }
                         val stagedResult = if (session != null) {
                             scanStaged(staged.file)
@@ -160,6 +191,7 @@ internal suspend fun scanNativeArchive(
             size = result.sizes.getOrElse(index) { -1L },
             index = index,
             prefix = result.prefixes.getOrNull(index),
+            banner = result.windows.getOrNull(index),
         )
     }
     return ArchiveScan.Entries(entries, stagedArchiveBytes = stagedArchiveBytes)
