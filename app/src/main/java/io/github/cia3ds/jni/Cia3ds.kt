@@ -3,6 +3,7 @@ package io.github.cia3ds.jni
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.util.Log
 import io.github.cia3ds.BuildConfig
 import io.github.cia3ds.seed.SeedFetcher
@@ -86,6 +87,21 @@ class Cia3ds private constructor(private val appCtx: Context) {
         encryptedTitleKey: ByteArray,
         titleId: ByteArray,
     ): ByteArray?
+
+    private external fun nativeWiiuProbeFolder(
+        title: WiiuFolderTitle,
+        candidateKeys: Array<ByteArray>,
+        candidateTitleIds: LongArray,
+    ): WiiuProbeResult?
+
+    private external fun nativeWiiuFoldersToWua(
+        outFd: Int,
+        titles: Array<WiiuFolderTitle>,
+        candidateKeys: Array<ByteArray>,
+        candidateTitleIds: LongArray,
+        progress: NativeProgressCallback?,
+        log: NativeLogCallback?,
+    ): Int
 
     private external fun nativeCancel()
 
@@ -342,6 +358,22 @@ class Cia3ds private constructor(private val appCtx: Context) {
             }
         }
 
+    // The one rc -> result mapping for every Wii U native entry
+    // point (0 ok, 13 cancelled, 30-35 the process codes of
+    // RESEARCH.md 6.1); the disc and folder paths share it so their
+    // user-visible errors cannot drift apart.
+    private fun wiiuResultFor(rc: Int): DecryptResult = when (rc) {
+        0 -> DecryptResult.Success
+        13 -> DecryptResult.Cancelled
+        30 -> DecryptResult.Failure("Not a Wii U disc image, or this output does not apply to this input")
+        31 -> DecryptResult.Failure("Disc key missing or does not match this disc")
+        32 -> DecryptResult.Failure("No title key matches this disc: add the game's title key in Settings")
+        33 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
+        34 -> DecryptResult.Failure("Disc data is corrupt (hash or structure check failed)")
+        35 -> DecryptResult.Failure("Output file does not support seeking, which WUX writing needs")
+        else -> DecryptResult.Failure("Engine error code $rc")
+    }
+
     private suspend fun processWiiu(
         input: Uri,
         output: Uri,
@@ -367,19 +399,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 lcb,
             )
         },
-    ) { rc ->
-        when (rc) {
-            0 -> DecryptResult.Success
-            13 -> DecryptResult.Cancelled
-            30 -> DecryptResult.Failure("Not a Wii U disc image, or this output does not apply to this input")
-            31 -> DecryptResult.Failure("Disc key missing or does not match this disc")
-            32 -> DecryptResult.Failure("No title key matches this disc: add the game's title key in Settings")
-            33 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
-            34 -> DecryptResult.Failure("Disc data is corrupt (hash or structure check failed)")
-            35 -> DecryptResult.Failure("Output file does not support seeking, which WUX writing needs")
-            else -> DecryptResult.Failure("Engine error code $rc")
-        }
-    }
+    ) { rc -> wiiuResultFor(rc) }
 
     fun wiiuProcessAsFlow(
         input: Uri,
@@ -404,6 +424,119 @@ class Cia3ds private constructor(private val appCtx: Context) {
         nativeWiiuUnwrapTicketKey(encryptedTitleKey, titleId)
     } catch (e: Throwable) {
         null
+    }
+
+    // Probe one title folder (an encrypted NUS folder or an
+    // installed/decrypted one; see WiiuFolderTitle). The same
+    // contract as wiiuProbe: a settled probe is Parsed (its
+    // info.state says how far it got), Failed only when the probe
+    // could not settle. The stale cancel flag is dropped under
+    // nativeJobMutex exactly as in wiiuProbe; the folder access
+    // callbacks run on this call's IO thread inside native.
+    suspend fun wiiuProbeFolder(
+        title: WiiuFolderTitle,
+        candidates: List<ByteArray>,
+        titleIds: LongArray,
+    ): WiiuProbe =
+        withContext(Dispatchers.IO) {
+            try {
+                nativeJobMutex.lock()
+                try {
+                    runCatching { nativeClearCancel() }
+                    if (currentCoroutineContext().job.isCancelled) {
+                        throw CancellationException()
+                    }
+                } finally {
+                    nativeJobMutex.unlock()
+                }
+                val result = nativeWiiuProbeFolder(
+                    title,
+                    candidates.toTypedArray(),
+                    titleIds,
+                ) ?: return@withContext WiiuProbe.Failed("native Wii U folder probe failed")
+                if (result.failed) {
+                    return@withContext WiiuProbe.Failed("native Wii U folder probe failed")
+                }
+                val info = WiiuInfo.fromNative(result.text, result.icon)
+                    ?: return@withContext WiiuProbe.Failed("native Wii U folder probe returned no info")
+                WiiuProbe.Parsed(info)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                WiiuProbe.Failed(t.message ?: "Wii U folder probe failed")
+            }
+        }
+
+    // Write one WUA holding every title folder in `titles` (a
+    // single picked folder today; several titles per call is the
+    // Pack shape, each landing under its own root folder). There
+    // is no input fd to open -- files come through each title's
+    // folder access -- so this follows runNative's job shape
+    // (nativeJobMutex, the cancel job, the flag clear under the
+    // lock, NonCancellable IO) around the output fd only.
+    private suspend fun processWiiuFolders(
+        output: Uri,
+        titles: List<WiiuFolderTitle>,
+        candidates: List<ByteArray>,
+        titleIds: LongArray,
+        progressEmit: (Int, String) -> Unit,
+        logEmit: (String) -> Unit = {},
+    ): DecryptResult {
+        nativeJobMutex.lock()
+        try {
+            val callerJob = currentCoroutineContext().job
+            val cancelJob = Job(callerJob)
+            val cancelHandle = cancelJob.invokeOnCompletion { runCatching { nativeCancel() } }
+            try {
+                return withContext(NonCancellable + Dispatchers.IO) {
+                    val outPfd = runCatching {
+                        appCtx.contentResolver.openFileDescriptor(output, "rwt")
+                    }.getOrNull()
+                        ?: return@withContext DecryptResult.Failure("Cannot open output")
+                    outPfd.use { outPfd ->
+                        try {
+                            val pcb = NativeProgressCallback { pct, msg -> progressEmit(pct, msg) }
+                            val lcb = NativeLogCallback { line ->
+                                LogStream.append(line)
+                                logEmit(line)
+                            }
+                            runCatching { nativeClearCancel() }
+                            val rc = if (callerJob.isCancelled) {
+                                13
+                            } else {
+                                val code = nativeWiiuFoldersToWua(
+                                    outPfd.fd,
+                                    titles.toTypedArray(),
+                                    candidates.toTypedArray(),
+                                    titleIds,
+                                    pcb,
+                                    lcb,
+                                )
+                                if (callerJob.isCancelled) 13 else code
+                            }
+                            wiiuResultFor(rc)
+                        } catch (t: Throwable) {
+                            Log.e("Cia3ds", "Native Wii U folders process threw", t)
+                            DecryptResult.Failure(t.message ?: "Unknown native error")
+                        }
+                    }
+                }
+            } finally {
+                cancelHandle.dispose()
+                cancelJob.cancel()
+            }
+        } finally {
+            nativeJobMutex.unlock()
+        }
+    }
+
+    fun wiiuFoldersToWuaAsFlow(
+        output: Uri,
+        titles: List<WiiuFolderTitle>,
+        candidates: List<ByteArray>,
+        titleIds: LongArray,
+    ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
+        processWiiuFolders(output, titles, candidates, titleIds, progressEmit, logEmit)
     }
 
     // Runs one blocking native job on an IO thread. Cancelling the
@@ -955,8 +1088,11 @@ sealed interface WiiuProbe {
 }
 
 // The disc image's container (native "container=wud|wux"); Unknown
-// when the probe found no Wii U image, so the empty native value
-// never reaches callers as a format guess.
+// when the probe found no disc image. Folder probes report
+// "nus"/"folder" here as Unknown for now: the native string stays
+// available verbatim in WiiuInfo.containerRaw, and the enum gains
+// its folder values together with the DecryptScreen branches that
+// consume them (that exhaustive `when` lives with the folder UI).
 enum class WiiuContainer {
     Wud,
     Wux,
@@ -1031,6 +1167,11 @@ data class WiiuTitle(
 
 data class WiiuInfo(
     val container: WiiuContainer = WiiuContainer.Unknown,
+    // The native container string verbatim ("wud", "wux", "nus" or
+    // "folder"; "" when none): folder probes read "nus"/"folder"
+    // here until WiiuContainer grows those values with their UI
+    // branches.
+    val containerRaw: String = "",
     val fileSize: Long = 0,
     val imageSize: Long = 0,
     val sectorSize: Int = 0,
@@ -1045,7 +1186,9 @@ data class WiiuInfo(
     // only); decoding it is the caller's job.
     val iconBytes: ByteArray? = null,
 ) {
-    val isWiiu: Boolean get() = container != WiiuContainer.Unknown
+    val isWiiu: Boolean
+        get() = container != WiiuContainer.Unknown ||
+            containerRaw == "nus" || containerRaw == "folder"
     val ready: Boolean get() = state == WiiuProbeState.Ready
 
     companion object {
@@ -1077,6 +1220,7 @@ data class WiiuInfo(
             }
             return WiiuInfo(
                 container = WiiuContainer.fromNative(kv["container"]),
+                containerRaw = kv["container"] ?: "",
                 fileSize = kv["fileSize"]?.toLongOrNull() ?: 0,
                 imageSize = kv["imageSize"]?.toLongOrNull() ?: 0,
                 sectorSize = kv["sectorSize"]?.toIntOrNull() ?: 0,
@@ -1097,7 +1241,8 @@ data class WiiuInfo(
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is WiiuInfo) return false
-        return container == other.container && fileSize == other.fileSize &&
+        return container == other.container && containerRaw == other.containerRaw &&
+            fileSize == other.fileSize &&
             imageSize == other.imageSize && sectorSize == other.sectorSize &&
             productCode == other.productCode && regionHint == other.regionHint &&
             state == other.state && discKeyIndex == other.discKeyIndex &&
@@ -1108,6 +1253,7 @@ data class WiiuInfo(
 
     override fun hashCode(): Int {
         var r = container.hashCode()
+        r = 31 * r + containerRaw.hashCode()
         r = 31 * r + fileSize.hashCode()
         r = 31 * r + imageSize.hashCode()
         r = 31 * r + sectorSize
@@ -1120,5 +1266,220 @@ data class WiiuInfo(
         r = 31 * r + dataBytes.hashCode()
         r = 31 * r + (iconBytes?.contentHashCode() ?: 0)
         return r
+    }
+}
+
+/* One title folder's files, as the native folder engine reaches
+ * them (RESEARCH.md 10.4). Native calls these methods on its job
+ * thread, one file open at a time, and closes every fd returned
+ * here after use: openers must be thread-safe, must not keep the
+ * returned fd, and report failure as -1 (never by throwing). For
+ * a NUS folder only openContent is used; for an installed folder
+ * the file list (fileCount/filePath/fileSize/openFile) is
+ * enumerated once up front by native, in index order. */
+interface WiiuFolderAccess {
+    /* Open one content's `<contentId>.app` (the 8-hex-digit
+     * content ID from the TMD, as the Int of its bits), detached
+     * fd or -1. */
+    fun openContent(contentId: Int): Int
+
+    fun fileCount(): Int
+
+    /* Relative path of file `index`, '/'-separated (installed
+     * folders: under code/, content/ or meta/); "" when unknown. */
+    fun filePath(index: Int): String
+
+    /* Byte size of file `index`, or -1 when unknown. */
+    fun fileSize(index: Int): Long
+
+    /* Open the file at `index`: detached fd or -1. */
+    fun openFile(index: Int): Int
+}
+
+/* One folder title for wiiuProbeFolder / wiiuFoldersToWuaAsFlow.
+ * A NUS title carries its TMD bytes and ticket bytes (title.tik
+ * or cetk; null/empty ticket means the title key can only come
+ * from a TID-matched candidate) beside the access that opens its
+ * .app files. An installed title carries the access enumerating
+ * its code/ content/ meta/ files; `dirs` names its relative
+ * directories (empty ones included, so they survive into the
+ * WUA), and titleId/version are the caller's fallback identity
+ * (0 = none; native prefers code/app.xml, then meta/meta.xml).
+ * The fields are read from native code, so they are @JvmField
+ * and proguard-kept. */
+class WiiuFolderTitle(
+    @JvmField val access: WiiuFolderAccess,
+    @JvmField val isNus: Boolean,
+    @JvmField val tmd: ByteArray?,
+    @JvmField val ticket: ByteArray?,
+    @JvmField val titleId: Long = 0,
+    @JvmField val version: Int = 0,
+    @JvmField val dirs: Array<String> = emptyArray(),
+) {
+    companion object {
+        fun nus(
+            access: WiiuFolderAccess,
+            tmd: ByteArray,
+            ticket: ByteArray?,
+        ): WiiuFolderTitle = WiiuFolderTitle(access, true, tmd, ticket)
+
+        fun plain(
+            access: WiiuFolderAccess,
+            dirs: Array<String> = emptyArray(),
+            titleId: Long = 0,
+            version: Int = 0,
+        ): WiiuFolderTitle =
+            WiiuFolderTitle(access, false, null, null, titleId, version, dirs)
+    }
+}
+
+/* WiiuFolderAccess over a SAF tree the user picked as one title
+ * folder. Root children are listed once (name -> document id,
+ * case-insensitive, because dumpers disagree on hex case); the
+ * installed enumeration walks code/ content/ meta/ with one
+ * DocumentsContract child query per directory (never
+ * DocumentFile.listFiles, which queries per property). All
+ * listing runs lazily on the calling (native job) thread and is
+ * cached for the life of this access object. */
+class WiiuTreeFolderAccess(context: Context, treeUri: Uri) : WiiuFolderAccess {
+    private val appCtx = context.applicationContext
+    private val treeUri = treeUri
+
+    private data class Child(val name: String, val id: String, val isDir: Boolean, val size: Long)
+
+    private data class PlainEntry(val path: String, val id: String, val size: Long)
+
+    private val lock = Any()
+    private var rootByLowerName: Map<String, String>? = null
+    private var plainEntries: List<PlainEntry>? = null
+    private var plainDirs: List<String> = emptyList()
+
+    private fun rootId(): String? =
+        runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+
+    private fun children(parentId: String): List<Child> {
+        val childrenUri =
+            DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+        )
+        return try {
+            appCtx.contentResolver.query(childrenUri, projection, null, null, null)
+                ?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(projection[0])
+                    val nameCol = cursor.getColumnIndexOrThrow(projection[1])
+                    val mimeCol = cursor.getColumnIndexOrThrow(projection[2])
+                    val sizeCol = cursor.getColumnIndexOrThrow(projection[3])
+                    val out = mutableListOf<Child>()
+                    while (cursor.moveToNext()) {
+                        val name = cursor.getString(nameCol) ?: continue
+                        val id = cursor.getString(idCol) ?: continue
+                        val isDir =
+                            cursor.getString(mimeCol) == DocumentsContract.Document.MIME_TYPE_DIR
+                        val size = if (cursor.isNull(sizeCol)) -1L else cursor.getLong(sizeCol)
+                        out += Child(name, id, isDir, size)
+                    }
+                    out
+                } ?: emptyList()
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            emptyList()
+        }
+    }
+
+    private fun ensureRootMap(): Map<String, String> {
+        rootByLowerName?.let { return it }
+        return synchronized(lock) {
+            rootByLowerName?.let { return@synchronized it }
+            val root = rootId()
+            val map = if (root == null) {
+                emptyMap()
+            } else {
+                children(root).associate { it.name.lowercase(Locale.ROOT) to it.id }
+            }
+            rootByLowerName = map
+            map
+        }
+    }
+
+    private fun openDocument(docId: String): Int = try {
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        val pfd = appCtx.contentResolver.openFileDescriptor(docUri, "r")
+        pfd?.detachFd() ?: -1
+    } catch (t: Throwable) {
+        -1
+    }
+
+    override fun openContent(contentId: Int): Int {
+        val map = ensureRootMap()
+        val lower = "%08x".format(Locale.ROOT, contentId)
+        val upper = "%08X".format(Locale.ROOT, contentId)
+        val docId = map[lower] ?: map[upper.lowercase(Locale.ROOT)]
+            ?: return -1
+        return openDocument(docId)
+    }
+
+    private fun ensurePlain() {
+        if (plainEntries != null) return
+        synchronized(lock) {
+            if (plainEntries != null) return@synchronized
+            val root = rootId()
+            val files = mutableListOf<PlainEntry>()
+            val dirs = mutableListOf<String>()
+            if (root != null) {
+                fun walk(dirId: String, rel: String) {
+                    dirs += rel
+                    for (child in children(dirId)) {
+                        val childRel = "$rel/${child.name}"
+                        if (child.isDir) {
+                            walk(child.id, childRel)
+                        } else {
+                            files += PlainEntry(childRel, child.id, child.size)
+                        }
+                    }
+                }
+                for (child in children(root)) {
+                    val lower = child.name.lowercase(Locale.ROOT)
+                    if (child.isDir && (lower == "code" || lower == "content" || lower == "meta")) {
+                        walk(child.id, child.name)
+                    }
+                }
+            }
+            files.sortBy { it.path }
+            plainDirs = dirs
+            plainEntries = files
+        }
+    }
+
+    /* The relative directories under code/ content/ meta/
+     * (including empty ones), for WiiuFolderTitle.plain. Listing
+     * runs on the calling thread; call off the main thread. */
+    fun dirs(): Array<String> {
+        ensurePlain()
+        return plainDirs.toTypedArray()
+    }
+
+    override fun fileCount(): Int {
+        ensurePlain()
+        return plainEntries?.size ?: 0
+    }
+
+    override fun filePath(index: Int): String {
+        ensurePlain()
+        return plainEntries?.getOrNull(index)?.path ?: ""
+    }
+
+    override fun fileSize(index: Int): Long {
+        ensurePlain()
+        return plainEntries?.getOrNull(index)?.size ?: -1L
+    }
+
+    override fun openFile(index: Int): Int {
+        ensurePlain()
+        val entry = plainEntries?.getOrNull(index) ?: return -1
+        return openDocument(entry.id)
     }
 }

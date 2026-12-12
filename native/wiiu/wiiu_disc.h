@@ -68,10 +68,19 @@ struct WiiuTicket {
     uint8_t encryptedTitleKey[16] = {};
 };
 
+struct WiiuTmdContent {
+    uint32_t contentId = 0;
+    uint16_t index = 0;
+    uint16_t type = 0; /* 0x2000 flag = hashed content */
+    uint64_t size = 0; /* plaintext size in bytes */
+    uint8_t hash[16] = {};
+};
+
 struct WiiuTmd {
     uint64_t titleId = 0;
     uint16_t version = 0;
     uint16_t contentCount = 0;
+    std::vector<WiiuTmdContent> contents;
 };
 
 struct WiiuCluster {
@@ -182,6 +191,17 @@ int wiiuReadPartitionHeader(WudImage &image, const WiiuPartition &part,
 int wiiuLoadFst(WudImage &image, const WiiuPartitionHeader &header,
                 const WiiuKey &key, WiiuFst &out);
 
+/* Parse an already-decrypted FST plaintext of `fstSize` bytes (the
+ * buffer may hold padding past it). `clusterOk` bounds-checks each
+ * cluster against its backing store: disc volumes check the image,
+ * NUS volumes check the per-content .app files. Returns 0,
+ * kWiiuBadFstMagic, or 34. */
+int wiiuParseFstBytes(const uint8_t *data, size_t fstSize,
+                      const WiiuKey &key,
+                      const std::function<bool(uint32_t clusterIndex,
+                                               const WiiuCluster &cluster)> &clusterOk,
+                      uint64_t partitionByteOffset, WiiuFst &out);
+
 bool wiiuParseTicket(const uint8_t *data, size_t len, WiiuTicket &out);
 bool wiiuParseTmd(const uint8_t *data, size_t len, WiiuTmd &out);
 
@@ -190,27 +210,59 @@ bool wiiuParseTmd(const uint8_t *data, size_t len, WiiuTmd &out);
 void wiiuUnwrapTitleKey(const WiiuTicket &ticket, const WiiuKey &commonKey,
                         WiiuKey &titleKeyOut);
 
+/* Encrypted bytes of one FST cluster, by index: the single seam
+ * between the cluster decryption below and where the bytes live.
+ * A disc volume reads at partition base + the cluster's sector
+ * offset inside its image; a NUS volume reads inside the .app file
+ * of the content with that index. `offsetInCluster` is a disc-byte
+ * offset inside the cluster's stored data (0x8000 raw sectors,
+ * 0x10000 hashed blocks). clusterDiscSize is the stored byte size
+ * of a cluster's backing store, UINT64_MAX when unbounded here. */
+struct WiiuClusterSource {
+    std::function<WiiuReadStatus(uint32_t clusterIndex,
+                                 uint64_t offsetInCluster, uint8_t *buf,
+                                 size_t len)> readCluster;
+    std::function<uint64_t(uint32_t clusterIndex)> clusterDiscSize;
+};
+
+/* The disc image as a cluster source for one loaded volume. The
+ * cluster sector offsets are copied, so the source stays valid and
+ * correct even if the volume object moves afterwards. */
+WiiuClusterSource wiiuDiscClusterSource(WudImage &image,
+                                        const WiiuFst &fst);
+
+/* Decrypt (without H0 verification) the first plaintext block of a
+ * cluster under `key`, for title-key trials: a raw cluster is one
+ * CBC block under the cluster-index IV (zeros for cluster 0, which
+ * is the NUS FST content), a hashed cluster is its first data
+ * block (hash area under IV 0, data under H0[0] as IV). Returns 0,
+ * 33 (I/O), or 34 (the stored bytes could not be read). */
+int wiiuClusterFirstBlock(const WiiuClusterSource &source,
+                          uint32_t clusterIndex, uint8_t hashMode,
+                          const WiiuKey &key, uint8_t plain[16]);
+bool wiiuFstPlainIsMagic(const uint8_t plain[16]);
+
 /* Read [offset, offset+len) of one file (len already clamped to the
  * file size by the caller), decrypting raw or hashed clusters and
  * verifying each hashed block's H0 (SHA-1) as it is read: a mismatch
  * is corrupt data (34), never silently returned plaintext. */
-int wiiuReadFileAt(WudImage &image, const WiiuFst &fst,
+int wiiuReadFileAt(const WiiuClusterSource &source, const WiiuFst &fst,
                    const WiiuFileEntry &entry, uint64_t offset,
                    uint8_t *buf, size_t len);
 
-/* Stream one whole file disc-block by disc-block (each hashed/raw
- * block decrypted and verified exactly once, in disc order),
- * polling the cancel flag between blocks. The sink receives slices
- * of the current plaintext block and must consume them before
+/* Stream one whole file cluster-block by cluster-block (each
+ * hashed/raw block decrypted and verified exactly once, in cluster
+ * order), polling the cancel flag between blocks. The sink receives
+ * slices of the current plaintext block and must consume them before
  * returning; it returns false to abort on a write failure
  * (reported as 33). */
-int wiiuStreamFile(WudImage &image, const WiiuFst &fst,
+int wiiuStreamFile(const WiiuClusterSource &source, const WiiuFst &fst,
                    const WiiuFileEntry &entry, const WiiuEnv &env,
                    const std::function<bool(const uint8_t *, size_t)> &sink);
 
 /* Read a whole (small) file into memory. found=false when the path
  * is absent; otherwise rc is 0/13/33/34 from the read itself. */
-int wiiuExtractFile(WudImage &image, const WiiuFst &fst,
+int wiiuExtractFile(const WiiuClusterSource &source, const WiiuFst &fst,
                     const std::string &path, size_t maxBytes,
                     const WiiuEnv &env, std::vector<uint8_t> &out,
                     bool &found);

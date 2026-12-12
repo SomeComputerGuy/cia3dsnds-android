@@ -125,6 +125,7 @@ int loadProvenDisc(OpenDisc &disc, const WiiuKey &discKey,
     rc = wiiuLoadFst(image, siHeader, discKey, disc.siFst);
     if (rc == kWiiuBadFstMagic) return kWiiuCorrupt;
     if (rc != 0) return rc;
+    WiiuClusterSource siSource = wiiuDiscClusterSource(image, disc.siFst);
 
     for (size_t i = 0; i < disc.partitions.size(); i++) {
         const WiiuPartition &part = disc.partitions[i];
@@ -137,7 +138,7 @@ int loadProvenDisc(OpenDisc &disc, const WiiuKey &discKey,
 
         std::vector<uint8_t> ticketData;
         bool found = false;
-        rc = wiiuExtractFile(image, disc.siFst, siPath((int)i, "title.tik"),
+        rc = wiiuExtractFile(siSource, disc.siFst, siPath((int)i, "title.tik"),
                              1024 * 1024, env, ticketData, found);
         if (rc != 0) return rc;
         if (!found || !wiiuParseTicket(ticketData.data(), ticketData.size(),
@@ -151,7 +152,7 @@ int loadProvenDisc(OpenDisc &disc, const WiiuKey &discKey,
             return kWiiuCorrupt;
         }
         std::vector<uint8_t> tmdData;
-        rc = wiiuExtractFile(image, disc.siFst, siPath((int)i, "title.tmd"),
+        rc = wiiuExtractFile(siSource, disc.siFst, siPath((int)i, "title.tmd"),
                              1024 * 1024, env, tmdData, found);
         if (rc == 0 && found &&
             wiiuParseTmd(tmdData.data(), tmdData.size(), gm.tmd)) {
@@ -479,6 +480,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
         out.titles[gi].dataBytes = bytes;
         out.titles[gi].fileCount = count;
         totalData += bytes;
+        WiiuClusterSource source = wiiuDiscClusterSource(disc.image, gm.fst);
 
         /* meta/meta.xml is streamed into the WUA verbatim, so a
          * corrupt extract past the proven title key (oversized, or
@@ -487,7 +489,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
          * file (rc 0, found=false) means "no name to show". */
         std::vector<uint8_t> metaData;
         bool found = false;
-        int erc = wiiuExtractFile(disc.image, gm.fst, "meta/meta.xml",
+        int erc = wiiuExtractFile(source, gm.fst, "meta/meta.xml",
                                   256 * 1024, env, metaData, found);
         if (erc == kWiiuCancelled) {
             out.probeFailed = true;
@@ -514,7 +516,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
         if (gi == 0) {
             std::vector<uint8_t> iconData;
             bool iconFound = false;
-            int irc = wiiuExtractFile(disc.image, gm.fst, "meta/iconTex.tga",
+            int irc = wiiuExtractFile(source, gm.fst, "meta/iconTex.tga",
                                       4 * 1024 * 1024, env, iconData,
                                       iconFound);
             if (irc == kWiiuCancelled) {
@@ -603,34 +605,23 @@ int processWua(int inFd, int outFd,
         if (lrc != 0) return lrc;
     }
 
-    uint64_t totalData = 0;
-    for (const auto &gm : disc.gms) totalData += gmDataBytes(gm.fst, nullptr);
-
-    WuaCtx ctx;
-    ctx.fd = outFd;
-    ZArchiveWriter writer(wuaNewFile, wuaWrite, &ctx);
-
-    uint64_t doneBytes = 0;
-    int lastPercent = -1;
-    std::string lastMsg;
-    auto postProgress = [&](const std::string &msg) {
-        int pct = totalData ? (int)(doneBytes * 100 / totalData) : 100;
-        if (pct != lastPercent || msg != lastMsg) {
-            lastPercent = pct;
-            lastMsg = msg;
-            env.post(doneBytes, totalData, msg);
-        }
-    };
-
+    /* Prepare every GM title for the one WUA writer. The folder
+     * name comes from code/app.xml (title_id/title_version as hex,
+     * Cemu TitleInfo.cpp), falling back to TMD then ticket. */
+    std::vector<WiiuPreparedTitle> prepared;
+    prepared.reserve(disc.gms.size());
     for (auto &gm : disc.gms) {
         if (env.isCancelled()) return kWiiuCancelled;
-        /* Folder name from code/app.xml (title_id/title_version as
-         * hex, Cemu TitleInfo.cpp), falling back to TMD then ticket. */
-        uint64_t folderId = gm.hasTmd ? gm.tmd.titleId : gm.ticket.titleId;
-        uint32_t folderVer = gm.hasTmd ? gm.tmd.version : gm.ticket.version;
+        WiiuPreparedTitle title;
+        title.folderId = gm.hasTmd ? gm.tmd.titleId : gm.ticket.titleId;
+        title.folderVersion =
+            gm.hasTmd ? gm.tmd.version : gm.ticket.version;
+        title.dataBytes = gmDataBytes(gm.fst, nullptr);
+        WiiuClusterSource source =
+            wiiuDiscClusterSource(disc.image, gm.fst);
         std::vector<uint8_t> appData;
         bool found = false;
-        int erc = wiiuExtractFile(disc.image, gm.fst, "code/app.xml",
+        int erc = wiiuExtractFile(source, gm.fst, "code/app.xml",
                                   256 * 1024, env, appData, found);
         if (erc == kWiiuCancelled) return kWiiuCancelled;
         if (erc == 0 && found) {
@@ -639,18 +630,13 @@ int processWua(int inFd, int outFd,
             uint64_t parsedId = 0, parsedVer = 0;
             if (wiiuXmlTag(xml, "title_id", idText) &&
                 wiiuParseHexU64(idText, parsedId) && parsedId != 0) {
-                folderId = parsedId;
+                title.folderId = parsedId;
             }
             if (wiiuXmlTag(xml, "title_version", verText) &&
                 wiiuParseHexU64(verText, parsedVer)) {
-                folderVer = (uint32_t)(parsedVer & 0xFFFF);
+                title.folderVersion = (uint32_t)(parsedVer & 0xFFFF);
             }
         }
-        char folderBuf[64];
-        std::snprintf(folderBuf, sizeof(folderBuf), "%016llx_v%u",
-                      (unsigned long long)folderId, folderVer);
-        std::string folder(folderBuf);
-        if (!writer.MakeDir(folder.c_str(), true)) return kWiiuIo;
 
         std::vector<const WiiuFileEntry *> files;
         for (const auto &e : gm.fst.entries) {
@@ -665,41 +651,24 @@ int processWua(int inFd, int outFd,
                       if (a->offset != b->offset) return a->offset < b->offset;
                       return a->index < b->index;
                   });
-
         for (const WiiuFileEntry *entry : files) {
-            if (env.isCancelled()) return kWiiuCancelled;
-            std::string archivePath = folder + "/" + entry->path;
-            size_t slash = archivePath.rfind('/');
-            if (slash != std::string::npos) {
-                std::string parent = archivePath.substr(0, slash);
-                if (!writer.MakeDir(parent.c_str(), true)) return kWiiuIo;
-            }
-            if (!writer.StartNewFile(archivePath.c_str())) return kWiiuIo;
-            postProgress(archivePath);
-            int src = wiiuStreamFile(
-                disc.image, gm.fst, *entry, env,
-                [&](const uint8_t *data, size_t len) {
-                    writer.AppendData(data, len);
-                    if (ctx.error) return false;
-                    doneBytes += len;
-                    postProgress(archivePath);
-                    return true;
-                });
-            if (src == kWiiuCancelled) return kWiiuCancelled;
-            if (src != 0) return src;
+            title.files.push_back(entry->path);
         }
+        GmVolume *gmPtr = &gm;
+        title.streamFile = [source, gmPtr](
+                               const WiiuEnv &streamEnv,
+                               const std::string &path,
+                               const std::function<bool(const uint8_t *,
+                                                        size_t)> &sink) {
+            const WiiuFileEntry *entry = gmPtr->fst.find(path);
+            if (!entry) return kWiiuCorrupt;
+            return wiiuStreamFile(source, gmPtr->fst, *entry, streamEnv,
+                                  sink);
+        };
+        prepared.push_back(std::move(title));
     }
 
-    writer.Finalize();
-    if (ctx.error) return kWiiuIo;
-    {
-        CopyOutcome flushOut;
-        if (!copy_flush_fd(outFd, flushOut)) return kWiiuIo;
-    }
-    env.post(totalData, totalData, "Done");
-    logf(env, "wiiu: WUA archive written (%llu bytes)",
-         (unsigned long long)totalData);
-    return 0;
+    return wiiuWriteWua(outFd, prepared, env);
 }
 
 /* ---------------- WUD -> WUX ---------------- */
@@ -924,6 +893,96 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
 
 } // namespace
 
+/* The one WUA writer (see wiiu_ops.h): every prepared title under
+ * its own `<titleId>_v<version>/` root, files streamed in the
+ * title's write order with progress over the total file bytes. */
+int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
+                 const WiiuEnv &env) {
+    uint64_t totalData = 0;
+    for (const auto &t : titles) totalData += t.dataBytes;
+
+    /* Two titles under one root folder would collide in the
+     * archive; refuse instead of writing a corrupt tree. */
+    {
+        std::vector<std::string> roots;
+        for (const auto &t : titles) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%016llx_v%u",
+                          (unsigned long long)t.folderId, t.folderVersion);
+            for (const auto &seen : roots) {
+                if (seen == buf) {
+                    logf(env, "wiiu: two titles share WUA root %s", buf);
+                    return kWiiuCorrupt;
+                }
+            }
+            roots.push_back(buf);
+        }
+    }
+
+    WuaCtx ctx;
+    ctx.fd = outFd;
+    ZArchiveWriter writer(wuaNewFile, wuaWrite, &ctx);
+
+    uint64_t doneBytes = 0;
+    int lastPercent = -1;
+    std::string lastMsg;
+    auto postProgress = [&](const std::string &msg) {
+        int pct = totalData ? (int)(doneBytes * 100 / totalData) : 100;
+        if (pct != lastPercent || msg != lastMsg) {
+            lastPercent = pct;
+            lastMsg = msg;
+            env.post(doneBytes, totalData, msg);
+        }
+    };
+
+    for (auto &title : titles) {
+        if (env.isCancelled()) return kWiiuCancelled;
+        char folderBuf[64];
+        std::snprintf(folderBuf, sizeof(folderBuf), "%016llx_v%u",
+                      (unsigned long long)title.folderId,
+                      title.folderVersion);
+        std::string folder(folderBuf);
+        if (!writer.MakeDir(folder.c_str(), true)) return kWiiuIo;
+        for (const auto &dir : title.dirs) {
+            if (!writer.MakeDir((folder + "/" + dir).c_str(), true)) {
+                return kWiiuIo;
+            }
+        }
+        for (const auto &path : title.files) {
+            if (env.isCancelled()) return kWiiuCancelled;
+            std::string archivePath = folder + "/" + path;
+            size_t slash = archivePath.rfind('/');
+            if (slash != std::string::npos) {
+                std::string parent = archivePath.substr(0, slash);
+                if (!writer.MakeDir(parent.c_str(), true)) return kWiiuIo;
+            }
+            if (!writer.StartNewFile(archivePath.c_str())) return kWiiuIo;
+            postProgress(archivePath);
+            int src = title.streamFile(
+                env, path, [&](const uint8_t *data, size_t len) {
+                    writer.AppendData(data, len);
+                    if (ctx.error) return false;
+                    doneBytes += len;
+                    postProgress(archivePath);
+                    return true;
+                });
+            if (src == kWiiuCancelled) return kWiiuCancelled;
+            if (src != 0) return src;
+        }
+    }
+
+    writer.Finalize();
+    if (ctx.error) return kWiiuIo;
+    {
+        CopyOutcome flushOut;
+        if (!copy_flush_fd(outFd, flushOut)) return kWiiuIo;
+    }
+    env.post(totalData, totalData, "Done");
+    logf(env, "wiiu: WUA archive written (%llu bytes)",
+         (unsigned long long)totalData);
+    return 0;
+}
+
 /* The bundled Wii U common key (see wiiu_ops.h for its public
  * origin). One constant, beside the matching that consumes it. */
 const WiiuKey &wiiuBundledCommonKey() {
@@ -945,7 +1004,9 @@ std::string wiiuProbeText(const WiiuProbeInfo &info) {
         s += sanitizeValue(v);
         s += '\n';
     };
-    line("container", info.isWux ? "wux" : (info.isWiiu ? "wud" : ""));
+    line("container", !info.container.empty()
+                          ? info.container
+                          : (info.isWux ? "wux" : (info.isWiiu ? "wud" : "")));
     {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "%llu",

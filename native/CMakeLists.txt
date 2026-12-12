@@ -282,6 +282,7 @@ add_library(cia3ds SHARED
     jni/wiiu_jni.cpp
     wiiu/wud_image.cpp
     wiiu/wiiu_disc.cpp
+    wiiu/wiiu_folders.cpp
     wiiu/wiiu_ops.cpp
     jni/metadata_sniff.cpp
     jni/twl_cia.cpp
