@@ -84,7 +84,7 @@ struct CiaInfo {
  * check at KeyBag.cpp:912, the one bulk pullData of all entries at
  * :918), the file is size-checked against the header count and read
  * in a single transfer, then scanned in memory. Any read or format
- * failure answers false, leaving the CDN fallback to decide. */
+ * failure answers false. */
 bool seeddb_contains(const std::string &seeddb_path,
                      const std::string &title_id_hex) {
     uint64_t want = strtoull(title_id_hex.c_str(), nullptr, 16);
@@ -117,49 +117,27 @@ bool seeddb_contains(const std::string &seeddb_path,
     return found;
 }
 
-/* The one CDN-seed fetch, shared by the decrypt and preview entry
- * points, gated the way ctrtool's NcchProcess uses seeds
- * (ctrtool/src/NcchProcess.cpp:349-364): a seed is consulted only
- * when the NCCH carries OtherFlag_SeededAesKeyY, and the bundled
- * seeddb -- always passed as --seeddb= -- is looked up first, the
- * --seed= CDN value being only the fallback when the title is not
- * in it. So the CDN is asked only when the title needs a seed
- * (needs_seed != 0; see SniffedMetadata) and seeddb.bin lacks it.
- * Unknown (needs_seed == -1: the NCCH header could not be read,
- * even header-only-decrypted for a TMD-encrypted content 0) takes
- * the same path -- seeddb first, CDN fallback -- so a title whose
- * header the sniff could not read can still be rescued when it
- * genuinely needs a seed. One line names the source ctrtool
- * will really use; preview passes nullptr and calls it bare. */
-std::string fetch_cdn_seed_hex(const SeedFetcher &fetcher, const Log *sink,
-                               const std::string &title_id,
-                               bool already_decrypted, int needs_seed,
-                               const std::string &seeddb_path) {
-    if (title_id.empty()) return "";
+/* Names the seed source gated the way ctrtool's NcchProcess uses
+ * seeds (ctrtool/src/NcchProcess.cpp:349-364): a seed is consulted
+ * only when the NCCH carries OtherFlag_SeededAesKeyY, and the
+ * bundled seeddb -- always passed as --seeddb= -- is the only
+ * lookup. Unknown (needs_seed == -1: the NCCH header could not be
+ * read, even header-only-decrypted for a TMD-encrypted content 0)
+ * takes the same path, so the line still names the bundled seeddb
+ * for a title whose header the sniff could not read. */
+void log_seed_source(const Log *sink, const std::string &title_id,
+                     bool already_decrypted, int needs_seed,
+                     const std::string &seeddb_path) {
+    if (!sink || title_id.empty()) return;
     if (already_decrypted || needs_seed == 0) {
-        if (sink) sink->emit("seed: not needed");
-        return "";
+        sink->emit("seed: not needed");
+        return;
     }
     if (seeddb_contains(seeddb_path, title_id)) {
-        if (sink) sink->emit("seed: from bundled seeddb.bin");
-        return "";
+        sink->emit("seed: from bundled seeddb.bin");
+        return;
     }
-    if (!fetcher.callback) {
-        if (sink) sink->emit("seed: none found (offline / not on CDN)");
-        return "";
-    }
-    std::string raw = fetcher.fetch(title_id);
-    if (raw.size() != 16) {
-        if (sink) sink->emit("seed: none found (offline / not on CDN)");
-        return "";
-    }
-    char buf[33];
-    for (size_t i = 0; i < 16; ++i) {
-        snprintf(buf + i * 2, 3, "%02x", (unsigned char)raw[i]);
-    }
-    buf[32] = '\0';
-    if (sink) sink->emit("seed: from CDN");
-    return buf;
+    sink->emit("seed: none found in bundled seeddb.bin");
 }
 
 /* The container the decrypt pipeline produces for a requested
@@ -765,8 +743,7 @@ jint decrypt_cia_impl(
     jstring jSeedDb, jstring jTmpDir,
     jstring jOriginalName, jboolean wantCci,
     jobject progressCallback,
-    jobject logCallback,
-    jobject seedFetcherCallback) {
+    jobject logCallback) {
 
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
@@ -781,7 +758,6 @@ jint decrypt_cia_impl(
 
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
-    SeedFetcher seedFetcher = seed_fetcher(env, seedFetcherCallback);
 
     sink.emitf("== cia3ds: decrypt %s (wantCci=%d) ==",
                orig_name.c_str(), (int)wantCci);
@@ -1009,30 +985,21 @@ jint decrypt_cia_impl(
         }
     }
 
-    /* Re-ask the already-decrypted exit before the seed fetch: when
+    /* Re-ask the already-decrypted exit before the seed gate: when
      * the fd sniff failed (a pipe cannot be pread) and the metadata
      * came from the staged-file sniff, a same-container no-op
-     * must return 10 without the seed fetch's possible network work.
-     * The guard in already_decrypted_exit keeps this to one line
-     * when the first ask already ran. */
+     * must return 10 here. The guard in already_decrypted_exit
+     * keeps this to one line when the first ask already ran. */
     if (already_decrypted_exit()) return 10;
 
-    /* Poll before the seed fetch too: it can spend seconds in the
-     * Kotlin callback (bounded there by connect/read timeouts, but
-     * still under g_process_mutex), and a stop pressed during the
-     * staging above should not start it. The check after the fetch
-     * below covers a stop pressed while it runs. */
     if (bail_if_cancelled()) return 13;
 
     /* Seed gating reads needs_seed off the sniff that filled info
      * (the fd sniff above, or the staged-file sniff): -1 when no
-     * sniff settled it, which takes the same seeddb-first,
-     * CDN-fallback path inside fetch_cdn_seed_hex as a title known
-     * to need a seed. */
-    std::string cdn_seed_hex = fetch_cdn_seed_hex(seedFetcher, &sink,
-                                                  info.title_id,
-                                                  info.already_decrypted,
-                                                  info.needs_seed, seeddb_path);
+     * sniff settled it takes the same bundled-seeddb path inside
+     * log_seed_source as a title known to need a seed. */
+    log_seed_source(&sink, info.title_id, info.already_decrypted,
+                    info.needs_seed, seeddb_path);
 
     if (bail_if_cancelled()) return 13;
     progress.post(20, "Extracting partitions");
@@ -1079,7 +1046,6 @@ jint decrypt_cia_impl(
             "--seeddb=" + seeddb_path,
             "--contents=" + contents_prefix,
         });
-        if (!cdn_seed_hex.empty()) argv.push("--seed=" + cdn_seed_hex);
         argv.push(input_path_for_tools);
         char *empty_envp[] = {nullptr};
         int rc = 1;
@@ -1189,7 +1155,7 @@ jint decrypt_cia_impl(
          * inputs exactly as for NCSD (carved p.path above, no -n):
          * the --contents pass already titlekey-decrypted this
          * content into p.path, and ctrtool's bare-NCCH branch takes
-         * the same --seeddb=/--seed= keybag (main.cpp sets it on the
+         * the same --seeddb= keybag (main.cpp sets it on the
          * NcchProcess branch too). Going back through the container
          * with -n <slot> would re-derive the titlekey and re-run the
          * content AES pass over the whole partition. */
@@ -1202,7 +1168,6 @@ jint decrypt_cia_impl(
         argv.push("--exefs=" + ef_path);
         argv.push("--romfs=" + rf_path);
         argv.push("--seeddb=" + seeddb_path);
-        if (!cdn_seed_hex.empty()) argv.push("--seed=" + cdn_seed_hex);
         argv.push(p.path);
         char *empty_envp2[] = {nullptr};
         int rc = 1;
@@ -1472,7 +1437,6 @@ jint decrypt_cia_impl(
 jobject preview_impl(
     JNIEnv *env, jobject /*thiz*/,
     jint inFd, jstring jSeedDb, jstring jTmpDir,
-    jobject seedFetcherCallback,
     jobject sniffCancelCallback) {
 
     std::lock_guard<std::mutex> lock(g_process_mutex);
@@ -1483,8 +1447,6 @@ jobject preview_impl(
         !jstring_to_string(env, jTmpDir, tmp_dir)) {
         return nullptr;
     }
-
-    SeedFetcher seedFetcher = seed_fetcher(env, seedFetcherCallback);
 
     /* Never clear or poll g_cancel here: clearing would steal a stop
      * pressed for a job queued on g_process_mutex behind this
@@ -1520,9 +1482,8 @@ jobject preview_impl(
     /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions, so
      * there is no ExeFS name/icon to read -- and ctrtool would
      * refuse the --exefs run outright (CiaProcess throws for a TWL
-     * title with NCCH output requested). Skip both the seed fetch
-     * (a CDN lookup under g_process_mutex for a seed nothing would
-     * use) and that run, and build the result from the sniff alone,
+     * title with NCCH output requested). Skip that run
+     * and build the result from the sniff alone,
      * the same early-TWL shape the decrypt path takes. */
     std::string name;
     std::vector<uint8_t> icon;
@@ -1557,12 +1518,6 @@ jobject preview_impl(
     }
 
     if (run_icon) {
-        std::string cdn_seed_hex = fetch_cdn_seed_hex(seedFetcher, nullptr,
-                                                      sniffed.title_id,
-                                                      sniffed.already_decrypted,
-                                                      sniffed.needs_seed,
-                                                      seeddb_path);
-
         {
             StdoutCapture cap(log_path);
             /* -n 0 selects content 0 of a CIA and partition 0 of an
@@ -1572,21 +1527,20 @@ jobject preview_impl(
             Argv argv({"ctrtool", "-n", "0"});
             argv.push("--exefs=" + exefs_path);
             argv.push("--seeddb=" + seeddb_path);
-            if (!cdn_seed_hex.empty()) argv.push("--seed=" + cdn_seed_hex);
             argv.push(input_for_tools);
             char *empty_envp[] = {nullptr};
             int rc = 1;
-            /* A cancellation landing during the seed fetch above
-             * (the Kotlin callback folds it to a null seed) skips
-             * the icon run entirely; one landing during the run
-             * SIGKILLs the child through the token poll. */
+            /* A cancellation landing before the run skips the icon
+             * run entirely; one landing during the run SIGKILLs
+             * the child through the token poll. */
             if (!sniff_cancel.cancelled()) {
                 run_tool_in_child(
                     [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp); },
                     [&]() { return sniff_cancel.cancelled(); }, rc);
             }
             cap.read();
-            /* A failed --exefs run (a seed missing offline, a
+            /* A failed --exefs run (a seed missing from the
+             * bundled seeddb, a
              * corrupt ExeFS span) loses only the name/icon: fall
              * through with parsed=false and build the result from
              * the sniff, exactly as the TWL case (which skips this
@@ -1640,7 +1594,7 @@ jobject preview_impl(
 /* The header-only 3DS profile behind the already-decrypted
  * same-type decision (Kotlin Cia3ds.ciaProfile): the fd sniff
  * alone -- kind, decrypted state, NCSD-or-CIA -- with no
- * staging copy, ctrtool run or seed fetch, so deciding a skip
+ * staging copy or ctrtool run, so deciding a skip
  * never pays for the pipeline it skips. Null when the sniff
  * cannot settle (a pipe fd cannot be pread, the file is not
  * a CIA/NCSD -- a bare NCCH included, its container is neither,
@@ -1698,12 +1652,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     jstring jSeedDb, jstring jTmpDir,
     jstring jOriginalName, jboolean wantCci,
     jobject progressCallback,
-    jobject logCallback,
-    jobject seedFetcherCallback) {
+    jobject logCallback) {
     try {
         return decrypt_cia_impl(env, thiz, inFd, outFd, jSeedDb, jTmpDir,
                                 jOriginalName, wantCci, progressCallback,
-                                logCallback, seedFetcherCallback);
+                                logCallback);
     } catch (...) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         LOGE("nativeDecryptCia: exception escaped the engine");
@@ -1715,11 +1668,10 @@ extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     JNIEnv *env, jobject thiz,
     jint inFd, jstring jSeedDb, jstring jTmpDir,
-    jobject seedFetcherCallback,
     jobject sniffCancelCallback) {
     try {
         return preview_impl(env, thiz, inFd, jSeedDb, jTmpDir,
-                            seedFetcherCallback, sniffCancelCallback);
+                            sniffCancelCallback);
     } catch (...) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         LOGE("nativePreview: exception escaped the engine");

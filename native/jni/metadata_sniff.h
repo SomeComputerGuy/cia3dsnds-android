@@ -69,9 +69,9 @@ struct SniffedMetadata {
      * index, short read, no NCCH magic -- settles nothing). One
      * content carrying the bit is enough for ctrtool to consult a
      * seed for it, so a clear bit on content 0 alone never settles
-     * 0 while a later content is unread. Callers fetch a CDN seed
-     * only when this is not 0 and the bundled seeddb.bin lacks the
-     * title, mirroring ctrtool's seeddb-first order. A sniff taken
+     * 0 while a later content is unread. Callers consult the
+     * bundled seeddb.bin only when this is not 0, mirroring
+     * ctrtool's seeddb-first order. A sniff taken
      * with want_needs_seed=false (below) never settles it: this
      * stays -1 however clear the headers are. */
     int needs_seed = -1;

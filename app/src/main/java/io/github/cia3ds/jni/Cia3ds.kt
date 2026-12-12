@@ -9,7 +9,6 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import io.github.cia3ds.BuildConfig
-import io.github.cia3ds.seed.SeedFetcher
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.SafChild
 import io.github.cia3ds.util.listSafChildren
@@ -26,7 +25,6 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.job
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -49,14 +47,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
         wantCci: Boolean,
         progress: NativeProgressCallback?,
         log: NativeLogCallback?,
-        seedFetcher: NativeSeedFetcherCallback?,
     ): Int
 
     private external fun nativePreview(
         inFd: Int,
         seedDbPath: String,
         tmpDir: String,
-        seedFetcher: NativeSeedFetcherCallback?,
         sniffCancel: NativeSniffCancelCallback,
     ): PreviewResult?
 
@@ -219,38 +215,11 @@ class Cia3ds private constructor(private val appCtx: Context) {
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
     ): DecryptResult {
-        // The job collecting this decrypt's flow: its cancellation
-        // is what the seed callback below polls between CDN
-        // attempts (see there).
-        val callerJob = currentCoroutineContext().job
         val nativeCall: (
             Int, Int, NativeProgressCallback, NativeLogCallback,
         ) -> Int = { inFd, outFd, pcb, lcb ->
             ensureSeedDb()
             val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
-            val fetcher = SeedFetcher(appCtx)
-            val scb = NativeSeedFetcherCallback { tid ->
-                // The CDN lookup can take tens of seconds; wire
-                // this call's own job into it so a cancel lands
-                // between its country attempts (native polls its
-                // cancel flag only after this callback returns).
-                // Cancellation folds to null at this JNI boundary:
-                // native then falls back as it would for no seed.
-                try {
-                    runBlocking {
-                        fetcher.fetch(
-                            tid,
-                            { line ->
-                                LogStream.append(line)
-                                logEmit(line)
-                            },
-                            isCancelled = { callerJob.isCancelled },
-                        )
-                    }
-                } catch (e: CancellationException) {
-                    null
-                }
-            }
             nativeDecryptCia(
                 inFd,
                 outFd,
@@ -260,7 +229,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 format.useNcsdRebuild,
                 pcb,
                 lcb,
-                scb,
             )
         }
         val mapResult: (Int) -> DecryptResult = { rc ->
@@ -1349,25 +1317,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 }
             pfd.use {
                 // The job collecting this preview: its cancellation
-                // is what the seed callback below polls between CDN
-                // attempts (see decrypt's callback for the same
-                // wiring) and what the sniff token polls for the
-                // native icon run.
+                // is what the sniff token polls for the native icon
+                // run.
                 val callerJob = currentCoroutineContext().job
-                val fetcher = SeedFetcher(appCtx)
-                val scb = NativeSeedFetcherCallback { tid ->
-                    try {
-                        runBlocking {
-                            fetcher.fetch(
-                                tid,
-                                log = {},
-                                isCancelled = { callerJob.isCancelled },
-                            )
-                        }
-                    } catch (e: CancellationException) {
-                        null
-                    }
-                }
                 // The preview's own token polls the caller job,
                 // never g_cancel (the ndsInfo pattern): a cancelled
                 // preview kills its icon child without poisoning a
@@ -1375,7 +1327,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 // kill this preview's icon child either.
                 val sniffCancel = NativeSniffCancelCallback { callerJob.isCancelled }
                 val r = nativePreview(
-                    it.fd, seedDbFile().absolutePath, tmpDir, scb, sniffCancel,
+                    it.fd, seedDbFile().absolutePath, tmpDir, sniffCancel,
                 )
                     ?: return@use null
                 if (callerJob.isCancelled) {
@@ -1467,9 +1419,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
             // failed primary write above it always has: no
             // in-place copy fallback (it would break the
             // never-half-written guarantee the temp plus rename
-            // exists for -- the sibling writeCachedSeed in
-            // SeedFetcher throws on rename failure for the same
-            // reason), the staging file is dropped, and
+            // exists for), the staging file is dropped, and
             // seedDbEnsured is set only once the rename has put
             // the complete file in place, so a later call retries
             // the setup instead of trusting the flag over a
@@ -1676,10 +1626,6 @@ fun interface NativeProgressCallback {
 
 fun interface NativeLogCallback {
     fun onLine(line: String)
-}
-
-fun interface NativeSeedFetcherCallback {
-    fun onFetch(titleIdHex: String): ByteArray?
 }
 
 // Polled by nativeNdsInfo's slow paths between chunks, by

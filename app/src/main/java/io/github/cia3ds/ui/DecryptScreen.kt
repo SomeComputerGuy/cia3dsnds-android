@@ -406,9 +406,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     private val multiPickPreviewSemaphore = Semaphore(3)
     // The in-flight preview fetches, by Uri, kept like the scans so
     // a new input (or a tile's removal) cancels them outright:
-    // queued fetches must not keep opening discarded files (a
-    // preview can even run a CDN seed lookup) while blocking the
-    // new input's fetches on the semaphore. The generation and
+    // queued fetches must not keep opening discarded files while
+    // blocking the new input's fetches on the semaphore. The
     // entry checks at each landing stay as backstop.
     private val multiPickPreviewJobs = mutableMapOf<Uri, Job>()
     var format by mutableStateOf(OutputFormat.Cia)
@@ -1356,9 +1355,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // A VIEW-intent delivery (another app's explicit open):
         // the other app's tap is not this app's gesture, so a
         // single supported file lands un-previewed -- no sniff,
-        // no native preview parse (and no CDN seed fetch keyed by
-        // a parsed title id) until the user taps the tile's retry
-        // (see the Supported branch). Picker deliveries (the
+        // no native preview parse until the user taps the tile's
+        // retry (see the Supported branch). Picker deliveries (the
         // default) preview at once, as before.
         fromViewDelivery: Boolean = false,
     ) {
