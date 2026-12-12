@@ -1078,6 +1078,11 @@ internal suspend fun extractZipEntryToTemp(
 ): ArchiveExtract {
     val fallbackBase = archiveGroupedBaseName(archiveName ?: "archive")
     val tmp = archiveEntryTempFile(tmpRoot, entryName)
+    // Registered before the copy starts, not after it lands: the
+    // copy can run for minutes, and a sweep on another tab spares
+    // only tracked temps -- registering on return left the whole
+    // in-flight extraction deletable under its writer.
+    session.trackTempFile(tmp)
     // null = no seekable path, fall back to streaming below.
     var found: Boolean? = null
     var refusal = ArchiveRefusal.Unreadable

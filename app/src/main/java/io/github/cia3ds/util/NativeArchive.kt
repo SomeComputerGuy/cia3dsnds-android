@@ -176,6 +176,11 @@ internal suspend fun extractNativeEntryToTemp(
             if (maxBytes == Long.MAX_VALUE) -1L else maxBytes,
         )
     val tmp = archiveEntryTempFile(tmpRoot, entryName)
+    // Registered before the extract starts, not after it lands:
+    // the extract can run for minutes, and a sweep on another tab
+    // spares only tracked temps -- registering on return left the
+    // whole in-flight extraction deletable under its writer.
+    session.trackTempFile(tmp)
     val result = try {
         tmpRoot.mkdirs()
         // A session that already holds the staged copy for this uri
