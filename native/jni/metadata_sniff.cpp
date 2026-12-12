@@ -33,6 +33,11 @@ uint32_t rd_u32_be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
          | ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
 }
+uint64_t rd_u64_le(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) v = (v << 8) | p[i];
+    return v;
+}
 
 uint64_t align_up(uint64_t v, uint64_t a) {
     return (v + (a - 1)) & ~(a - 1);
@@ -94,6 +99,12 @@ struct CiaTmdLayout {
     uint16_t title_version = 0;
     uint16_t num_contents = 0;
     uint8_t content_bitarray[0x2000];
+    /* Simple CIA (format_version 0xFF): no TMD walk exists -- the
+     * one plain content's NCCH header carries the title id and the
+     * flags below (see read_cia_tmd_layout's simple branch). False
+     * for every default-format CIA. */
+    bool simple = false;
+    uint8_t simple_ncch_flags = 0;  // NCCH+0x8F of the simple content
 };
 
 /* How a CIA TMD layout read settled: Ok (the walk completed),
@@ -115,6 +126,51 @@ CiaTmdLayoutStatus read_cia_tmd_layout(const ReadAt &read_at,
     uint32_t cert_size  = rd_u32_le(hdr + 0x08);
     uint32_t ticket_size = rd_u32_le(hdr + 0x0C);
     uint32_t tmd_size    = rd_u32_le(hdr + 0x10);
+
+    if (rd_u16_le(hdr + 0x06) == 0x00FF) {
+        /* Simple CIA (FormatVersion_SimpleCia, cia.h:22 in the
+         * vendored libnintendo-n3ds): no certificate/ticket/TMD walk
+         * settles it -- ctrtool accepts the format at
+         * CiaProcess.cpp:192-195 and builds one plain content from
+         * the section walk at :196-258 (each nonzero section aligned
+         * up to 64 before it) and :381-394 (offset = the content
+         * section, unencrypted, cid/cindex 0). Mirror that walk for
+         * the content offset -- zero cert/ticket/tmd sizes put it at
+         * 0x2020 -- then read the content's NCCH header: its magic
+         * gates validity, its program id (+0x18) is the title id and
+         * its flags byte (+0x8F) the NoCrypto/seed verdicts the
+         * sniff_cia simple branch reports. A zero header content
+         * size is ctrtool's "CIA has no Content" refusal. The footer
+         * sits past the content and settles nothing here. */
+        const uint64_t kAlign = 64;
+        uint64_t pos = 0x2020;
+        if (cert_size) pos = align_up(pos, kAlign) + cert_size;
+        if (ticket_size) pos = align_up(pos, kAlign) + ticket_size;
+        if (tmd_size) pos = align_up(pos, kAlign) + tmd_size;
+        if (rd_u64_le(hdr + 0x18) == 0) return CiaTmdLayoutStatus::Invalid;
+        uint64_t content_off = align_up(pos, kAlign);
+        uint8_t ncch_hdr[0x200];
+        if (!read_at(ncch_hdr, sizeof(ncch_hdr), content_off)) {
+            return CiaTmdLayoutStatus::Short;
+        }
+        const uint8_t *ncch = ncch_hdr + 0x100;
+        if (ncch[0] != 'N' || ncch[1] != 'C' || ncch[2] != 'C'
+            || ncch[3] != 'H') {
+            return CiaTmdLayoutStatus::Invalid;
+        }
+        out.simple = true;
+        out.content_off = content_off;
+        out.num_contents = 1;
+        out.simple_ncch_flags = ncch[0x8F];
+        uint64_t program_id = 0;
+        for (int i = 0; i < 8; ++i) {
+            program_id |= (uint64_t)ncch[0x18 + i] << (i * 8);
+        }
+        out.title_id = program_id;
+        memcpy(out.content_bitarray, hdr + 0x20,
+               sizeof(out.content_bitarray));
+        return CiaTmdLayoutStatus::Ok;
+    }
 
     const uint64_t kAlign = 64;
     uint64_t tmd_off = cia_tmd_offset(cert_size, ticket_size);
@@ -273,6 +329,27 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
     CiaTmdLayout tmd;
     if (read_cia_tmd_layout(fd_read, tmd) != CiaTmdLayoutStatus::Ok) {
         return false;
+    }
+
+    if (tmd.simple) {
+        /* Simple CIA: the one plain content's NCCH header is the
+         * whole verdict (the layout read already checked its magic
+         * and kept its flags byte; title_version stays "0" from the
+         * zeroed layout field, as for a bare NCCH). Mirrors
+         * sniff_ncch: decrypted iff NoCrypto (0x04), seed iff
+         * SeededAesKeyY (0x20). ctrtool forces mIsTwlTitle=false for
+         * a Simple CIA (CiaProcess.cpp:381-394) whatever the program
+         * id says, so the TWL flag is cleared again after
+         * fill_title_fields set it from the title id. */
+        out.container = "cia";
+        fill_title_fields(tmd, out);
+        out.is_twl_cia = false;
+        if (want_needs_seed) {
+            out.needs_seed = (tmd.simple_ncch_flags & 0x20) ? 1 : 0;
+        }
+        out.already_decrypted = (tmd.simple_ncch_flags & 0x04) != 0;
+        out.valid = true;
+        return true;
     }
 
     uint16_t num_contents = tmd.num_contents;
@@ -673,8 +750,13 @@ bool sniff_cia_twl_fd(int fd, SniffedMetadata &out) {
     }
 
     fill_title_fields(tmd, out);
+    /* A Simple CIA is never a TWL title to ctrtool
+     * (CiaProcess.cpp:394 sets mIsTwlTitle=false), and it carries no
+     * content records -- the content0 hash read below is a
+     * TMD-record read that a simple layout has no table for. */
+    if (tmd.simple) out.is_twl_cia = false;
     out.valid = true;
-    if (out.is_twl_cia && tmd.num_contents > 0) {
+    if (out.is_twl_cia && tmd.num_contents > 0 && !tmd.simple) {
         /* One bulk read of the record table for content 0's hash --
          * the only record read the TWL verdict needs (the TMD hash
          * gate in twl_cia refuses extraction when it stays empty). */
@@ -704,5 +786,8 @@ int sniff_cia_twl_prefix(const uint8_t *data, size_t len) {
             break;
     }
     // Same test as sniff_cia: TWL titles carry bit 47 of the title id.
+    // A Simple CIA is the exception: ctrtool forces mIsTwlTitle=false
+    // for it (CiaProcess.cpp:394) whatever the NCCH program id says.
+    if (tmd.simple) return 0;
     return is_twl_title_id(tmd.title_id) ? 1 : 0;
 }
