@@ -72,7 +72,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     val scroll = rememberScrollState()
     val store = remember { WiiuKeyStore.get(ctx) }
     val revision by store.revision.collectAsState()
-    val storeMessage by keyStoreState.message.collectAsState()
+    val busy by keyStoreState.busy.collectAsState()
     val downloading by keyStoreState.downloading.collectAsState()
     val urlError by keyStoreState.urlError.collectAsState()
     val downloadSucceeded by keyStoreState.downloadSucceeded.collectAsState()
@@ -110,10 +110,12 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
         token = ""
     }
 
-    LaunchedEffect(storeMessage) {
-        storeMessage?.let { outcome ->
+    // Buffered one-shot results: anything that landed while
+    // this screen was not composed waits in the view model's
+    // channel and is shown here on entry.
+    LaunchedEffect(Unit) {
+        keyStoreState.messages.collect { outcome ->
             showResult(outcome.text, outcome.isError)
-            keyStoreState.consumeMessage()
         }
     }
 
@@ -246,6 +248,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                     kind = ConsoleFile.Otp,
                     info = otpInfo,
                     loading = !consoleLoaded,
+                    enabled = !busy,
                     onImport = { otpLauncher.launch(arrayOf("*/*")) },
                     onRemove = { removeKind = ConsoleFile.Otp },
                 )
@@ -253,6 +256,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                     kind = ConsoleFile.Seeprom,
                     info = seepromInfo,
                     loading = !consoleLoaded,
+                    enabled = !busy,
                     onImport = { seepromLauncher.launch(arrayOf("*/*")) },
                     onRemove = { removeKind = ConsoleFile.Seeprom },
                 )
@@ -292,18 +296,21 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                 ) {
                     Button(
                         onClick = { showPaste = true },
+                        enabled = !busy,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text(stringResource(R.string.wiiu_paste_keys))
                     }
                     OutlinedButton(
                         onClick = { keyFileLauncher.launch(arrayOf("*/*")) },
+                        enabled = !busy,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text(stringResource(R.string.wiiu_import_key_file))
                     }
                     OutlinedButton(
                         onClick = { showUrl = true },
+                        enabled = !busy,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text(stringResource(R.string.wiiu_import_url))
@@ -356,7 +363,10 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
 
     if (showPaste) {
         AlertDialog(
-            onDismissRequest = { showPaste = false },
+            onDismissRequest = {
+                pasteText = ""
+                showPaste = false
+            },
             title = { Text(stringResource(R.string.wiiu_paste_keys)) },
             text = {
                 OutlinedTextField(
@@ -371,6 +381,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
             },
             confirmButton = {
                 TextButton(
+                    enabled = !busy,
                     onClick = {
                         val text = pasteText
                         pasteText = ""
@@ -525,11 +536,12 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                         }
                         // One coroutine in the view model: download,
                         // parse and store. The dialog stays open on
-                        // failure (the view model puts the
-                        // downloader's message in urlError and the
-                        // typed fields are untouched); it closes and
-                        // clears only on success, via the
-                        // downloadSucceeded effect above.
+                        // failure (the view model puts the failure
+                        // message in urlError — the downloader's, or
+                        // the store-failure text — and the typed
+                        // fields are untouched); it closes and
+                        // clears only when the keys were stored,
+                        // via the downloadSucceeded effect above.
                         keyStoreState.downloadKeys(trimmed, auth)
                     },
                 ) {
@@ -557,6 +569,7 @@ private fun ConsoleFileRow(
     kind: ConsoleFile,
     info: ConsoleFileInfo?,
     loading: Boolean,
+    enabled: Boolean,
     onImport: () -> Unit,
     onRemove: () -> Unit,
 ) {
@@ -577,11 +590,19 @@ private fun ConsoleFileRow(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = onImport, modifier = Modifier.heightIn(min = 48.dp)) {
+            TextButton(
+                onClick = onImport,
+                enabled = enabled,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
                 Text(stringResource(if (info == null) R.string.wiiu_import else R.string.wiiu_replace))
             }
             if (info != null) {
-                TextButton(onClick = onRemove, modifier = Modifier.heightIn(min = 48.dp)) {
+                TextButton(
+                    onClick = onRemove,
+                    enabled = enabled,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text(
                         stringResource(R.string.wiiu_remove),
                         color = MaterialTheme.colorScheme.error,

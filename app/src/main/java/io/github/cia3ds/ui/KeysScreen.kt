@@ -10,12 +10,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -47,7 +49,7 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
     val ctx = LocalContext.current
     val store = remember { WiiuKeyStore.get(ctx) }
     val revision by store.revision.collectAsState()
-    val storeMessage by keyStoreState.message.collectAsState()
+    val busy by keyStoreState.busy.collectAsState()
 
     // Null until the first load lands: emptyList would render
     // "No keys stored yet" over a database that simply has not
@@ -56,7 +58,7 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDelete by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
-    var storeError by remember { mutableStateOf<String?>(null) }
+    var storeResult by remember { mutableStateOf<KeyStoreMessage?>(null) }
 
     LaunchedEffect(revision) {
         val loaded = store.keys()
@@ -64,10 +66,13 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
         selected = selected.intersect(loaded.mapTo(HashSet()) { it.key })
     }
 
-    LaunchedEffect(storeMessage) {
-        storeMessage?.let { outcome ->
-            if (outcome.isError) storeError = outcome.text
-            keyStoreState.consumeMessage()
+    // Every outcome lands here, successes included: a result
+    // that arrived while this screen was composed must not be
+    // consumed and dropped (it is buffered in the view model
+    // until some screen collects it, and this is that screen).
+    LaunchedEffect(Unit) {
+        keyStoreState.messages.collect { outcome ->
+            storeResult = outcome
         }
     }
 
@@ -124,12 +129,12 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
             }
             TextButton(
                 onClick = { confirmDelete = true },
-                enabled = selected.isNotEmpty(),
+                enabled = selected.isNotEmpty() && !busy,
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Text(
                     stringResource(R.string.wiiu_delete_selected, selected.size),
-                    color = if (selected.isEmpty()) {
+                    color = if (selected.isEmpty() || busy) {
                         MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
                     } else {
                         MaterialTheme.colorScheme.error
@@ -138,11 +143,15 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
             }
         }
 
-        storeError?.let { error ->
+        storeResult?.let { result ->
             Text(
-                error,
+                result.text,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
+                color = if (result.isError) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
                 modifier = Modifier.padding(top = 8.dp),
             )
         }
@@ -156,7 +165,23 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
             )
         }
 
-        if (keys?.isEmpty() == true) {
+        // `keys == null` is the not-loaded-yet state: until the
+        // first load lands there is nothing true to show, least
+        // of all "no keys match your search".
+        if (keys == null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(top = 24.dp),
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp))
+                Text(
+                    stringResource(R.string.wiiu_keys_loading),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else if (keys?.isEmpty() == true) {
             Column(
                 modifier = Modifier.fillMaxSize().padding(top = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -259,7 +284,7 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                     onClick = {
                         confirmDelete = false
                         val toDelete = selected
-                        storeError = null
+                        storeResult = null
                         // The delete runs in the app-level view
                         // model (it survives leaving this screen);
                         // the selection clears only when it lands.
