@@ -108,11 +108,25 @@ uint64_t clusterByteOffset(const WiiuFst &fst, const WiiuCluster &cluster) {
     return fst.partitionByteOffset + (uint64_t)cluster.offsetSectors * kDiscSectorSize;
 }
 
+/* Cluster size is the PLAINTEXT size in 0x8000 sectors, like the
+ * cluster offset (measured on a real disc: a hashed cluster's files
+ * span past size*0x8000/0x10000*0xFC00 plaintext bytes — its disc
+ * bytes — up to size*0x8000, and the next cluster sits exactly
+ * ceil(used plaintext / 0xFC00) hashed blocks later). The usable
+ * plaintext capacity is therefore sizeSectors * 0x8000 for every
+ * hash mode; clusterDiscExtent converts it back to on-disc bytes
+ * for the image bounds check. */
 uint64_t clusterCapacity(const WiiuCluster &cluster) {
+    return (uint64_t)cluster.sizeSectors * kDiscSectorSize;
+}
+
+uint64_t clusterDiscExtent(const WiiuCluster &cluster) {
+    uint64_t plain = clusterCapacity(cluster);
     if (cluster.hashMode == 2) {
-        return (uint64_t)(cluster.size / kHashedBlockOnDisc) * kHashedBlockData;
+        return ((plain + kHashedBlockData - 1) / kHashedBlockData) *
+               kHashedBlockOnDisc;
     }
-    return cluster.size;
+    return plain;
 }
 
 /* Resolve a file entry to its start offset inside its cluster and
@@ -216,12 +230,23 @@ WiiuDetect wiiuDetect(WudImage &image, std::string &productCode,
             if (code[i] < 0x20 || code[i] > 0x7E) printable = false;
         }
         if (printable) {
-            productCode.assign((const char *)code, n);
+            /* Header A is a 22-byte product code field. On a real
+             * disc it holds the full string ("WUP-P-BCZE-00-310USA-0"
+             * measured on a Wind Waker HD dump): the product code is
+             * the leading "WUP-<x>-<4-char game code>" and the region
+             * hint is the game code's last letter. A header holding
+             * only that short form keeps the same reading, and any
+             * other printable header is shown whole with the region
+             * taken from its last character. */
+            std::string raw((const char *)code, n);
+            bool shortForm = raw.size() >= 10 && raw.compare(0, 4, "WUP-") == 0 &&
+                             raw[5] == '-';
+            productCode = shortForm ? raw.substr(0, 10) : raw;
             if (!productCode.empty()) {
-                char last = productCode.back();
-                if (last == 'E') regionHint = "USA";
-                else if (last == 'P') regionHint = "EUR";
-                else if (last == 'J') regionHint = "JPN";
+                char region = shortForm ? productCode.back() : raw.back();
+                if (region == 'E') regionHint = "USA";
+                else if (region == 'P') regionHint = "EUR";
+                else if (region == 'J') regionHint = "JPN";
             }
         }
     }
@@ -351,13 +376,13 @@ int wiiuLoadFst(WudImage &image, const WiiuPartitionHeader &header,
         const uint8_t *c = data.data() + 0x20 + i * 0x20;
         WiiuCluster &cl = clusters[i];
         cl.offsetSectors = be32(c);
-        cl.size = be32(c + 4);
+        cl.sizeSectors = be32(c + 4);
         cl.hashMode = c[0x14];
         if (cl.hashMode > 2) return 34;
         uint64_t at = header.partitionByteOffset +
                       (uint64_t)cl.offsetSectors * kDiscSectorSize;
         if (at > image.imageSize()) return 34;
-        if ((uint64_t)cl.size > image.imageSize() - at) return 34;
+        if (clusterDiscExtent(cl) > image.imageSize() - at) return 34;
     }
 
     const uint8_t *fileTable = data.data() + 0x20 + (size_t)numClusters * 0x20;
@@ -629,11 +654,27 @@ int wiiuExtractFile(WudImage &image, const WiiuFst &fst,
 }
 
 bool wiiuXmlTag(const std::string &xml, const char *tag, std::string &out) {
-    std::string open = std::string("<") + tag + ">";
+    /* Real meta.xml/app.xml tags carry attributes
+     * (<product_code type="string" length="32">..</product_code> on
+     * a real disc), so the open tag is "<tag" followed by '>' or
+     * whitespace, up to the closing '>'. */
+    std::string open = std::string("<") + tag;
+    size_t a = 0;
+    while (true) {
+        a = xml.find(open, a);
+        if (a == std::string::npos) return false;
+        size_t after = a + open.size();
+        if (after < xml.size() &&
+            (xml[after] == '>' || xml[after] == ' ' || xml[after] == '\t' ||
+             xml[after] == '\r' || xml[after] == '\n')) {
+            a = xml.find('>', after);
+            if (a == std::string::npos) return false;
+            a++;
+            break;
+        }
+        a = after;
+    }
     std::string close = std::string("</") + tag + ">";
-    size_t a = xml.find(open);
-    if (a == std::string::npos) return false;
-    a += open.size();
     size_t b = xml.find(close, a);
     if (b == std::string::npos) return false;
     out = xmlUnescape(xml.substr(a, b - a));
