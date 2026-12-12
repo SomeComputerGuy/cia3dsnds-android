@@ -1,9 +1,11 @@
 package io.github.cia3ds.util
 
 import android.content.Context
+import android.util.Log
 import java.io.File
 import java.io.FileWriter
 import java.io.PrintWriter
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -11,11 +13,16 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
+private const val TAG = "cia3ds-log"
+
 object LogStream {
     @Volatile private var writer: PrintWriter? = null
 
     // Whether the once-per-process rotation (rotateOnceLocked)
-    // has run. Guarded by this object's lock like everything
+    // has succeeded (or found provably nothing to rotate).
+    // Latched only then: a failed rotation is retried on the
+    // next call instead of disabling rotation for the process.
+    // Guarded by this object's lock like everything
     // else that touches the log files: every caller of the paths
     // that rotate (readableFile, start, and writeUiLine through
     // readableFile) already runs synchronized on LogStream.
@@ -27,6 +34,19 @@ object LogStream {
     // process-lifetime singleton's queued lines outlive any
     // ViewModel or prep coroutine that queued them.
     private val uiLineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+
+    // UI writes launched on uiLineScope (appendUiLine) and writes
+    // that have run to completion. appendUiLine increments the
+    // launched count synchronously, before launching, so a line
+    // queued while a drain (drainUiLines) is running is counted
+    // before the drain can judge itself done: the drain loops
+    // its barrier until launched == completed, and a line queued
+    // mid-drain (launched incremented, not yet completed) keeps
+    // the drain waiting until that line has run against the job
+    // it was queued for. Lines queued outside a drain change
+    // nothing: their counts simply advance together.
+    private val uiLinesLaunched = AtomicInteger(0)
+    private val uiLinesCompleted = AtomicInteger(0)
 
     fun file(ctx: Context): File {
         val dir = ctx.cacheDir.resolve("decrypt-logs").apply { mkdirs() }
@@ -46,10 +66,11 @@ object LogStream {
     // rename refuses) that has no business there. Both lazy
     // callers already run on IO (the service's job threads, the
     // log menu's IO reads, the serial UI-line dispatcher), so the
-    // rotation happens on a thread allowed to do it, still
-    // exactly once per process and still before anything can
-    // read or overwrite the files (see the call sites). Call
-    // only with this object's lock held.
+    // rotation happens on a thread allowed to do it. It is
+    // attempted until it succeeds (or finds nothing to rotate),
+    // still exactly once successfully per process and still
+    // before anything can read or overwrite the files (see the
+    // call sites). Call only with this object's lock held.
     //
     // The previous process's current.log (a finished job's log,
     // or a crashed job's partial one) becomes previous.log, so
@@ -59,15 +80,46 @@ object LogStream {
     // back to previous.log (readableFile).
     private fun rotateOnceLocked(ctx: Context) {
         if (rotated) return
-        rotated = true
+        // A live writer owns current.log: rotating it away now
+        // would move the running job's log, so this call rotates
+        // nothing -- and does not latch, so a later call (once the
+        // writer is gone) can still rotate.
         if (writer != null) return
         val cur = file(ctx)
-        if (!cur.exists() || cur.length() == 0L) return
+        if (!cur.exists() || cur.length() == 0L) {
+            // Provably nothing to rotate: latch.
+            rotated = true
+            return
+        }
         val prev = previousFile(ctx)
-        runCatching {
+        val result = runCatching {
             if (!cur.renameTo(prev)) {
                 cur.copyTo(prev, overwrite = true)
                 cur.delete()
+            }
+            !cur.exists()
+        }
+        if (result.getOrDefault(false)) {
+            rotated = true
+        } else {
+            // Not latched: the next readableFile/start call
+            // retries the rotation instead of this process never
+            // rotating again (and a later start then truncating
+            // the still-unrotated previous log).
+            val failure = result.exceptionOrNull()
+            if (failure != null) {
+                Log.e(
+                    TAG,
+                    "ERR: could not rotate previous log ${cur.path}; " +
+                        "will retry on the next log read or job start",
+                    failure,
+                )
+            } else {
+                Log.e(
+                    TAG,
+                    "ERR: could not rotate previous log ${cur.path}; " +
+                        "will retry on the next log read or job start",
+                )
             }
         }
     }
@@ -110,8 +162,26 @@ object LogStream {
             runCatching { writer?.flush(); writer?.close() }
             val f = file(ctx)
             runCatching { f.parentFile?.mkdirs() }
-            writer = runCatching { PrintWriter(FileWriter(f, false), false) }.getOrNull()
-            header.forEach { line -> this.append(line) }
+            val opened = runCatching { PrintWriter(FileWriter(f, false), false) }
+            writer = opened.getOrNull()
+            val openFailure = opened.exceptionOrNull()
+            if (openFailure != null) {
+                Log.e(
+                    TAG,
+                    "ERR: could not open log file ${f.path}; " +
+                        "this job's log lines will not be saved to a file",
+                    openFailure,
+                )
+            }
+            if (writer != null) {
+                header.forEach { line -> this.append(line) }
+            } else {
+                // No writer: append() would no-op and pretend the
+                // header landed in the log file. Put the header in
+                // logcat instead, so it is kept somewhere and the
+                // loss to the file is explicit (see the Log.e above).
+                header.forEach { line -> Log.e(TAG, line) }
+            }
         }
     }
 
@@ -147,23 +217,45 @@ object LogStream {
     // and stop drain the queue before they truncate or close, so
     // every line queued before a job boundary has run -- against
     // the job it was queued for -- before the boundary moves the
-    // file under it. (A line queued while a boundary's drain is
-    // already running races that boundary, as any line written
-    // concurrently with a job switch does.)
+    // file under it. The launched count is incremented here,
+    // synchronously and before the launch, and the drain loops
+    // until launched == completed (see drainUiLines), so a line
+    // queued while a boundary's drain is already running extends
+    // that drain instead of slipping past its barrier and
+    // writing against the next job.
     fun appendUiLine(ctx: Context, line: String) {
-        uiLineScope.launch { writeUiLine(ctx, line) }
+        uiLinesLaunched.incrementAndGet()
+        uiLineScope.launch {
+            try {
+                writeUiLine(ctx, line)
+            } finally {
+                uiLinesCompleted.incrementAndGet()
+            }
+        }
     }
 
     // Waits until every UI line queued so far has run: a barrier
     // task behind them on the serial dispatcher completes only
-    // after each preceding write. Deliberately run outside the
-    // LogStream lock the queued writes take -- holding it here
-    // would deadlock the drain against the writes it waits for.
-    // Callers (start/stop) run on the service's IO threads, never
-    // on the UI-line dispatcher itself.
+    // after each preceding write. The barrier alone is not
+    // enough -- a line queued after the barrier was queued (but
+    // while this drain is running) would sit behind the barrier
+    // and run only after the caller truncates or closes, against
+    // the next job. So loop the barrier until the launched and
+    // completed counts agree: a line queued mid-drain has
+    // launched incremented before its launch (appendUiLine) and
+    // completed not yet incremented, so the counts disagree and
+    // the next barrier waits behind that line too. Deliberately
+    // run outside the LogStream lock the queued writes take --
+    // holding it here would deadlock the drain against the
+    // writes it waits for. Callers (start/stop) run on the
+    // service's IO threads, never on the UI-line dispatcher
+    // itself.
     private fun drainUiLines() {
-        val barrier = uiLineScope.async { }
-        runBlocking { barrier.await() }
+        while (true) {
+            val barrier = uiLineScope.async { }
+            runBlocking { barrier.await() }
+            if (uiLinesLaunched.get() == uiLinesCompleted.get()) return
+        }
     }
 
     @Synchronized

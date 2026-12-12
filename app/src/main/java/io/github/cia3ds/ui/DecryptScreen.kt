@@ -886,9 +886,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             deleteOutputAsync(outUri)
             return
         }
+        // Every return below that does not hand outUri to the
+        // service takes the picker's still-empty output back: no
+        // job will ever write it (the missing-input returns, like
+        // the refusals above).
         val item = when (inputMode) {
             InputMode.SingleFile -> {
-                val inUri = singleFileUri ?: return
+                val inUri = singleFileUri ?: run {
+                    deleteOutputAsync(outUri)
+                    return
+                }
                 val name = singleFileName ?: "input"
                 BatchItem(
                     source = BatchSource.Direct(inUri),
@@ -912,8 +919,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 )
             }
             InputMode.Archive -> {
-                val archiveUri = pickedArchiveUri ?: return
-                val entry = archiveEntries.firstOrNull() ?: return
+                val archiveUri = pickedArchiveUri ?: run {
+                    deleteOutputAsync(outUri)
+                    return
+                }
+                val entry = archiveEntries.firstOrNull() ?: run {
+                    deleteOutputAsync(outUri)
+                    return
+                }
                 val entryBase = entry.name.substringAfterLast('/').ifBlank { "entry.bin" }
                 BatchItem(
                     source = BatchSource.ArchiveEntry(
@@ -932,8 +945,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     stagedArchiveBytes = archiveStagedBytes,
                 )
             }
-            InputMode.MultiPick -> return
-            InputMode.None -> return
+            InputMode.MultiPick -> {
+                deleteOutputAsync(outUri)
+                return
+            }
+            InputMode.None -> {
+                deleteOutputAsync(outUri)
+                return
+            }
         }
         if (!DecryptionService.launch(appContext)) {
             val msg = appContext.getString(R.string.error_service_start_failed)
@@ -997,10 +1016,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // Delete a just-created (still empty) single output the service
     // will never write: a refusal or a missing service above. The
     // delete is a binder call, so it runs on IO, not in the picker
-    // callback that reached this path.
+    // callback that reached this path. NonCancellable, like the
+    // take-backs in the batch prep path: the delete is the whole
+    // point of the call, so clearing this ViewModel (which cancels
+    // viewModelScope) must not cancel it and leave the empty file
+    // the picker created behind.
     private fun deleteOutputAsync(uri: Uri) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            withContext(NonCancellable + Dispatchers.IO) {
                 runCatching { DocumentFile.fromSingleUri(appContext, uri)?.delete() }
             }
         }
@@ -1008,10 +1031,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     // The batch twin of deleteOutputAsync: prep-created outputs a
     // dispatch will never own (a superseded pending start, a
-    // service refusal at dispatch) are taken back on IO.
+    // service refusal at dispatch) are taken back on IO, under
+    // NonCancellable for the same reason.
     private fun deleteOutputsAsync(items: List<BatchItem>) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
+            withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
         }
     }
 
