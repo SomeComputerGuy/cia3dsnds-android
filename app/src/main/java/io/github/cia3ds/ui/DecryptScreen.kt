@@ -3043,20 +3043,32 @@ private fun WiiuPreviewCard(
                         )
                     }
                     val factLine = buildList {
-                        if (formatPart.isNotEmpty()) add(formatPart)
+                        // The container part sits on the fact line
+                        // only when it is not already the subtitle
+                        // (a folder has no product line, so its
+                        // kind is the subtitle and must not repeat
+                        // here, pushing the title ID off the line).
+                        if (formatPart.isNotEmpty() && productLine.isNotEmpty()) {
+                            add(formatPart)
+                        }
                         if (info.container == WiiuContainer.Wud && info.imageSize > 0) {
                             add(formatBytes(info.imageSize))
-                        }
-                        if ((info.container == WiiuContainer.Nus ||
-                                info.container == WiiuContainer.Folder) &&
-                            info.dataBytes > 0
-                        ) {
-                            add(formatBytes(info.dataBytes))
                         }
                         info.titles.forEach { title ->
                             if (title.titleId.isNotBlank()) {
                                 add("${title.titleId} · v${title.version}")
                             }
+                        }
+                        // A folder's size comes last, after the
+                        // title ID: at narrow widths the line
+                        // ellipsizes its tail, and the ID (who the
+                        // title is) must survive whole before the
+                        // size (how big) is cut.
+                        if ((info.container == WiiuContainer.Nus ||
+                                info.container == WiiuContainer.Folder) &&
+                            info.dataBytes > 0
+                        ) {
+                            add(formatBytes(info.dataBytes))
                         }
                     }.joinToString("  ·  ")
                     if (factLine.isNotEmpty()) {
