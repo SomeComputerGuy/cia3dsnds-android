@@ -264,6 +264,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // ownership flag that keeps a held terminal state from
     // resurrecting onto a fresh pick.
     var packRunning by mutableStateOf(false)
+    // The running job's stopping mark (PackState.Running.stopping),
+    // mirrored beside packRunning: while true the pill shows
+    // "Stopping…" with no tap, exactly as the Decrypt twin's does.
+    var packStopping by mutableStateOf(false)
     var decryptRunning by mutableStateOf(false)
     var packPercent by mutableStateOf(0)
     var packStatus by mutableStateOf("")
@@ -1156,6 +1160,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 runningPackMode = request.mode
                 lastPackMode = request.mode
                 packRunning = true
+                packStopping = false
                 packPercent = 0
                 packStatus = ""
                 lastPackResult = null
@@ -2045,6 +2050,11 @@ private fun PackActionBar(
         bundle != null && bundle.selectedCount > 0
 
     val pill: ProgressPillState = when {
+        state.packRunning && state.packStopping -> ProgressPillState(
+            fill = state.packPercent / 100f,
+            fillColor = scheme.primary,
+            label = stringResource(R.string.progress_stopping),
+        )
         state.packRunning -> ProgressPillState(
             fill = state.packPercent / 100f,
             fillColor = scheme.primary,
@@ -2185,6 +2195,7 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
             is PackState.Running -> {
                 state.packLaunched = true
                 state.packRunning = true
+                state.packStopping = ps.stopping
                 state.runningPackMode = ps.mode
                 state.lastPackMode = ps.mode
                 state.packPercent = ps.percent
@@ -2193,6 +2204,7 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
             is PackState.Done -> {
                 if (!state.packLaunched) return@LaunchedEffect
                 state.packRunning = false
+                state.packStopping = false
                 state.lastPackResult = ps.result
                 state.lastPackMode = ps.mode
                 state.lastUnpackedCount = ps.unpackedCount
@@ -2205,6 +2217,7 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
             is PackState.Cancelled -> {
                 if (!state.packLaunched) return@LaunchedEffect
                 state.packRunning = false
+                state.packStopping = false
                 state.lastPackResult = DecryptResult.Cancelled
                 state.lastPackMode = ps.mode
                 // Q7: a cancelled unpack keeps its finished
@@ -2223,6 +2236,7 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
             }
             PackState.Idle, null -> {
                 state.packRunning = false
+                state.packStopping = false
             }
         }
     }

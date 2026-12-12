@@ -4,7 +4,6 @@ package io.github.cia3ds.service
 
 import android.content.Context
 import android.net.Uri
-import android.system.ErrnoException
 import android.system.Os
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
@@ -79,6 +78,14 @@ sealed interface PackState {
         val percent: Int,
         val status: String,
         val mode: PackJobMode,
+        // True between cancel() and this job's terminal publish:
+        // the native call it stopped is still returning, so the
+        // job is still Running -- its pill shows "Stopping…"
+        // and offers no second Stop -- until its collect returns
+        // and the terminal state is published. The batch twin's
+        // flag (BatchState.Running.stopping), cleared only on an
+        // accepted startPackJob.
+        val stopping: Boolean = false,
     ) : PackState
 
     data class Done(
@@ -212,24 +219,30 @@ fun packSpaceCharges(
 // part's peak (estimated exactly as packSpaceCharges estimates
 // it, so an unknown-size future part still contributes 0 until
 // its own staging resolves it and the next recheck sees the
-// actual size) plus the destination bundle at its full archive
-// size (bytes already written are out of the free total and so
-// charged again -- conservative, as before). resolvedSizes must
-// be a prefix of parts, in order. inFlightSize is the one
-// exception to the estimate rule: the part currently being staged
-// or decrypted (the first unresolved one) has just resolved its
-// input size, so the caller passes that actual size to price its
-// decrypt peak (and the destination estimate) at the real size
-// instead of its -1 estimate, before the decrypt starts; its
-// source temp, if any (archive extract or staged copy), is already
-// written and so already out of the free total, and charges
-// nothing. A negative inFlightSize (the default) prices it by
-// estimate as before.
+// actual size) plus the not-yet-written remainder of the
+// destination bundle: the full archive size minus
+// archiveBytesWritten, the bytes already appended (the metadata
+// entry and each finished part's block), which are already out
+// of the free total and must not be charged again -- charging
+// the whole archive demanded roughly twice the archive size
+// free and failed fitting bundles after every part decrypted.
+// The remainder is the future blocks plus the two end blocks.
+// resolvedSizes must be a prefix of parts, in order. inFlightSize
+// is the one exception to the estimate rule: the part currently
+// being staged or decrypted (the first unresolved one) has just
+// resolved its input size, so the caller passes that actual size
+// to price its decrypt peak (and the destination estimate) at
+// the real size instead of its -1 estimate, before the decrypt
+// starts; its source temp, if any (archive extract or staged
+// copy), is already written and so already out of the free
+// total, and charges nothing. A negative inFlightSize (the
+// default) prices it by estimate as before.
 fun packRemainingSpaceCharges(
     parts: List<PackPartRequest>,
     resolvedSizes: List<Long>,
     metadataSize: Int,
     inFlightSize: Long = -1L,
+    archiveBytesWritten: Long = 0L,
 ): Pair<Long, Long> {
     require(resolvedSizes.size <= parts.size) {
         "resolvedSizes must be a prefix of parts"
@@ -254,7 +267,9 @@ fun packRemainingSpaceCharges(
         )
     }
     val dest = bundleArchiveSize(producedSizes, metadataSize)
-    return cache to dest
+    val remainingDest =
+        (dest - archiveBytesWritten.coerceAtLeast(0L)).coerceAtLeast(0L)
+    return cache to remainingDest
 }
 
 // Unpack charges: no cache side (pack mode refuses a pipe-backed
@@ -331,25 +346,3 @@ internal fun bundleFdTell(pfd: ParcelFileDescriptor): Long =
 // ErrnoException when the fd cannot be positioned.
 internal fun bundleFdSeekTo(pfd: ParcelFileDescriptor, offset: Long): Long =
     Os.lseek(pfd.fileDescriptor, offset, OsConstants.SEEK_SET)
-
-// True when t (or a cause) is a no-space-left failure: an
-// ErrnoException carrying ENOSPC, or the ENOSPC message a plain
-// IOException from a stream write carries. The staging settle
-// uses it to say "not enough free space" instead of the generic
-// staging failure.
-internal fun isNoSpaceError(t: Throwable): Boolean {
-    var cur: Throwable? = t
-    while (cur != null) {
-        if (cur is ErrnoException && cur.errno == OsConstants.ENOSPC) {
-            return true
-        }
-        val message = cur.message ?: ""
-        if (message.contains("ENOSPC") ||
-            message.contains("No space left", ignoreCase = true)
-        ) {
-            return true
-        }
-        cur = cur.cause
-    }
-    return false
-}

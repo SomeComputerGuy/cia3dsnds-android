@@ -228,6 +228,20 @@ class SpaceVolumes internal constructor(
     fun refreshedCache(): SpaceVolumes =
         SpaceVolumes(refreshedCacheVolume(), destVolume, cachePath, destCtx)
 
+    // A copy of these volumes with free space re-read from an
+    // already-held destination fd: the destination side StatFs'es
+    // the fd through /proc/self/fd (exactly as volumeFromFd
+    // resolved it), with no provider re-open. For a job that
+    // holds its output open for its whole run (the pack job's
+    // bundle fd): the destination volume's identity cannot change
+    // while that fd is held, so re-resolving it per recheck would
+    // only re-open the same document to re-read the same volume.
+    // A side that no longer resolves keeps the snapshot it had.
+    fun refreshedFromFd(destPfd: ParcelFileDescriptor): SpaceVolumes {
+        val freshDest = volumeFromFd(destPfd) ?: destVolume
+        return SpaceVolumes(refreshedCacheVolume(), freshDest, cachePath, destCtx)
+    }
+
     fun checkFreeSpace(
         cacheNeededBytes: Long,
         destNeededBytes: Long,
@@ -283,10 +297,13 @@ class SpaceVolumes internal constructor(
     }
 }
 
-fun resolveSpaceVolumes(ctx: Context, destinationUri: Uri?): SpaceVolumes {
-    val cacheVolume = runCatching { StatFs(ctx.cacheDir.path).availableBytes }
+private fun cacheVolumeOf(ctx: Context): SpaceVolume? =
+    runCatching { StatFs(ctx.cacheDir.path).availableBytes }
         .onFailure { Log.w(TAG, "StatFs(cache) failed", it) }
         .getOrNull()?.let { SpaceVolume(it, fsidOf(ctx.cacheDir.path)) }
+
+fun resolveSpaceVolumes(ctx: Context, destinationUri: Uri?): SpaceVolumes {
+    val cacheVolume = cacheVolumeOf(ctx)
 
     // The destination side resolves through an fd on the uri
     // itself, StatFs'ed through /proc/self/fd: a SAF uri's document
@@ -307,6 +324,19 @@ fun resolveSpaceVolumes(ctx: Context, destinationUri: Uri?): SpaceVolumes {
     }
 
     return SpaceVolumes(cacheVolume, destVolume, ctx.cacheDir.path, appCtx)
+}
+
+// The destination side resolved from an already-held fd on the
+// destination document instead of a fresh open of its uri: the
+// pack job holds its bundle output fd open for the whole run, so
+// its volume is resolved once from that fd and later rechecks
+// refresh only the StatFs numbers (refreshedFromFd), never
+// re-opening the document per part. The context still rides on
+// the result for refreshed(uri) callers.
+fun resolveSpaceVolumes(ctx: Context, destPfd: ParcelFileDescriptor): SpaceVolumes {
+    val appCtx = ctx.applicationContext
+    val destVolume = volumeFromFd(destPfd)
+    return SpaceVolumes(cacheVolumeOf(ctx), destVolume, ctx.cacheDir.path, appCtx)
 }
 
 private fun volumeFromFd(pfd: ParcelFileDescriptor): SpaceVolume? {
