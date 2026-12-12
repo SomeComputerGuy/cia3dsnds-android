@@ -374,6 +374,7 @@ target_link_libraries(libarchive_static PUBLIC
 # JNI surface.
 #-----------------------------------------------------------------------------
 add_library(cia3ds SHARED
+    jni/bundle_jni.cpp
     jni/cia3ds_jni.cpp
     jni/nds_jni.cpp
     jni/metadata_sniff.cpp
