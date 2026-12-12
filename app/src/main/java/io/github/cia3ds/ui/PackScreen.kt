@@ -354,6 +354,25 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     private fun slotById(id: Int): PackSlotState? =
         listOf(baseSlot, updateSlot).plus(dlcSlots).firstOrNull { it.id == id }
 
+    // Where a refused pick's reason is written: the origin slot
+    // while it is still rendered, exactly the test the DLC
+    // landing resolves its slot by (installPart). A base
+    // replacement earlier in the same batch clears dlcSlots
+    // while sparing the resolving job, so its origin DLC slot
+    // is orphaned -- no screen renders its error and the
+    // verdict's hasSlotError scan never sees it, reading Valid
+    // over a refusal. An orphaned origin attaches to the
+    // trailing (empty) DLC selector, or the base slot when
+    // there is none; in bundle mode only the base slot's error
+    // renders, so every refusal lands there.
+    private fun refusalErrorSlot(slot: PackSlotState): PackSlotState {
+        if (bundle != null) return baseSlot
+        if (slot === baseSlot || slot === updateSlot || slot in dlcSlots) {
+            return slot
+        }
+        return dlcSlots.lastOrNull() ?: baseSlot
+    }
+
     private fun bumpSelectionGeneration() {
         selectionGeneration += 1
         // A selection change supersedes any in-flight space
@@ -674,11 +693,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                             val msg = appContext.getString(
                                 R.string.pack_refuse_unsupported,
                             )
-                            slot.error = msg
+                            refusalErrorSlot(slot).error = msg
                             appendPackLogLine(msg)
                         }
                         is PickOutcome.Refused -> {
-                            slot.error = outcome.message
+                            refusalErrorSlot(slot).error = outcome.message
                             appendPackLogLine(outcome.message)
                         }
                         is PickOutcome.Part ->
@@ -778,7 +797,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // here while the slot is filled is not added and
                 // reads as the duplicate it is, with its own
                 // keep-the-newest wording on the slot it was
-                // picked from, instead of landing as a tile the
+                // picked from (or the rendered slot
+                // refusalErrorSlot resolves when that origin was
+                // orphaned), instead of landing as a tile the
                 // verdict then refuses. Reaching here from the
                 // update chooser itself needs a parallel or
                 // multi-pick landing (the filled slot shows no
@@ -789,7 +810,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         R.string.pack_refuse_second_update_not_added,
                         upperTitleId(existing.titleId),
                     )
-                    slot.error = msg
+                    refusalErrorSlot(slot).error = msg
                     appendPackLogLine(msg)
                     // Not landed: its staged-copy session is
                     // this state's to close, not the job's.
