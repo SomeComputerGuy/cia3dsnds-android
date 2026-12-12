@@ -201,6 +201,7 @@
     </plurals>
     <string name="wiiu_store_failed">Could not save the keys. Storage may be full.</string>
     <string name="wiiu_console_import_failed">Could not import %1$s.</string>
+    <string name="wiiu_console_remove_failed">Could not remove %1$s.</string>
     <string name="wiiu_key_file_too_large">That file is too large to be a key file.</string>
     <string name="wiiu_key_file_read_failed">Could not read that file.</string>
     <string name="wiiu_download_failed">Download failed. Check the URL and your connection, then try again.</string>

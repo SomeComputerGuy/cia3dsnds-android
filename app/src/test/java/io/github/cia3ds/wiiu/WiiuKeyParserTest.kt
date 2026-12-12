@@ -201,6 +201,35 @@ class WiiuKeyParserTest {
     }
 
     @Test
+    fun textFileOfExactlyOtpSizeParsesAsText() {
+        // Content decides, not byte count: 1024 bytes of key text
+        // is a key file, not an otp.bin.
+        val head = "$keyA # Game A\n"
+        val padding = "# pad\n".repeat(200)
+        val text = (head + padding).take(1024)
+        assertEquals(1024, text.toByteArray(Charsets.UTF_8).size)
+        val result = WiiuKeyParser.parseFile(text.toByteArray(Charsets.UTF_8), "keys.txt")
+        assertFalse(result.looksLikeOtp)
+        assertEquals(listOf(keyA), result.keys.map { it.key })
+    }
+
+    @Test
+    fun sixteenByteTextSnippetIsNotABinaryKey() {
+        // 16 printable bytes go down the text path (and parse as
+        // a junk line), not in as a garbage binary key.
+        val result = WiiuKeyParser.parseFile("0123456789abcdef".toByteArray(Charsets.UTF_8), "snip.txt")
+        assertEquals(emptyList<ParsedKey>(), result.keys)
+        assertEquals(1, result.ignoredLines)
+        assertFalse(result.looksLikeOtp)
+    }
+
+    @Test
+    fun parsedKeyToStringDoesNotPrintTheKey() {
+        val parsed = WiiuKeyParser.parseText(keyA).keys[0]
+        assertFalse(parsed.toString().contains(keyA))
+    }
+
+    @Test
     fun textFileGoesThroughTextParser() {
         val bytes = "$keyB # Disc B\njunk line\n".toByteArray(Charsets.UTF_8)
         val result = WiiuKeyParser.parseFile(bytes, "keys.txt")

@@ -1,25 +1,41 @@
 package io.github.cia3ds.wiiu
 
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.URI
+import java.net.URISyntaxException
 import javax.net.ssl.HttpsURLConnection
 
 // Optional credentials for a key-file URL. Whatever the user types
 // here stays in this call: nothing is persisted, and the URL,
-// password and token are never logged.
+// password and token are never logged. These are plain classes
+// with redacted toString()s, not data classes: a data class's
+// generated toString() would print the password or token, and
+// the safety here is structural, not caller discipline.
 sealed interface UrlAuth {
     data object None : UrlAuth
-    data class Basic(val username: String, val password: String) : UrlAuth
-    data class Bearer(val token: String) : UrlAuth
+
+    class Basic(val username: String, val password: String) : UrlAuth {
+        override fun toString(): String = "Basic(username=$username, password=***)"
+    }
+
+    class Bearer(val token: String) : UrlAuth {
+        override fun toString(): String = "Bearer(token=***)"
+    }
 }
 
 private const val MAX_BODY_BYTES = 1024 * 1024
 private const val TIMEOUT_MS = 15_000
 private const val MAX_REDIRECTS = 5
+
+// A failure whose message is one of the fixed strings below.
+// Anything else a download can hit (DNS, TLS, timeouts) is mapped
+// to a generic fixed message in downloadKeyText, so a failure
+// handed to the UI never carries the URL or a credential.
+private class DownloadException(message: String) : IOException(message)
 
 // Downloads a key file as text. https only: credentials would go
 // over the wire in clear on http, so http (and https redirects to
@@ -29,20 +45,41 @@ private const val MAX_REDIRECTS = 5
 // are fixed strings naming the problem; they never contain the URL
 // or any credential.
 suspend fun downloadKeyText(url: String, auth: UrlAuth): Result<String> =
+    downloadKeyText(url, auth) { uri ->
+        uri.toURL().openConnection() as HttpsURLConnection
+    }
+
+// The opener is a seam for tests: production opens a real
+// HttpsURLConnection, a test hands back a fake one. Cancellation
+// propagates; every other failure becomes a Result failure with a
+// fixed, credential-free message.
+internal suspend fun downloadKeyText(
+    url: String,
+    auth: UrlAuth,
+    openConnection: (URI) -> HttpsURLConnection,
+): Result<String> =
     withContext(Dispatchers.IO) {
         try {
-            Result.success(downloadHttps(url, auth))
-        } catch (e: Exception) {
+            Result.success(downloadHttps(url, auth, openConnection))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: DownloadException) {
             Result.failure(e)
+        } catch (e: Exception) {
+            Result.failure(DownloadException("download failed"))
         }
     }
 
-private fun downloadHttps(url: String, auth: UrlAuth): String {
+private fun downloadHttps(
+    url: String,
+    auth: UrlAuth,
+    openConnection: (URI) -> HttpsURLConnection,
+): String {
     var current = parseHttps(url)
     var currentAuth = auth
     var redirects = 0
     while (true) {
-        val connection = (current.toURL().openConnection() as HttpsURLConnection).apply {
+        val connection = openConnection(current).apply {
             connectTimeout = TIMEOUT_MS
             readTimeout = TIMEOUT_MS
             instanceFollowRedirects = false
@@ -63,9 +100,9 @@ private fun downloadHttps(url: String, auth: UrlAuth): String {
             val code = connection.responseCode
             if (code in 300..399) {
                 val location = connection.getHeaderField("Location")
-                    ?: throw IOException("redirect without a location")
+                    ?: throw DownloadException("redirect without a location")
                 if (++redirects > MAX_REDIRECTS) {
-                    throw IOException("too many redirects")
+                    throw DownloadException("too many redirects")
                 }
                 val next = parseHttpsSafe(current.resolve(location))
                 if (next.host != current.host) currentAuth = UrlAuth.None
@@ -73,9 +110,13 @@ private fun downloadHttps(url: String, auth: UrlAuth): String {
                 continue
             }
             if (code !in 200..299) {
-                throw IOException("download failed (HTTP $code)")
+                throw DownloadException("download failed (HTTP $code)")
             }
-            val body = connection.inputStream.use { readCapped(it) }
+            val body = try {
+                connection.inputStream.use { it.readBytesCapped(MAX_BODY_BYTES) }
+            } catch (e: StreamTooLargeException) {
+                throw DownloadException("response is larger than 1 MiB")
+            }
             return body.toString(Charsets.UTF_8)
         } finally {
             connection.disconnect()
@@ -84,28 +125,17 @@ private fun downloadHttps(url: String, auth: UrlAuth): String {
 }
 
 private fun parseHttps(url: String): URI {
-    val uri = runCatching { URI(url.trim()) }.getOrNull()
-        ?: throw IOException("not a valid URL")
+    val uri = try {
+        URI(url.trim())
+    } catch (e: URISyntaxException) {
+        throw DownloadException("not a valid URL")
+    }
     return parseHttpsSafe(uri)
 }
 
 private fun parseHttpsSafe(uri: URI): URI {
     if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrEmpty()) {
-        throw IOException("only https URLs can be used")
+        throw DownloadException("only https URLs can be used")
     }
     return uri
-}
-
-private fun readCapped(input: java.io.InputStream): ByteArray {
-    val out = ByteArrayOutputStream()
-    val buffer = ByteArray(8192)
-    var total = 0
-    while (true) {
-        val read = input.read(buffer)
-        if (read < 0) break
-        total += read
-        if (total > MAX_BODY_BYTES) throw IOException("response is larger than 1 MiB")
-        out.write(buffer, 0, read)
-    }
-    return out.toByteArray()
 }

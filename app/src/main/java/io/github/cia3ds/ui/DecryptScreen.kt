@@ -89,6 +89,7 @@ import io.github.cia3ds.jni.WiiuInfo
 import io.github.cia3ds.jni.WiiuOp
 import io.github.cia3ds.jni.WiiuProbe
 import io.github.cia3ds.wiiu.KeyCandidates
+import io.github.cia3ds.wiiu.KeyMatch
 import io.github.cia3ds.wiiu.KeyOrigin
 import io.github.cia3ds.wiiu.KeyRole
 import io.github.cia3ds.wiiu.WiiuKeyStore
@@ -741,11 +742,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // Record the keys a settled probe matched: the disc key by trial
     // decryption, each title's key by TID (titlekey) or as the common
     // key unwrapping its ticket. The otp.bin common key records
-    // nothing (it is not a database row). A row already carrying the
-    // same role/product/name is left alone: recordMatch bumps the
-    // store revision, and the revision watch re-probes on that bump,
-    // so re-recording an unchanged match would loop probe after
-    // probe (and rewrite keys.json each time) for no change.
+    // nothing (it is not a database row). All matches go in one
+    // batched store call: the store writes once, bumps the revision
+    // at most once, and leaves an unchanged row alone, so this
+    // caller needs no unchanged-row guard of its own.
     private suspend fun recordWiiuMatches(
         store: WiiuKeyStore,
         candidates: KeyCandidates,
@@ -755,10 +755,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val firstTitleName = info.titles.firstOrNull()
             ?.let { it.name.ifBlank { it.shortName } }
             ?.ifBlank { null }
-        data class Match(val index: Int, val role: KeyRole, val name: String?)
         val matches = buildList {
             if (info.discKeyIndex >= 0) {
-                add(Match(info.discKeyIndex, KeyRole.Disc, firstTitleName))
+                candidates.originAt(info.discKeyIndex)?.let { origin ->
+                    if (origin is KeyOrigin.Db) {
+                        add(KeyMatch(origin.key, KeyRole.Disc, product, firstTitleName))
+                    }
+                }
             }
             info.titles.forEach { title ->
                 if (title.keyIndex >= 0 && title.keySource != "none") {
@@ -767,29 +770,22 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     } else {
                         KeyRole.Common
                     }
-                    add(
-                        Match(
-                            title.keyIndex,
-                            role,
-                            title.name.ifBlank { title.shortName }.ifBlank { null },
-                        )
-                    )
+                    candidates.originAt(title.keyIndex)?.let { origin ->
+                        if (origin is KeyOrigin.Db) {
+                            add(
+                                KeyMatch(
+                                    origin.key,
+                                    role,
+                                    product,
+                                    title.name.ifBlank { title.shortName }.ifBlank { null },
+                                ),
+                            )
+                        }
+                    }
                 }
             }
         }
-        if (matches.isEmpty()) return
-        val rowsByKey = store.keys().associateBy { it.key }
-        for (match in matches) {
-            val origin = candidates.originAt(match.index) as? KeyOrigin.Db ?: continue
-            val row = rowsByKey[origin.key] ?: continue
-            val unchanged = row.role == match.role &&
-                (product == null || row.matchedProduct == product) &&
-                (match.name == null || row.matchedName == match.name) &&
-                row.matchedAt != null
-            if (!unchanged) {
-                store.recordMatch(origin.key, match.role, product, match.name)
-            }
-        }
+        store.recordMatches(matches)
     }
 
     // Re-probe the current Wii U single whenever the key store

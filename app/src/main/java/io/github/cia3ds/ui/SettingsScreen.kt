@@ -1,8 +1,5 @@
 package io.github.cia3ds.ui
 
-import android.content.Context
-import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -11,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -34,16 +32,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -55,52 +53,48 @@ import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.prefs.saveOutputTemplate
 import io.github.cia3ds.wiiu.ConsoleFile
 import io.github.cia3ds.wiiu.ConsoleFileInfo
-import io.github.cia3ds.wiiu.ConsoleImportResult
-import io.github.cia3ds.wiiu.ParseResult
 import io.github.cia3ds.wiiu.UrlAuth
-import io.github.cia3ds.wiiu.WiiuKeyParser
 import io.github.cia3ds.wiiu.WiiuKeyStore
-import io.github.cia3ds.wiiu.downloadKeyText
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 private enum class UrlAuthChoice { None, Basic, Bearer }
 
-private data class KeyFileRead(val bytes: ByteArray?, val tooLarge: Boolean)
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SettingsScreen(onManageKeys: () -> Unit) {
+fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     val ctx = LocalContext.current
     val templateState = LocalOutputTemplate.current
     var template by templateState
     val scroll = rememberScrollState()
     val store = remember { WiiuKeyStore.get(ctx) }
     val revision by store.revision.collectAsState()
-    val scope = rememberCoroutineScope()
+    val storeMessage by keyStoreState.message.collectAsState()
+    val downloading by keyStoreState.downloading.collectAsState()
+    val urlError by keyStoreState.urlError.collectAsState()
+    val downloadSucceeded by keyStoreState.downloadSucceeded.collectAsState()
 
-    var keyCount by remember { mutableIntStateOf(0) }
+    // Null until the first load lands: "0 keys stored" and "Not set"
+    // would be claims the store has not made yet, flashed on every
+    // entry while keys.json parses.
+    var keyCount by remember { mutableStateOf<Int?>(null) }
     var otpInfo by remember { mutableStateOf<ConsoleFileInfo?>(null) }
     var seepromInfo by remember { mutableStateOf<ConsoleFileInfo?>(null) }
+    var consoleLoaded by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var messageIsError by remember { mutableStateOf(false) }
-    var pendingConsoleKind by remember { mutableStateOf<ConsoleFile?>(null) }
     var removeKind by remember { mutableStateOf<ConsoleFile?>(null) }
     var showPaste by remember { mutableStateOf(false) }
     var pasteText by remember { mutableStateOf("") }
     var showUrl by remember { mutableStateOf(false) }
     var urlText by remember { mutableStateOf("") }
-    var urlError by remember { mutableStateOf<String?>(null) }
     var authChoice by remember { mutableStateOf(UrlAuthChoice.None) }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
-    var downloading by remember { mutableStateOf(false) }
 
     fun showResult(text: String, isError: Boolean = false) {
         message = text
@@ -109,11 +103,26 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
 
     fun clearUrlDialog() {
         urlText = ""
-        urlError = null
+        keyStoreState.clearUrlError()
         authChoice = UrlAuthChoice.None
         username = ""
         password = ""
         token = ""
+    }
+
+    LaunchedEffect(storeMessage) {
+        storeMessage?.let { outcome ->
+            showResult(outcome.text, outcome.isError)
+            keyStoreState.consumeMessage()
+        }
+    }
+
+    LaunchedEffect(downloadSucceeded) {
+        if (downloadSucceeded) {
+            showUrl = false
+            clearUrlDialog()
+            keyStoreState.consumeDownloadSucceeded()
+        }
     }
 
     LaunchedEffect(revision) {
@@ -127,100 +136,28 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
         keyCount = loaded.first
         otpInfo = loaded.second
         seepromInfo = loaded.third
+        consoleLoaded = true
     }
 
-    fun addParsedKeys(parsed: ParseResult, source: String) {
-        scope.launch {
-            val result = runCatching { store.add(parsed.keys, source) }.getOrNull()
-            if (result == null) {
-                showResult(ctx.getString(R.string.wiiu_store_failed), isError = true)
-            } else {
-                showResult(formatAddResult(ctx, parsed, result.added, result.alreadyStored))
-            }
-        }
-    }
-
-    // Parsing a several-thousand-line key file takes long enough to
-    // jank the UI, so it runs on IO; store.add still does a single
-    // write and a single revision bump for the whole batch.
-    fun addKeysFromText(text: String, source: String) {
-        scope.launch {
-            val parsed = withContext(Dispatchers.IO) { WiiuKeyParser.parseText(text) }
-            addParsedKeys(parsed, source)
-        }
-    }
-
-    val consoleLauncher = rememberLauncherForActivityResult(
+    // One launcher per console kind, sharing the view-model
+    // import: the kind must not ride in a plain remember variable,
+    // which process death under the picker would lose while the
+    // activity-result registry still redelivers the picked file.
+    val otpLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        val kind = pendingConsoleKind
-        pendingConsoleKind = null
-        if (uri != null && kind != null) {
-            scope.launch {
-                when (val result = store.importConsoleFile(kind, uri)) {
-                    is ConsoleImportResult.Success ->
-                        showResult(ctx.getString(R.string.wiiu_console_imported, kind.fileName))
-                    is ConsoleImportResult.WrongSize -> showResult(
-                        if (result.actual > result.expected) {
-                            ctx.resources.getQuantityString(
-                                R.plurals.wiiu_console_too_large,
-                                result.expected,
-                                kind.fileName,
-                                result.expected,
-                            )
-                        } else {
-                            ctx.resources.getQuantityString(
-                                R.plurals.wiiu_console_wrong_size,
-                                result.actual,
-                                kind.fileName,
-                                result.expected,
-                                result.actual,
-                            )
-                        },
-                        isError = true,
-                    )
-                    ConsoleImportResult.Failed -> showResult(
-                        ctx.getString(R.string.wiiu_console_import_failed, kind.fileName),
-                        isError = true,
-                    )
-                }
-            }
-        }
+        if (uri != null) keyStoreState.importConsoleFile(ConsoleFile.Otp, uri)
+    }
+    val seepromLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) keyStoreState.importConsoleFile(ConsoleFile.Seeprom, uri)
     }
 
     val keyFileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val read = withContext(Dispatchers.IO) { readKeyFile(ctx, uri) }
-                val bytes = read.bytes
-                when {
-                    read.tooLarge -> showResult(
-                        ctx.getString(R.string.wiiu_key_file_too_large),
-                        isError = true,
-                    )
-                    bytes == null -> showResult(
-                        ctx.getString(R.string.wiiu_key_file_read_failed),
-                        isError = true,
-                    )
-                    else -> {
-                        val name = withContext(Dispatchers.IO) { displayName(ctx, uri) }
-                        val parsed = withContext(Dispatchers.IO) {
-                            WiiuKeyParser.parseFile(bytes, name)
-                        }
-                        if (parsed.looksLikeOtp) {
-                            showResult(
-                                ctx.getString(R.string.wiiu_looks_like_otp),
-                                isError = true,
-                            )
-                        } else {
-                            addParsedKeys(parsed, name)
-                        }
-                    }
-                }
-            }
-        }
+        if (uri != null) keyStoreState.importKeyFile(uri)
     }
 
     Column(
@@ -304,19 +241,15 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
                 ConsoleFileRow(
                     kind = ConsoleFile.Otp,
                     info = otpInfo,
-                    onImport = {
-                        pendingConsoleKind = ConsoleFile.Otp
-                        consoleLauncher.launch(arrayOf("*/*"))
-                    },
+                    loading = !consoleLoaded,
+                    onImport = { otpLauncher.launch(arrayOf("*/*")) },
                     onRemove = { removeKind = ConsoleFile.Otp },
                 )
                 ConsoleFileRow(
                     kind = ConsoleFile.Seeprom,
                     info = seepromInfo,
-                    onImport = {
-                        pendingConsoleKind = ConsoleFile.Seeprom
-                        consoleLauncher.launch(arrayOf("*/*"))
-                    },
+                    loading = !consoleLoaded,
+                    onImport = { seepromLauncher.launch(arrayOf("*/*")) },
                     onRemove = { removeKind = ConsoleFile.Seeprom },
                 )
                 Text(
@@ -334,11 +267,13 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        pluralStringResource(R.plurals.wiiu_keys_stored_count, keyCount, keyCount),
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f),
-                    )
+                    keyCount?.let { count ->
+                        Text(
+                            pluralStringResource(R.plurals.wiiu_keys_stored_count, count, count),
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } ?: Spacer(Modifier.weight(1f))
                     OutlinedButton(
                         onClick = onManageKeys,
                         modifier = Modifier.heightIn(min = 48.dp),
@@ -398,7 +333,7 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
                 TextButton(
                     onClick = {
                         removeKind = null
-                        scope.launch { store.removeConsoleFile(kind) }
+                        keyStoreState.removeConsoleFile(kind)
                     },
                 ) {
                     Text(
@@ -436,7 +371,10 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
                         val text = pasteText
                         pasteText = ""
                         showPaste = false
-                        addKeysFromText(text, ctx.getString(R.string.wiiu_source_pasted))
+                        keyStoreState.addKeysFromText(
+                            text,
+                            ctx.getString(R.string.wiiu_source_pasted),
+                        )
                     },
                 ) {
                     Text(stringResource(R.string.wiiu_add))
@@ -475,17 +413,25 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
                         stringResource(R.string.wiiu_url_label),
                         fontWeight = FontWeight.SemiBold,
                     )
-                    // No label, placeholder or hint inside this
-                    // field: the app ships no example URLs.
+                    // No visible label, placeholder or hint inside
+                    // this field: the app ships no example URLs.
+                    // It still needs a name for TalkBack, so the
+                    // heading's text goes on as a semantics
+                    // content description instead.
                     OutlinedTextField(
                         value = urlText,
                         onValueChange = {
                             urlText = it
-                            urlError = null
+                            keyStoreState.clearUrlError()
                         },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics {
+                                contentDescription =
+                                    ctx.getString(R.string.wiiu_url_label)
+                            },
                     )
                     Text(
                         stringResource(R.string.wiiu_url_https_only),
@@ -563,7 +509,9 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
                     onClick = {
                         val trimmed = urlText.trim()
                         if (!trimmed.startsWith("https://", ignoreCase = true)) {
-                            urlError = ctx.getString(R.string.wiiu_url_https_only)
+                            keyStoreState.setUrlError(
+                                ctx.getString(R.string.wiiu_url_https_only),
+                            )
                             return@TextButton
                         }
                         val auth = when (authChoice) {
@@ -571,28 +519,14 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
                             UrlAuthChoice.Basic -> UrlAuth.Basic(username, password)
                             UrlAuthChoice.Bearer -> UrlAuth.Bearer(token)
                         }
-                        val host = runCatching { java.net.URI(trimmed).host }
-                            .getOrNull()
-                            ?.takeIf { it.isNotEmpty() }
-                            ?: ctx.getString(R.string.wiiu_source_url)
-                        downloading = true
-                        scope.launch {
-                            val result = downloadKeyText(trimmed, auth)
-                            downloading = false
-                            showUrl = false
-                            clearUrlDialog()
-                            result.fold(
-                                onSuccess = { text ->
-                                    addKeysFromText(text, host)
-                                },
-                                onFailure = {
-                                    showResult(
-                                        ctx.getString(R.string.wiiu_download_failed),
-                                        isError = true,
-                                    )
-                                },
-                            )
-                        }
+                        // One coroutine in the view model: download,
+                        // parse and store. The dialog stays open on
+                        // failure (the view model puts the
+                        // downloader's message in urlError and the
+                        // typed fields are untouched); it closes and
+                        // clears only on success, via the
+                        // downloadSucceeded effect above.
+                        keyStoreState.downloadKeys(trimmed, auth)
                     },
                 ) {
                     Text(stringResource(R.string.wiiu_download))
@@ -618,11 +552,15 @@ fun SettingsScreen(onManageKeys: () -> Unit) {
 private fun ConsoleFileRow(
     kind: ConsoleFile,
     info: ConsoleFileInfo?,
+    loading: Boolean,
     onImport: () -> Unit,
     onRemove: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(kind.fileName, style = MaterialTheme.typography.bodyMedium)
+        // Until the first load lands there is no status to show:
+        // "Not set" (and its Import button) would be a guess.
+        if (loading) return@Column
         val status = if (info == null) {
             stringResource(R.string.wiiu_console_not_set)
         } else {
@@ -662,58 +600,4 @@ private fun AuthChoiceRow(text: String, selected: Boolean, onSelect: () -> Unit)
         RadioButton(selected = selected, onClick = onSelect)
         Text(text)
     }
-}
-
-private fun formatAddResult(ctx: Context, parsed: ParseResult, added: Int, alreadyStored: Int): String {
-    if (added == 0 && alreadyStored == 0 && parsed.ignoredLines == 0) {
-        return ctx.getString(R.string.wiiu_no_keys_found)
-    }
-    val parts = ArrayList<String>()
-    if (added > 0) {
-        parts += ctx.resources.getQuantityString(R.plurals.wiiu_result_added, added, added)
-    }
-    if (alreadyStored > 0) {
-        parts += ctx.resources.getQuantityString(R.plurals.wiiu_result_stored, alreadyStored, alreadyStored)
-    }
-    if (parsed.ignoredLines > 0) {
-        parts += ctx.resources.getQuantityString(
-            R.plurals.wiiu_result_ignored,
-            parsed.ignoredLines,
-            parsed.ignoredLines,
-        )
-    }
-    return parts.joinToString(", ")
-}
-
-private fun readKeyFile(ctx: Context, uri: Uri): KeyFileRead {
-    return runCatching {
-        val input = ctx.contentResolver.openInputStream(uri) ?: return KeyFileRead(null, false)
-        input.use { stream ->
-            val out = ByteArrayOutputStream()
-            val buffer = ByteArray(8192)
-            var total = 0
-            while (true) {
-                val read = stream.read(buffer)
-                if (read < 0) break
-                total += read
-                if (total > MAX_KEY_FILE_BYTES) return KeyFileRead(null, true)
-                out.write(buffer, 0, read)
-            }
-            KeyFileRead(out.toByteArray(), false)
-        }
-    }.getOrElse { KeyFileRead(null, false) }
-}
-
-private const val MAX_KEY_FILE_BYTES = 1024 * 1024
-
-private fun displayName(ctx: Context, uri: Uri): String {
-    val fromCursor = runCatching {
-        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0) else null
-            }
-    }.getOrNull()
-    return fromCursor?.takeIf { it.isNotBlank() }
-        ?: uri.lastPathSegment
-        ?: ctx.getString(R.string.wiiu_import_key_file)
 }
