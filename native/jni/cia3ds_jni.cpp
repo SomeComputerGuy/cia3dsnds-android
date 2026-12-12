@@ -752,8 +752,14 @@ bool parse_exefs_icon(const std::string &exefs_path,
 
 } // namespace
 
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
+namespace {
+
+/* The decrypt/preview/profile bodies below, factored out of their
+ * JNI entries so each entry can run under catch(...): an exception
+ * escaping across JNI (a bad_alloc from a copy buffer or a record
+ * read) aborts the process, so the thin entries after this block
+ * settle any escape as their ordinary failure result instead. */
+jint decrypt_cia_impl(
     JNIEnv *env, jobject /*thiz*/,
     jint inFd, jint outFd,
     jstring jSeedDb, jstring jTmpDir,
@@ -1270,13 +1276,38 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         splice_opts.cancelled = cancelled;
         std::array<std::thread, 3> threads;
         std::array<bool, 3> results{ true, true, true };
+        std::array<bool, 3> started{ false, false, false };
+        /* Thread creation can throw under resource exhaustion: an
+         * escaping throw here would destroy `threads` holding
+         * joinable threads and terminate the process. Catch the
+         * creation failure, join what started, and run the splices
+         * whose threads never started inline below; an exception
+         * inside a splice thread settles its slot false instead of
+         * terminating. */
         for (int i = 0; i < 3; ++i) {
             if (!jobs[i].needed) continue;
-            threads[i] = std::thread([&, i]() {
-                results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path, jobs[i].copy_len, splice_opts);
-            });
+            try {
+                threads[i] = std::thread([&, i]() {
+                    try {
+                        results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path, jobs[i].copy_len, splice_opts);
+                    } catch (...) {
+                        results[i] = false;
+                    }
+                });
+                started[i] = true;
+            } catch (...) {
+                started[i] = false;
+            }
         }
         for (auto &t : threads) if (t.joinable()) t.join();
+        for (int i = 0; i < 3; ++i) {
+            if (!jobs[i].needed || started[i]) continue;
+            try {
+                results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path, jobs[i].copy_len, splice_opts);
+            } catch (...) {
+                results[i] = false;
+            }
+        }
         if (cancelled()) {
             sink.emit("Cancelled by user.");
             return 13;
@@ -1438,11 +1469,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     return 0;
 }
 
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
+jobject preview_impl(
     JNIEnv *env, jobject /*thiz*/,
     jint inFd, jstring jSeedDb, jstring jTmpDir,
-    jobject seedFetcherCallback) {
+    jobject seedFetcherCallback,
+    jobject sniffCancelCallback) {
 
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
@@ -1455,14 +1486,19 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
 
     SeedFetcher seedFetcher = seed_fetcher(env, seedFetcherCallback);
 
-    /* Never clear g_cancel here: clearing would steal a stop
+    /* Never clear or poll g_cancel here: clearing would steal a stop
      * pressed for a job queued on g_process_mutex behind this
-     * preview. The flag is still polled below, to kill the ctrtool
-     * icon child early (the sniff fields are then returned without
-     * a name/icon, exactly like a failed --exefs run): a stop for
-     * the queued job should not wait out the icon extract either.
-     * Jobs clear the flag in Kotlin before entering native (see
-     * nativeClearCancel). */
+     * preview, and polling it would let a stale flag from a finished
+     * job kill this preview's icon child (and a preview cancellation
+     * never reaches the global flag at all). The preview polls its
+     * own per-call token instead (the sniff-cancel callback, the
+     * ndsInfo pattern): the caller job's cancellation kills the
+     * ctrtool icon child early below -- the sniff fields are then
+     * returned without a name/icon, exactly like a failed --exefs
+     * run -- and Kotlin re-checks its job after this call and
+     * propagates the cancellation. Jobs clear the global flag in
+     * Kotlin before entering native (see nativeClearCancel). */
+    CancelPoller sniff_cancel = cancel_poller(env, sniffCancelCallback);
 
     /* Sniff inFd directly (pread, as nativeCiaProfile does). A pipe
      * fd cannot be pread at all, so it still gets no preview here:
@@ -1501,7 +1537,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     std::string input_for_tools;
     std::string log_path;
     std::string exefs_path;
-    bool run_icon = !sniffed.is_twl_cia;
+    bool run_icon = !sniffed.is_twl_cia && !sniff_cancel.cancelled();
     if (run_icon) {
         int dup_fd = -1;
         input_for_tools = try_fd_path(inFd, dup_fd);
@@ -1540,9 +1576,15 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
             argv.push(input_for_tools);
             char *empty_envp[] = {nullptr};
             int rc = 1;
-            run_tool_in_child(
-                [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp); },
-                [&]() { return g_cancel.load(std::memory_order_relaxed); }, rc);
+            /* A cancellation landing during the seed fetch above
+             * (the Kotlin callback folds it to a null seed) skips
+             * the icon run entirely; one landing during the run
+             * SIGKILLs the child through the token poll. */
+            if (!sniff_cancel.cancelled()) {
+                run_tool_in_child(
+                    [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp); },
+                    [&]() { return sniff_cancel.cancelled(); }, rc);
+            }
             cap.read();
             /* A failed --exefs run (a seed missing offline, a
              * corrupt ExeFS span) loses only the name/icon: fall
@@ -1612,8 +1654,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
  * shared job state (g_cancel, StdoutCapture, the staging dirs)
  * the mutex exists for -- per-item profile calls must not queue
  * behind a running job (cancel_flag.h). */
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeCiaProfile(
+jobject cia_profile_impl(
     JNIEnv *env, jobject /*thiz*/, jint inFd) {
 
     SniffedMetadata sniffed;
@@ -1636,6 +1677,66 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeCiaProfile(
 
     fill_sniff_fields(env, cls, result, sniffed, kind);
     return result;
+}
+
+} // namespace
+
+/* The JNI entries over the impls above, each under catch(...): an
+ * exception escaping across JNI aborts the process, so an escape
+ * settles as the entry's ordinary failure result instead (the
+ * archive_jni.cpp shape). nativeDecryptCia answers 3, which is in
+ * no rc table -- Kotlin renders it as a generic engine failure --
+ * rather than a coded failure (workdir, staging, ctrtool) that
+ * never happened. The preview waiters answer null, which Kotlin
+ * already reads as "could not settle". nativeCancel and
+ * nativeClearCancel below stay unwrapped: a single atomic store
+ * cannot throw. */
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
+    JNIEnv *env, jobject thiz,
+    jint inFd, jint outFd,
+    jstring jSeedDb, jstring jTmpDir,
+    jstring jOriginalName, jboolean wantCci,
+    jobject progressCallback,
+    jobject logCallback,
+    jobject seedFetcherCallback) {
+    try {
+        return decrypt_cia_impl(env, thiz, inFd, outFd, jSeedDb, jTmpDir,
+                                jOriginalName, wantCci, progressCallback,
+                                logCallback, seedFetcherCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        LOGE("nativeDecryptCia: exception escaped the engine");
+        return 3;
+    }
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
+    JNIEnv *env, jobject thiz,
+    jint inFd, jstring jSeedDb, jstring jTmpDir,
+    jobject seedFetcherCallback,
+    jobject sniffCancelCallback) {
+    try {
+        return preview_impl(env, thiz, inFd, jSeedDb, jTmpDir,
+                            seedFetcherCallback, sniffCancelCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        LOGE("nativePreview: exception escaped the engine");
+        return nullptr;
+    }
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeCiaProfile(
+    JNIEnv *env, jobject thiz, jint inFd) {
+    try {
+        return cia_profile_impl(env, thiz, inFd);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        LOGE("nativeCiaProfile: exception escaped the engine");
+        return nullptr;
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL

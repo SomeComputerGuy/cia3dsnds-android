@@ -3,8 +3,11 @@
 #pragma once
 
 #include <cerrno>
+#include <cstdio>
 #include <functional>
 #include <iostream>
+#include <mutex>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -25,18 +28,58 @@
  * reaches the caller's StdoutCapture file as a return from the
  * tool's main would leave it, without running the parent process's
  * atexit handlers or static destructors in the fork copy. A fork
- * failure falls back to running the tool inline (the old behaviour)
- * and reports its exit code. Returns true when the tool ran to
- * completion (exit_code its status, 1 when it died by signal or
- * could not be waited for), false when cancelled (exit_code
+ * failure is a failed run (exit_code stays at its preset 1), never
+ * an inline run: the tool would then ignore Stop for its whole
+ * multi-minute run under g_process_mutex, and fork fails exactly
+ * under the resource exhaustion where that stall hurts most.
+ * Returns true when the tool ran to completion (exit_code its
+ * status, 1 when it died by signal, could not be waited for, or
+ * the fork itself failed), false when cancelled (exit_code
  * untouched beyond its preset). Shared by cia3ds_jni.cpp and
  * twl_cia.cpp, hence JNI-free: a caller without JNI headers (the
  * DSiWare extraction, also built into host test drivers) includes
  * it directly. */
+namespace tool_child_detail {
+
+/* Fork hardening for the shared C streams. The process forks from
+ * many threads (every job thread, the GC, finalizers), and a thread
+ * sitting inside stdio at the fork instant leaves its FILE lock held
+ * in the child copy -- where the tool's own writes would wait on it
+ * forever, with g_process_mutex held. The libc's fork path already
+ * takes the malloc locks across fork (glibc and bionic both keep
+ * malloc atfork handlers of their own); what neither covers is the
+ * shared stdout/stderr FILE locks and their buffered bytes. So,
+ * once per process: the prepare handler takes both FILE locks
+ * (waiting out any in-flight write by another thread) and flushes
+ * the buffered bytes, so the child inherits quiescent streams with
+ * nothing left to re-emit; the parent and child handlers release
+ * the locks again. */
+inline void atfork_prepare() {
+    flockfile(stdout);
+    flockfile(stderr);
+    fflush(stdout);
+    fflush(stderr);
+}
+
+inline void atfork_release() {
+    funlockfile(stderr);
+    funlockfile(stdout);
+}
+
+inline void ensure_atfork_registered() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        pthread_atfork(atfork_prepare, atfork_release, atfork_release);
+    });
+}
+
+} // namespace tool_child_detail
+
 inline bool run_tool_in_child(const std::function<int()> &tool,
                               const std::function<bool()> &was_cancelled,
                               int &exit_code) {
     exit_code = 1;
+    tool_child_detail::ensure_atfork_registered();
     pid_t pid = fork();
     if (pid == 0) {
         int rc = tool();
@@ -46,7 +89,9 @@ inline bool run_tool_in_child(const std::function<int()> &tool,
         _exit(rc);
     }
     if (pid < 0) {
-        exit_code = tool();
+        /* Failed run at the preset exit_code 1 (see the header
+         * comment): every caller maps rc != 0 to its tool-failed
+         * outcome, and no unkillable inline run stalls the queue. */
         return true;
     }
     int status = 0;

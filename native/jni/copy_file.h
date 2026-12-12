@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <functional>
 #include <memory>
+#include <poll.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -97,7 +98,8 @@ struct CopyOutcome {
  * destination at the end and drops its pages behind the stream
  * (final-output copies only), `progress` receives 0..100 over the
  * bytes copied (only when the total is known), `cancelled` aborts
- * the copy between chunks. */
+ * the copy between chunks and while a pipe-backed read or write is
+ * stalled (the poll slices in copy_loop/write_all). */
 struct CopyOptions {
     bool flush = false;
     std::function<void(int)> progress;
@@ -106,9 +108,61 @@ struct CopyOptions {
 
 namespace copy_file_detail {
 
-inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out) {
+/* Waits until fd is ready for `events` or the copy is cancelled,
+ * polling in 100 ms slices (archive_core.cpp's read_streaming shape):
+ * a plain blocking read/write on a pipe whose SAF provider stalls
+ * (no bytes, no EOF) never returns to the loop-top cancel check, so
+ * Stop would hang the job with g_process_mutex held and every queued
+ * job behind it. True when ready; false with out settled -- cancelled
+ * (ECANCELED) when the hook fired, else the poll errno in the phase
+ * the caller names. Only called when a cancelled hook exists --
+ * without one there is nobody to hear, and the plain blocking call
+ * keeps its old behaviour. */
+inline bool wait_ready(int fd, short events, const CopyOptions &opts,
+                       CopyOutcome &out, CopyPhase phase) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    for (;;) {
+        pfd.revents = 0;
+        int ready;
+        do {
+            ready = poll(&pfd, 1, 100);
+        } while (ready < 0 && errno == EINTR);
+        if (ready < 0) {
+            out.error = errno;
+            out.phase = phase;
+            return false;
+        }
+        if (ready > 0 && (pfd.revents & POLLNVAL) != 0) {
+            out.error = EBADF;
+            out.phase = phase;
+            return false;
+        }
+        if (ready > 0
+            && (pfd.revents & (events | POLLHUP | POLLERR)) != 0) {
+            return true;
+        }
+        if (opts.cancelled && opts.cancelled()) {
+            out.cancelled = true;
+            out.error = ECANCELED;
+            out.phase = phase;
+            return false;
+        }
+    }
+}
+
+inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out,
+                      const CopyOptions &opts = {}) {
     size_t written = 0;
     while (written < size) {
+        /* A pipe-backed destination can stall a plain write the same
+         * way a pipe-backed source stalls a read: wait cancel-aware
+         * (poll slices) when a cancelled hook exists. */
+        if (opts.cancelled
+            && !wait_ready(fd, POLLOUT, opts, out, CopyPhase::Write)) {
+            return false;
+        }
         ssize_t n = write(fd, buf + written, size - written);
         if (n < 0 && errno == EINTR) continue;
         if (n == 0) { out.error = EIO; out.phase = CopyPhase::Write; return false; }
@@ -233,14 +287,32 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
             want = (size_t)std::min<uint64_t>(kBuf, expected - range_off);
         }
         ssize_t n;
-        do {
-            n = use_pread ? pread(in_fd, buf.get(), want,
-                                  (off_t)(range_start + range_off))
-                          : read(in_fd, buf.get(), want);
-        } while (n < 0 && errno == EINTR);
+        if (use_pread) {
+            do {
+                n = pread(in_fd, buf.get(), want,
+                          (off_t)(range_start + range_off));
+            } while (n < 0 && errno == EINTR);
+        } else if (opts.cancelled) {
+            /* Sequential read: wait cancel-aware so a stalled pipe
+             * provider (no bytes, no EOF) cannot hold the job past
+             * Stop -- the loop-top check above is only reached once
+             * a read returns. Range (pread) copies read regular
+             * files only, where a stalled provider cannot park the
+             * read the same way, and keep the plain call. */
+            if (!wait_ready(in_fd, POLLIN, opts, out, CopyPhase::Read)) {
+                return false;
+            }
+            do {
+                n = read(in_fd, buf.get(), want);
+            } while (n < 0 && errno == EINTR);
+        } else {
+            do {
+                n = read(in_fd, buf.get(), want);
+            } while (n < 0 && errno == EINTR);
+        }
         if (n < 0) { out.error = errno; out.phase = CopyPhase::Read; return false; }
         if (n == 0) break;
-        if (!write_all(out_fd, buf.get(), (size_t)n, out)) return false;
+        if (!write_all(out_fd, buf.get(), (size_t)n, out, opts)) return false;
         if ((src_drops || dst_drops)
             && out.copied - start_copied - dropped >= kDropStride) {
             uint64_t len = out.copied - start_copied - dropped;
@@ -344,7 +416,7 @@ inline bool copy_prefix_then_fd_to_path(int fd, const uint8_t *prefix,
         ok = false;
     } else if (prefix_len > 0) {
         ok = copy_file_detail::write_all(dest, (const char *)prefix,
-                                         prefix_len, out);
+                                         prefix_len, out, opts);
     }
     if (ok) {
         ok = copy_file_detail::copy_loop(fd, dest, out, opts, 0,
