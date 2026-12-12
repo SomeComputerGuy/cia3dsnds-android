@@ -5,6 +5,7 @@ package io.github.cia3ds.util
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import io.github.cia3ds.jni.NdsVerdict
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -14,6 +15,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.PushbackInputStream
 import java.io.RandomAccessFile
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
@@ -59,6 +61,29 @@ internal fun zipRefusalForMessage(message: String?): ArchiveRefusal? {
         "compression" in text || "method" in text -> ArchiveRefusal.Unsupported
         else -> null
     }
+}
+
+// The refusal one zip extraction failure is: a volume filling
+// (ENOSPC, at any depth of the cause chain -- see
+// isNoSpaceError in Archives) is NotEnoughSpace; the refusals the
+// reader's own error text names (zipRefusalForMessage, checked
+// down the cause chain) stand; a ZipException -- corrupt deflate
+// data, a CRC mismatch, a smashed local header: the same
+// corruption the streaming scan refuses Damaged -- is Damaged;
+// anything else (a provider stream dying, the temp volume
+// refusing a write for another reason) is Unreadable. The one
+// helper every zip extract catch reads through, so an extract
+// never reports corruption or a full volume as merely
+// unreadable while the scan of the same bytes reports Damaged.
+internal fun zipExtractRefusal(t: Throwable): ArchiveRefusal {
+    if (isNoSpaceError(t)) return ArchiveRefusal.NotEnoughSpace
+    var cause: Throwable? = t
+    while (cause != null) {
+        zipRefusalForMessage(cause.message)?.let { return it }
+        if (cause is ZipException) return ArchiveRefusal.Damaged
+        cause = cause.cause
+    }
+    return ArchiveRefusal.Unreadable
 }
 
 // A ZipFile held open for one pick/job (see
@@ -107,6 +132,26 @@ internal fun nonDirectoryZipEntries(zip: ZipFile): List<ZipEntry> {
     return out
 }
 
+// A SeekableZip over an already-open ZipFile (and its provider
+// descriptor, when there is one), holding the enumeration the
+// scan will index: the one construction every production open
+// goes through. Building the SeekableZip enumerates the
+// directory and classifies the fd; if either throws, both the
+// ZipFile and the descriptor are closed here -- no owner exists
+// yet to close them, and a half-open reader leaked on every
+// failed open (a ZipFile and an fd per pick) until process
+// death. A staged copy (pfd null) is never a proxy.
+private fun seekableZipOf(zip: ZipFile, pfd: ParcelFileDescriptor?): SeekableZip {
+    try {
+        val proxy = pfd != null && classifyPickFd(pfd) == PickFdKind.Proxy
+        return SeekableZip(zip, pfd, nonDirectoryZipEntries(zip), proxy)
+    } catch (t: Throwable) {
+        runCatching { zip.close() }
+        if (pfd != null) runCatching { pfd.close() }
+        throw t
+    }
+}
+
 // The session-held seekable zip for uri, opening (and holding) one
 // through opener when the session holds none yet: the one ZipFile
 // a pick's scan and extracts share. Null when opener could not
@@ -141,7 +186,10 @@ private fun sessionSeekableZip(
 // settle it, or null when no such record can be read: the
 // last-resort tail scan walks back from EOF over the longest
 // possible comment (22 + 65535 bytes) for the signature whose
-// record ends exactly at EOF. The count is the figure a reader
+// record ends exactly at EOF -- or, as ZipFile's findEND also
+// accepts, with trailing bytes padded after it when the CEN and
+// LOC signatures verify at the positions its size/offset fields
+// name. The count is the figure a reader
 // can refuse on before paying for the directory: ZipFile's
 // constructor materializes the whole central directory from the
 // physical headers it finds there, so a crafted zip declaring
@@ -154,10 +202,15 @@ private fun sessionSeekableZip(
 // directory start and its end are counted (46-byte header plus
 // name/extra/comment lengths each) and that count stands
 // instead, past the cap included. A walk that cannot run clean
-// (no readable directory geometry, a signature mismatch, the
-// walk running past the directory size or the file) falls back
-// to the declared total: ZipFile's own constructor then fails
-// on the same damage and the caller streams instead. A count
+// from sane directory geometry (a signature mismatch, the walk
+// running past the directory size or the file) refuses Damaged
+// (ZipScanRefusal) instead of falling back to the declared
+// total: ZipFile would allocate the whole directory array
+// before its first CEN signature check threw, which is the
+// allocation this count exists to refuse. The declared total
+// stands only where ZipFile itself errors before allocating:
+// no readable directory geometry, a zero or over-long directory
+// size, or a directory reaching before the file's start. A count
 // past Long.MAX_VALUE saturates there.
 internal fun zipCentralDirectoryEntryCount(file: File): Long? {
     fun u16(bytes: ByteArray, at: Int): Int =
@@ -266,14 +319,48 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
                 val tail = ByteArray(window.toInt())
                 raf.seek(start)
                 raf.readFully(tail)
+                // A signature at an absolute file position (for
+                // the padded-record verification below, whose CEN
+                // and LOC positions can sit before the tail
+                // window): read those four bytes by seek.
+                fun signatureAtAbs(abs: Long, third: Int, fourth: Int): Boolean {
+                    if (abs < 0 || abs > length - 4) return false
+                    return try {
+                        raf.seek(abs)
+                        val sig = ByteArray(4)
+                        raf.readFully(sig)
+                        signatureAt(sig, 0, third, fourth)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
                 var eocd = -1
                 var at = tail.size - 22
                 while (at >= 0) {
-                    if (signatureAt(tail, at, 0x05, 0x06) &&
-                        start + at + 22 + u16(tail, at + 20) == length
-                    ) {
-                        eocd = at
-                        break
+                    if (signatureAt(tail, at, 0x05, 0x06)) {
+                        val candidateAbs = start + at
+                        val exact = candidateAbs + 22 +
+                            u16(tail, at + 20) == length
+                        // ZipFile's findEND also accepts a record
+                        // with trailing bytes padded after it when
+                        // the CEN and LOC signatures verify at the
+                        // positions its directory size/offset name
+                        // (cenpos = endpos - cenlen, locpos =
+                        // cenpos - cenoff): mirror that here, or a
+                        // one-junk-byte padded zip counts null and
+                        // ZipFile materializes the directory this
+                        // count exists to refuse first.
+                        val padded = !exact && run {
+                            val cenPos = candidateAbs - u32(tail, at + 12)
+                            val locPos = cenPos - u32(tail, at + 16)
+                            cenPos >= 0 && locPos >= 0 &&
+                                signatureAtAbs(cenPos, 0x01, 0x02) &&
+                                signatureAtAbs(locPos, 0x03, 0x04)
+                        }
+                        if (exact || padded) {
+                            eocd = at
+                            break
+                        }
                     }
                     at -= 1
                 }
@@ -332,26 +419,61 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
                             raf.readFully(record)
                             if (signatureAt(record, 0, 0x06, 0x06)) {
                                 val zip64Total = u64(record, 32)
-                                declaredTotal =
-                                    if (zip64Total > Long.MAX_VALUE.toULong()) {
-                                        Long.MAX_VALUE
-                                    } else {
-                                        zip64Total.toLong()
-                                    }
                                 val size64 = u64(record, 40)
                                 val offset64 = u64(record, 48)
-                                if (size64 <= Long.MAX_VALUE.toULong() &&
-                                    offset64 <= Long.MAX_VALUE.toULong()
-                                ) {
-                                    cdSize = size64.toLong()
-                                    cdOffset = offset64.toLong()
-                                    cdEnd = recordOffset.toLong()
-                                } else {
-                                    // Directory geometry past a
-                                    // long: no walk can anchor on it.
-                                    cdSize = -1L
+                                // ZipFile's findEND double-check,
+                                // mirrored: the ZIP64 record is
+                                // used only when every value in it
+                                // matches its EOCD field or that
+                                // field holds the sentinel; any
+                                // mismatch discards the whole
+                                // record for the plain EOCD
+                                // geometry (anchored on the EOCD
+                                // itself), never a wholesale
+                                // adoption of the record's values.
+                                // A forged tiny record beside a
+                                // real millions-entry directory
+                                // geometry then counts from the
+                                // real geometry its reader will
+                                // use, past the cap included.
+                                val matches =
+                                    (size64 == cdSize.toULong() ||
+                                        cdSize == 0xFFFFFFFFL) &&
+                                    (offset64 == cdOffset.toULong() ||
+                                        cdOffset == 0xFFFFFFFFL) &&
+                                    (zip64Total == total.toULong() ||
+                                        total == 0xFFFF)
+                                if (matches) {
+                                    declaredTotal =
+                                        if (zip64Total > Long.MAX_VALUE.toULong()) {
+                                            Long.MAX_VALUE
+                                        } else {
+                                            zip64Total.toLong()
+                                        }
+                                    if (size64 <= Long.MAX_VALUE.toULong() &&
+                                        offset64 <= Long.MAX_VALUE.toULong()
+                                    ) {
+                                        cdSize = size64.toLong()
+                                        cdOffset = offset64.toLong()
+                                        cdEnd = recordOffset.toLong()
+                                    } else {
+                                        // Directory geometry past a
+                                        // long: no walk can anchor on it.
+                                        cdSize = -1L
+                                    }
                                 }
                             }
+                        }
+                        if (declaredTotal == null && total != 0xFFFF) {
+                            // No record adopted (missing, unreadable
+                            // or discarded by the double-check
+                            // above): the plain EOCD geometry and
+                            // its total stand, as ZipFile reads
+                            // them. A sentinel total stays null
+                            // here -- the sane-geometry walk below
+                            // counts the physical directory
+                            // instead.
+                            declaredTotal = total.toLong()
                         }
                     }
                     // The declared total holds only until the
@@ -366,14 +488,22 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
                     // else at the end record, with the declared
                     // offset as the fallback anchor (a prepended
                     // stub shifts the first). A directory that
-                    // cannot fit the file, or a walk that cannot
-                    // run clean from either anchor, leaves the
-                    // declared total standing.
+                    // cannot fit the file leaves the declared
+                    // total standing (ZipFile errors on it before
+                    // allocating), as does one reaching before
+                    // the file start. But a walk that cannot run
+                    // clean from sane geometry at ZipFile's own
+                    // anchor refuses Damaged here: ZipFile would
+                    // allocate the whole directory before its
+                    // first CEN signature check threw, exactly
+                    // the allocation this count refuses first.
                     if (declaredTotal != null &&
                         declaredTotal > MAX_ARCHIVE_ENTRIES
                     ) {
                         declaredTotal
-                    } else if (cdSize <= 0L || cdSize > length) {
+                    } else if (cdSize <= 0L || cdSize > length ||
+                        cdEnd - cdSize < 0
+                    ) {
                         declaredTotal
                     } else {
                         val starts = listOf(cdEnd - cdSize, cdOffset).distinct()
@@ -388,11 +518,15 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
                                 break
                             }
                         }
-                        physical ?: declaredTotal
+                        physical ?: throw ZipScanRefusal(ArchiveRefusal.Damaged)
                     }
                 }
             }
         }
+    } catch (e: ZipScanRefusal) {
+        // The sane-geometry walk failure above (Damaged): a
+        // settled refusal, never folded into the null count.
+        throw e
     } catch (_: Throwable) {
         null
     }
@@ -447,10 +581,7 @@ private fun openSeekableZip(ctx: Context, uri: Uri): SeekableZip? {
         runCatching { pfd.close() }
         return null
     }
-    return SeekableZip(
-        zip, pfd, nonDirectoryZipEntries(zip),
-        classifyPickFd(pfd) == PickFdKind.Proxy,
-    )
+    return seekableZipOf(zip, pfd)
 }
 
 internal suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteArray {
@@ -523,7 +654,17 @@ internal suspend fun readBannerWindow(
 // directory. Suspends so a pick-time scan of a pipe-hosted zip stays
 // cancellable between chunks: abandoning the pick must not keep
 // inflating the whole archive to its end. CancellationException
-// propagates (never folded into a refusal).
+// propagates (never folded into a refusal). The stream must open
+// with a zip signature (a local header, or the end record of an
+// empty archive): ZipInputStream stops at the first non-local
+// signature, so corruption at position 0 -- a text file renamed
+// .zip -- would otherwise scan as a valid empty index; it
+// refuses Unsupported instead, as the identical bytes get named
+// .tar. onStreamingHead, when given, is asked once per entry
+// whose retained prefix the budget kept none of, with the head
+// bytes this read-through already inflated: a settled verdict
+// stamps the entry (settleTried) so the pick-time settle reads
+// it instead of re-reading the stream from its start per entry.
 internal suspend fun scanZipEntries(
     input: InputStream,
     fallbackBase: String = "archive",
@@ -532,13 +673,34 @@ internal suspend fun scanZipEntries(
     maxEntryBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
     maxTotalBytes: Long = MAX_ARCHIVE_TOTAL_BYTES,
     tileBudget: TileCaptureBudget = TileCaptureBudget(proxy = false),
+    onStreamingHead: ((name: String, head: ByteArray, size: Long, index: Int) -> NdsVerdict)? = null,
 ): List<ArchiveEntryInfo> {
     val out = mutableListOf<ArchiveEntryInfo>()
     var retainedPrefixBytes = 0
     var headersSeen = 0
     var totalDecompressed = 0L
     try {
-        ZipInputStream(input).use { zin ->
+        // The position-0 signature peek (see the doc above): the
+        // first four bytes decide empty-archive-vs-corrupt-stream
+        // before ZipInputStream can report either as alone.
+        val head = ByteArray(4)
+        var headLen = 0
+        while (headLen < head.size) {
+            currentCoroutineContext().ensureActive()
+            val read = input.read(head, headLen, head.size - headLen)
+            if (read <= 0) break
+            headLen += read
+        }
+        val opensZip = headLen == 4 &&
+            head[0] == 0x50.toByte() && head[1] == 0x4B.toByte() &&
+            ((head[2] == 0x03.toByte() && head[3] == 0x04.toByte()) ||
+                (head[2] == 0x05.toByte() && head[3] == 0x06.toByte()))
+        if (!opensZip) {
+            throw ZipScanRefusal(ArchiveRefusal.Unsupported)
+        }
+        val pushed = PushbackInputStream(input, headLen)
+        pushed.unread(head, 0, headLen)
+        ZipInputStream(pushed).use { zin ->
             val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
             var entry = zin.nextEntry
             while (entry != null) {
@@ -564,6 +726,18 @@ internal suspend fun scanZipEntries(
                         prefix = readPrefixBytes(zin, keepBytes)
                         size += prefix.size
                         retainedPrefixBytes += prefix.size
+                    }
+                    // Past the retained budget no prefix is kept,
+                    // but this pass reads the entry through anyway:
+                    // capture its head transiently for the
+                    // classifier (see onStreamingHead), charged to
+                    // nothing retained -- it drops with the entry.
+                    val transient = if (prefix == null && keepBytes > 0 &&
+                        onStreamingHead != null
+                    ) {
+                        ByteArrayOutputStream()
+                    } else {
+                        null
                     }
                     // The tile banner window, collected from this
                     // same read-through (the scan drains every entry
@@ -605,6 +779,13 @@ internal suspend fun scanZipEntries(
                                 )
                             }
                         }
+                        if (transient != null && transient.size() < keepBytes) {
+                            val take = minOf(
+                                read.toLong(),
+                                (keepBytes - transient.size()).toLong(),
+                            ).toInt()
+                            transient.write(scratch, 0, take)
+                        }
                         size += read
                         if (size > maxEntryBytes) {
                             throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
@@ -616,10 +797,21 @@ internal suspend fun scanZipEntries(
                     }
                     val banner = windowBytes?.toByteArray()?.takeIf { it.isNotEmpty() }
                     if (banner != null) retainedPrefixBytes += banner.size
+                    // The transient head settles this entry in
+                    // this pass when the classifier can (see
+                    // onStreamingHead): stamped settleTried so no
+                    // later settle re-reads the stream for it.
+                    val headVerdict = if (transient != null && onStreamingHead != null) {
+                        onStreamingHead(name, transient.toByteArray(), size, out.size)
+                    } else {
+                        NdsVerdict.Unknown
+                    }
                     out.add(
                         ArchiveEntryInfo(
                             name, size, out.size, prefix, banner,
+                            verdict = headVerdict,
                             kind = ArchiveKind.Zip,
+                            settleTried = headVerdict != NdsVerdict.Unknown,
                         ),
                     )
                 } else {
@@ -829,14 +1021,17 @@ internal suspend fun InputStream.discardCancellable(
 
 // The entry index over an open ZipFile's central directory: sizes
 // come from the directory, only the retained prefixes are inflated.
-// An encrypted entry never reaches this scan: the ZipFile
-// constructor already refuses an encrypted central directory at
-// open (see openZipFileOrRefuse, the production open), and a
-// prefix read that still surfaces encryption refuses the whole
-// archive below. A prefix failure that is not encryption keeps the
-// entry -- its central-directory size stands, the prefix is
-// dropped, and extraction fails that one entry later -- instead of
-// discarding a good index for one bad entry's first byte. Names
+// An encrypted entry refuses the whole archive from here: a
+// prefix read that surfaces encryption refuses it below, and a
+// no-prefix entry is probe-read one byte for the same reason (an
+// entry already refused at ZipFile open -- the CEN-flagged shape
+// -- never reaches this scan on current readers, but what a
+// scan indexes must not depend on whether the entry's name
+// happened to ask for a prefix). A prefix or probe failure that
+// is not encryption keeps the entry -- its central-directory
+// size stands, the prefix is dropped, and extraction fails that
+// one entry later -- instead of discarding a good index for one
+// bad entry's first byte. Names
 // are sanitised as in the streaming scan, every entry seen
 // (directories included) counts against maxEntries and past it
 // refuses TooManyEntries, an entry whose declared size is past
@@ -894,10 +1089,20 @@ internal suspend fun scanSeekableZipEntries(
                             if (ms > TILE_FIRST_READ_LIMIT_MS) tileBudget.refuseAll()
                         }
                     }
-            } else {
+            } else if (entry.size > 0) {
                 // No retained prefix (nothing asked for, or the
-                // budget is spent): no read at all -- an encrypted
-                // entry already refused at ZipFile open.
+                // budget is spent): probe the first byte anyway,
+                // so an encrypted entry a reader lists past open
+                // refuses the scan here (the prefix branch's
+                // encryption catch below decides it) instead of
+                // indexing as ordinary and surfacing only at job
+                // extract time. Any other probe failure keeps the
+                // entry prefix-less, exactly as a failed prefix
+                // read does. A zero-size entry carries nothing to
+                // probe.
+                zip.getInputStream(entry).use { it.read() }
+                null
+            } else {
                 null
             }
         } catch (e: CancellationException) {
@@ -1012,12 +1217,20 @@ internal suspend fun scanZipArchive(
     session: StagedArchiveSession,
 ): ArchiveScan {
     val fallbackBase = archiveGroupedBaseName(archiveName ?: "archive")
+    // Past the retained-prefix budget the streaming scan still
+    // reads every entry through: classify its transient head in
+    // that one pass (see scanZipEntries onStreamingHead) instead
+    // of the pick-time settle re-reading the stream from its
+    // start per entry. The seekable scan reads heads by random
+    // access, so its per-entry settle stays cheap and unasked.
+    val streamingHead: (String, ByteArray, Long, Int) -> NdsVerdict =
+        { name, head, size, index ->
+            classifyArchiveEntryHead(ctx, name, head, size, ArchiveKind.Zip, index)
+        }
     val stagedFile = session.stagedFileFor(uri)
     if (stagedFile != null) {
         val seekable = sessionSeekableZip(session, uri) {
-            openZipFileOrRefuse(stagedFile)?.let { raw ->
-                SeekableZip(raw, null, nonDirectoryZipEntries(raw), proxy = false)
-            }
+            openZipFileOrRefuse(stagedFile)?.let { raw -> seekableZipOf(raw, null) }
         }
         if (seekable != null) {
             val scanned = scanSeekableZip(
@@ -1031,7 +1244,9 @@ internal suspend fun scanZipArchive(
         }
         return try {
             ArchiveScan.Entries(
-                stagedFile.inputStream().use { scanZipEntries(it, fallbackBase) },
+                stagedFile.inputStream().use {
+                    scanZipEntries(it, fallbackBase, onStreamingHead = streamingHead)
+                },
             )
         } catch (e: ZipScanRefusal) {
             ArchiveScan.Refused(e.refusal)
@@ -1049,7 +1264,9 @@ internal suspend fun scanZipArchive(
     val input = ctx.contentResolver.openInputStream(uri)
         ?: throw IOException("could not open zip: $uri")
     return try {
-        ArchiveScan.Entries(input.use { scanZipEntries(it, fallbackBase) })
+        ArchiveScan.Entries(
+            input.use { scanZipEntries(it, fallbackBase, onStreamingHead = streamingHead) },
+        )
     } catch (e: ZipScanRefusal) {
         ArchiveScan.Refused(e.refusal)
     }
@@ -1076,8 +1293,9 @@ internal sealed interface SeekableZipExtract {
 // caller only needs a bounded head: a copy stopped at maxBytes
 // short of a larger known size is the head it asked for, not
 // Damaged. A missing index refuses Unreadable,
-// as does any other read failure the reader's own error text
-// does not name a refusal for. The caller's own cancellation
+// as does any other read failure zipExtractRefusal does not
+// name a refusal for (a ZipException is Damaged, a full volume
+// NotEnoughSpace -- see that helper). The caller's own cancellation
 // propagates; deciding what happens to any partial output is
 // the caller's (extractZipEntryToTemp deletes its temp). The
 // stream half of the seekable branch there, split out so the
@@ -1142,7 +1360,7 @@ internal suspend fun extractSeekableZipEntry(
     } catch (t: CancellationException) {
         throw t
     } catch (t: Throwable) {
-        SeekableZipExtract.Refused(zipRefusalForMessage(t.message) ?: ArchiveRefusal.Unreadable)
+        SeekableZipExtract.Refused(zipExtractRefusal(t))
     }
 }
 
@@ -1160,8 +1378,9 @@ internal suspend fun extractSeekableZipEntry(
 // (zipCopyLimitRefusal) and refuses data ending short of a known
 // size as Damaged, so a central directory lying small cannot fill
 // the cache temp past the space the scan charged. Returns
-// ArchiveExtract.Refused (the reader's own refusal where its error
-// text names one, Unreadable otherwise) when the entry is missing
+// ArchiveExtract.Refused (zipExtractRefusal's refusal for the
+// failure -- Damaged for corruption, NotEnoughSpace for a full
+// volume) when the entry is missing
 // or the zip cannot be read; no temp file is left behind then. A
 // seekable descriptor extracts just this entry (random access by
 // enumeration index); a pipe-backed provider falls back to the
@@ -1196,6 +1415,13 @@ internal suspend fun extractZipEntryToTemp(
     archiveName: String? = null,
 ): ArchiveExtract {
     val fallbackBase = archiveGroupedBaseName(archiveName ?: "archive")
+    // The temp volume checked before a byte is written (see
+    // archiveExtractSpaceRefusal): a whole-entry extract that
+    // cannot fit refuses NotEnoughSpace here instead of filling
+    // the cache volume mid-extract.
+    archiveExtractSpaceRefusal(tmpRoot, entrySize, maxBytes)?.let { reason ->
+        return ArchiveExtract.Refused(reason)
+    }
     val tmp = archiveEntryTempFile(tmpRoot, entryName)
     // Registered before the copy starts, not after it lands: the
     // copy can run for minutes, and a sweep on another tab spares
@@ -1231,9 +1457,7 @@ internal suspend fun extractZipEntryToTemp(
     val seekable = try {
         if (stagedFile != null) {
             sessionSeekableZip(session, zipUri) {
-                openZipFileOrRefuse(stagedFile)?.let { raw ->
-                    SeekableZip(raw, null, nonDirectoryZipEntries(raw), proxy = false)
-                }
+                openZipFileOrRefuse(stagedFile)?.let { raw -> seekableZipOf(raw, null) }
             }
         } else {
             sessionSeekableZip(session, zipUri) { openSeekableZip(ctx, zipUri) }
@@ -1249,7 +1473,7 @@ internal suspend fun extractZipEntryToTemp(
             runCatching { tmp.delete() }
             throw t
         } catch (t: Throwable) {
-            refusal = zipRefusalForMessage(t.message) ?: ArchiveRefusal.Unreadable
+            refusal = zipExtractRefusal(t)
             runCatching { tmp.delete() }
             false
         }
@@ -1286,7 +1510,7 @@ internal suspend fun extractZipEntryToTemp(
             runCatching { tmp.delete() }
             throw t
         } catch (t: Throwable) {
-            refusal = zipRefusalForMessage(t.message) ?: ArchiveRefusal.Unreadable
+            refusal = zipExtractRefusal(t)
             runCatching { tmp.delete() }
             false
         }

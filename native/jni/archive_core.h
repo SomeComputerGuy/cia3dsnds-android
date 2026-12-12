@@ -24,6 +24,10 @@ enum class ArchiveStatus : int {
     CANCELLED = 9,
     IO_ERROR = 10,
     UNSUPPORTED = 11,
+    /* The output volume filled during an extract write
+     * (ENOSPC): kept distinct from IO_ERROR so the caller
+     * reports not-enough-space instead of unreadable. */
+    NOT_ENOUGH_SPACE = 12,
 };
 
 /* Every field is set by the caller on every call -- the app passes
@@ -43,7 +47,11 @@ struct ArchiveLimits {
     uint64_t maxEntryBytes;
     /* Aggregate decompressed bytes one scan may read through
      * (counted entries and kept prefixes, across every entry):
-     * past it the scan refuses ENTRY_TOO_LARGE. The scan-only
+     * past it the scan refuses ENTRY_TOO_LARGE. A skipped
+     * remainder the next-header advance must inflate through (a
+     * stacked filter, or a non-seekable source) charges its
+     * declared size here too, before the advance; an
+     * unfiltered seekable skip charges nothing. The scan-only
      * twin of maxEntryBytes, so a bomb of many small entries
      * cannot burn unbounded pick-time CPU one under-cap entry at
      * a time. Extract reads one entry under maxEntryBytes alone
@@ -82,6 +90,23 @@ struct ArchiveCallbacks {
             const std::string &name, const std::vector<uint8_t> &prefix) {
         (void)name; (void)prefix;
         return {-1, 0};
+    }
+    /* One entry's transient head during a scan: the leading bytes
+     * prefixBytesFor asked for, collected while the scan reads the
+     * entry anyway past the retained-prefix budget (which kept
+     * none), so the caller can classify the entry from bytes it
+     * will not retain -- no second decompression from the archive
+     * start per entry. entryIndex is the entry's position among
+     * counted entries; entrySize its declared/counted size (-1
+     * when the format gave none and it was not counted). Called
+     * once per such entry, never for an entry whose prefix was
+     * retained. The default keeps none, so callers that settle
+     * from retained prefixes alone need not answer. */
+    virtual bool entryHead(const std::string &name,
+                           const std::vector<uint8_t> &head,
+                           int64_t entryIndex, int64_t entrySize) {
+        (void)name; (void)head; (void)entryIndex; (void)entrySize;
+        return false;
     }
     /* Polled about every 1 MiB of input read, once per header and
      * once per chunk the loops read; bytesDone is the compressed
@@ -126,6 +151,12 @@ struct ArchiveExtractOutcome {
     std::string message;
     uint64_t neededBytes = 0;
     uint64_t limitBytes = 0;
+    /* The extracted entry's raw name (empty for the raw
+     * single-file format, where the caller derives it): the
+     * caller verifies it against the scanned name it asked the
+     * index for, so an archive changed since the scan cannot
+     * extract a different entry under the scanned one's name. */
+    std::string entryName;
 };
 
 /* The decoder memory limit the app runs under: RAM/4, capped at

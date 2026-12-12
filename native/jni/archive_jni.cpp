@@ -38,6 +38,7 @@ struct JniCallbacks : ArchiveCallbacks {
     jobject callback = nullptr;
     jmethodID prefixMid = nullptr;
     jmethodID tileMid = nullptr;
+    jmethodID entryMid = nullptr;
     jmethodID keepMid = nullptr;
     bool prefixFailed = false;
     bool keepFailed = false;
@@ -45,6 +46,9 @@ struct JniCallbacks : ArchiveCallbacks {
     int prefixBytesFor(const std::string &name) override;
     std::pair<int64_t, int64_t> tileWindowFor(
         const std::string &name, const std::vector<uint8_t> &prefix) override;
+    bool entryHead(const std::string &name,
+                   const std::vector<uint8_t> &head,
+                   int64_t entryIndex, int64_t entrySize) override;
     bool keepGoing(int64_t bytesDone) override {
         jboolean ok = env->CallBooleanMethod(
             callback, keepMid, (jlong)bytesDone);
@@ -124,6 +128,36 @@ std::pair<int64_t, int64_t> JniCallbacks::tileWindowFor(
     return {pair[0], pair[1]};
 }
 
+/* The transient-head offer crosses as (name bytes, head bytes,
+ * entry index, entry size). A callback with no such method (an
+ * older interface shape reaching this entry without Kotlin) or any
+ * failure here only loses the classification -- like a tile
+ * window, it never refuses the scan. */
+bool JniCallbacks::entryHead(const std::string &name,
+                             const std::vector<uint8_t> &head,
+                             int64_t entryIndex, int64_t entrySize) {
+    if (entryMid == nullptr) return false;
+    jbyteArray nameArr =
+        byte_array(env, (const uint8_t *)name.data(), name.size());
+    if (nameArr == nullptr) return false;
+    jbyteArray headArr =
+        byte_array(env, head.data(), head.size());
+    if (headArr == nullptr) {
+        env->DeleteLocalRef(nameArr);
+        return false;
+    }
+    jboolean ok = env->CallBooleanMethod(
+        callback, entryMid, nameArr, headArr,
+        (jint)entryIndex, (jlong)entrySize);
+    env->DeleteLocalRef(nameArr);
+    env->DeleteLocalRef(headArr);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    return ok == JNI_TRUE;
+}
+
 /* libarchive messages are ASCII except for any file name embedded
  * in them; pass only printable ASCII to NewStringUTF. */
 std::string ascii_only(const std::string &text) {
@@ -149,6 +183,13 @@ bool setup_callbacks(JNIEnv *env, jobject callback, JniCallbacks &out) {
         || out.keepMid == nullptr) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         return false;
+    }
+    /* The transient-head method is optional (an interface default
+     * in Kotlin, absent only where JNI reaches a callback without
+     * it): missing reads as no classification offered. */
+    out.entryMid = env->GetMethodID(cls, "entryHead", "([B[BIJ)Z");
+    if (out.entryMid == nullptr && env->ExceptionCheck()) {
+        env->ExceptionClear();
     }
     out.env = env;
     out.callback = callback;
@@ -408,6 +449,30 @@ jobject make_extract_result(JNIEnv *env,
         return nullptr;
     }
     jobject result = common.result;
+    /* The extracted entry's raw name bytes (empty array for the
+     * raw format), set all-or-nothing like the scan arrays: a
+     * failure deletes the result instead of leaving an OK extract
+     * with no name to verify. */
+    jfieldID fEntry = env->GetFieldID(common.cls, "entryName", "[B");
+    jbyteArray entryArr = fEntry != nullptr
+        ? byte_array(env, (const uint8_t *)outcome.entryName.data(),
+                     outcome.entryName.size())
+        : nullptr;
+    if (fEntry == nullptr || entryArr == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (entryArr != nullptr) env->DeleteLocalRef(entryArr);
+        env->DeleteLocalRef(result);
+        finish_common_result(env, common);
+        return nullptr;
+    }
+    env->SetObjectField(result, fEntry, entryArr);
+    env->DeleteLocalRef(entryArr);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(result);
+        finish_common_result(env, common);
+        return nullptr;
+    }
     finish_common_result(env, common);
     return result;
 }
