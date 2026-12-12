@@ -146,7 +146,7 @@ std::string nds_format_info(const NdsInfo &info);
  * to the 0x80 one), else logs the reason (when log is non-null) and
  * returns 23. nds_process_staged runs it before opening the staged
  * file; the ops-0 direct copy in the JNI layer, which never stages,
- * runs it on the sniff info it already holds. */
+ * runs it on the info from its pre-copy re-sniff of the input fd. */
 int nds_check_complete(const NdsInfo &info,
                        const std::function<void(const std::string &)> &log);
 

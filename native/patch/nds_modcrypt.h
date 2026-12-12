@@ -75,10 +75,12 @@ enum NdsModcryptState {
  * and decrypted forms are then identical), or one whose digests
  * match neither form gives no evidence. A DECRYPTED or ENCRYPTED
  * verdict requires evidence covering every nonzero area: each such
- * area must overlap at least one binary whose digest matched that
- * form, so an area no checked binary covers reports UNKNOWN rather
- * than riding on another binary's verdict. progress, when non-NULL,
- * is called with a percentage 0..100 across the examined binaries
+ * area must be spanned byte for byte by the union of the binaries
+ * whose digest matched that form, and no checked binary overlapping
+ * it may have matched neither form (such an overlap contests the
+ * area), so an area the matched binaries do not fully span reports
+ * UNKNOWN rather than riding on another binary's verdict. progress,
+ * when non-NULL, is called with a percentage 0..100 across the examined binaries
  * and may return nonzero to abort. Returns 0 with *state_out set
  * (UNKNOWN when the digests match neither form, or the evidence
  * does not cover every nonzero area), ECANCELED when progress

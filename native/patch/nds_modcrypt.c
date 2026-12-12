@@ -406,6 +406,32 @@ static int binary_digest_matches(int fd, const uint8_t *header,
     return (stored_ok && decrypted_ok) ? 0 : -1;
 }
 
+/* Whether the union of the checked binaries that matched one form
+ * (the stored form when use_stored, the decrypted form otherwise)
+ * spans every byte of area. At most two binaries are checked, so the
+ * union test is a short sweep: repeatedly extend the covered prefix
+ * with any matching binary that starts at or before it. */
+static int area_spanned(int use_stored, const struct NdsModcryptArea *area,
+                        const uint32_t region_offs[2],
+                        const uint32_t region_sizes[2],
+                        const int bin_stored[2],
+                        const int bin_decrypted[2]) {
+    uint64_t end = (uint64_t)area->offset + area->size;
+    uint64_t covered = area->offset;
+    for (int iter = 0; iter < 2; iter++) {
+        uint64_t best = covered;
+        for (int i = 0; i < 2; i++) {
+            if (use_stored ? !bin_stored[i] : !bin_decrypted[i]) continue;
+            uint64_t begin = region_offs[i];
+            uint64_t bin_end = begin + region_sizes[i];
+            if (begin <= covered && bin_end > best) best = bin_end;
+        }
+        if (best == covered) break;
+        covered = best;
+    }
+    return covered >= end;
+}
+
 int nds_modcrypt_detect_state(int fd, const uint8_t *header,
                               const struct NdsModcryptArea areas[2],
                               uint64_t file_size,
@@ -456,7 +482,9 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
         /* A binary overlapped by no modcrypt area has identical stored
          * and decrypted forms, so its digest match (e.g. a plain ARM7i
          * when only part of ARM9i is modcrypted) says nothing about the
-         * areas' state. Any overlap, even partial, still counts. */
+         * areas' state. Any overlap, even partial, still gets the
+         * binary streamed; whether its verdict covers an area is the
+         * spanning check below, not the overlap. */
         unsigned int mask = 0;
         for (int a = 0; a < 2; a++) {
             if (areas[a].size == 0) continue;
@@ -478,12 +506,11 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
 
     int decrypted_evidence = 0;
     int encrypted_evidence = 0;
-    /* area_covered[a]: a checked binary overlapping area a matched a
-     * form. A verdict drawn from one binary must not vouch for an
-     * area no checked binary overlapped (or whose only overlapping
-     * binaries matched neither form): such an area reports UNKNOWN
-     * below instead. */
-    int area_covered[2] = {0, 0};
+    /* Which form each checked binary matched (both zero for a binary
+     * excluded above or matching neither form), for the coverage
+     * check below. */
+    int bin_stored[2] = {0, 0};
+    int bin_decrypted[2] = {0, 0};
     uint64_t done = 0;
     for (int i = 0; i < 2; i++) {
         if (overlaps_mask[i] == 0) continue;
@@ -506,28 +533,53 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
             return EIO;
         }
         if (stored_match) {
+            bin_stored[i] = 1;
             decrypted_evidence = 1;
         } else if (decrypted_match) {
+            bin_decrypted[i] = 1;
             encrypted_evidence = 1;
-        } else {
-            continue;   /* matched neither form: no evidence */
         }
-        for (int a = 0; a < 2; a++) {
-            if (overlaps_mask[i] & (1u << a)) area_covered[a] = 1;
-        }
+        /* Matched neither form: no evidence; the coverage check
+         * below treats this binary as contesting every area it
+         * overlaps. */
     }
     int cancelled_final = progress != NULL && total_bytes > 0 &&
                           progress(ctx, 100) != 0;
     mbedtls_aes_free(&aes);
     if (cancelled_final) return ECANCELED;
 
-    int covered = 1;
+    /* Coverage is spanning, not overlap: an area is covered for a
+     * form only when the binaries that matched that form together
+     * span every byte of it (areas may run past the binaries into
+     * data no digest vouches for), and a checked binary overlapping
+     * the area but matching neither form contests it -- its bytes in
+     * the overlap are neither the stored nor the decrypted form, so
+     * no other binary's match vouches for them. Either failure
+     * reports UNKNOWN rather than letting one binary's verdict ride
+     * over bytes it never vouched for. */
+    int all_stored = 1;
+    int all_decrypted = 1;
+    int contested = 0;
     for (int a = 0; a < 2; a++) {
-        if (areas[a].size != 0 && !area_covered[a]) covered = 0;
+        if (areas[a].size == 0) continue;
+        for (int i = 0; i < 2; i++) {
+            if ((overlaps_mask[i] & (1u << a)) && !bin_stored[i] &&
+                !bin_decrypted[i]) {
+                contested = 1;
+            }
+        }
+        if (!area_spanned(1, &areas[a], region_offs, region_sizes,
+                          bin_stored, bin_decrypted)) {
+            all_stored = 0;
+        }
+        if (!area_spanned(0, &areas[a], region_offs, region_sizes,
+                          bin_stored, bin_decrypted)) {
+            all_decrypted = 0;
+        }
     }
-    if (covered && decrypted_evidence && !encrypted_evidence) {
+    if (!contested && all_stored && !encrypted_evidence) {
         *state_out = NDS_MODCRYPT_STATE_DECRYPTED;
-    } else if (covered && encrypted_evidence && !decrypted_evidence) {
+    } else if (!contested && all_decrypted && !decrypted_evidence) {
         *state_out = NDS_MODCRYPT_STATE_ENCRYPTED;
     }
     return 0;

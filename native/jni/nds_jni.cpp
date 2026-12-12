@@ -580,6 +580,23 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         };
     };
 
+    /* The one detect pass that survives into the core (the staged
+     * re-sniff, the pipe path's staged sniff, or the extracted-SRL
+     * sniff -- exactly one runs per job) reports into the opening
+     * of the Processing leg (40..45; the core starts at 45 and polls
+     * the job cancel through it, so Stop lands during the pass
+     * instead of after it). The detect fires per 8 KiB HMAC chunk,
+     * so the mapped value is posted only when it changes, not once
+     * per chunk into a six-value range. */
+    int sniff_last = -1;
+    auto sniff_progress = [&](int pct) {
+        int mapped = 40 + pct * 5 / 100;
+        if (mapped != sniff_last) {
+            sniff_last = mapped;
+            progress.post(mapped, "Reading metadata");
+        }
+    };
+
     progress.post(2, "Reading metadata");
     /* A DSiWare (TWL) CIA is handled like the cart dump of the title
      * inside it: the SRL is extracted first (below), then the usual
@@ -599,23 +616,20 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
                    m.title_id.c_str(),
                    m.title_version.empty() ? "0" : m.title_version.c_str());
     };
-    /* The process sniffs run the modcrypt detect only when this job
-     * asked for the op: the core reuses the info handed to it below,
-     * so a job without the op pays no AES+SHA1 pass and no banner
-     * read (the log line further down then reports the state's
-     * not-checked text for it). */
+    /* The sniffs whose info is handed to the core (the staged
+     * re-sniff, the pipe path's staged sniff, the extracted-SRL
+     * sniff) run the modcrypt detect only when this job asked for
+     * the op, so a job without the op pays no AES+SHA1 pass there
+     * (and no banner read anywhere in this entry; the log line
+     * further down then reports the state's not-checked text for
+     * it). The opening regular-fd sniff below is the exception: it
+     * settles only kind/meta for the rejection and the TWL branch,
+     * and its info is always replaced before the core runs, so it
+     * never wants the detect. */
     bool want_modcrypt = ((int)ops & NDS_OP_MODCRYPT_DECRYPT) != 0;
     int sniff_wants = want_modcrypt ? NDS_SNIFF_WANT_MODCRYPT : 0;
     if (regular) {
-        /* The detect pass reports into the opening Reading-metadata
-         * mark (2..4; the next leg starts at 5) and polls the job
-         * cancel, so Stop lands during the one long sniff pass
-         * instead of after it. */
-        auto sniff_progress = [&](int pct) {
-            progress.post(2 + pct * 2 / 100, "Reading metadata");
-        };
-        SniffedInput in = sniff_input_fd((int)inFd, sniff_wants, cancelled,
-                                         sniff_progress);
+        SniffedInput in = sniff_input_fd((int)inFd, 0, cancelled);
         meta = in.meta;
         info = in.info;
         is_twl = in.kind == InputKind::Twl;
@@ -662,7 +676,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
                  std::string(strerror(e)) + " (errno " + std::to_string(e) + ").");
             return 22;
         }
-        SniffedInput in = sniff_input_fd(staged_fd.fd, sniff_wants, cancelled);
+        SniffedInput in = sniff_input_fd(staged_fd.fd, sniff_wants, cancelled,
+                                         sniff_progress);
         meta = in.meta;
         info = in.info;
         is_twl = in.kind == InputKind::Twl;
@@ -705,7 +720,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         int open_errno = srl_fd.fd < 0 ? errno : 0;
         SniffedInput in;
         if (srl_fd.fd >= 0) {
-            in = sniff_extracted_srl_fd(srl_fd.fd, sniff_wants, cancelled);
+            in = sniff_extracted_srl_fd(srl_fd.fd, sniff_wants, cancelled,
+                                        sniff_progress);
         } else {
             in.io_errno = open_errno;
         }
@@ -727,9 +743,26 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
          * Copy the input fd straight to the output fd below instead,
          * after the one ops-agnostic core check (a file shorter than
          * the used size its header claims, 23) applied from the
-         * sniff info already in hand. The sniffs above are pread
-         * only, so the fd offset is where the staging copy would
-         * have started reading too. */
+         * re-sniffed info. The re-sniff is the staged path's
+         * discipline without the staging copy: a provider rewrite
+         * between the opening sniff read and this second read must
+         * not be certified by the first header, so the info the log
+         * and META lines below describe is this read's, and a kind
+         * change (a TWL CIA appearing under the job) fails as an IO
+         * error exactly as a staged copy settling as TWL does. The
+         * sniffs are pread only, so the fd offset is where the copy
+         * below starts reading. */
+        SniffedInput in = sniff_input_fd((int)inFd, 0, cancelled);
+        if (in.kind == InputKind::Twl) {
+            sink.emit("ERR: the re-sniffed input does not match the "
+                      "sniffed input");
+            return 22;
+        }
+        if (int rc = reject_input_kind(sink, in.kind, false, in.io_errno);
+            rc != 0) {
+            return rc;
+        }
+        info = in.info;
         direct_copy = true;
     } else {
         staged = work + "/input.nds";
@@ -757,7 +790,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         int open_errno = staged_fd.fd < 0 ? errno : 0;
         SniffedInput in;
         if (staged_fd.fd >= 0) {
-            in = sniff_input_fd(staged_fd.fd, sniff_wants, cancelled);
+            in = sniff_input_fd(staged_fd.fd, sniff_wants, cancelled,
+                                sniff_progress);
         } else {
             in.io_errno = open_errno;
         }
@@ -784,7 +818,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     auto core_log = [&](const std::string &line) { sink.emit(line); };
     if (direct_copy) {
         /* The core's ops-agnostic truncated-dump check, from the
-         * sniff info in hand. */
+         * re-sniffed info in hand. */
         if (int rc = nds_check_complete(info, core_log); rc != 0) {
             return rc;
         }
@@ -794,7 +828,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         }
     } else {
         auto core_progress = [&](int pct) {
-            progress.post(40 + pct * 45 / 100, "Processing");
+            progress.post(45 + pct * 40 / 100, "Processing");
         };
         int rc = nds_process_staged(staged.c_str(), (int)ops, info,
                                     core_log, core_progress, cancelled);
@@ -835,6 +869,19 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         }
         emit_copy_error(sink, "writing the output", save_out, true);
         return 22;
+    }
+    /* The direct copy's own size expectation is the re-sniffed
+     * file size: the copy helper verifies against the size it
+     * fstats at copy time, so a provider truncation between the
+     * re-sniff and the copy (including one leaving the helper no
+     * size to verify against at all) is caught here instead of
+     * shipping a short output under the re-sniffed verdict. */
+    if (direct_copy && save_out.copied != info.file_size) {
+        sink.emitf("ERR: input changed size while copying "
+                   "(%llu bytes copied, re-sniffed size %llu)",
+                   (unsigned long long)save_out.copied,
+                   (unsigned long long)info.file_size);
+        return 23;
     }
 
     progress.post(100, "Done");
