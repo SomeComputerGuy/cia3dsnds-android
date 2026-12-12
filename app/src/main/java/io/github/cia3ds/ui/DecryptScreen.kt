@@ -3393,6 +3393,7 @@ fun DecryptScreen(
                         help = listOf(
                             stringResource(R.string.accepted_formats_3ds),
                             stringResource(R.string.accepted_formats_nds),
+                            stringResource(R.string.accepted_formats_wiiu),
                             stringResource(R.string.accepted_formats_archives),
                             stringResource(R.string.accepted_formats_compressed_archives),
                             stringResource(R.string.accepted_formats_compressed),

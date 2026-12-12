@@ -280,23 +280,10 @@
         <item quantity="one">%1$d file in this bundle</item>
         <item quantity="other">%1$d files in this bundle</item>
     </plurals>
-    <string name="incoming_unsupported">That isn\'t a supported game or archive.</string>
-    <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl/.wud/.wux file, several files at once, or a .zip containing them.</string>
-    <string name="status_extracting_zip">Extracting from zip…</string>
     <string name="format_label_wiiu">Wii U Output Format</string>
-    <string name="format_desc_nds_decrypted">.%1$s: secure area and DSi modcrypt decrypted where present. For emulators and editing.</string>
-    <string name="nds_trimmed">Trimmed</string>
-    <string name="format_desc_nds_trimmed_help">Trimmed: decrypted as above, then cut down to the used size (works with .nds or .dsi).</string>
     <string name="format_desc_wua">.wua: decrypted disc contents in a compressed archive for Cemu. Needs the disc key.</string>
     <string name="format_desc_wux">.wux: the encrypted disc image compressed by storing each distinct sector once. No keys needed.</string>
     <string name="format_desc_wud">.wud: the raw disc image, decompressed from the .wux. No keys needed.</string>
-    <string name="batch_zip_no_files">No .cia/.3ds/.cci/.nds/.dsi/.srl files found in this zip.</string>
-    <string name="batch_zip_output_label">ZIP output</string>
-    <string name="batch_zip_flat">No folder</string>
-    <string name="batch_zip_grouped">Grouped</string>
-    <string name="batch_zip_flat_help">Files go directly into the folder you pick.</string>
-    <string name="batch_zip_grouped_help">Files go into a new subfolder named after the .zip.</string>
-    <string name="multi_pick_skipped_zip_reason">Skipped — pick a .zip on its own instead.</string>
     <string name="unsupported_file">Unsupported file</string>
     <string name="wiiu_not_supported">Not a supported game or archive</string>
     <string name="wiiu_skipped_reason">Wii U images: pick one at a time</string>
@@ -322,16 +309,6 @@
     <string name="wiiu_folder_no_keys_needed">No keys needed</string>
     <string name="wiiu_folder_help_corrupt">• If the folder data is corrupt, no key will match.</string>
     <string name="wiiu_disc_corrupt">This disc image is corrupt.</string>
-    <string name="about_appearance_title">Appearance</string>
-    <string name="about_appearance_system">System</string>
-    <string name="about_appearance_light">Light</string>
-    <string name="about_appearance_dark">Dark</string>
-    <string name="error_zip_extract_failed">zip extract failed</string>
-    <string name="zip_scanning">Scanning…</string>
-    <plurals name="zip_entries_inside">
-        <item quantity="one">%1$d file inside</item>
-        <item quantity="other">%1$d files inside</item>
-    </plurals>
     <string name="settings_decryption_title">Decryption settings</string>
     <string name="wiiu_section_title">Wii U</string>
     <string name="wiiu_keys_label">Keys</string>
