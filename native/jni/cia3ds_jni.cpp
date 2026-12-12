@@ -515,7 +515,13 @@ bool read_ncch_regions(const Partition &part, NcchRegions &out) {
      * declared extents. Zero-size regions (absent) are exempt. The
      * offset+size <= part_size form keeps each check overflow-safe
      * (extents are u32-derived and their sums were just bounded by
-     * the partition size). */
+     * the partition size). A nonzero region starting inside
+     * [0, 0x200) is rejected with them: that span is the partition's
+     * own signature + NCCH header (the exheader is fixed at 0x200),
+     * so a spliced ExeFS/RomFS there -- blk_off 0, or any sub-0x200
+     * offset at block unit 1 -- would overwrite the header the
+     * rebuild then trusts. Every legitimate region starts at or
+     * after 0x200. */
     {
         struct stat part_st;
         if (stat(part.path.c_str(), &part_st) != 0 || part_st.st_size < 0) return false;
@@ -523,6 +529,7 @@ bool read_ncch_regions(const Partition &part, NcchRegions &out) {
         const uint64_t offs[3] = {out.exhdr_off, out.exefs_off, out.romfs_off};
         const uint64_t sizes[3] = {out.exhdr_size, out.exefs_size, out.romfs_size};
         for (int i = 0; i < 3; ++i) {
+            if (sizes[i] > 0 && offs[i] < 0x200) return false;
             if (sizes[i] > 0 && (offs[i] > part_size || sizes[i] > part_size - offs[i])) return false;
         }
         for (int i = 0; i < 3; ++i) {
@@ -803,7 +810,7 @@ jint decrypt_cia_impl(
      * stop pressed while this job waits for g_process_mutex must
      * survive into the poll below, so this entry point never clears
      * it itself after taking the lock. */
-    auto cancelled = [&]() -> bool {
+    std::function<bool()> cancelled = [&]() -> bool {
         return g_cancel.load(std::memory_order_relaxed);
     };
 
@@ -848,7 +855,15 @@ jint decrypt_cia_impl(
 
     progress.post(2, "Reading metadata");
     SniffedMetadata sniffed;
-    bool sniffed_ok = sniff_metadata_from_fd(inFd, sniffed);
+    /* The sniff polls this job's cancel token per CIA content (as
+     * the bundle lister polls its own): a crafted all-clear CIA
+     * would otherwise pread up to 65535 content headers before any
+     * poll point below. A poll that fires settles nothing
+     * (sniffed_ok false), so the cancelled outcome is taken here,
+     * before the seekable-refusal shortcut below could read the
+     * aborted sniff as a not-identified file (12, not 13). */
+    bool sniffed_ok = sniff_metadata_from_fd(inFd, sniffed, true, &cancelled);
+    if (!sniffed_ok && bail_if_cancelled()) return 13;
 
     CiaInfo info;
     if (sniffed_ok) {
@@ -923,13 +938,19 @@ jint decrypt_cia_impl(
     {
         int dup_fd = -1;
         std::string p = try_fd_path(inFd, dup_fd);
-        if (!p.empty() && !sniffed_ok) {
+        if (!sniffed_ok && fd_is_seekable_regular(inFd)) {
             /* A seekable regular file the fd sniff already rejected:
              * sniffing the same bytes again cannot identify them as
              * a CIA/NCSD, so refuse here rather than staging a copy
              * (a bare NCCH never reaches this branch -- the
-             * container gate above refused it). */
-            close(dup_fd);
+             * container gate above refused it). Decided on
+             * seekability alone, not on try_fd_path's reopenable
+             * path: a seekable fd whose /proc/self/fd path will not
+             * reopen still had an authoritative pread sniff, and
+             * staging it whole would only relearn the verdict at
+             * multi-gigabyte cost. Only a pipe (not seekable
+             * regular) stages below to be sniffed. */
+            if (dup_fd >= 0) close(dup_fd);
             emit_not_identified();
             return 12;
         }
@@ -977,10 +998,15 @@ jint decrypt_cia_impl(
             staged_fd.fd = open(input_path_for_tools.c_str(),
                                 O_RDONLY | O_LARGEFILE);
             if (staged_fd.fd >= 0) {
-                staged_ok = sniff_metadata_from_fd(staged_fd.fd, staged)
+                staged_ok = sniff_metadata_from_fd(staged_fd.fd, staged,
+                                                   true, &cancelled)
                          && staged.valid;
             }
         }
+        /* As at the fd sniff above: a cancel that aborted this
+         * sniff is the cancelled outcome (13), not the
+         * not-identified refusal below. */
+        if (!staged_ok && bail_if_cancelled()) return 13;
         if (!staged_ok) {
             emit_not_identified();
             return 12;
@@ -1581,10 +1607,14 @@ jobject preview_impl(
     jobject result = env->NewObject(cls, ctor);
     if (!result) return nullptr;
 
+    /* Through utf8_sanitised like every other string crossing to
+     * Kotlin: the SMDH title name is standard UTF-8 (4-byte
+     * supplementary sequences included), which NewStringUTF would
+     * reject verbatim, and any control in it must not ride along. */
     auto set_string = [&](const char *field, const std::string &val) {
         jfieldID f = env->GetFieldID(cls, field, "Ljava/lang/String;");
         if (!f) return;
-        jstring js = env->NewStringUTF(val.c_str());
+        jstring js = env->NewStringUTF(utf8_sanitised(val).c_str());
         env->SetObjectField(result, f, js);
         env->DeleteLocalRef(js);
     };
@@ -1650,7 +1680,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeCiaTileInfo(
     auto set_string = [&](const char *field, const std::string &val) {
         jfieldID f = env->GetFieldID(cls, field, "Ljava/lang/String;");
         if (!f) return;
-        jstring js = env->NewStringUTF(val.c_str());
+        jstring js = env->NewStringUTF(utf8_sanitised(val).c_str());
         env->SetObjectField(result, f, js);
         env->DeleteLocalRef(js);
     };

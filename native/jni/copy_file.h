@@ -152,19 +152,68 @@ inline bool wait_ready(int fd, short events, const CopyOptions &opts,
     }
 }
 
+/* Restores a saved fd flag word on scope exit: O_NONBLOCK lives on
+ * the shared open file description, so write_all's temporary
+ * non-blocking mode must give the caller's fd its flags back on
+ * every exit path, success or failure. */
+struct FdFlagsGuard {
+    int fd = -1;
+    int flags = 0;
+    bool active = false;
+    ~FdFlagsGuard() {
+        if (active) {
+            int rc = fcntl(fd, F_SETFL, flags);
+            (void)rc;
+        }
+    }
+};
+
 inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out,
                       const CopyOptions &opts = {}) {
+    /* With a cancelled hook the writes must be genuinely
+     * non-blocking for their duration, not just preceded by a
+     * readiness poll: a pipe write blocks until ALL requested bytes
+     * are accepted, so after accepting some of a chunk the kernel
+     * parks the writer inside write() and the poll-slice cancel
+     * check at the top of this loop (and in wait_ready) never runs
+     * again -- Stop would hang the job with the process mutex held.
+     * Save the fd's flags, set O_NONBLOCK, and let the loop below
+     * poll cancel-aware between slices, handling EAGAIN by polling
+     * again; the guard restores the saved flags on every exit. An
+     * fd already non-blocking keeps its mode (nothing to restore),
+     * and a hookless call keeps the plain blocking loop. Reads need
+     * no such guard: a pipe read returns what is available instead
+     * of waiting for the full request. */
+    FdFlagsGuard flags_guard;
+    bool nonblocking = false;
+    if (opts.cancelled) {
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
+            nonblocking = true;
+        } else if (flags >= 0
+                   && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+            flags_guard.fd = fd;
+            flags_guard.flags = flags;
+            flags_guard.active = true;
+            nonblocking = true;
+        }
+    }
     size_t written = 0;
     while (written < size) {
         /* A pipe-backed destination can stall a plain write the same
          * way a pipe-backed source stalls a read: wait cancel-aware
-         * (poll slices) when a cancelled hook exists. */
+         * (poll slices) when a cancelled hook exists. With
+         * O_NONBLOCK set above, that wait is also what an EAGAIN
+         * below loops back to, so Stop is always heard within one
+         * slice. */
         if (opts.cancelled
             && !wait_ready(fd, POLLOUT, opts, out, CopyPhase::Write)) {
             return false;
         }
         ssize_t n = write(fd, buf + written, size - written);
         if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && nonblocking && opts.cancelled
+            && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n == 0) { out.error = EIO; out.phase = CopyPhase::Write; return false; }
         if (n < 0) { out.error = errno; out.phase = CopyPhase::Write; return false; }
         written += (size_t)n;

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <string>
 
 /* DSiWare (TWL) titles carry bit 47 of the title id (the same test
@@ -44,8 +45,11 @@ struct SniffedMetadata {
     std::string title_id;
     // Decimal TMD title version for a CIA; empty for an NCSD (it has
     // no TMD -- makerom derives the version from the exheader
-    // remaster version) and for anything the sniff could not settle.
-    // Readers that display a version show an empty one as "0".
+    // remaster version), for a Simple CIA (also no TMD -- same
+    // derivation, so the field stays empty rather than a fabricated
+    // "0" that would pass makerom -ver 0 and suppress it) and for
+    // anything the sniff could not settle. Readers that display a
+    // version show an empty one as "0".
     std::string title_version;
     bool already_decrypted = false;
     bool valid = false;
@@ -96,7 +100,8 @@ struct SniffedMetadata {
 };
 
 bool sniff_metadata_from_fd(int fd, SniffedMetadata &out,
-                            bool want_needs_seed = true);
+                            bool want_needs_seed = true,
+                            const std::function<bool()> *cancelled = nullptr);
 
 /* sniff_metadata_from_fd at an explicit base offset: the same CIA
  * layout / NCSD / bare-NCCH branches, every read shifted by
@@ -115,10 +120,17 @@ bool sniff_metadata_from_fd(int fd, SniffedMetadata &out,
  * soon as already_decrypted is settled either way. Only a caller
  * that will never read needs_seed (the CiaProfileResult fields, the
  * lister enrichment above) may pass it; a caller carrying the value
- * into a seed fetch keeps the default. */
+ * into a seed fetch keeps the default. cancelled, when given, is
+ * polled once per CIA content in sniff_cia's walk (and between the
+ * container attempts): a crafted all-clear CIA with up to 65535
+ * contents otherwise preads every content header while the caller
+ * waits to stop. A poll that fires settles nothing: the sniff
+ * returns false with out reset, exactly like a failed sniff, and
+ * the caller re-checks its own token at its next poll point. */
 bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
                               uint64_t length, SniffedMetadata &out,
-                              bool want_needs_seed = true);
+                              bool want_needs_seed = true,
+                              const std::function<bool()> *cancelled = nullptr);
 
 /* FD twin of sniff_cia_twl_prefix: settles the DSiWare (TWL) question
  * from the CIA header/TMD layout alone (title id/version, bit 47), so

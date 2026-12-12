@@ -33,8 +33,8 @@
  * lister serializes likewise but polls its own per-call token
  * (jni_util.h CancelPoller: the caller job's cancellation,
  * never g_cancel, so a running job's stop cannot abort an
- * uncancelled list queued behind it on the mutex) in the walk
- * and between enrichment sniffs;
+ * uncancelled list queued behind it on the mutex) in the walk,
+ * between enrichment sniffs and inside them (per CIA content);
  * nativeIsBundlePrefix
  * does neither -- it touches no shared state, like the other
  * prefix tests (cancel_flag.h). None of them clears the flag
@@ -526,7 +526,7 @@ jobject list_bundle_result(JNIEnv *env, jint inFd, jobject jListCancel) {
      * would read that job's stop -- or a stale flag a cancelled
      * job left set -- as this pick's own cancellation. */
     CancelPoller list_cancel = cancel_poller(env, jListCancel);
-    auto cancelled = [&]() -> bool {
+    std::function<bool()> cancelled = [&]() -> bool {
         return list_cancel.cancelled();
     };
     int rc = bundle_list_fd(inFd, (uint64_t)st.st_size, listed,
@@ -558,9 +558,12 @@ jobject list_bundle_result(JNIEnv *env, jint inFd, jobject jListCancel) {
     std::vector<bool> decrypted, is_twls;
     names.reserve(listed.size());
     for (const BundleListEntry &entry : listed) {
-        /* Between enrichment sniffs is enough to bound how long a
-         * stop waits behind the list: the walk above already
-         * polled per header, and a CIA sniff here is the slow part. */
+        /* The between-entries poll bounds this enrichment loop
+         * itself (the walk above already polled per header); the
+         * sniff's own per-content poll (passed below) bounds one
+         * crafted CIA whose up-to-65535 content headers would
+         * otherwise pread to the end of its walk under
+         * g_process_mutex. */
         if (cancelled()) {
             if (!set_bundle_int_field(env, cls, result, "error", "I",
                                       BUNDLE_CANCELLED)) {
@@ -591,7 +594,7 @@ jobject list_bundle_result(JNIEnv *env, jint inFd, jobject jListCancel) {
              * verdict nobody reads would walk every content header
              * of an all-clear encrypted CIA under g_process_mutex. */
             if (sniff_metadata_at_offset(inFd, entry.offset, entry.size,
-                                         sniff, false)
+                                         sniff, false, &cancelled)
                 && sniff.valid) {
                 title_ids.push_back(sniff.title_id);
                 kinds.push_back(kind_to_suffix(
