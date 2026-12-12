@@ -14,6 +14,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
@@ -37,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -55,6 +58,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -384,6 +389,76 @@ private fun TopBarOverflowMenu(onSettings: () -> Unit, onAbout: () -> Unit, onSa
     }
 }
 
+// The one view button a narrow top bar shows instead of the two
+// tabs (MainTabTopBar), immediately left of the overflow button:
+// the active view's name on a full-height button, opening a
+// dropdown with Decrypt and Bundle as mutually exclusive items,
+// the active one carrying the check. Choosing the active view
+// only closes the menu -- onTab is not called, so the view is
+// neither reloaded nor reset; choosing the other view switches
+// tab, and each tab keeps its own ViewModel state (picked files,
+// log, running job) across the switch.
+@Composable
+private fun TopBarViewSwitcher(tab: PackTab, onTab: (PackTab) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        TextButton(
+            onClick = { expanded = true },
+            modifier = Modifier.height(48.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp),
+        ) {
+            Text(
+                text = stringResource(
+                    if (tab == PackTab.Decrypt) R.string.tab_decrypt else R.string.tab_pack,
+                ),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.tab_decrypt)) },
+                leadingIcon = {
+                    if (tab == PackTab.Decrypt) {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    } else {
+                        Spacer(Modifier.size(20.dp))
+                    }
+                },
+                modifier = Modifier.semantics { selected = tab == PackTab.Decrypt },
+                onClick = {
+                    expanded = false
+                    if (tab != PackTab.Decrypt) onTab(PackTab.Decrypt)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.tab_pack)) },
+                leadingIcon = {
+                    if (tab == PackTab.Pack) {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    } else {
+                        Spacer(Modifier.size(20.dp))
+                    }
+                },
+                modifier = Modifier.semantics { selected = tab == PackTab.Pack },
+                onClick = {
+                    expanded = false
+                    if (tab != PackTab.Pack) onTab(PackTab.Pack)
+                },
+            )
+        }
+    }
+}
+
 // Shorter than the 64dp Material default: the landscape handheld
 // screen has little height to spare.
 private val TOP_BAR_HEIGHT = 48.dp
@@ -434,13 +509,18 @@ internal fun MainTabTopBar(
         saveLogLauncher.launch("cia3dsnds-log-$ts.txt")
     }
     // Under 380dp of bar width the three actions collapse into
-    // the one overflow button (TopBarOverflowMenu), leaving the
-    // title the rest of the bar beside that single button: at
-    // 320dp the text slot is 320-16-28-10-48 = 218dp for ~138dp
-    // of titleMedium glyphs at font scale 1.0 (~179dp at 1.3),
-    // so the full title and the 28dp logo stay at every width
-    // instead of shrinking, and the one-line ellipsis stays as
-    // the safety net for larger font scales. At 380dp and above
+    // the one overflow button (TopBarOverflowMenu) and the two
+    // tabs into the one view button beside it
+    // (TopBarViewSwitcher), leaving the title the rest of the
+    // bar beside those two buttons: at 320dp the title text
+    // slot runs from ~54dp to ~202dp (after the logo, before the
+    // view button), ~148dp for ~142dp of titleMedium glyphs at
+    // font scale 1.0, so the full title and the 28dp logo stay
+    // at every width instead of shrinking, and the one-line
+    // ellipsis stays as the safety net for larger font scales
+    // (at 1.3 the glyphs are ~184dp and the title ellipsizes;
+    // an icon-only view button would leave ~170dp, still short,
+    // while hiding which view is active). At 380dp and above
     // — landscape included, since it is the bar's width that
     // counts — the title and the separate icons stay exactly as
     // they are. Keyed on the bar's own width, not the screen's,
@@ -466,63 +546,64 @@ internal fun MainTabTopBar(
             },
             expandedHeight = TOP_BAR_HEIGHT,
             actions = {
-                // Material3 Tab: proper tab semantics (role, selected,
-                // position) for accessibility, standalone in the
-                // actions row. No underline: a standalone Tab draws
-                // none (the indicator belongs to TabRow), which is
-                // what the 48dp bar needs. A Tab sizes to the width
-                // its parent offers (TabRow divides its row between
-                // tabs), so standalone it must be pinned to its
-                // content width, or the first tab takes the whole
-                // actions row and pushes the title, the other tab
-                // and the icons off screen.
-                Tab(
-                    selected = tab == PackTab.Decrypt,
-                    onClick = { onTab(PackTab.Decrypt) },
-                    modifier = Modifier.width(IntrinsicSize.Max).height(40.dp),
-                    text = {
-                        Text(
-                            text = stringResource(R.string.tab_decrypt),
-                            fontWeight = if (tab == PackTab.Decrypt) {
-                                FontWeight.SemiBold
-                            } else {
-                                FontWeight.Normal
-                            },
-                            color = if (tab == PackTab.Decrypt) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                    },
-                )
-                Tab(
-                    selected = tab == PackTab.Pack,
-                    onClick = { onTab(PackTab.Pack) },
-                    modifier = Modifier.width(IntrinsicSize.Max).height(40.dp),
-                    text = {
-                        Text(
-                            text = stringResource(R.string.tab_pack),
-                            fontWeight = if (tab == PackTab.Pack) {
-                                FontWeight.SemiBold
-                            } else {
-                                FontWeight.Normal
-                            },
-                            color = if (tab == PackTab.Pack) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                    },
-                )
                 if (compactTitle) {
+                    TopBarViewSwitcher(tab = tab, onTab = onTab)
                     TopBarOverflowMenu(
                         onSettings = onSettings,
                         onAbout = onAbout,
                         onSaveLog = onSaveLog,
                     )
                 } else {
+                    // Material3 Tab: proper tab semantics (role, selected,
+                    // position) for accessibility, standalone in the
+                    // actions row. No underline: a standalone Tab draws
+                    // none (the indicator belongs to TabRow), which is
+                    // what the 48dp bar needs. A Tab sizes to the width
+                    // its parent offers (TabRow divides its row between
+                    // tabs), so standalone it must be pinned to its
+                    // content width, or the first tab takes the whole
+                    // actions row and pushes the title, the other tab
+                    // and the icons off screen.
+                    Tab(
+                        selected = tab == PackTab.Decrypt,
+                        onClick = { onTab(PackTab.Decrypt) },
+                        modifier = Modifier.width(IntrinsicSize.Max).height(40.dp),
+                        text = {
+                            Text(
+                                text = stringResource(R.string.tab_decrypt),
+                                fontWeight = if (tab == PackTab.Decrypt) {
+                                    FontWeight.SemiBold
+                                } else {
+                                    FontWeight.Normal
+                                },
+                                color = if (tab == PackTab.Decrypt) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        },
+                    )
+                    Tab(
+                        selected = tab == PackTab.Pack,
+                        onClick = { onTab(PackTab.Pack) },
+                        modifier = Modifier.width(IntrinsicSize.Max).height(40.dp),
+                        text = {
+                            Text(
+                                text = stringResource(R.string.tab_pack),
+                                fontWeight = if (tab == PackTab.Pack) {
+                                    FontWeight.SemiBold
+                                } else {
+                                    FontWeight.Normal
+                                },
+                                color = if (tab == PackTab.Pack) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        },
+                    )
                     IconButton(onClick = onSettings) {
                         Icon(
                             imageVector = Icons.Filled.Settings,
