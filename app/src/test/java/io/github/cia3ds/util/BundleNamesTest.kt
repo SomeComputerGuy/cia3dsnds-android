@@ -167,6 +167,16 @@ class BundleNamesTest {
         assertEquals("A_B.bcci", suggestedBundleFileName("A/B", "BCCI"))
         assertEquals("bundle.bcci", suggestedBundleFileName(" .. ", "bcci"))
         assertEquals("bundle.bcxi", suggestedBundleFileName("", "bcxi"))
+        // The whole suggestion fits 255 UTF-8 bytes, extension
+        // included, cutting only the stem on a character boundary.
+        assertEquals(
+            "a".repeat(250) + ".bcci",
+            suggestedBundleFileName("a".repeat(300), "bcci"),
+        )
+        assertEquals(
+            "é".repeat(125) + ".bcci",
+            suggestedBundleFileName("é".repeat(200), "bcci"),
+        )
     }
 
     @Test

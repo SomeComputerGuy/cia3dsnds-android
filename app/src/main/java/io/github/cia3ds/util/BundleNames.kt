@@ -103,7 +103,14 @@ fun suggestedBundleFileName(displayStem: String, extension: String): String {
         .trim('.')
         .trim()
         .trim('.')
-    return "${stem.ifBlank { "bundle" }}.$ext"
+    // The whole suggestion (stem + extension) fits the 255 UTF-8
+    // byte provider limit, like sanitizeArchiveEntryName: a
+    // max-length provider stem swapping .cci for .bcci must not
+    // push the suggestion past it and fail at CreateDocument.
+    val cleanStem = stem.ifBlank { "bundle" }
+    val suffix = ".$ext"
+    val stemBudget = 255 - suffix.toByteArray(Charsets.UTF_8).size
+    return truncateUtf8(cleanStem, stemBudget.coerceAtLeast(0)) + suffix
 }
 
 // The file name an unpacked entry is written under in the chosen
