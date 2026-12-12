@@ -10,6 +10,7 @@
  * extracted to its SRL first (twl_cia.cpp) and then handled exactly
  * like that cart dump. */
 #include <jni.h>
+#include <android/log.h>
 
 #include <algorithm>
 #include <atomic>
@@ -438,8 +439,16 @@ jobject make_info_result_from_twl_srl(JNIEnv *env,
 
 } // namespace
 
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
+/* The five entry bodies, factored out of their JNI entries so each
+ * entry runs under catch(...): an exception escaping across JNI (a
+ * bad_alloc from a staging copy's buffer or a sniff's string/vector
+ * growth) aborts the process, so the thin entries settle any escape
+ * as the entry's ordinary failure result instead -- the
+ * cia3ds_jni.cpp/bundle_jni.cpp shape. nativeNdsInfo's failure shape
+ * is a failed NdsInfoResult, never nullptr: null is the settled
+ * not-NDS verdict its callers cache and dispatch on. */
+
+static jobject nds_info_impl(
     JNIEnv *env, jobject /*thiz*/, jint inFd, jstring jTmpDir,
     jobject jSniffCancel) {
     /* A DSiWare (TWL) CIA reports the info of the SRL inside it, like
@@ -566,8 +575,21 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
     }
 }
 
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeIsTwlCia(
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
+    JNIEnv *env, jobject thiz, jint inFd, jstring jTmpDir,
+    jobject jSniffCancel) {
+    try {
+        return nds_info_impl(env, thiz, inFd, jTmpDir, jSniffCancel);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeNdsInfo: exception escaped");
+        return make_failed_nds_info_result(env);
+    }
+}
+
+static jint is_twl_cia_impl(
     JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
     /* TWL test on a CIA prefix (see sniff_cia_twl_prefix): lets the UI
      * tell a DSiWare entry from a plain 3DS one without extracting the
@@ -583,8 +605,20 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeIsTwlCia(
     return twl == -2 ? -1 : twl;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeIsNdsRomPrefix(
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeIsTwlCia(
+    JNIEnv *env, jobject thiz, jbyteArray jPrefix) {
+    try {
+        return is_twl_cia_impl(env, thiz, jPrefix);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeIsTwlCia: exception escaped");
+        return -1;
+    }
+}
+
+static jboolean is_nds_rom_prefix_impl(
     JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
     /* Header-only ROM test on a file prefix (nds_looks_like_rom_header):
      * lets the UI pick a save-as name template without sniffing the
@@ -595,8 +629,20 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeIsNdsRomPrefix(
                                      (size_t)prefix.len) ? JNI_TRUE : JNI_FALSE;
 }
 
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeNdsTileInfo(
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeIsNdsRomPrefix(
+    JNIEnv *env, jobject thiz, jbyteArray jPrefix) {
+    try {
+        return is_nds_rom_prefix_impl(env, thiz, jPrefix);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeIsNdsRomPrefix: exception escaped");
+        return JNI_FALSE;
+    }
+}
+
+static jobject nds_tile_info_impl(
     JNIEnv *env, jobject /*thiz*/, jbyteArray jHeader, jbyteArray jBanner) {
     /* Display-only tile info from an archive entry's retained header
      * and banner bytes (nds_info_from_header_banner): the same
@@ -632,8 +678,20 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsTileInfo(
                                 info.has_banner_icon, false);
 }
 
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeNdsTileInfo(
+    JNIEnv *env, jobject thiz, jbyteArray jHeader, jbyteArray jBanner) {
+    try {
+        return nds_tile_info_impl(env, thiz, jHeader, jBanner);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeNdsTileInfo: exception escaped");
+        return make_failed_nds_info_result(env);
+    }
+}
+
+static jint process_nds_impl(
     JNIEnv *env, jobject /*thiz*/,
     jint inFd, jint outFd,
     jstring jTmpDir, jstring jOriginalName, jint ops, jlong inputSizeHint,
@@ -1005,9 +1063,14 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
          * family/title/gamecode the log and META lines report, the
          * file/used/trim sizes check_complete judged, and the
          * secure state and unitcode behind them. A mismatch -- or a
-         * re-sniff that no longer settles as a ROM at all -- is the
+         * re-sniff settling as Twl/NotRom/Truncated -- is the
          * input changing while copying: rc 23, and Kotlin deletes
-         * the .part output on failure. A cancelled re-sniff returns
+         * the .part output on failure. An IoError is not a changed
+         * input but an unreadable one (the provider fd died in the
+         * gap after a verified-size copy): it routes through
+         * reject_input_kind like every other process edge, rc 22
+         * with the sniff's errno, instead of blaming the change.
+         * A cancelled re-sniff returns
          * 13 like every other leg. Every other path checks the bytes
          * it processes (the staged re-sniff, the extracted SRL, the
          * core's header snapshot); this closes the direct copy the
@@ -1016,6 +1079,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         if (in.kind == InputKind::Cancelled || cancelled()) {
             sink.emit("Cancelled by user.");
             return 13;
+        }
+        if (in.kind == InputKind::IoError) {
+            return reject_input_kind(sink, in.kind, false, in.io_errno);
         }
         const NdsInfo &now = in.info;
         if (in.kind != InputKind::Rom || now.family != info.family ||
@@ -1032,4 +1098,22 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
 
     progress.post(100, "Done");
     return 0;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
+    JNIEnv *env, jobject thiz,
+    jint inFd, jint outFd,
+    jstring jTmpDir, jstring jOriginalName, jint ops, jlong inputSizeHint,
+    jobject progressCallback, jobject logCallback) {
+    try {
+        return process_nds_impl(env, thiz, inFd, outFd, jTmpDir,
+                                jOriginalName, ops, inputSizeHint,
+                                progressCallback, logCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeProcessNds: exception escaped");
+        return 22;
+    }
 }
