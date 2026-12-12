@@ -403,6 +403,7 @@ bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
 bool splice_region(const std::string &part_path,
                    uint64_t dst_offset,
                    const std::string &src_path,
+                   uint64_t len,
                    const CopyOptions &opts = {}) {
     int src = open(src_path.c_str(), O_RDONLY | O_LARGEFILE | O_CLOEXEC);
     if (src < 0) return false;
@@ -410,13 +411,17 @@ bool splice_region(const std::string &part_path,
     if (dst < 0) { close(src); return false; }
     /* Scratch partition file we own: position it at the splice offset,
      * then stream sequentially (the shared helper never seeks its
-     * destination). No flush: the file lives in the work dir and is
-     * deleted with it. */
+     * destination). Exactly len bytes are copied -- the caller
+     * validated [dst_offset, dst_offset+len) against the partition
+     * and capped len at the region's declared size, so a splice can
+     * never write past its region. No flush: the file lives in the
+     * work dir and is deleted with it. */
     if (lseek(dst, (off_t)dst_offset, SEEK_SET) == (off_t)-1) {
         close(src); close(dst); return false;
     }
     CopyOutcome out;
-    bool ok = copy_fd_to_fd(src, dst, out, opts);
+    out.total = len;
+    bool ok = copy_range_to_fd(src, 0, len, dst, out, opts);
     close(src);
     close(dst);
     return ok;
@@ -453,11 +458,39 @@ bool read_ncch_regions(const Partition &part, NcchRegions &out) {
     uint32_t romfs_blk_off    = rd_u32(0x1B0);
     uint32_t romfs_blk_size   = rd_u32(0x1B4);
     out.exhdr_off  = 0x200;
-    out.exhdr_size = exhdr_size_field;
+    /* The splice extent ctrtool extracts is the NCCH field plus the
+     * 0x400-byte AccessDescriptor that follows the ExtendedHeader
+     * (ctrtool NcchProcess::determineRegionLayout: size =
+     * exhdr_size + sizeof(AccessDescriptor)); a zero field means no
+     * exheader region at all. */
+    out.exhdr_size = exhdr_size_field ? (uint64_t)exhdr_size_field + 0x400ULL : 0;
     out.exefs_off  = (uint64_t)exefs_blk_off * 0x200ULL;
     out.exefs_size = (uint64_t)exefs_blk_size * 0x200ULL;
     out.romfs_off  = (uint64_t)romfs_blk_off * 0x200ULL;
     out.romfs_size = (uint64_t)romfs_blk_size * 0x200ULL;
+    /* Every field above is untrusted input: reject regions that lie
+     * outside the partition file or overlap each other, so the
+     * parallel splices below are provably confined to their own
+     * declared extents. Zero-size regions (absent) are exempt. The
+     * offset+size <= part_size form keeps each check overflow-safe
+     * (extents are u32-derived and their sums were just bounded by
+     * the partition size). */
+    {
+        struct stat part_st;
+        if (stat(part.path.c_str(), &part_st) != 0 || part_st.st_size < 0) return false;
+        const uint64_t part_size = (uint64_t)part_st.st_size;
+        const uint64_t offs[3] = {out.exhdr_off, out.exefs_off, out.romfs_off};
+        const uint64_t sizes[3] = {out.exhdr_size, out.exefs_size, out.romfs_size};
+        for (int i = 0; i < 3; ++i) {
+            if (sizes[i] > 0 && (offs[i] > part_size || sizes[i] > part_size - offs[i])) return false;
+        }
+        for (int i = 0; i < 3; ++i) {
+            for (int j = i + 1; j < 3; ++j) {
+                if (sizes[i] == 0 || sizes[j] == 0) continue;
+                if (offs[i] < offs[j] + sizes[j] && offs[j] < offs[i] + sizes[i]) return false;
+            }
+        }
+    }
     for (int i = 0; i < 16; ++i) {
         snprintf(&out.hdr_hex_0[i*2], 3, "%02x", hdr[i]);
         snprintf(&out.hdr_hex_100[i*2], 3, "%02x", hdr[0x100 + i]);
@@ -567,13 +600,23 @@ std::string smdh_title_utf8(const uint8_t *title_struct) {
     for (size_t i = 0; i < kSmdhShortLen; ++i) {
         uint32_t c = (uint32_t)title_struct[i * 2] | ((uint32_t)title_struct[i * 2 + 1] << 8);
         if (c == 0) break;
-        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < kSmdhShortLen) {
-            uint32_t lo = (uint32_t)title_struct[(i + 1) * 2]
-                        | ((uint32_t)title_struct[(i + 1) * 2 + 1] << 8);
-            if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
-                ++i;
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            bool paired = false;
+            if (i + 1 < kSmdhShortLen) {
+                uint32_t lo = (uint32_t)title_struct[(i + 1) * 2]
+                            | ((uint32_t)title_struct[(i + 1) * 2 + 1] << 8);
+                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                    c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+                    ++i;
+                    paired = true;
+                }
             }
+            /* An unpaired surrogate must not reach NewStringUTF as
+             * CESU-8: encode it as U+FFFD like any other invalid
+             * scalar. */
+            if (!paired) c = 0xFFFD;
+        } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            c = 0xFFFD;
         }
         if (c < 0x80) {
             out.push_back((char)c);
@@ -1087,43 +1130,51 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         struct SpliceJob {
             bool needed = false;
             uint64_t dst_offset = 0;
+            uint64_t copy_len = 0;
             std::string src_path;
             const char *region_name = "";
         };
         std::array<SpliceJob, 3> jobs;
         struct stat st;
-        if (reg.exhdr_size > 0) {
-            if (stat(eh_path.c_str(), &st) != 0) {
-                sink.emitf("ERR: ctrtool reported success but the exheader region file is missing (%s).",
-                           eh_path.c_str());
+        /* A region file larger than its declared extent is refused
+         * outright: the NCCH header (validated in-bounds and
+         * disjoint in read_ncch_regions) caps every splice, so
+         * ctrtool output can never write past offset+declared. A
+         * file at exactly the declared size is the norm; a shorter
+         * one (ctrtool's proto-format exheader, a padded ExeFS)
+         * splices in full, as before. */
+        auto check_region_file = [&](const char *path, uint64_t declared,
+                                     uint64_t dst_offset,
+                                     const char *region_name) -> bool {
+            if (stat(path, &st) != 0) {
+                sink.emitf("ERR: ctrtool reported success but the %s region file is missing (%s).",
+                           region_name, path);
                 emit_region_help();
-                return 9;
+                return false;
             }
-            sink.emitf("  splicing exheader (%lld bytes) -> 0x%llx",
-                       (long long)st.st_size, (unsigned long long)reg.exhdr_off);
-            jobs[0] = { true, reg.exhdr_off, eh_path, "exheader" };
+            if (st.st_size < 0 || (uint64_t)st.st_size > declared) {
+                sink.emitf("ERR: ctrtool wrote %lld bytes for the %s region, more than the %llu declared in the NCCH header (%s).",
+                           (long long)st.st_size, region_name,
+                           (unsigned long long)declared, path);
+                emit_region_help();
+                return false;
+            }
+            sink.emitf("  splicing %s (%lld bytes) -> 0x%llx",
+                       region_name, (long long)st.st_size,
+                       (unsigned long long)dst_offset);
+            return true;
+        };
+        if (reg.exhdr_size > 0) {
+            if (!check_region_file(eh_path.c_str(), reg.exhdr_size, reg.exhdr_off, "exheader")) return 9;
+            jobs[0] = { true, reg.exhdr_off, (uint64_t)st.st_size, eh_path, "exheader" };
         }
         if (reg.exefs_size > 0) {
-            if (stat(ef_path.c_str(), &st) != 0) {
-                sink.emitf("ERR: ctrtool reported success but the exefs region file is missing (%s).",
-                           ef_path.c_str());
-                emit_region_help();
-                return 9;
-            }
-            sink.emitf("  splicing exefs (%lld bytes) -> 0x%llx",
-                       (long long)st.st_size, (unsigned long long)reg.exefs_off);
-            jobs[1] = { true, reg.exefs_off, ef_path, "exefs" };
+            if (!check_region_file(ef_path.c_str(), reg.exefs_size, reg.exefs_off, "exefs")) return 9;
+            jobs[1] = { true, reg.exefs_off, (uint64_t)st.st_size, ef_path, "exefs" };
         }
         if (reg.romfs_size > 0) {
-            if (stat(rf_path.c_str(), &st) != 0) {
-                sink.emitf("ERR: ctrtool reported success but the romfs region file is missing (%s).",
-                           rf_path.c_str());
-                emit_region_help();
-                return 9;
-            }
-            sink.emitf("  splicing romfs (%lld bytes) -> 0x%llx",
-                       (long long)st.st_size, (unsigned long long)reg.romfs_off);
-            jobs[2] = { true, reg.romfs_off, rf_path, "romfs" };
+            if (!check_region_file(rf_path.c_str(), reg.romfs_size, reg.romfs_off, "romfs")) return 9;
+            jobs[2] = { true, reg.romfs_off, (uint64_t)st.st_size, rf_path, "romfs" };
         }
 
         CopyOptions splice_opts;
@@ -1133,7 +1184,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         for (int i = 0; i < 3; ++i) {
             if (!jobs[i].needed) continue;
             threads[i] = std::thread([&, i]() {
-                results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path, splice_opts);
+                results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path, jobs[i].copy_len, splice_opts);
             });
         }
         for (auto &t : threads) if (t.joinable()) t.join();

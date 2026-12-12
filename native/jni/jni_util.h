@@ -23,6 +23,52 @@
  * and log callbacks, jstring conversion, and the staging-dir helpers.
  * Kept here so a fix to any of it lands once, in both entry points. */
 
+/* Replace every invalid UTF-8 sequence with '?' so NewStringUTF
+ * accepts the result: tool output can carry arbitrary bytes (a
+ * Latin-1 filename in an error message), and one bad sequence used
+ * to make the whole line fail and vanish. Valid UTF-8 -- including
+ * 4-byte sequences -- passes through unchanged; overlong forms,
+ * surrogate code points and values past U+10FFFF count as invalid.
+ * Each invalid byte becomes one '?'. */
+inline std::string utf8_sanitised(const std::string &text) {
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x80) {
+            out.push_back((char)c);
+            ++i;
+            continue;
+        }
+        size_t len;
+        uint32_t cp;
+        uint32_t min_cp;
+        if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; min_cp = 0x80; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; min_cp = 0x800; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; min_cp = 0x10000; }
+        else { out.push_back('?'); ++i; continue; }
+        bool valid = i + len <= text.size();
+        for (size_t k = 1; valid && k < len; ++k) {
+            unsigned char cc = (unsigned char)text[i + k];
+            if ((cc & 0xC0) != 0x80) { valid = false; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (valid && (cp < min_cp || cp > 0x10FFFF
+                      || (cp >= 0xD800 && cp <= 0xDFFF))) {
+            valid = false;
+        }
+        if (!valid) {
+            out.push_back('?');
+            ++i;
+            continue;
+        }
+        out.append(text, i, len);
+        i += len;
+    }
+    return out;
+}
+
 struct ProgressReporter {
     JNIEnv *env;
     jobject callback;
@@ -30,7 +76,7 @@ struct ProgressReporter {
 
     void post(int percent, const std::string &msg) const {
         if (!callback || !onProgress) return;
-        jstring jmsg = env->NewStringUTF(msg.c_str());
+        jstring jmsg = env->NewStringUTF(utf8_sanitised(msg).c_str());
         if (!jmsg) {
             if (env->ExceptionCheck()) env->ExceptionClear();
             return;
@@ -81,7 +127,7 @@ struct LogSink : Log {
     void emit(const std::string &line) const override {
         __android_log_print(ANDROID_LOG_INFO, "cia3ds-jni", "%s", line.c_str());
         if (!callback || !onLine) return;
-        jstring jline = env->NewStringUTF(line.c_str());
+        jstring jline = env->NewStringUTF(utf8_sanitised(line).c_str());
         if (!jline) {
             if (env->ExceptionCheck()) env->ExceptionClear();
             return;
