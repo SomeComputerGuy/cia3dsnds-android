@@ -4519,7 +4519,6 @@ private fun NdsFormatRow(
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
         ) {
             NdsOutputFormat.entries.filter { !it.trimmed }.forEach { f ->
                 FilterChip(
