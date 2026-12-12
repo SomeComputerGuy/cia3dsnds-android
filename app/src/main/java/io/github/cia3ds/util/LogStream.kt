@@ -48,6 +48,29 @@ object LogStream {
     private val uiLinesLaunched = AtomicInteger(0)
     private val uiLinesCompleted = AtomicInteger(0)
 
+    // The job generation queued UI lines belong to, stamped
+    // synchronously in appendUiLine (before the line is launched)
+    // and checked when the queued write runs. start/stop bump it
+    // -- under the lock, with boundaryPending set -- before they
+    // drain, which closes the drain window the counts alone left
+    // open: a line queued after a boundary's drain had already
+    // judged itself done but before the boundary took the lock
+    // used to run against the replaced writer (lost to the
+    // truncate) or under the next job's header. Now a line queued
+    // during a boundary (current generation, boundary pending)
+    // is buffered and flushed after the boundary's header/close,
+    // a previous generation's line running during the drain
+    // writes to the writer it was queued for as before, and a
+    // previous generation's line arriving only after its boundary
+    // finished (the stamp/increment race) is dropped and logged
+    // instead of landing under the next job's header. Both fields
+    // are guarded by this object's lock (the stamp is an atomic
+    // read); boundaries are the service job thread's own
+    // start/stop calls, never concurrent with each other.
+    private val jobGeneration = AtomicInteger(0)
+    private var boundaryPending = false
+    private val bufferedBoundaryLines = mutableListOf<Pair<Context, String>>()
+
     fun file(ctx: Context): File {
         val dir = ctx.cacheDir.resolve("decrypt-logs").apply { mkdirs() }
         return dir.resolve("current.log")
@@ -148,8 +171,14 @@ object LogStream {
     // identical lines instead of two readings taken moments apart.
     // Queued UI lines are drained before the truncate below, so a
     // line queued for the previous job lands in that job's log,
-    // never under this job's header (see appendUiLine).
+    // never under this job's header (see appendUiLine). The
+    // generation is bumped and the boundary marked pending before
+    // the drain, so a line queued during the drain (for this new
+    // job) is buffered by its queued write and flushed after the
+    // header below instead of racing the truncate (see
+    // jobGeneration).
     fun start(ctx: Context, header: List<String>) {
+        beginBoundary()
         drainUiLines()
         synchronized(this) {
             // Rotate the previous process's log aside before the
@@ -190,6 +219,8 @@ object LogStream {
                 // loss to the file is explicit (see the Log.e above).
                 header.forEach { line -> Log.e(TAG, oneLine(line)) }
             }
+            boundaryPending = false
+            flushBufferedBoundaryLinesLocked()
         }
     }
 
@@ -269,12 +300,21 @@ object LogStream {
     // until launched == completed (see drainUiLines), so a line
     // queued while a boundary's drain is already running extends
     // that drain instead of slipping past its barrier and
-    // writing against the next job.
+    // writing against the next job. The job generation is stamped
+    // here too, synchronously and before the launch (see
+    // jobGeneration): the drain counts alone cannot tell a line
+    // queued just after the drain's last check from one queued
+    // before the boundary, but the stamp can -- the boundary
+    // bumps it before draining, so a line queued during the
+    // boundary carries the new job's generation and its queued
+    // write buffers it until the boundary has landed, instead of
+    // racing the truncate or the close.
     fun appendUiLine(ctx: Context, line: String) {
+        val generation = jobGeneration.get()
         uiLinesLaunched.incrementAndGet()
         uiLineScope.launch {
             try {
-                writeUiLine(ctx, line)
+                writeUiLine(ctx, line, generation)
             } finally {
                 uiLinesCompleted.incrementAndGet()
             }
@@ -305,8 +345,58 @@ object LogStream {
         }
     }
 
+    // Marks a job boundary (start/stop) pending and moves to its
+    // generation, before the drain: lines queued from here carry
+    // the new generation and buffer in writeUiLine until the
+    // boundary lands (see jobGeneration).
+    private fun beginBoundary() {
+        synchronized(this) {
+            jobGeneration.incrementAndGet()
+            boundaryPending = true
+        }
+    }
+
+    // The queued write behind appendUiLine, generation-checked
+    // under the lock (see jobGeneration): a current-generation
+    // line arriving while its boundary is pending buffers until
+    // the boundary flushes it after the header/close; a previous
+    // generation's line during the drain writes to the writer it
+    // was queued for, as before; a previous generation's line
+    // arriving after its boundary finished is dropped and logged
+    // rather than written under the next job's header.
     @Synchronized
-    private fun writeUiLine(ctx: Context, line: String) {
+    private fun writeUiLine(ctx: Context, line: String, generation: Int) {
+        if (boundaryPending) {
+            if (generation == jobGeneration.get()) {
+                bufferedBoundaryLines.add(ctx to line)
+                return
+            }
+        } else if (generation != jobGeneration.get()) {
+            Log.e(
+                TAG,
+                "ERR: dropping UI log line queued for a previous job " +
+                    "after the log boundary: ${oneLine(line)}",
+            )
+            return
+        }
+        writeUiLineLocked(ctx, line)
+    }
+
+    // UI lines queued during a job boundary, written in queue
+    // order once the boundary has landed (after the new job's
+    // header in start, with no writer in stop, where they take
+    // the append-to-file branch like any post-job line). Call
+    // only with this object's lock held.
+    private fun flushBufferedBoundaryLinesLocked() {
+        if (bufferedBoundaryLines.isEmpty()) return
+        val lines = bufferedBoundaryLines.toList()
+        bufferedBoundaryLines.clear()
+        lines.forEach { (ctx, line) -> writeUiLineLocked(ctx, line) }
+    }
+
+    // One queued UI line against the writer/file live now. Call
+    // only with this object's lock held.
+    private fun writeUiLineLocked(ctx: Context, line: String) {
         val w = writer
         if (w != null) {
             // checkError(): PrintWriter swallows IO errors, so
@@ -345,12 +435,18 @@ object LogStream {
     // Queued UI lines are drained before the close below, so a
     // line queued for this job lands in its log file rather than
     // taking the append-to-file branch after the writer is gone
-    // (see appendUiLine).
+    // (see appendUiLine). The generation is bumped and the
+    // boundary marked pending before the drain, so a line queued
+    // during the drain buffers and flushes after the close
+    // instead of racing it (see jobGeneration).
     fun stop() {
+        beginBoundary()
         drainUiLines()
         synchronized(this) {
             runCatching { writer?.flush(); writer?.close() }
             writer = null
+            boundaryPending = false
+            flushBufferedBoundaryLinesLocked()
         }
     }
 }
