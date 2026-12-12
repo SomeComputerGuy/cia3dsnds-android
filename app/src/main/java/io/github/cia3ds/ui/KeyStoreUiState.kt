@@ -8,14 +8,15 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.Cia3ds
-import io.github.cia3ds.wiiu.DownloadErrorKind
-import io.github.cia3ds.wiiu.DownloadException
+import io.github.cia3ds.net.UrlAuth
+import io.github.cia3ds.net.UrlFetchErrorKind
+import io.github.cia3ds.net.UrlFetchException
+import io.github.cia3ds.net.fetchUrlBytes
 import io.github.cia3ds.wiiu.KeyFilesRead
 import io.github.cia3ds.wiiu.ParseResult
-import io.github.cia3ds.wiiu.UrlAuth
 import io.github.cia3ds.wiiu.WiiuKeyParser
 import io.github.cia3ds.wiiu.WiiuKeyStore
-import io.github.cia3ds.wiiu.downloadKeyText
+import io.github.cia3ds.wiiu.WiiuVaultParser
 import io.github.cia3ds.wiiu.readKeyFiles
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 
 // One result message from a key-store operation, handed from the
 // view model to whichever screen is composed when it lands.
@@ -78,7 +80,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     val downloadSucceeded: StateFlow<Boolean> = _downloadSucceeded.asStateFlow()
 
     // The running download, so its Cancel can stop it: cancelling
-    // the job disconnects the connection (see downloadKeyText),
+    // the job disconnects the connection (see fetchUrlBytes),
     // which is what unblocks a trickling server's read.
     private var downloadJob: Job? = null
 
@@ -186,20 +188,10 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                         ),
                     )
                 }
-                KeyFilesRead.TextTooLarge -> showMessage(
-                    appContext.getString(R.string.wiiu_key_file_too_large),
-                    isError = true,
-                )
-                KeyFilesRead.TooLarge -> showMessage(
-                    appContext.getString(R.string.wiiu_import_too_large),
-                    isError = true,
-                )
-                KeyFilesRead.Corrupt -> showMessage(
-                    appContext.getString(R.string.wiiu_vault_unreadable),
-                    isError = true,
-                )
-                KeyFilesRead.ReadFailed -> showMessage(
-                    appContext.getString(R.string.wiiu_key_file_read_failed),
+                else -> showMessage(
+                    keyFilesReadErrorText(read) ?: appContext.getString(
+                        R.string.wiiu_key_file_read_failed,
+                    ),
                     isError = true,
                 )
             }
@@ -227,14 +219,18 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // Downloads, parses and stores in this one coroutine. On
+    // Fetches, parses and stores in this one coroutine. The
+    // fetched bytes go to the same content-sniffing reader as
+    // the key-file picker (text, gzip and vault packages alike),
+    // capped at the vault import's own decompressed cap, so a
+    // download over that cap is refused before it is read. On
     // any failure the dialog stays up with its fields intact:
-    // urlError carries the message there (the typed download
-    // error mapped to a string, or
-    // the store-failure text when the download worked but the
-    // keys could not be saved). Only a stored download sets
-    // downloadSucceeded, which tells the dialog to close and
-    // clear. Cancellable via cancelDownload while it runs.
+    // urlError carries the message there (the typed fetch error
+    // mapped to a string, or the store-failure text when the
+    // download worked but the keys could not be saved). Only a
+    // stored download sets downloadSucceeded, which tells the
+    // dialog to close and clear. Cancellable via cancelDownload
+    // while it runs.
     fun downloadKeys(url: String, auth: UrlAuth) {
         _urlError.value = null
         val host = try {
@@ -250,17 +246,67 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         val job = launchOp {
             _downloading.value = true
             try {
-                val result = downloadKeyText(url, auth)
+                val result = fetchUrlBytes(
+                    appContext,
+                    url,
+                    auth,
+                    WiiuVaultParser.MAX_DECOMPRESSED_BYTES,
+                )
                 result.fold(
-                    onSuccess = { text ->
-                        val parsed = withContext(Dispatchers.IO) {
-                            WiiuKeyParser.parseText(text)
+                    onSuccess = { bytes ->
+                        val read = try {
+                            withContext(Dispatchers.IO) {
+                                readKeyFiles(
+                                    listOf(host to { ByteArrayInputStream(bytes) }),
+                                ) { encrypted, titleId ->
+                                    try {
+                                        Cia3ds.get(appContext)
+                                            .wiiuUnwrapTicketKey(encrypted, titleId)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Throwable) {
+                                        null
+                                    }
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            KeyFilesRead.ReadFailed
                         }
-                        if (addParsedKeys(parsed, host)) {
-                            _downloadSucceeded.value = true
-                        } else {
-                            _urlError.value =
-                                appContext.getString(R.string.wiiu_store_failed)
+                        when (read) {
+                            is KeyFilesRead.Success -> {
+                                val stored = try {
+                                    store.addAll(read.items)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    null
+                                }
+                                if (stored != null) {
+                                    showMessage(
+                                        formatAddResult(
+                                            appContext,
+                                            added = stored.added,
+                                            alreadyStored = stored.alreadyStored,
+                                            ignoredLines = read.ignoredLines,
+                                            ignoredEntries = read.ignoredEntries,
+                                            skippedPersonalized =
+                                                read.skippedPersonalized,
+                                        ),
+                                    )
+                                    _downloadSucceeded.value = true
+                                } else {
+                                    _urlError.value =
+                                        appContext.getString(R.string.wiiu_store_failed)
+                                }
+                            }
+                            else -> {
+                                _urlError.value = keyFilesReadErrorText(read)
+                                    ?: appContext.getString(
+                                        R.string.wiiu_key_file_read_failed,
+                                    )
+                            }
                         }
                     },
                     onFailure = { e ->
@@ -278,29 +324,46 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // The typed download error as a user string: one fixed text
+    // The typed fetch error as a user string: one fixed text
     // per kind, the HTTP code kept as a formatted argument. No
     // exception text ever reaches the screen.
     private fun downloadErrorText(e: Throwable): String {
-        val error = e as? DownloadException
+        val error = e as? UrlFetchException
             ?: return appContext.getString(R.string.wiiu_download_failed)
         return when (error.kind) {
-            DownloadErrorKind.NotHttps ->
+            UrlFetchErrorKind.NotHttps ->
                 appContext.getString(R.string.wiiu_https_only)
-            DownloadErrorKind.InvalidUrl ->
+            UrlFetchErrorKind.InvalidUrl ->
                 appContext.getString(R.string.wiiu_download_invalid_url)
-            DownloadErrorKind.RedirectNoLocation ->
+            UrlFetchErrorKind.Offline ->
+                appContext.getString(R.string.wiiu_download_offline)
+            UrlFetchErrorKind.RedirectNoLocation ->
                 appContext.getString(R.string.wiiu_download_redirect_no_location)
-            DownloadErrorKind.TooManyRedirects ->
+            UrlFetchErrorKind.TooManyRedirects ->
                 appContext.getString(R.string.wiiu_download_too_many_redirects)
-            DownloadErrorKind.TooLarge ->
+            UrlFetchErrorKind.TooLarge ->
                 appContext.getString(R.string.wiiu_download_too_large)
-            DownloadErrorKind.Http ->
+            UrlFetchErrorKind.Http ->
                 appContext.getString(R.string.wiiu_download_http_failed, error.httpCode)
-            DownloadErrorKind.Failed ->
+            UrlFetchErrorKind.Failed ->
                 appContext.getString(R.string.wiiu_download_failed)
         }
     }
+
+    // A failed key-file read as a user string, shared by the
+    // picker import and the URL import; null on success.
+    private fun keyFilesReadErrorText(read: KeyFilesRead): String? =
+        when (read) {
+            is KeyFilesRead.Success -> null
+            KeyFilesRead.TextTooLarge ->
+                appContext.getString(R.string.wiiu_key_file_too_large)
+            KeyFilesRead.TooLarge ->
+                appContext.getString(R.string.wiiu_import_too_large)
+            KeyFilesRead.Corrupt ->
+                appContext.getString(R.string.wiiu_vault_unreadable)
+            KeyFilesRead.ReadFailed ->
+                appContext.getString(R.string.wiiu_key_file_read_failed)
+        }
 
     // True when the keys were stored (and the success result
     // shown); false on a store failure, with no message sent —

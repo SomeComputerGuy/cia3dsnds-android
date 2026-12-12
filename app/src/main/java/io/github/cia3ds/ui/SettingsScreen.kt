@@ -52,7 +52,7 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.prefs.DEFAULT_OUTPUT_TEMPLATE
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.prefs.saveOutputTemplate
-import io.github.cia3ds.wiiu.UrlAuth
+import io.github.cia3ds.net.UrlAuth
 import io.github.cia3ds.wiiu.WiiuKeyStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext

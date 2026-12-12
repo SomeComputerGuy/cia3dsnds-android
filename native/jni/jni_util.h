@@ -150,46 +150,6 @@ inline LogSink log_sink(JNIEnv *env, jobject callback) {
     return sink;
 }
 
-struct SeedFetcher {
-    JNIEnv *env;
-    jobject callback;
-    jmethodID onFetch;
-
-    std::string fetch(const std::string &tid_hex) const {
-        std::string out;
-        if (!callback || !onFetch) return out;
-        jstring jtid = env->NewStringUTF(tid_hex.c_str());
-        if (!jtid) {
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            return out;
-        }
-        jbyteArray jbytes = (jbyteArray)env->CallObjectMethod(callback, onFetch, jtid);
-        env->DeleteLocalRef(jtid);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            if (jbytes) env->DeleteLocalRef(jbytes);
-            return out;
-        }
-        if (!jbytes) return out;
-        jsize n = env->GetArrayLength(jbytes);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            env->DeleteLocalRef(jbytes);
-            return out;
-        }
-        if (n > 0) {
-            out.resize((size_t)n);
-            env->GetByteArrayRegion(jbytes, 0, n, (jbyte *)out.data());
-            if (env->ExceptionCheck()) {
-                env->ExceptionClear();
-                out.clear();
-            }
-        }
-        env->DeleteLocalRef(jbytes);
-        return out;
-    }
-};
-
 /* Per-call sniff cancel token distinct from g_cancel (cancel_flag.h):
  * the sniff's own token polls the caller job's cancellation, never
  * g_cancel, so a cancelled sniff cannot poison a job queued behind
@@ -214,15 +174,6 @@ inline CancelPoller cancel_poller(JNIEnv *env, jobject callback) {
                                              "()Z");
     }
     return poller;
-}
-
-inline SeedFetcher seed_fetcher(JNIEnv *env, jobject callback) {
-    SeedFetcher fetcher{env, callback, nullptr};
-    if (callback) {
-        fetcher.onFetch = callback_method(env, callback, "onFetch",
-                                          "(Ljava/lang/String;)[B");
-    }
-    return fetcher;
 }
 
 inline bool make_dir_p(const std::string &path) {

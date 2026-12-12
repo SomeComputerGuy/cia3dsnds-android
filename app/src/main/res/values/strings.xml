@@ -391,6 +391,7 @@
     <string name="wiiu_download_invalid_url">Not a valid URL.</string>
     <string name="wiiu_download_redirect_no_location">Redirect without a location.</string>
     <string name="wiiu_download_too_many_redirects">Too many redirects.</string>
-    <string name="wiiu_download_too_large">Download too large (over 1 MiB).</string>
+    <string name="wiiu_download_too_large">Download too large.</string>
+    <string name="wiiu_download_offline">No connection. Check your network and try again.</string>
     <string name="wiiu_download_http_failed">Download failed (HTTP %1$d).</string>
 </resources>

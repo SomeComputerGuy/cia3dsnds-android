@@ -681,8 +681,8 @@ bool sniff_ncch(int fd, uint64_t base, uint64_t length,
     out.already_decrypted = (ncch[0x8F] & 0x04) != 0;
     /* The same byte's SeededAesKeyY bit (0x20), the bare NCCH's own
      * seed-crypto need -- without it the value stays at the -1
-     * unknown default and every caller pays the seeddb scan and
-     * CDN fallback for a seed this header says is not needed. A
+     * unknown default and every caller pays the seeddb scan
+     * for a seed this header says is not needed. A
      * want_needs_seed=false sniff assigns nothing. */
     if (want_needs_seed) {
         out.needs_seed = (ncch[0x8F] & 0x20) ? 1 : 0;
