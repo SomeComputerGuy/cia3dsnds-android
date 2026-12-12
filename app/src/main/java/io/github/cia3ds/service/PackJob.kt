@@ -48,16 +48,18 @@ data class PackPartRequest(
     val decryptFormat: OutputFormat?,
     val entryName: String,
     val producedExtension: String,
-    // A pipe-backed Direct input (measured at pick time, on IO):
-    // the job's Kotlin staging is skipped for a known-size part,
-    // so the native engine stages the pipe input itself beside
+    // A Direct input the engine will stage (measured at pick
+    // time, on IO -- a pipe-backed fd, or a regular fd whose
+    // /proc/self/fd path will not reopen): the job's Kotlin
+    // staging is skipped for a known-size part,
+    // so the native engine stages the input itself beside
     // its decrypt work dir -- a standing 1.0x copy the space
     // charges must carry for such a part when it decrypts (see
     // packPartCachePeak). A passthrough part never decrypts and
     // is appended from its resolved uri, so it is never staged
     // and charges no copy.
     // False for archive parts (their extract temp is the charged
-    // source temp) and for regular-file Direct parts.
+    // source temp) and for Direct parts read by fd unstaged.
     val inputNeedsStaging: Boolean = false,
 )
 

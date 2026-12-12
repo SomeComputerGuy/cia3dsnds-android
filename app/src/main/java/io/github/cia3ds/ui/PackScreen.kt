@@ -354,6 +354,25 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     private fun slotById(id: Int): PackSlotState? =
         listOf(baseSlot, updateSlot).plus(dlcSlots).firstOrNull { it.id == id }
 
+    // Where a refused pick's reason is written: the origin slot
+    // while it is still rendered, exactly the test the DLC
+    // landing resolves its slot by (installPart). A base
+    // replacement earlier in the same batch clears dlcSlots
+    // while sparing the resolving job, so its origin DLC slot
+    // is orphaned -- no screen renders its error and the
+    // verdict's hasSlotError scan never sees it, reading Valid
+    // over a refusal. An orphaned origin attaches to the
+    // trailing (empty) DLC selector, or the base slot when
+    // there is none; in bundle mode only the base slot's error
+    // renders, so every refusal lands there.
+    private fun refusalErrorSlot(slot: PackSlotState): PackSlotState {
+        if (bundle != null) return baseSlot
+        if (slot === baseSlot || slot === updateSlot || slot in dlcSlots) {
+            return slot
+        }
+        return dlcSlots.lastOrNull() ?: baseSlot
+    }
+
     private fun bumpSelectionGeneration() {
         selectionGeneration += 1
         // A selection change supersedes any in-flight space
@@ -421,19 +440,25 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // under NonCancellable so clearing this ViewModel in the
     // queued window cannot strand it, with the outcome logged
     // rather than discarded (a refused delete strands the empty
-    // output the same way a thrown one does).
-    private fun deleteOutputAsync(uri: Uri) {
-        viewModelScope.launch {
-            val result = withContext(NonCancellable + Dispatchers.IO) {
-                runCatching { DocumentFile.fromSingleUri(appContext, uri)?.delete() }
-            }
-            result.exceptionOrNull()?.let {
-                Log.e(TAG, "pack output delete failed", it)
-            }
-            if (result.getOrNull() == false) {
-                Log.e(TAG, "pack output delete refused")
-            }
+    // output the same way a thrown one does). Suspends: callers
+    // already inside a coroutine (the space check's finally)
+    // run it inline, because launching into viewModelScope from
+    // a coroutine that ViewModel clearing just cancelled would
+    // be born cancelled and never enter the NonCancellable.
+    private suspend fun deleteOutput(uri: Uri) {
+        val result = withContext(NonCancellable + Dispatchers.IO) {
+            runCatching { DocumentFile.fromSingleUri(appContext, uri)?.delete() }
         }
+        val failure = result.exceptionOrNull()
+        if (failure != null) {
+            Log.e(TAG, "pack output delete failed", failure)
+        } else if (result.getOrNull() != true) {
+            Log.e(TAG, "pack output delete refused")
+        }
+    }
+
+    private fun deleteOutputAsync(uri: Uri) {
+        viewModelScope.launch { deleteOutput(uri) }
     }
 
     private fun dropPendingStart() {
@@ -668,11 +693,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                             val msg = appContext.getString(
                                 R.string.pack_refuse_unsupported,
                             )
-                            slot.error = msg
+                            refusalErrorSlot(slot).error = msg
                             appendPackLogLine(msg)
                         }
                         is PickOutcome.Refused -> {
-                            slot.error = outcome.message
+                            refusalErrorSlot(slot).error = outcome.message
                             appendPackLogLine(outcome.message)
                         }
                         is PickOutcome.Part ->
@@ -772,7 +797,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // here while the slot is filled is not added and
                 // reads as the duplicate it is, with its own
                 // keep-the-newest wording on the slot it was
-                // picked from, instead of landing as a tile the
+                // picked from (or the rendered slot
+                // refusalErrorSlot resolves when that origin was
+                // orphaned), instead of landing as a tile the
                 // verdict then refuses. Reaching here from the
                 // update chooser itself needs a parallel or
                 // multi-pick landing (the filled slot shows no
@@ -783,7 +810,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         R.string.pack_refuse_second_update_not_added,
                         upperTitleId(existing.titleId),
                     )
-                    slot.error = msg
+                    refusalErrorSlot(slot).error = msg
                     appendPackLogLine(msg)
                     // Not landed: its staged-copy session is
                     // this state's to close, not the job's.
@@ -918,8 +945,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 return refused(R.string.pack_refuse_unsupported)
             }
             // Preview-null has two causes, told apart by the
-            // fd kind (inputNeedsStaging: the same regular +
-            // seekable test the native side stages by), never by
+            // fd kind (inputNeedsStaging: the same test the
+            // native side stages by), never by
             // assumption: a regular seekable fd already had its
             // fair preview and NDS sniff above, so its null is
             // settled unsupported -- staging a whole regular
@@ -1444,7 +1471,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         .checkFreeSpace(cacheBytes, destBytes)
                 }
                 if (selectionGeneration != checkGeneration) {
-                    deleteOutputAsync(outUri)
+                    deleteOutput(outUri)
                     tookBack = true
                     return@launch
                 }
@@ -1462,8 +1489,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 }
                 produced = true
             } finally {
+                // Inline, not deleteOutputAsync: in the
+                // ViewModel-cleared case this coroutine is
+                // cancelled, so a launched child in its scope
+                // would never run; deleteOutput's own
+                // NonCancellable context is what carries the
+                // take-back through.
                 if (!produced && !tookBack) {
-                    deleteOutputAsync(outUri)
+                    deleteOutput(outUri)
                 }
             }
         }.invokeOnCompletion {
@@ -1640,13 +1673,15 @@ fun PackScreen(
     PackMirror(service, state)
 
     // One engine job at a time across both tabs: while either
-    // runs (or the Decrypt tab still has a start unlaunched --
-    // prep running, a space check in flight, or a cleared start
-    // waiting unconsumed off-tab), this tab's pickers and clears
-    // are disabled (the service's Busy refusal is the backstop,
-    // and its branches here and on the Decrypt tab log it).
+    // runs (or either tab still has a start unlaunched -- this
+    // tab's own space preflight or pending start included: its
+    // check completing and launching mid-pick must not let the
+    // pick land under the job it just started), this tab's
+    // pickers and clears are disabled (the service's Busy
+    // refusal is the backstop, and its branches here and on the
+    // Decrypt tab log it).
     val inputSwitchDisabled = state.packRunning || state.decryptRunning ||
-        decryptPreStartBusy
+        state.preStartBusy || decryptPreStartBusy
 
     // Several files at once, like the Decrypt tab's picker: each
     // is resolved in pick order and sorted into its slot.
@@ -1655,7 +1690,14 @@ fun PackScreen(
     ) { uris ->
         val slotId = state.pendingPickSlotId
         state.pendingPickSlotId = null
-        if (uris.isNotEmpty() && slotId != null) {
+        // Recheck the state's live flags: a start may have
+        // begun while the picker was up (this tab's own space
+        // check completing into a job), and resolving now would
+        // rewrite slots under it (the incoming effect's
+        // recheck rule).
+        val locked = state.packRunning || state.decryptRunning ||
+            state.preStartBusy || decryptPreStartBusy
+        if (!locked && uris.isNotEmpty() && slotId != null) {
             state.resolvePicks(uris, slotId)
         }
     }
@@ -2616,18 +2658,24 @@ private fun PackActionBar(
 // a job this state launched or adopted while running -- a
 // finished job must not resurrect onto a fresh pick. The log
 // catch-up is gated tighter still (mayCatchUpPackLog): only a
-// log seen under this tab's Running state, or that very instance
-// again for the final Done catch-up, so a held pack terminal
-// never adopts a Decrypt job's log (the service's one BatchLog
-// is replaced per job). Also mirrors the Decrypt job's running
-// flag, disabling this tab's inputs while a decrypt runs.
+// pack job's own log (isPackJob -- the service's one BatchLog
+// is replaced per job, so a Decrypt job's log must never enter
+// this panel, Running window included), seen under this tab's
+// Running state, that very instance again for the final Done
+// catch-up, or the log of a job this state launched (its
+// Running pass may have been conflated away, or this tab was
+// away while it finished). Also mirrors the Decrypt job's
+// running flag, disabling this tab's inputs while a decrypt
+// runs.
 internal fun mayCatchUpPackLog(
     ps: PackState?,
     jobLog: BatchLog?,
     mirroredPackLog: BatchLog?,
+    ownsPackJob: Boolean,
 ): Boolean {
-    if (jobLog == null) return false
-    return ps is PackState.Running || jobLog === mirroredPackLog
+    if (jobLog == null || !jobLog.isPackJob) return false
+    return ps is PackState.Running ||
+        jobLog === mirroredPackLog || ownsPackJob
 }
 @Composable
 private fun PackMirror(service: DecryptionService?, state: PackUiState) {
@@ -2645,7 +2693,7 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
         // waits for it before consuming against this state (see
         // PackScreen), exactly as the Decrypt mirror settles.
         state.serviceMirrorSettled = ps != null
-        if (mayCatchUpPackLog(ps, jobLog, state.mirroredPackLog)) {
+        if (mayCatchUpPackLog(ps, jobLog, state.mirroredPackLog, state.packLaunched)) {
             state.catchUpPackLog(jobLog!!)
         }
         when (ps) {
