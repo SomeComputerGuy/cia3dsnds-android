@@ -241,6 +241,8 @@
     <string name="pack_refuse_zip_none">No 3DS ROM found in this archive.</string>
     <string name="pack_refuse_zip_bundle">Archives holding bundles aren\'t supported — pick the bundle file itself.</string>
     <string name="pack_refuse_bundle_corrupt">This bundle is corrupt, or not a ROM bundle.</string>
+    <string name="pack_refuse_bundle_too_many">This bundle has too many files to list here.</string>
+    <string name="pack_refuse_encrypted_cxi">An encrypted .cxi base can\'t be packed — the pack job reads .cia and .cci/.3ds files. Pick the .cia or .cci instead.</string>
     <string name="pack_refuse_bundle_empty">This bundle has no ROM files to unpack.</string>
 
     <string name="pack_action_pack">Create bundle</string>

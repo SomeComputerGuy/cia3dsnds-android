@@ -565,7 +565,7 @@ suspend fun extractArchiveEntryToTemp(
         is ArchiveSource.Staged, ArchiveSource.InPlace -> Unit
         is ArchiveSource.Refused -> return ArchiveExtract.Refused(source.reason)
     }
-    return when (kind) {
+    val extracted = when (kind) {
         ArchiveKind.Zip -> extractZipEntryToTemp(
             ctx, archiveUri, entryIndex, entryName, entrySize, tmpRoot, session, maxBytes,
             archiveName,
@@ -575,6 +575,13 @@ suspend fun extractArchiveEntryToTemp(
             maxBytes,
         )
     }
+    // The temp is the owner's until its finally (or the job it
+    // was handed to) deletes it: register it with the session so
+    // a sweep on another tab spares it while it is live there.
+    if (extracted is ArchiveExtract.Extracted) {
+        session.trackTempFile(extracted.file)
+    }
+    return extracted
 }
 
 // The name/prefix classification for one archive entry: a plain-ROM
@@ -686,6 +693,7 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
         val tmp = archiveEntryTempFile(
             File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME), entry.name,
         )
+        session.trackTempFile(tmp)
         return try {
             tmp.parentFile?.mkdirs()
             tmp.writeBytes(retainedPrefix)
@@ -868,6 +876,14 @@ private object LiveStagedArchiveSessions {
 
     fun stagedFiles(): Set<File> = synchronized(sessions) {
         sessions.flatMap { it.stagedFiles() }.toSet()
+    }
+
+    // Every file a live session must keep a sweep from deleting:
+    // its staged copies plus the entry/head temps it produced
+    // (trackTempFile). Which tab or job owns the session does not
+    // matter -- a sweep on any screen spares all of them.
+    fun liveFiles(): Set<File> = synchronized(sessions) {
+        sessions.flatMap { it.sparedFiles() }.toSet()
     }
 }
 
@@ -1199,6 +1215,24 @@ class StagedArchiveSession {
     internal fun stagedFiles(): Set<File> =
         byUri.values.filterIsInstance<ArchiveStaging.Staged>().map { it.file }.toSet()
 
+    // Entry/head temps this session produced and its owner has
+    // not finished with yet: extracted entries (registered by
+    // extractArchiveEntryToTemp) and settle head temps written
+    // from retained prefixes. Owners delete these files in their
+    // own finally blocks; tracking only spares them from a sweep
+    // on another tab/job while that owner is still using them
+    // (a stale path after the owner's delete is harmless: temp
+    // names are UUIDs, and close() clears the set).
+    private val liveTempFiles = ConcurrentHashMap.newKeySet<File>()
+
+    internal fun trackTempFile(file: File) {
+        liveTempFiles.add(file)
+    }
+
+    // Everything a sweep must spare for this session: staged
+    // copies and live entry/head temps alike.
+    internal fun sparedFiles(): Set<File> = stagedFiles() + liveTempFiles
+
     internal fun close() {
         LiveStagedArchiveSessions.unregister(this)
         var snapshot: List<ArchiveStaging> = emptyList()
@@ -1214,6 +1248,7 @@ class StagedArchiveSession {
                 zipSnapshot = seekableZipByUri.values.toList()
                 seekableZipByUri.clear()
                 streamingOnlyByUri.clear()
+                liveTempFiles.clear()
             }
         }
         snapshot.forEach { staging ->
@@ -1230,12 +1265,14 @@ class StagedArchiveSession {
 // LEGACY_ARCHIVE_TMP_DIR_NAME the same way, deleting that dir
 // itself once empty. The session that owned a live stage
 // deletes it in close() and entry temps in their owners' finally,
-// so anything still here at a sweep is orphaned by a process
+// so a temp still here at a sweep is orphaned by a process
 // death mid-scan/prep/job -- files nothing else will ever delete,
 // occupying cache across picks. Swept when a new archive scan
 // starts and again at service job start as the backstop. Every
-// live session's staged copies are always spared (the registry
-// in LiveStagedArchiveSessions), on top of the caller's own
+// live session's staged copies and tracked entry/head temps are
+// always spared (the registry in LiveStagedArchiveSessions,
+// whose sessions track the temps they produce), on top of the
+// caller's own
 // spare set: a pick landed on one tab keeps its session -- and
 // its stage -- across a tab switch, so the other tab's pick-time
 // sweep must not delete the file under the landed pick; only a
@@ -1245,7 +1282,7 @@ class StagedArchiveSession {
 // cannot know (a session this process did not create cannot
 // exist here, but the job sweeps spell their own out regardless).
 internal fun sweepArchiveTmpDir(ctx: Context, spare: Set<File> = emptySet()) {
-    val sparedPaths = (spare + LiveStagedArchiveSessions.stagedFiles())
+    val sparedPaths = (spare + LiveStagedArchiveSessions.liveFiles())
         .map { it.absolutePath }.toSet()
     for (dirName in listOf(ARCHIVE_TMP_DIR_NAME, LEGACY_ARCHIVE_TMP_DIR_NAME)) {
         val tmpRoot = File(ctx.cacheDir, dirName)

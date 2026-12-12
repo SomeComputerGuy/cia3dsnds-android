@@ -43,6 +43,7 @@ enum class RefusalKind {
     DlcMismatch,
     DuplicateTitle,
     TooManyEntries,
+    BaseEncryptedNcch,
 }
 
 data class Refusal(
@@ -166,6 +167,15 @@ fun matchParts(
         if (tidHigh(base.titleId) != "00040000") {
             return refused(RefusalKind.BaseNotGame, base.titleId, partKind = base.kind)
         }
+        // An encrypted bare NCCH base (.cxi/.app) cannot be packed:
+        // the decrypt pipeline behind the pack job takes CIA and
+        // NCSD inputs only and refuses a bare NCCH at both its
+        // sniff points, so accepting it here would fail the job
+        // after the user commits. Refuse up front, with that
+        // reason, instead. (A decrypted NCCH packs as-is below.)
+        if (base.container == "ncch" && !base.alreadyDecrypted) {
+            return refused(RefusalKind.BaseEncryptedNcch, base.titleId)
+        }
     }
 
     // The writer's cap: metadata + main + parts (see
@@ -250,9 +260,8 @@ fun matchParts(
     if (base == null) return MatchOutcome.Empty
 
     // A decrypted bare CXI packs as the main of a .bcxi; everything
-    // else produces (or already is) a CCI main in a .bcci -- an
-    // encrypted CXI has no decrypt-to-CXI path, so the job decrypts
-    // it through the CCI rebuild and it lands here as .bcci.
+    // else produces (or already is) a CCI main in a .bcci (an
+    // encrypted CXI never reaches here: refused above).
     val ext = if (base.container == "ncch" && base.alreadyDecrypted) {
         "bcxi"
     } else {

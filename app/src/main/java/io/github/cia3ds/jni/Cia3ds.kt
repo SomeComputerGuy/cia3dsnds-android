@@ -495,7 +495,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // Azahar's first 50 -- see BundleList.hasMoreThan50) with a
     // container sniff enrichment per entry. Tar errors come back
     // in BundleList.error (30 not a bundle, 31 corrupt, 32 out of
-    // bounds, 34 could not read), plus the Kotlin-originated
+    // bounds, 34 could not read, 36 too many entries to list),
+    // plus the Kotlin-originated
     // BUNDLE_LIST_NOT_REGULAR_ERROR for a pipe-backed input --
     // pack mode never stages a whole bundle just to list it, the
     // same refusal the unpack job applies -- and null only when
@@ -1290,7 +1291,7 @@ data class BundleEntry(
 )
 
 // The listBundle verdict: entries when error is 0, else the native
-// empty list with the BUNDLE_* code (30/31/32/34) in error.
+// empty list with the BUNDLE_* code (30/31/32/34/36) in error.
 // hasMoreThan50 is set on success when the bundle holds more than
 // 50 Azahar-visible entries (all of them are still in entries).
 data class BundleList(
