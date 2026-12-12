@@ -252,12 +252,19 @@ class BatchLog(header: List<String>, private val maxLinesPerItem: Int = DEFAULT_
     // successful item contributes the caller's fallback lines (the
     // format/trim notices the single view shows prominently), so a
     // batch success saved under a fallback is visible in the
-    // summary instead of reading as plain "ok".
+    // summary instead of reading as plain "ok". The two reason
+    // words for skipped and cancelled items arrive from the caller
+    // like the summary line (alreadyDecryptedWord/cancelledWord,
+    // localized there): a hardcoded English word here would render
+    // in the in-app panel beside localized neighbours in every
+    // other locale.
     @Synchronized
     fun finish(
         results: List<BatchResult>,
         summaryLine: (ok: Int, skipped: Int, failed: Int) -> String,
         fallbackLine: (BatchResult) -> List<String> = { emptyList() },
+        alreadyDecryptedWord: () -> String,
+        cancelledWord: () -> String,
     ): List<String> {
         // Finishing ends the sections (their last dropped-counter
         // line, if any, lands before this summary, and lines
@@ -271,8 +278,10 @@ class BatchLog(header: List<String>, private val maxLinesPerItem: Int = DEFAULT_
             when (val result = r.result) {
                 is DecryptResult.Success ->
                     fallbackLine(r).forEach { summary += "${r.name}: $it" }
-                is DecryptResult.AlreadyDecrypted -> summary += "${r.name}: already decrypted"
-                is DecryptResult.Cancelled -> summary += "${r.name}: cancelled"
+                is DecryptResult.AlreadyDecrypted ->
+                    summary += "${r.name}: ${alreadyDecryptedWord()}"
+                is DecryptResult.Cancelled ->
+                    summary += "${r.name}: ${cancelledWord()}"
                 is DecryptResult.Failure -> summary += "${r.name}: ${result.message}"
             }
         }

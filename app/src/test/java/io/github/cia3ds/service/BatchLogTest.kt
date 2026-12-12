@@ -42,7 +42,12 @@ class BatchLogTest {
             BatchResult("a.cia", DecryptResult.Success),
             BatchResult("b.cia", DecryptResult.Failure("boom")),
         )
-        val summary = log.finish(results, { ok, skipped, failed -> "ok=$ok skipped=$skipped failed=$failed" })
+        val summary = log.finish(
+            results,
+            { ok, skipped, failed -> "ok=$ok skipped=$skipped failed=$failed" },
+            alreadyDecryptedWord = { "already decrypted" },
+            cancelledWord = { "cancelled" },
+        )
         assertEquals(listOf("", "ok=1 skipped=0 failed=1", "b.cia: boom"), summary)
         assertEquals(
             listOf(
@@ -70,7 +75,12 @@ class BatchLogTest {
             BatchResult("dec.nds", DecryptResult.AlreadyDecrypted),
             BatchResult("bad.cia", DecryptResult.Failure("boom")),
         )
-        val summary = log.finish(results, { ok, skipped, failed -> "ok=$ok skipped=$skipped failed=$failed" })
+        val summary = log.finish(
+            results,
+            { ok, skipped, failed -> "ok=$ok skipped=$skipped failed=$failed" },
+            alreadyDecryptedWord = { "already decrypted" },
+            cancelledWord = { "cancelled" },
+        )
         assertEquals(
             listOf("", "ok=1 skipped=1 failed=1", "dec.nds: already decrypted", "bad.cia: boom"),
             summary,
@@ -101,7 +111,12 @@ class BatchLogTest {
         assertEquals(listOf("1", "2", "3"), body0.lines)
         // Closing the log ends section b with its one counter line,
         // before the summary.
-        val summary = log.finish(emptyList(), { ok, skipped, failed -> "ok=$ok skipped=$skipped failed=$failed" })
+        val summary = log.finish(
+            emptyList(),
+            { ok, skipped, failed -> "ok=$ok skipped=$skipped failed=$failed" },
+            alreadyDecryptedWord = { "already decrypted" },
+            cancelledWord = { "cancelled" },
+        )
         assertEquals(listOf("", "ok=0 skipped=0 failed=0"), summary)
         assertEquals(
             listOf(
@@ -184,7 +199,12 @@ class BatchLogTest {
 
         // Closing the section appends its counter line as a normal
         // tail line.
-        log.finish(emptyList(), { _, _, _ -> "done" })
+        log.finish(
+            emptyList(),
+            { _, _, _ -> "done" },
+            alreadyDecryptedWord = { "already decrypted" },
+            cancelledWord = { "cancelled" },
+        )
         read = log.readFrom(read.cursor)
         assertFalse(read.resynced)
         applyRead(mirror, read)
@@ -228,7 +248,12 @@ class BatchLogTest {
         // cursor was already at the (unchanged) end of the body.
         assertFalse(read.resynced)
         // Closing the section leaves only its counter line.
-        log.finish(emptyList(), { _, _, _ -> "done" })
+        log.finish(
+            emptyList(),
+            { _, _, _ -> "done" },
+            alreadyDecryptedWord = { "already decrypted" },
+            cancelledWord = { "cancelled" },
+        )
         assertEquals(
             listOf("H", "== 1/1 a ==", "... 2 lines dropped", "", "done"),
             visible(log),
@@ -273,7 +298,12 @@ class BatchLogTest {
         log.append("3")
         log.closeSections()
         log.append("ERR: boom")
-        log.finish(emptyList(), { _, _, _ -> "done" })
+        log.finish(
+            emptyList(),
+            { _, _, _ -> "done" },
+            alreadyDecryptedWord = { "already decrypted" },
+            cancelledWord = { "cancelled" },
+        )
         assertEquals(
             listOf(
                 "H", "== 1/1 a ==", "1", "2", "... 1 lines dropped",
@@ -298,6 +328,8 @@ class BatchLogTest {
         log.finish(
             listOf(BatchResult("a", DecryptResult.Success)),
             { _, _, _ -> "done" },
+            alreadyDecryptedWord = { "already decrypted" },
+            cancelledWord = { "cancelled" },
         )
         log.append("refused")
         assertEquals(
@@ -365,6 +397,8 @@ class BatchLogTest {
         log.finish(
             listOf(BatchResult("item0", DecryptResult.Failure("x"))),
             { ok, skipped, failed -> "s:$ok/$skipped/$failed" },
+            alreadyDecryptedWord = { "already decrypted" },
+            cancelledWord = { "cancelled" },
         )
         val read = log.readFrom(cursor)
         applyRead(mirror, read)

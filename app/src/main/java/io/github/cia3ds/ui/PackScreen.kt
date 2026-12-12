@@ -105,6 +105,7 @@ import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.classifyPartSlot
 import io.github.cia3ds.util.extractArchiveEntryToTemp
 import io.github.cia3ds.util.formatBytes
+import io.github.cia3ds.util.inputNeedsStaging
 import io.github.cia3ds.util.isArchiveName
 import io.github.cia3ds.util.isBundleName
 import io.github.cia3ds.util.isDsiWareTitleId
@@ -1165,10 +1166,19 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         checkingSpace = true
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
+                // Known-size pipe-backed direct decrypt parts
+                // charge the copy the native engine stages beside
+                // its decrypt work (needsEngineStaging), as the
+                // service's own preflight and rechecks do.
                 val (cacheBytes, destBytes) = packSpaceCharges(
                     request.parts,
                     request.metadata.size,
-                )
+                ) { part ->
+                    part.needsDecrypt && part.sizeBytes >= 0L &&
+                        (part.source as? BatchSource.Direct)?.let {
+                            inputNeedsStaging(appContext, it.uri)
+                        } == true
+                }
                 resolveSpaceVolumes(appContext, outUri)
                     .checkFreeSpace(cacheBytes, destBytes)
             }

@@ -38,7 +38,10 @@ class SeedFetcher(private val appCtx: Context) {
     // here can never be cancelled (the shield above it), but the
     // caller's own job can -- the callback wires its job in so a
     // cancel lands between country attempts instead of after all
-    // of them (~45 s of connect/read timeouts). Cancellation
+    // of them (~45 s of connect/read timeouts), and inside one
+    // country's seed read too (readAtMost polls it per read; the
+    // per-recv readTimeout alone would let a slow drip outwait
+    // it). Cancellation
     // throws CancellationException, never a null seed: the
     // callback folds it to null at the JNI boundary.
     suspend fun fetch(
@@ -185,10 +188,19 @@ class SeedFetcher(private val appCtx: Context) {
                                 // the host sends, and without a
                                 // slow drip of body bytes keeping
                                 // this read (and the user's Stop,
-                                // polled only between countries)
-                                // waiting past the bytes a seed
-                                // could ever need.
-                                val bytes = conn.inputStream.use { it.readAtMost(17) }
+                                // polled between countries and,
+                                // by the deadline and cancellation
+                                // checks inside readAtMost, within
+                                // one country's read too) waiting
+                                // past the bytes a seed could ever
+                                // need.
+                                val bytes = conn.inputStream.use {
+                                    it.readAtMost(
+                                        17,
+                                        isCancelled,
+                                        System.nanoTime() + SEED_READ_BUDGET_NS,
+                                    )
+                                }
                                 if (bytes.size == 16) {
                                     log("seed: got per-title seed from CDN ($country)")
                                     // Caching is best-effort and its
@@ -266,10 +278,36 @@ class SeedFetcher(private val appCtx: Context) {
     // one while never reading, or allocating, past the cap. Hand
     // looped rather than readNBytes: that is not on every API
     // level this app runs on (minSdk 24).
-    private fun InputStream.readAtMost(limit: Int): ByteArray {
+    //
+    // The CDN read bounds the loop twice over, because the
+    // readTimeout above is per recv, not per read: isCancelled is
+    // polled every iteration (the caller's Stop, inside the
+    // NonCancellable native callback where it has no other lever --
+    // see the class comment), and deadlineNanos (a
+    // System.nanoTime deadline the caller sets from
+    // SEED_READ_BUDGET_NS) caps the total, so a server dripping
+    // one byte just inside each recv timeout -- or a stream
+    // returning 0-byte reads forever -- fails this country read
+    // instead of holding the fetch past the bytes a seed could
+    // ever need. The cache read passes neither (a local file
+    // cannot drip) and keeps the defaults. Cancellation throws
+    // CancellationException; an expired deadline throws
+    // IOException, which the caller's catch folds into its
+    // fetch-failed path like any other connection failure.
+    private fun InputStream.readAtMost(
+        limit: Int,
+        isCancelled: () -> Boolean = { false },
+        deadlineNanos: Long = Long.MAX_VALUE,
+    ): ByteArray {
         val buf = ByteArray(limit)
         var off = 0
         while (off < limit) {
+            if (isCancelled()) {
+                throw CancellationException("seed fetch cancelled")
+            }
+            if (System.nanoTime() > deadlineNanos) {
+                throw IOException("seed read timed out")
+            }
             val n = read(buf, off, limit - off)
             if (n < 0) break
             off += n
@@ -368,6 +406,16 @@ class SeedFetcher(private val appCtx: Context) {
         @Volatile private var cdnUnreachableUntilMs = 0L
         private const val CDN_UNREACHABLE_TTL_MS = 3 * 60 * 1000L
 
+        // Total budget for one country's 17-byte seed read (the
+        // CDN read in fetch()): the connection's 5 s readTimeout
+        // bounds each recv only, so the read itself needs this
+        // deadline as well -- 17 bytes a real CDN answers in
+        // well under a second, and 10 s already leaves a slow
+        // link several timeouts of slack before the country is
+        // given up on (and noted unreachable like any other
+        // connection failure).
+        private const val SEED_READ_BUDGET_NS = 10_000_000_000L
+
         // How long a 0-byte "no CDN seed" cache entry is trusted
         // (see the cache read in fetch()): long, because a title
         // with no seed on the CDN is the common case and each
@@ -386,10 +434,10 @@ class SeedFetcher(private val appCtx: Context) {
             // the CDN host or a wildcard SAN matching it (today's
             // pinned certificate has no SANs at all, but a rotated
             // one may carry them, and a CN the SANs contradict
-            // must not be trusted). Type 7 is a dNSName; other SAN
-            // types say nothing about this hostname. An
-            // unparseable SAN extension fails closed rather than
-            // falling back to the CN.
+            // must not be trusted). Type 2 is a dNSName (type 7
+            // is iPAddress); other SAN types say nothing about
+            // this hostname. An unparseable SAN extension fails
+            // closed rather than falling back to the CN.
             val sans = try {
                 peer.subjectAlternativeNames
             } catch (_: Throwable) {
@@ -397,7 +445,7 @@ class SeedFetcher(private val appCtx: Context) {
             }
             if (!sans.isNullOrEmpty()) {
                 val dnsNames = sans.mapNotNull { san ->
-                    if (san.size >= 2 && san[0] == 7) san[1] as? String else null
+                    if (san.size >= 2 && san[0] == 2) san[1] as? String else null
                 }
                 return@HostnameVerifier dnsNames.any { san ->
                     san.equals(hostname, ignoreCase = true) ||

@@ -148,12 +148,15 @@ fun bundleArchiveSize(sizes: List<Long>, metadataSize: Int): Long {
 // that same measured 2.0x, partitions/output.bin on one side and
 // the growing temp on the other) -- plus its source temp when the
 // input itself must stand in cache beside the decrypt (an archive
-// extract; a staged pipe copy is charged the same way once its
-// size resolves, by the caller passing sourceTemp for the
-// in-flight part only before its temp exists -- in practice the
-// service rechecks after staging, when the temp is already out
-// of the free total, and passes false there). A part that needs
-// no decrypt and no source temp charges nothing.
+// extract; a pipe-backed direct input the native engine stages
+// whole itself, which needsEngineStaging at the charge callers
+// below identifies -- a Kotlin staged copy of an unknown-size part
+// is charged the same way once its size resolves, by the caller
+// passing sourceTemp for the in-flight part only before its temp
+// exists -- in practice the service rechecks after staging, when
+// the temp is already out of the free total, and passes false
+// there). A part that needs no decrypt and no source temp charges
+// nothing.
 private fun packPartCachePeak(
     size: Long,
     needsDecrypt: Boolean,
@@ -183,6 +186,7 @@ private fun packPartCachePeak(
 fun packSpaceCharges(
     parts: List<PackPartRequest>,
     metadataSize: Int,
+    needsEngineStaging: (PackPartRequest) -> Boolean = { false },
 ): Pair<Long, Long> {
     var cache = 0L
     val producedSizes = mutableListOf<Long>()
@@ -194,7 +198,8 @@ fun packSpaceCharges(
             packPartCachePeak(
                 size,
                 part.needsDecrypt,
-                part.source is BatchSource.ArchiveEntry,
+                part.source is BatchSource.ArchiveEntry ||
+                    needsEngineStaging(part),
             ),
         )
     }
@@ -235,14 +240,18 @@ fun packSpaceCharges(
 // the real size instead of its -1 estimate, before the decrypt
 // starts; its source temp, if any (archive extract or staged
 // copy), is already written and so already out of the free
-// total, and charges nothing. A negative inFlightSize (the
-// default) prices it by estimate as before.
+// total, and charges nothing -- except a pipe-backed direct part
+// the native engine stages itself (needsEngineStaging): that
+// copy is written by the decrypt this recheck precedes, so it
+// charges here like any future part's. A negative inFlightSize
+// (the default) prices it by estimate as before.
 fun packRemainingSpaceCharges(
     parts: List<PackPartRequest>,
     resolvedSizes: List<Long>,
     metadataSize: Int,
     inFlightSize: Long = -1L,
     archiveBytesWritten: Long = 0L,
+    needsEngineStaging: (PackPartRequest) -> Boolean = { false },
 ): Pair<Long, Long> {
     require(resolvedSizes.size <= parts.size) {
         "resolvedSizes must be a prefix of parts"
@@ -262,7 +271,14 @@ fun packRemainingSpaceCharges(
             packPartCachePeak(
                 size,
                 part.needsDecrypt,
-                !inFlight && part.source is BatchSource.ArchiveEntry,
+                // An archive extract's temp is already written for
+                // the in-flight part (out of the free total), but a
+                // pipe-backed direct part the native engine stages
+                // itself is charged even in flight: that staging
+                // happens inside the decrypt this recheck precedes,
+                // so its bytes are not out of the free total yet.
+                (!inFlight && part.source is BatchSource.ArchiveEntry) ||
+                    needsEngineStaging(part),
             ),
         )
     }
