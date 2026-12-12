@@ -86,15 +86,36 @@ fun String.isArchiveName(): Boolean {
 // archive (".part1.rar", ".r00", ".7z.001", ".zip.001", ".z01"): the
 // picker hands over one document per pick, so a volume on its own
 // can never be read whole -- such a pick is refused as multi-volume
-// before any scan runs (see Archives.scanArchive).
+// before any scan runs (see Archives.scanArchive). The bare ".rNN" /
+// ".zNN" spellings follow the RAR and ZIP volume schemes, with one
+// exception: ".z64" is the N64 ROM extension, not ZIP volume 64, so
+// a bare ".z64" name is an ordinary non-game file here (the scan
+// still refuses a bare volume whose head bytes carry its family's
+// archive magic -- see Archives.bareVolumeMagicMatches).
 private val MULTI_VOLUME_SUFFIX = Regex(
-    """\.part\d+\.rar|\.r\d\d|\.(?:7z|zip|tar|rar)\.\d{3}|\.z\d\d""",
+    """\.part\d+\.rar|\.r\d\d|\.(?:7z|zip|tar|rar)\.\d{3}|\.z(?!64)\d\d""",
     RegexOption.IGNORE_CASE,
 )
 
 fun String.isMultiVolumeArchiveName(): Boolean {
     val leaf = substringAfterLast('/').substringAfterLast('\\')
     return MULTI_VOLUME_SUFFIX.findAll(leaf).any { it.range.last == leaf.length - 1 }
+}
+
+// The bare RAR/ZIP volume suffixes (".r00", ".z01", ".z64") with no
+// container named before them: the names the scan checks against
+// the head bytes' archive magic before refusing multi-volume (see
+// Archives.bareVolumeMagicMatches), ".z64" included -- a ".z64"
+// carrying PK magic is a renamed ZIP volume, whatever its name
+// alone says.
+private val BARE_MULTI_VOLUME_SUFFIX = Regex(
+    """\.(?:r|z)\d\d""",
+    RegexOption.IGNORE_CASE,
+)
+
+fun String.hasBareMultiVolumeSuffix(): Boolean {
+    val leaf = substringAfterLast('/').substringAfterLast('\\')
+    return BARE_MULTI_VOLUME_SUFFIX.findAll(leaf).any { it.range.last == leaf.length - 1 }
 }
 
 // The archive name with every archive suffix stripped, repeatedly:

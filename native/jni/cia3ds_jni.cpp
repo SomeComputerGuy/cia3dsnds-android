@@ -14,7 +14,6 @@
 #include <fcntl.h>
 #include <fstream>
 #include <memory>
-#include <regex>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
@@ -61,13 +60,10 @@ struct CiaInfo {
     bool already_decrypted = false;
     bool is_3ds = false;
     /* The sniff's NCCH seed-crypto need (SniffedMetadata::needs_seed:
-     * 1/0/-1), carried out of whichever sniff filled this struct so
-     * the seed gate need not sniff the same input again. Stays -1
-     * (unknown) when no sniff settled it (the ctrtool --info text
-     * fallback below reads no NCCH header flags). */
+     * 1/0/-1), carried out of the sniff that filled this struct so
+     * the seed gate need not sniff the same input again. */
     int needs_seed = -1;
     CiaKind kind = CiaKind::Unknown;
-    int info_rc = 0;
 };
 
 /* Whether the bundled seeddb.bin carries title_id (hex), in the
@@ -168,84 +164,6 @@ bool produced_is_ncsd(bool wantCci, bool is_3ds_input, CiaKind kind) {
     if (!wantCci) return false;
     if (is_3ds_input) return true;
     return kind == CiaKind::Game;
-}
-
-CiaInfo run_ctrtool_info(const std::string &input_path,
-                         const std::string &seeddb_path,
-                         const std::string &capture_path,
-                         const LogSink &sink) {
-    CiaInfo out;
-    /* The staged input is a regular file (or a /proc/self/fd path to
-     * one), so the binary sniff that failed on the picked fd -- a
-     * pipe cannot be pread -- can just run again here and read the
-     * title/version/crypto/NCSD fields from the formats directly.
-     * That is the metadata of record when it succeeds (the regular
-     * fd path never runs ctrtool --info either), so the full
-     * in-process ctrtool --info below runs only as the fallback
-     * for inputs no sniff branch parses (e.g. a CIA whose TMD
-     * layout read fails). */
-    SniffedMetadata sniffed;
-    bool sniffed_ok = false;
-    {
-        FdGuard staged_fd;
-        staged_fd.fd = open(input_path.c_str(), O_RDONLY | O_LARGEFILE);
-        if (staged_fd.fd >= 0) {
-            sniffed_ok = sniff_metadata_from_fd(staged_fd.fd, sniffed)
-                      && sniffed.valid;
-        }
-    }
-    if (sniffed_ok) {
-        out.title_id = sniffed.title_id;
-        out.title_version = sniffed.title_version;
-        out.already_decrypted = sniffed.already_decrypted;
-        out.is_3ds = sniffed.is_3ds;
-        out.needs_seed = sniffed.needs_seed;
-        out.kind = classify_kind(out.title_id);
-        return out;
-    }
-
-    sink.emitf("$ ctrtool --info --seeddb=%s %s",
-               seeddb_path.c_str(), input_path.c_str());
-    StdoutCapture cap(capture_path);
-    Argv argv({"ctrtool", "--info", "--seeddb=" + seeddb_path, input_path});
-    char *empty_envp[] = {nullptr};
-    int rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
-    std::string text = cap.read();
-    sink.emitBlock(text);
-    sink.emitf("[ctrtool --info exit=%d]", rc);
-    out.info_rc = rc;
-
-    // ctrtool prints "TitleId:" (CIA/CCI) or "Title id:" (bare NCCH).
-    std::regex tid_re(R"(Title\s*[iI][dD]\s*:\s*([0-9a-fA-F]{16}))");
-    std::smatch m;
-    if (std::regex_search(text, m, tid_re)) {
-        out.title_id = m[1].str();
-        out.kind = classify_kind(out.title_id);
-    }
-    // "TitleVersion:  1.2.3 (1234)" (CIA) or "... (v1234)" (CCI): the
-    // parenthesised decimal is the version makerom's -ver takes.
-    std::regex ver_re(R"(TitleVersion\s*:[^\n(]*\(v?(\d+)\))");
-    if (std::regex_search(text, m, ver_re)) {
-        out.title_version = m[1].str();
-    }
-    /* No TitleVersion line (a bare NCCH prints none): leave the
-     * version empty rather than inventing "0" -- the -ver gate
-     * below passes a version only when one was actually read, so
-     * makerom keeps its exheader-remaster default otherwise. */
-    // NCCH prints "Crypto Key ... None" when no encryption is used
-    // ("Secure (n)" / "Fixed (...)" otherwise); a CCI's CryptoType
-    // line (Secure0/1/2, FixedKey) always describes encryption.
-    std::regex ct_re(R"(Crypto\s+Key\s+None)");
-    if (std::regex_search(text, m, ct_re)) {
-        out.already_decrypted = true;
-    }
-    // A CCI prints "Header: ... NCSD" (a bare NCCH prints NCCH);
-    // there is no "NCSD:" line.
-    std::regex ncsd_re(R"(Header:\s+NCSD\b)");
-    if (std::regex_search(text, m, ncsd_re)) {
-        out.is_3ds = true;
-    }
-    return out;
 }
 
 struct Partition {
@@ -520,22 +438,52 @@ bool list_extracted_partitions(const std::string &dir_path,
     DIR *d = opendir(dir_path.c_str());
     if (!d) return false;
     struct dirent *e;
-    std::regex re(R"(^c\.([0-9a-fA-F]{4})\.([0-9a-fA-F]{8})$)");
+    /* ctrtool names each extracted content "{prefix}.{slot:04x}.{id:08x}"
+     * (contents prefix "c" here): "c." + 4 hex + "." + 8 hex. */
+    auto hex_digit = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
     while ((e = readdir(d)) != nullptr) {
         std::string name = e->d_name;
-        if (name == "." || name == "..") continue;
-        std::smatch m;
-        if (!std::regex_match(name, m, re)) continue;
+        if (name.size() != 15 || name[0] != 'c' || name[1] != '.'
+            || name[6] != '.') continue;
+        uint32_t slot = 0, content_id = 0;
+        bool hex_ok = true;
+        for (size_t i = 2; i < 6; ++i) {
+            int v = hex_digit(name[i]);
+            if (v < 0) { hex_ok = false; break; }
+            slot = slot * 16 + (uint32_t)v;
+        }
+        if (!hex_ok) continue;
+        for (size_t i = 7; i < 15; ++i) {
+            int v = hex_digit(name[i]);
+            if (v < 0) { hex_ok = false; break; }
+            content_id = content_id * 16 + (uint32_t)v;
+        }
+        if (!hex_ok) continue;
         Partition p;
         p.path = dir_path + "/" + name;
-        p.slot = std::stoi(m[1].str(), nullptr, 16);
-        p.content_id = (uint32_t)std::stoul(m[2].str(), nullptr, 16);
+        p.slot = (int)slot;
+        p.content_id = content_id;
         out.push_back(std::move(p));
     }
     closedir(d);
     std::sort(out.begin(), out.end(),
               [](const Partition &a, const Partition &b) { return a.slot < b.slot; });
     return !out.empty();
+}
+
+/* The sniffed metadata, emitted once as the META: lines Cia3ds.kt
+ * parses (title_id/kind/version merged into DecryptMetadata); the
+ * kind goes through kind_to_suffix, never the raw enum value. */
+void emit_metadata(const LogSink &sink, const CiaInfo &info) {
+    sink.emitf("META: title_id=%s", info.title_id.c_str());
+    sink.emitf("META: kind=%s", kind_to_suffix(info.kind));
+    sink.emitf("META: version=%s",
+               info.title_version.empty() ? "0" : info.title_version.c_str());
 }
 
 /* Fill the sniff fields PreviewResult and CiaProfileResult share
@@ -742,6 +690,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         sink.emit("Free up space (or clear the app's cache from Android settings) and try again.");
     };
 
+    auto emit_not_identified = [&]() {
+        sink.emit("ERR: ctrtool could not identify this file as a CIA, 3DS or CCI.");
+        sink.emit("Most common reasons:");
+        sink.emit("  - The file is not a Nintendo 3DS CIA/3DS/CCI at all.");
+        sink.emit("  - The file is corrupt or truncated.");
+    };
+
     std::string work = tmp_dir + "/work";
     WorkGuard work_guard{work};
     if (!prepare_work_dir(tmp_dir, work)) {
@@ -773,15 +728,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         info.is_3ds = sniffed.is_3ds;
         info.needs_seed = sniffed.needs_seed;
         info.kind = classify_kind(info.title_id);
-        info.info_rc = 0;
-        sink.emitf("metadata (sniff): title=%s version=%s kind=%d already=%d is_3ds=%d",
-                   info.title_id.c_str(),
-                   info.title_version.empty() ? "0" : info.title_version.c_str(),
-                   (int)info.kind, (int)info.already_decrypted, (int)info.is_3ds);
-        sink.emitf("META: title_id=%s", info.title_id.c_str());
-        sink.emitf("META: kind=%s", kind_to_suffix(info.kind));
-        sink.emitf("META: version=%s",
-                   info.title_version.empty() ? "0" : info.title_version.c_str());
+        emit_metadata(sink, info);
     }
 
     /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions: it is
@@ -807,8 +754,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
      * region pass is skipped for them, see converted_already_decrypted
      * at the loop), and already_decrypted=1 reports it so the UI
      * can say the input was already decrypted. The exit is asked
-     * at both sniff points (the fd sniff here and the ctrtool-info
-     * fallback below); the guard keeps the conversion note to one
+     * at both sniff points (the fd sniff here and the staged-file
+     * sniff below); the guard keeps the conversion note to one
      * line. */
     bool converted_already_decrypted = false;
     auto already_decrypted_exit = [&]() -> bool {
@@ -832,6 +779,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     {
         int dup_fd = -1;
         std::string p = try_fd_path(inFd, dup_fd);
+        if (!p.empty() && !sniffed_ok) {
+            /* A seekable regular file the fd sniff already rejected:
+             * sniffing the same bytes again cannot identify them as
+             * a CIA/NCSD, so refuse here rather than staging a copy
+             * (a bare NCCH included -- this pipeline takes only CIA
+             * and NCSD inputs). */
+            close(dup_fd);
+            emit_not_identified();
+            return 12;
+        }
         if (!p.empty()) {
             fd_guard.fd = dup_fd;
             input_path_for_tools = p;
@@ -864,30 +821,37 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
 
     if (bail_if_cancelled()) return 13;
     if (!sniffed_ok) {
-        progress.post(10, "Reading metadata (fallback)");
-        info = run_ctrtool_info(input_path_for_tools, seeddb_path, log_path, sink);
-        sink.emitf("metadata: title=%s version=%s kind=%d already=%d is_3ds=%d",
-                   info.title_id.empty() ? "(unknown)" : info.title_id.c_str(),
-                   info.title_version.empty() ? "0" : info.title_version.c_str(),
-                   (int)info.kind, (int)info.already_decrypted, (int)info.is_3ds);
-        sink.emitf("META: title_id=%s",
-                   info.title_id.empty() ? "" : info.title_id.c_str());
-        sink.emitf("META: kind=%s", kind_to_suffix(info.kind));
-        sink.emitf("META: version=%s",
-                   info.title_version.empty() ? "0" : info.title_version.c_str());
-
-        if (info.info_rc != 0 && info.title_id.empty()) {
-            sink.emit("ERR: ctrtool could not identify this file as a CIA, 3DS or CCI.");
-            sink.emit("Most common reasons:");
-            sink.emit("  - The file is not a Nintendo 3DS CIA/3DS/CCI at all.");
-            sink.emit("  - The file is corrupt or truncated.");
+        /* The fd sniff failed (a pipe cannot be pread), so the
+         * input was staged to a regular file above: sniff that
+         * staged file once. Anything it does not identify as a
+         * CIA/NCSD is refused with 12 here. */
+        progress.post(10, "Reading metadata");
+        SniffedMetadata staged;
+        bool staged_ok = false;
+        {
+            FdGuard staged_fd;
+            staged_fd.fd = open(input_path_for_tools.c_str(),
+                                O_RDONLY | O_LARGEFILE);
+            if (staged_fd.fd >= 0) {
+                staged_ok = sniff_metadata_from_fd(staged_fd.fd, staged)
+                         && staged.valid;
+            }
+        }
+        if (!staged_ok) {
+            emit_not_identified();
             return 12;
         }
+        info.title_id = staged.title_id;
+        info.title_version = staged.title_version;
+        info.already_decrypted = staged.already_decrypted;
+        info.is_3ds = staged.is_3ds;
+        info.needs_seed = staged.needs_seed;
+        info.kind = classify_kind(info.title_id);
+        emit_metadata(sink, info);
 
-        /* Sniffing failed but ctrtool still identified the title.
-         * A DSiWare (TWL) CIA holds an SRL, not NCCH partitions, so
+        /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions, so
          * it must not enter the NCCH pipeline below either. */
-        if (is_twl_title_id_hex(info.title_id)) {
+        if (staged.is_twl_cia) {
             sink.emit("ERR: this is a DSiWare CIA; it is decrypted as a DS/DSi title, not as a 3DS title.");
             return 25;
         }
@@ -895,17 +859,17 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
 
     /* Re-ask the already-decrypted exit before the seed fetch: when
      * the fd sniff failed (a pipe cannot be pread) and the metadata
-     * came from the ctrtool-info fallback, a same-container no-op
+     * came from the staged-file sniff, a same-container no-op
      * must return 10 without the seed fetch's possible network work.
      * The guard in already_decrypted_exit keeps this to one line
      * when the first ask already ran. */
     if (already_decrypted_exit()) return 10;
 
     /* Seed gating reads needs_seed off the sniff that filled info
-     * (the fd sniff above, or run_ctrtool_info's re-sniff of the
-     * staged input): -1 when no sniff settled it, which takes the
-     * same seeddb-first, CDN-fallback path inside
-     * fetch_cdn_seed_hex as a title known to need a seed. */
+     * (the fd sniff above, or the staged-file sniff): -1 when no
+     * sniff settled it, which takes the same seeddb-first,
+     * CDN-fallback path inside fetch_cdn_seed_hex as a title known
+     * to need a seed. */
     std::string cdn_seed_hex = fetch_cdn_seed_hex(seedFetcher, &sink,
                                                   info.title_id,
                                                   info.already_decrypted,
@@ -964,7 +928,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
 
         if (!list_extracted_partitions(contents_dir, partitions)) {
             int file_count = 0;
-            bool any_c_prefix = false;
             DIR *d = opendir(contents_dir.c_str());
             if (d) {
                 struct dirent *e;
@@ -972,7 +935,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
                     std::string n = e->d_name;
                     if (n == "." || n == "..") continue;
                     file_count++;
-                    if (n.rfind("c.", 0) == 0) any_c_prefix = true;
                     sink.emitf("  contents/%s", n.c_str());
                 }
                 closedir(d);
@@ -983,18 +945,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
                 sink.emit("Try re-downloading the file, or pick a different one.");
                 return 11;
             }
-            if (any_c_prefix) {
-                sink.emit("ERR: ctrtool wrote partition files but with an unexpected naming pattern.");
-                sink.emit("This usually means the engine and ctrtool versions are out of sync,");
-                sink.emit("which is a packaging bug rather than a problem with your file.");
-                sink.emit("Please report this with the log above so it can be fixed.");
-            } else {
-                sink.emitf("ERR: ctrtool extracted files into %s, but none look like NCCH partitions.", contents_dir.c_str());
-                sink.emit("Most common reasons:");
-                sink.emit("  - The CIA/3DS/CCI is malformed or truncated.");
-                sink.emit("  - The title uses an unusual layout the engine doesn't recognise.");
-                sink.emit("Try re-downloading the file, or pick a different one.");
-            }
+            sink.emitf("ERR: ctrtool extracted files into %s, but none look like NCCH partitions.", contents_dir.c_str());
+            sink.emit("Most common reasons:");
+            sink.emit("  - The CIA/3DS/CCI is malformed or truncated.");
+            sink.emit("  - The title uses an unusual layout the engine doesn't recognise.");
+            sink.emit("Try re-downloading the file, or pick a different one.");
             return 6;
         }
     }
@@ -1160,8 +1115,10 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     for (auto &p : partitions) {
         int rc = ncch_flags_mark_decrypted(p.path.c_str());
         if (rc != 0) {
-            sink.emitf("ncch_flags_mark_decrypted(%s) -> %d (%s) [non-fatal]",
+            sink.emitf("ERR: could not mark %s as decrypted (%d: %s).",
                        p.path.c_str(), rc, strerror(rc));
+            emit_region_help();
+            return 9;
         }
     }
 
@@ -1223,9 +1180,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
          * NCSD has no TMD (its sniffed version is empty), and -ver
          * would set makerom's useFullTitleVer, suppressing its
          * default of taking the major version from the CXI
-         * exheader remaster version. is_3ds also covers the
-         * ctrtool-info fallback, whose CCI TitleVersion line is
-         * mastering metadata, not a TMD version. */
+         * exheader remaster version. */
         if (!build_ncsd && !info.is_3ds && !info.title_version.empty()) {
             argv.push("-ver");
             argv.push(info.title_version);

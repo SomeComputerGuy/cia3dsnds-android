@@ -26,12 +26,15 @@ enum class ArchiveStatus : int {
 };
 
 /* Every field is set by the caller on every call -- the app passes
- * its util/Archives.kt constants through JNI -- so the caps live
- * in one place and cannot drift between readers. The decoder
- * memory limit is not a per-call limit: vendored libarchive reads
- * the one process-wide cia3ds_archive_memlimit_bytes() (declared
- * in archive_config.h), which the caller answers with
- * archive_default_mem_limit() below. */
+ * its util/Archives.kt constants through JNI, the retained prefix
+ * and retained name budgets as separate arguments -- so the caps
+ * live in one place and cannot drift between readers. The prefix
+ * and name budgets are independent counters, each capped at its
+ * own limit. The decoder memory limit is not a per-call limit:
+ * vendored libarchive reads the one process-wide
+ * cia3ds_archive_memlimit_bytes() (declared in archive_config.h),
+ * which the caller answers with archive_default_mem_limit()
+ * below. */
 struct ArchiveLimits {
     /* Caps every header seen (counted entries, directories, links,
      * null entries), not only regular-file entries. */

@@ -159,6 +159,23 @@ class ArchivesTest {
     }
 
     @Test
+    fun bareZ64IsAnN64RomNotAMultiVolumeArchive() {
+        // ".z64" is the N64 ROM extension: by name alone it is an
+        // ordinary unsupported file (never a multi-volume archive
+        // pick, a skipped archive or a zip-icon tile), while its
+        // bare volume suffix is still there for the scan's magic
+        // check (bareVolumeMagicMatches above).
+        assertEquals(PickFileKind.Unsupported, classifyPickedName("mario.z64"))
+        assertFalse("mario.z64".isMultiVolumeArchiveName())
+        assertTrue("mario.z64".hasBareMultiVolumeSuffix())
+        assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf("mario.z64"))
+        val split = multiPickSplit(listOf("mario.z64", "game.r00", "a.nds"))
+        assertEquals(listOf(2), split.supportedIndices)
+        assertEquals(listOf(1), split.skippedArchiveIndices)
+        assertEquals(listOf(0), split.skippedUnsupportedIndices)
+    }
+
+    @Test
     fun multiPickSplitSkipsArchivesNeverExpandsThem() {
         val split = multiPickSplit(listOf("a.nds", "b.7z", "c.txt", "d.cia", "e.tar.gz", null))
         assertEquals(listOf(0, 3), split.supportedIndices)
@@ -323,7 +340,7 @@ class ArchivesTest {
         assertEquals(ArchiveRefusal.MultiVolume, refusalForArchiveStatus(ArchiveStatus.MULTI_VOLUME))
         assertEquals(ArchiveRefusal.DictionaryTooLarge, refusalForArchiveStatus(ArchiveStatus.DICT_TOO_LARGE))
         assertEquals(ArchiveRefusal.Damaged, refusalForArchiveStatus(ArchiveStatus.CORRUPT))
-        assertNull(refusalForArchiveStatus(ArchiveStatus.NEEDS_SEEK))
+        assertEquals(ArchiveRefusal.Unreadable, refusalForArchiveStatus(ArchiveStatus.NEEDS_SEEK))
         assertEquals(ArchiveRefusal.TooManyEntries, refusalForArchiveStatus(ArchiveStatus.TOO_MANY_ENTRIES))
         assertEquals(ArchiveRefusal.EntryTooLarge, refusalForArchiveStatus(ArchiveStatus.ENTRY_TOO_LARGE))
         assertNull(refusalForArchiveStatus(ArchiveStatus.CANCELLED))
@@ -332,6 +349,63 @@ class ArchivesTest {
         // Unknown codes never read as a guessed success.
         assertEquals(ArchiveRefusal.Unreadable, refusalForArchiveStatus(99))
         assertEquals(ArchiveRefusal.Unreadable, refusalForArchiveStatus(-1))
+    }
+
+    @Test
+    fun streamableStageNeedsTwiceTheReportedSizeFree() {
+        // Exactly twice the reported size stages; anything less
+        // streams in place instead.
+        assertTrue(streamableArchiveStageHasRoom(100L, 200L))
+        assertTrue(streamableArchiveStageHasRoom(100L, 1000L))
+        assertFalse(streamableArchiveStageHasRoom(100L, 199L))
+        assertFalse(streamableArchiveStageHasRoom(100L, 100L))
+        assertFalse(streamableArchiveStageHasRoom(100L, 99L))
+        // No reported size, nothing reported free, or free space
+        // that cannot be measured never stages.
+        assertFalse(streamableArchiveStageHasRoom(0L, 1000L))
+        assertFalse(streamableArchiveStageHasRoom(-1L, 1000L))
+        assertFalse(streamableArchiveStageHasRoom(100L, null))
+        // Overflow-free at the extremes: half the range free still
+        // stages a half-range archive, a full-range one never does.
+        assertTrue(
+            streamableArchiveStageHasRoom(Long.MAX_VALUE / 2, Long.MAX_VALUE),
+        )
+        assertFalse(streamableArchiveStageHasRoom(Long.MAX_VALUE, Long.MAX_VALUE))
+    }
+
+    @Test
+    fun sevenZipHeadChecksTheSignatureAndNothingElse() {
+        val signature = byteArrayOf(0x37, 0x7A, 0xBC.toByte(), 0xAF.toByte(), 0x27, 0x1C)
+        assertTrue(isSevenZipHead(signature))
+        // Trailing bytes past the signature do not matter.
+        assertTrue(isSevenZipHead(signature + byteArrayOf(0, 1, 2)))
+        // Short, empty and one-byte-off heads are not 7z.
+        assertFalse(isSevenZipHead(signature.copyOf(5)))
+        assertFalse(isSevenZipHead(ByteArray(0)))
+        assertFalse(isSevenZipHead(ByteArray(6)))
+        val offByOne = signature.copyOf()
+        offByOne[5] = 0x1D
+        assertFalse(isSevenZipHead(offByOne))
+    }
+
+    @Test
+    fun bareVolumeMagicMatchesOnlyItsOwnFamily() {
+        val rarHead = head(0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01)
+        val splitZipHead = head(0x50, 0x4B, 0x07, 0x08)
+        val localZipHead = head(0x50, 0x4B, 0x03, 0x04)
+        // An N64 ROM's leading bytes are neither family's magic.
+        val n64Head = head(0x40, 0x12, 0x37, 0x80)
+        assertTrue(bareVolumeMagicMatches(rarHead, "game.r00"))
+        assertTrue(bareVolumeMagicMatches(splitZipHead, "game.z01"))
+        assertTrue(bareVolumeMagicMatches(localZipHead, "game.z64"))
+        assertFalse(bareVolumeMagicMatches(n64Head, "mario.z64"))
+        // The other family's magic does not confirm a bare name.
+        assertFalse(bareVolumeMagicMatches(rarHead, "game.z01"))
+        assertFalse(bareVolumeMagicMatches(splitZipHead, "game.r00"))
+        // No bare suffix, no name, no head: nothing matches.
+        assertFalse(bareVolumeMagicMatches(rarHead, "game.rar"))
+        assertFalse(bareVolumeMagicMatches(rarHead, null))
+        assertFalse(bareVolumeMagicMatches(ByteArray(0), "game.r00"))
     }
 
     @Test
@@ -369,12 +443,21 @@ class ArchivesTest {
     }
 
     @Test
-    fun entryCarriesItsDetectedKindOrNone() {
-        val stamped = ArchiveEntryInfo("game.nds", 1L, 0, kind = ArchiveKind.Native)
-        assertEquals(ArchiveKind.Native, stamped.kind)
-        // Unstamped entries (no scan carried a kind) read null and
-        // are detected again at extract time.
-        assertNull(ArchiveEntryInfo("game.nds", 1L, 0).kind)
+    fun readerScansStampTheKindOnTheirEntries() {
+        // Every entry a reader scan produces carries that reader's
+        // kind, so extraction dispatches without re-reading head
+        // bytes (the native reader stamps ArchiveKind.Native the
+        // same way in NativeArchive).
+        val seekable = scanSeekable(plainZipBytes())
+        assertEquals(ArchiveKind.Zip, seekable.single().kind)
+        val streamed = runBlocking {
+            scanZipEntries(ByteArrayInputStream(plainZipBytes()))
+        }
+        assertEquals(ArchiveKind.Zip, streamed.single().kind)
+        assertEquals(
+            ArchiveKind.Native,
+            ArchiveEntryInfo("game.nds", 1L, 0, kind = ArchiveKind.Native).kind,
+        )
     }
 
     // --- space charges with zipTemp / stagedArchiveBytes ---
@@ -492,14 +575,11 @@ class ArchivesTest {
         try {
             file.writeBytes(bytes)
             // The host ZipFile refuses an encrypted or bad-method
-            // central directory at open, before any scan runs; the
-            // SAF glue maps that failure the same way (and then the
-            // streaming fallback refuses it too), so mirror it here.
-            val zip = try {
-                ZipFile(file)
-            } catch (e: java.util.zip.ZipException) {
-                zipRefusalForMessage(e.message)?.let { throw ZipScanRefusal(it) }
-                throw e
+            // central directory at open; open through the production
+            // open (openZipFileOrRefuse), which maps that refusal
+            // the same way the SAF glue does.
+            val zip = requireNotNull(openZipFileOrRefuse(file)) {
+                "test zip must open"
             }
             return zip.use {
                 runBlocking {
@@ -548,12 +628,12 @@ class ArchivesTest {
     }
 
     @Test
-    fun seekableCorruptProbeKeepsTheEntryAndTheRestOfTheIndex() {
+    fun seekableCorruptEntryKeepsTheEntryAndTheRestOfTheIndex() {
         // A deflated first entry whose compressed data is smashed:
-        // the one-byte probe fails without any encryption, so the
-        // central-directory entry (size known) and the entries after
-        // it stay in the index instead of the scan falling back to a
-        // partial streaming prefix.
+        // nothing at scan time reads its bytes (no prefix is asked
+        // for), so the central-directory entry (size known) and
+        // the entries after it stay in the index instead of the
+        // scan falling back to a partial streaming prefix.
         val badData = ByteArray(1000) { (it % 251).toByte() }
         val goodData = ByteArray(400) { (it % 251).toByte() }
         val bytes = zipBytesOf("bad.bin" to badData, "good.nds" to goodData)
@@ -696,28 +776,39 @@ class ArchivesTest {
     }
 
     @Test
-    fun seekableOverBudgetEntryStillProbesForEncryption() {
-        // With no prefix budget at all, a .cia entry takes the
-        // probe branch: an encrypted entry must still refuse the
-        // whole archive there, not read as a prefix-less entry.
+    fun zipOpenRefusesEncryptedEntryBeforeAnyScan() {
+        // Through the production open (openZipFileOrRefuse, the
+        // staged and seekable SAF opens' own path): an encrypted
+        // central directory refuses at ZipFile open, before any
+        // scan or prefix budget is consulted -- there is no
+        // per-entry probe left to reach.
         val bytes = requireNotNull(javaClass.getResourceAsStream("/zip/encrypted.zip")) {
             "encrypted zip fixture missing"
         }.readBytes()
-        try {
-            scanSeekable(bytes, prefixBudgetBytes = 0)
-            fail("encrypted zip must refuse even over the prefix budget")
-        } catch (e: ZipScanRefusal) {
-            assertEquals(ArchiveRefusal.Encrypted, e.refusal)
-        }
+        assertZipOpenRefusesEncrypted(bytes)
         // Same through a hand-patched encryption flag on a plain
-        // entry the budget cannot retain a prefix for.
+        // entry: the patched central-directory flag refuses at
+        // open the same way.
         val flagged = plainZipBytes(entryName = "game.cia", dataSize = 400)
         patchZipEncryptionFlag(flagged)
+        assertZipOpenRefusesEncrypted(flagged)
+        // And a plain entry under a zero prefix budget still scans:
+        // with no probe, nothing reads its first byte at scan time.
+        val plain = scanSeekable(plainZipBytes(entryName = "game.cia", dataSize = 400), prefixBudgetBytes = 0)
+        assertEquals("game.cia", plain.single().name)
+        assertNull(plain.single().prefix)
+    }
+
+    private fun assertZipOpenRefusesEncrypted(bytes: ByteArray) {
+        val file = File.createTempFile("arc-zip-test", ".zip")
         try {
-            scanSeekable(flagged, prefixBudgetBytes = 0)
-            fail("flagged-encrypted entry must refuse even over the prefix budget")
+            file.writeBytes(bytes)
+            openZipFileOrRefuse(file)?.let { fail("encrypted zip must refuse at open") }
+            fail("encrypted zip must refuse at open")
         } catch (e: ZipScanRefusal) {
             assertEquals(ArchiveRefusal.Encrypted, e.refusal)
+        } finally {
+            file.delete()
         }
     }
 

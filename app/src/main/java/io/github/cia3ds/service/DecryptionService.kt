@@ -323,15 +323,16 @@ class DecryptionService : Service() {
         val completedCount = AtomicInteger(0)
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val thisJob = coroutineContext[Job]!!
-            // The job's one staged archive copy: the pick's own
-            // session when its items carry one (the stage its scan
-            // and prep already made; the pick dropped its
+            // The job's staged archive session: the pick's own
+            // session when its archive items carry one (the stage
+            // its scan and prep already made; the pick dropped its
             // reference when it handed the session to this job,
             // so this job owns it and deletes the stage here at
-            // job end), else a fresh one for this job alone.
-            val stagedSession = (items.firstNotNullOfOrNull { item ->
+            // job end), null in a direct-files job, which stages
+            // nothing.
+            val stagedSession = items.firstNotNullOfOrNull { item ->
                 (item.source as? BatchSource.ArchiveEntry)?.session
-            }) ?: StagedArchiveSession()
+            }
             // The job's pending staged-copy charge, held here: an
             // archive item that passes its pre-extract check with
             // the charge still pending consumes it (its extraction
@@ -362,7 +363,7 @@ class DecryptionService : Service() {
                 // copy ends with it (the pick dropped its
                 // reference at hand-off, so nothing else closes
                 // it).
-                stagedSession.close()
+                stagedSession?.close()
                 return@launch
             }
             val tmpRoot = cacheDir.resolve(ARCHIVE_TMP_DIR_NAME).apply { mkdirs() }
@@ -377,7 +378,10 @@ class DecryptionService : Service() {
             // archive scan sweeps the same dir at pick time; this
             // is the backstop for a job started from a pick whose
             // process died after the scan.)
-            sweepArchiveTmpDir(this@DecryptionService, stagedSession.stagedFiles())
+            sweepArchiveTmpDir(
+                this@DecryptionService,
+                stagedSession?.stagedFiles() ?: emptySet(),
+            )
             val results = mutableListOf<BatchResult>()
             // The live output uri of each deferred item whose
             // file the service has created at its start (index ->
@@ -719,7 +723,7 @@ class DecryptionService : Service() {
                                     item.stagedArchiveBytes,
                                 )
                                 val stagedCharge =
-                                    if (stagedSession.stagedBytesFor(src.archiveUri) > 0L) {
+                                    if (src.session.stagedBytesFor(src.archiveUri) > 0L) {
                                         0L
                                     } else {
                                         pendingStagedBytes
@@ -750,14 +754,14 @@ class DecryptionService : Service() {
                                 val extracted = extractArchiveEntryToTemp(
                                     this@DecryptionService, src.archiveUri, src.archiveName,
                                     src.entryIndex, src.entryName, item.inputSizeBytes, tmpRoot,
-                                    kind = src.kind, session = stagedSession,
+                                    kind = src.kind, session = src.session,
                                 )
                                 // The stage now exists: the pending
                                 // charge is spent. An extract that
                                 // failed before staging anything
                                 // leaves it pending for the next
                                 // archive item.
-                                if (stagedSession.stagedBytesFor(src.archiveUri) > 0L) {
+                                if (src.session.stagedBytesFor(src.archiveUri) > 0L) {
                                     pendingStagedBytes = 0L
                                 }
                                 // Take ownership of the temp before
@@ -1209,7 +1213,7 @@ class DecryptionService : Service() {
             } finally {
                 // The job's staged archive copy ends with the job,
                 // on every exit (done, cancelled, unexpected).
-                stagedSession.close()
+                stagedSession?.close()
                 // batchJob is cleared only when this job finishes:
                 // a new loop must not start beside it over the same
                 // work directory, log and global native cancel flag
@@ -1626,18 +1630,17 @@ sealed interface BatchSource {
     // One entry of a picked archive: the archive uri and name (the
     // name derives a raw single-file entry's name), with the entry's
     // scan name and its index among the archive's non-directory
-    // entries, and the reader kind the scan detected (null when no
-    // scan stamped one: detected again at extract time). session
-    // is the pick's one staged-copy session, handed to the job so
-    // its extractions reuse the stage the scan/prep made (null
-    // when no pick session exists: the job stages its own).
+    // entries, and the reader kind the scan stamped on the entry.
+    // session is the pick's one staged-copy session, handed to the
+    // job so its extractions reuse the stage the scan/prep made;
+    // the job closes it at job end.
     data class ArchiveEntry(
         val archiveUri: Uri,
         val archiveName: String,
         val entryName: String,
         val entryIndex: Int,
-        val kind: ArchiveKind? = null,
-        val session: StagedArchiveSession? = null,
+        val kind: ArchiveKind,
+        val session: StagedArchiveSession,
     ) : BatchSource
 }
 

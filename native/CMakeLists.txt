@@ -173,10 +173,6 @@ target_compile_options(yaml_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 target_include_directories(yaml_static PUBLIC ${YAML_ROOT}/include)
 target_compile_definitions(yaml_static PRIVATE
     HAVE_CONFIG_H=0
-    YAML_VERSION_MAJOR=0
-    YAML_VERSION_MINOR=2
-    YAML_VERSION_PATCH=5
-    YAML_VERSION_STRING="0.2.5"
 )
 
 # Build makerom proper.

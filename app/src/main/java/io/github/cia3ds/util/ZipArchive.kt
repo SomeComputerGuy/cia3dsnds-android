@@ -72,6 +72,25 @@ private class SeekableZip(private val zip: ZipFile, private val pfd: ParcelFileD
     }
 }
 
+// Opens a ZipFile over file, mapping a refusal the reader's own
+// error text names (an encrypted central directory, an unreadable
+// compression method -- both refused by the ZipFile constructor
+// itself, before any entry is read) to ZipScanRefusal. Any other
+// failure reads null: the caller falls back to the streaming scan,
+// whose partial result on a corrupt entry still stands. This is
+// the one ZipFile-open path both the staged and seekable production
+// opens (and the unit tests) go through.
+internal fun openZipFileOrRefuse(file: File): ZipFile? {
+    return try {
+        ZipFile(file)
+    } catch (e: ZipException) {
+        zipRefusalForMessage(e.message)?.let { throw ZipScanRefusal(it) }
+        null
+    } catch (_: Throwable) {
+        null
+    }
+}
+
 private fun openSeekableZip(ctx: Context, uri: Uri): SeekableZip? {
     val pfd = runCatching { ctx.contentResolver.openFileDescriptor(uri, "r") }.getOrNull() ?: return null
     val file = File("/proc/self/fd/${pfd.fd}")
@@ -79,12 +98,17 @@ private fun openSeekableZip(ctx: Context, uri: Uri): SeekableZip? {
         runCatching { pfd.close() }
         return null
     }
-    return try {
-        SeekableZip(ZipFile(file), pfd)
-    } catch (t: Throwable) {
+    val zip = try {
+        openZipFileOrRefuse(file)
+    } catch (e: ZipScanRefusal) {
         runCatching { pfd.close() }
-        null
+        throw e
     }
+    if (zip == null) {
+        runCatching { pfd.close() }
+        return null
+    }
+    return SeekableZip(zip, pfd)
 }
 
 internal suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteArray {
@@ -173,7 +197,9 @@ internal suspend fun scanZipEntries(
                             throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
                         }
                     }
-                    out.add(ArchiveEntryInfo(name, size, out.size, prefix))
+                    out.add(
+                        ArchiveEntryInfo(name, size, out.size, prefix, kind = ArchiveKind.Zip),
+                    )
                 }
                 zin.closeEntry()
                 entry = zin.nextEntry
@@ -305,23 +331,21 @@ internal suspend fun InputStream.discardCancellable() {
 }
 
 // The entry index over an open ZipFile's central directory: sizes
-// come from the directory, only the retained prefixes are inflated,
-// and every other entry is probed for one byte so an encrypted entry
-// refuses here rather than at extraction (the general-purpose
-// encryption flag is not exposed on ZipEntry, and reading is the
-// only way the platform reader surfaces it) -- including an entry
-// whose prefix the retained budget no longer holds, which is probed
-// the same way and kept prefix-less. A probe/prefix failure
-// that is not encryption keeps the entry -- its central-directory
-// size stands, the prefix is dropped, and extraction fails that one
-// entry later -- instead of discarding a good index for one bad
-// entry's first byte; an encryption failure refuses the whole
-// archive. Names are sanitised as in the streaming scan, every
-// entry seen (directories included) counts against maxEntries and
-// past it refuses TooManyEntries, an entry whose declared
-// size is past maxEntryBytes refuses EntryTooLarge, and retained
-// prefixes stop once prefixBudgetBytes is spent. Suspends so the
-// scan stays cancellable per entry.
+// come from the directory, only the retained prefixes are inflated.
+// An encrypted entry never reaches this scan: the ZipFile
+// constructor already refuses an encrypted central directory at
+// open (see openZipFileOrRefuse, the production open), and a
+// prefix read that still surfaces encryption refuses the whole
+// archive below. A prefix failure that is not encryption keeps the
+// entry -- its central-directory size stands, the prefix is
+// dropped, and extraction fails that one entry later -- instead of
+// discarding a good index for one bad entry's first byte. Names
+// are sanitised as in the streaming scan, every entry seen
+// (directories included) counts against maxEntries and past it
+// refuses TooManyEntries, an entry whose declared size is past
+// maxEntryBytes refuses EntryTooLarge, and retained prefixes stop
+// once prefixBudgetBytes is spent. Suspends so the scan stays
+// cancellable per entry.
 internal suspend fun scanSeekableZipEntries(
     zip: ZipFile,
     fallbackBase: String = "archive",
@@ -355,18 +379,14 @@ internal suspend fun scanSeekableZipEntries(
         val index = out.size
         val keepBytes = keepBytesFor(name)
         val prefix = try {
-            when {
-                keepBytes > 0 && retainedPrefixBytes + keepBytes <= prefixBudgetBytes ->
-                    zip.getInputStream(entry).use { readPrefixBytes(it, keepBytes) }
-                        .also { retainedPrefixBytes += it.size }
-                else -> {
-                    // No retained prefix (nothing asked for, or the
-                    // budget is spent): still probe one byte, so an
-                    // encrypted entry refuses the whole archive here
-                    // whichever branch its prefix would have taken.
-                    zip.getInputStream(entry).use { it.read() }
-                    null
-                }
+            if (keepBytes > 0 && retainedPrefixBytes + keepBytes <= prefixBudgetBytes) {
+                zip.getInputStream(entry).use { readPrefixBytes(it, keepBytes) }
+                    .also { retainedPrefixBytes += it.size }
+            } else {
+                // No retained prefix (nothing asked for, or the
+                // budget is spent): no read at all -- an encrypted
+                // entry already refused at ZipFile open.
+                null
             }
         } catch (e: CancellationException) {
             throw e
@@ -378,7 +398,9 @@ internal suspend fun scanSeekableZipEntries(
         } catch (_: Throwable) {
             null
         }
-        out += ArchiveEntryInfo(name, entry.size, index, prefix)
+        out += ArchiveEntryInfo(
+            name, entry.size, index, prefix, kind = ArchiveKind.Zip,
+        )
     }
     return out
 }
@@ -419,40 +441,33 @@ internal suspend fun scanSeekableZip(
 // stands. Suspends so both paths stay cancellable (per entry on the
 // seekable path, per chunk on the streaming fallback);
 // CancellationException propagates instead of reading as an
-// empty/corrupt archive.
+// empty/corrupt archive. A ZipFile open that refuses by its own
+// error text (encrypted central directory, unreadable compression
+// method) throws ZipScanRefusal instead of falling back to
+// re-streaming the whole archive to rediscover it.
 //
-// session, when given and holding a staged copy for this uri (the
+// session, when holding a staged copy for this uri (the
 // pipe-backed case, Archives' sourceFor decision), seats the scan
 // on that copy -- ZipFile over the staged file, streaming from it
 // when its central directory cannot be opened, as a corrupt
-// seekable provider zip falls back -- and reports the copy's
-// length as stagedArchiveBytes, the cache charge the session's
-// other readers already report. The provider uri is not opened.
+// seekable provider zip falls back. The provider uri is not opened.
 internal suspend fun scanZipArchive(
     ctx: Context,
     uri: Uri,
     archiveName: String?,
-    session: StagedArchiveSession? = null,
+    session: StagedArchiveSession,
 ): ArchiveScan {
     val fallbackBase = archiveGroupedBaseName(archiveName ?: "archive")
-    val stagedFile = session?.stagedFileFor(uri)
+    val stagedFile = session.stagedFileFor(uri)
     if (stagedFile != null) {
-        val stagedArchiveBytes = stagedFile.length()
-        val stagedZip = try {
-            ZipFile(stagedFile)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            null
-        }
+        val stagedZip = openZipFileOrRefuse(stagedFile)
         val scanned = stagedZip?.use { zip -> scanSeekableZip(zip, fallbackBase) }
         if (scanned != null) {
-            return ArchiveScan.Entries(scanned, stagedArchiveBytes = stagedArchiveBytes)
+            return ArchiveScan.Entries(scanned)
         }
         return try {
             ArchiveScan.Entries(
                 stagedFile.inputStream().use { scanZipEntries(it, fallbackBase) },
-                stagedArchiveBytes = stagedArchiveBytes,
             )
         } catch (e: ZipScanRefusal) {
             ArchiveScan.Refused(e.refusal)
@@ -460,12 +475,12 @@ internal suspend fun scanZipArchive(
     }
     openSeekableZip(ctx, uri)?.let { seekable ->
         val scanned = seekable.use { zip -> scanSeekableZip(zip.zipFile, fallbackBase) }
-        if (scanned != null) return ArchiveScan.Entries(scanned, stagedArchiveBytes = 0L)
+        if (scanned != null) return ArchiveScan.Entries(scanned)
     }
     val input = ctx.contentResolver.openInputStream(uri)
         ?: throw IOException("could not open zip: $uri")
     return try {
-        ArchiveScan.Entries(input.use { scanZipEntries(it, fallbackBase) }, stagedArchiveBytes = 0L)
+        ArchiveScan.Entries(input.use { scanZipEntries(it, fallbackBase) })
     } catch (e: ZipScanRefusal) {
         ArchiveScan.Refused(e.refusal)
     }
@@ -567,12 +582,15 @@ internal suspend fun extractSeekableZipEntry(
 // streaming skip. Cancelling the caller aborts the copy between
 // chunks, deletes the partial temp and propagates.
 //
-// session, when given and holding a staged copy for this uri (the
+// session, when holding a staged copy for this uri (the
 // pipe-backed case, Archives' sourceFor decision), seats the
 // extract on that copy -- ZipFile over the staged file, streaming
 // from it when its central directory cannot be opened, as a
 // corrupt seekable provider zip falls back -- without opening the
-// provider uri.
+// provider uri. A ZipFile open that refuses by its own error text
+// (encrypted central directory, unreadable compression method)
+// refuses the extract with that refusal instead of falling back
+// to re-streaming the archive.
 internal suspend fun extractZipEntryToTemp(
     ctx: Context,
     zipUri: Uri,
@@ -580,7 +598,7 @@ internal suspend fun extractZipEntryToTemp(
     entryName: String,
     entrySize: Long = -1L,
     tmpRoot: File = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME),
-    session: StagedArchiveSession? = null,
+    session: StagedArchiveSession,
     maxBytes: Long = Long.MAX_VALUE,
 ): ArchiveExtract {
     val tmp = archiveEntryTempFile(tmpRoot, entryName)
@@ -604,14 +622,13 @@ internal suspend fun extractZipEntryToTemp(
             }
         }
     }
-    val stagedFile = session?.stagedFileFor(zipUri)
+    val stagedFile = session.stagedFileFor(zipUri)
     if (stagedFile != null) {
         val stagedZip = try {
-            ZipFile(stagedFile)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            null
+            openZipFileOrRefuse(stagedFile)
+        } catch (e: ZipScanRefusal) {
+            runCatching { tmp.delete() }
+            return ArchiveExtract.Refused(e.refusal)
         }
         if (stagedZip != null) {
             found = try {
@@ -628,7 +645,13 @@ internal suspend fun extractZipEntryToTemp(
         // No ZipFile over the staged copy: streaming below reads
         // the copy instead of the provider.
     } else {
-        openSeekableZip(ctx, zipUri)?.let { seekable ->
+        val seekable = try {
+            openSeekableZip(ctx, zipUri)
+        } catch (e: ZipScanRefusal) {
+            runCatching { tmp.delete() }
+            return ArchiveExtract.Refused(e.refusal)
+        }
+        seekable?.let { seekable ->
             found = try {
                 seekable.use { zip -> copyFromZip(zip.zipFile) }
             } catch (t: CancellationException) {
