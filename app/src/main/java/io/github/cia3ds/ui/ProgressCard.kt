@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -21,10 +20,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 
 // What the bottom bar shows: how full it is and in which colour,
@@ -70,12 +76,15 @@ fun ProgressPill(state: ProgressPillState, modifier: Modifier = Modifier) {
     // wrapping it, its own bounds are the raised 48dp while the
     // 40dp visual (the height below) stays centred -- the pill
     // being the bottom bar's only start/stop affordance. The
-    // clip sits outside the clickable so the ripple stays
-    // clipped to the pill shape.
+    // clip shape is PillBandShape, the centred 40dp band of the
+    // 48dp layout where the visual actually is, so the ripple
+    // drawn over the clickable's 48dp bounds stays clipped to
+    // the visible pill instead of spilling past its top and
+    // bottom edges.
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(percent = 50))
+            .clip(PillBandShape)
             .then(
                 if (state.onClick != null) {
                     Modifier.clickable(
@@ -139,5 +148,32 @@ fun ProgressPill(state: ProgressPillState, modifier: Modifier = Modifier) {
                     .padding(horizontal = 16.dp),
             )
         }
+    }
+}
+
+// The pill clip shape: the centred 40dp-tall band of whatever
+// layout it clips (the 48dp raised bounds), fully rounded. The
+// visible pill is that band -- minimumInteractiveComponentSize
+// centres the 40dp-high child in the 48dp layout -- so clipping
+// to the band, not the whole layout, keeps the ripple on the
+// visible pill while the clickable's bounds stay 48dp. A layout
+// shorter than 40dp clips to its own full height.
+private object PillBandShape : Shape {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: Density,
+    ): Outline {
+        val bandHeight = minOf(size.height, with(density) { 40.dp.toPx() })
+        val top = (size.height - bandHeight) / 2f
+        return Outline.Rounded(
+            RoundRect(
+                left = 0f,
+                top = top,
+                right = size.width,
+                bottom = top + bandHeight,
+                cornerRadius = CornerRadius(bandHeight / 2f),
+            ),
+        )
     }
 }
