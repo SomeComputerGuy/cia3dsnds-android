@@ -154,10 +154,14 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
         if (uri != null) keyStoreState.importConsoleFile(ConsoleFile.Seeprom, uri)
     }
 
+    // Multi-select: the same picker takes a keys.txt, a backup
+    // package or loose json, and any number of loose tickets; the
+    // view model sorts each picked file by content and reports one
+    // combined result.
     val keyFileLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) keyStoreState.importKeyFile(uri)
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) keyStoreState.importKeyFiles(uris)
     }
 
     Column(

@@ -190,6 +190,20 @@
         <item quantity="one">%1$d line ignored</item>
         <item quantity="other">%1$d lines ignored</item>
     </plurals>
+    <plurals name="wiiu_result_ignored_entries">
+        <item quantity="one">%1$d entry ignored</item>
+        <item quantity="other">%1$d entries ignored</item>
+    </plurals>
+    <plurals name="wiiu_result_skipped_personalized">
+        <item quantity="one">%1$d ticket skipped (personalized)</item>
+        <item quantity="other">%1$d tickets skipped (personalized)</item>
+    </plurals>
+    <plurals name="wiiu_result_skipped_needs_common">
+        <item quantity="one">%1$d ticket skipped (needs the Wii U common key; import otp.bin)</item>
+        <item quantity="other">%1$d tickets skipped (needs the Wii U common key; import otp.bin)</item>
+    </plurals>
+    <string name="wiiu_import_too_large">That file is too large to import.</string>
+    <string name="wiiu_vault_unreadable">Could not read that file. It may be damaged.</string>
     <string name="wiiu_console_imported">Imported %1$s.</string>
     <plurals name="wiiu_console_wrong_size">
         <item quantity="one">%1$s must be exactly %2$d bytes (this file is %3$d byte).</item>
