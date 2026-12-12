@@ -73,6 +73,7 @@ import io.github.cia3ds.service.BatchLog
 import io.github.cia3ds.service.BatchSource
 import io.github.cia3ds.service.BatchStart
 import io.github.cia3ds.service.BatchState
+import io.github.cia3ds.service.CancelReason
 import io.github.cia3ds.service.DecryptionService
 import io.github.cia3ds.service.PackJobMode
 import io.github.cia3ds.service.PackJobRequest
@@ -118,6 +119,7 @@ import io.github.cia3ds.util.suggestedBundleFileName
 import io.github.cia3ds.util.sweepArchiveTmpDir
 import io.github.cia3ds.util.upperTitleId
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -308,6 +310,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     var packLaunched by mutableStateOf(false)
     var runningPackMode by mutableStateOf<PackJobMode?>(null)
     var lastPackResult by mutableStateOf<DecryptResult?>(null)
+    // Why the mirrored job was cancelled (user stop vs the
+    // Android 15 foreground-time limit), from PackState.Cancelled:
+    // the finished pill reads it instead of always claiming the
+    // user cancelled. Cleared with the terminal mirror and on Done.
+    var packCancelReason by mutableStateOf<CancelReason?>(null)
     var lastPackMode by mutableStateOf<PackJobMode?>(null)
     var lastUnpackedCount by mutableStateOf(0)
 
@@ -388,6 +395,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // the bottom bar re-arms for the new pick, never the old job.
     private fun clearTerminalMirror() {
         lastPackResult = null
+        packCancelReason = null
         lastPackMode = null
         lastUnpackedCount = 0
         packPercent = 0
@@ -1044,21 +1052,39 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         val input = appContext.contentResolver.openInputStream(uri) ?: return -1L
         dest.parentFile?.mkdirs()
         var copied = 0L
-        input.use { ins ->
-            dest.outputStream().use { out ->
-                val buf = ByteArray(DEFAULT_BUFFER_SIZE)
-                while (copied < maxBytes) {
-                    currentCoroutineContext().ensureActive()
-                    val wanted = minOf(
-                        buf.size.toLong(),
-                        maxBytes - copied,
-                    ).toInt()
-                    val read = ins.read(buf, 0, wanted)
-                    if (read <= 0) break
-                    out.write(buf, 0, read)
-                    copied += read
+        // Close the tracked input on cancellation, as
+        // stageUriToTemp does: ensureActive() below only runs
+        // between reads, so a stalled SAF pipe wedges this read
+        // forever and clearing the slot never lands (the caller's
+        // finally deleting the staged temp never runs). Closing
+        // from the job's completion handler breaks the blocked
+        // read; the IOException it throws is re-checked with
+        // ensureActive() so a cancel surfaces as
+        // CancellationException, never as a copy failure.
+        val cancelClose = currentCoroutineContext()[Job]
+            ?.invokeOnCompletion { runCatching { input.close() } }
+        try {
+            input.use { ins ->
+                dest.outputStream().use { out ->
+                    val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+                    while (copied < maxBytes) {
+                        currentCoroutineContext().ensureActive()
+                        val wanted = minOf(
+                            buf.size.toLong(),
+                            maxBytes - copied,
+                        ).toInt()
+                        val read = ins.read(buf, 0, wanted)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                        copied += read
+                    }
                 }
             }
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
+            throw e
+        } finally {
+            cancelClose?.dispose()
         }
         return copied
     }
@@ -1608,6 +1634,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 packPercent = 0
                 packStatus = ""
                 lastPackResult = null
+                packCancelReason = null
                 lastUnpackedCount = 0
                 resetPackLog()
             }
@@ -1624,6 +1651,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // rule) so the Pack/Unpack button stays armed.
                 val msg = appContext.getString(R.string.error_service_busy)
                 lastPackResult = null
+                packCancelReason = null
                 lastPackMode = request.mode
                 appendPackLogLine(
                     appContext.getString(R.string.error_generic, msg),
@@ -1636,6 +1664,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // a start refusal leaves the result null, never a
                 // dead Failed pill over this selection.
                 lastPackResult = null
+                packCancelReason = null
                 lastPackMode = request.mode
                 // No service log line covers a refusal to start:
                 // the wording goes into the log itself (once),
@@ -1653,6 +1682,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // As Dispatch's StartFailed/Busy arms above: a refusal to
         // start leaves the result null, never a dead Failed pill.
         lastPackResult = null
+        packCancelReason = null
         lastPackMode = request.mode
         appendPackLogLine(appContext.getString(R.string.error_generic, msg))
         request.output?.let { deleteOutputAsync(it) }
@@ -2589,11 +2619,23 @@ private fun PackActionBar(
                 )
                 is DecryptResult.Cancelled -> ProgressPillState(
                     fill = 1f,
-                    fillColor = scheme.onSurfaceVariant,
-                    // A cancelled unpack keeps its finished files
-                    // (Q7): the pill says so with the count the
-                    // mirror took from the log's kept lines.
-                    label = if (state.lastPackMode == PackJobMode.Unpack &&
+                    fillColor = if (
+                        state.packCancelReason == CancelReason.ForegroundTimeLimit
+                    ) {
+                        scheme.error
+                    } else {
+                        scheme.onSurfaceVariant
+                    },
+                    // A foreground-time-limit cancel reads as the
+                    // limit, never a plain user cancel (the Decrypt
+                    // twin's rule); a cancelled unpack keeps its
+                    // finished files (Q7): the pill says so with the
+                    // count the mirror took from the log's kept lines.
+                    label = if (
+                        state.packCancelReason == CancelReason.ForegroundTimeLimit
+                    ) {
+                        stringResource(R.string.error_fg_limit)
+                    } else if (state.lastPackMode == PackJobMode.Unpack &&
                         state.lastUnpackedCount > 0
                     ) {
                         pluralStringResource(
@@ -2723,6 +2765,7 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
                 if (!state.packLaunched) return@LaunchedEffect
                 state.packRunning = false
                 state.packStopping = false
+                state.packCancelReason = null
                 state.lastPackResult = ps.result
                 state.lastPackMode = ps.mode
                 state.lastUnpackedCount = ps.unpackedCount
@@ -2736,6 +2779,7 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
                 if (!state.packLaunched) return@LaunchedEffect
                 state.packRunning = false
                 state.packStopping = false
+                state.packCancelReason = ps.reason
                 state.lastPackResult = DecryptResult.Cancelled
                 state.lastPackMode = ps.mode
                 // Q7: a cancelled unpack keeps its finished
