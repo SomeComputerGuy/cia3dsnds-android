@@ -86,9 +86,14 @@ class MainActivity : ComponentActivity() {
         // first opened over whatever the user has since picked.
         // Later opens arrive through onNewIntent.
         val initial = if (savedInstanceState == null) extractUri(intent) else null
+        // Created here, before setContent, and reused by the
+        // composition below: assigning it inside the composition
+        // left onNewIntent with nowhere to put a VIEW uri that
+        // arrived before the first composition ran, and the uri
+        // was silently dropped.
+        val incoming = mutableStateOf(initial)
+        incomingUriState = incoming
         setContent {
-            val incoming = remember { mutableStateOf(initial) }
-            incomingUriState = incoming
             Cia3dsApp(incoming)
         }
     }
