@@ -190,26 +190,25 @@ class WiiuKeyParserTest {
         assertEquals(1, result.keys.size)
         assertEquals("000102030405060708090a0b0c0d0e0f", result.keys[0].key)
         assertEquals("game.key", result.keys[0].label)
-        assertFalse(result.looksLikeOtp)
     }
 
     @Test
-    fun otpSizedFileIsReportedNotParsed() {
-        val result = WiiuKeyParser.parseFile(ByteArray(1024), "otp.bin")
-        assertTrue(result.looksLikeOtp)
+    fun binary1024ByteFileIsNotAKeyFile() {
+        // A 1024-byte binary file gets no special meaning any more:
+        // it is not a key file, and nothing is parsed out of it.
+        val result = WiiuKeyParser.parseFile(ByteArray(1024), "dump.bin")
         assertEquals(emptyList<ParsedKey>(), result.keys)
     }
 
     @Test
-    fun textFileOfExactlyOtpSizeParsesAsText() {
+    fun textFileOf1024BytesParsesAsText() {
         // Content decides, not byte count: 1024 bytes of key text
-        // is a key file, not an otp.bin.
+        // is a key file.
         val head = "$keyA # Game A\n"
         val padding = "# pad\n".repeat(200)
         val text = (head + padding).take(1024)
         assertEquals(1024, text.toByteArray(Charsets.UTF_8).size)
         val result = WiiuKeyParser.parseFile(text.toByteArray(Charsets.UTF_8), "keys.txt")
-        assertFalse(result.looksLikeOtp)
         assertEquals(listOf(keyA), result.keys.map { it.key })
     }
 
@@ -220,7 +219,6 @@ class WiiuKeyParserTest {
         val result = WiiuKeyParser.parseFile("0123456789abcdef".toByteArray(Charsets.UTF_8), "snip.txt")
         assertEquals(emptyList<ParsedKey>(), result.keys)
         assertEquals(1, result.ignoredLines)
-        assertFalse(result.looksLikeOtp)
     }
 
     @Test
@@ -236,7 +234,6 @@ class WiiuKeyParserTest {
         assertEquals(listOf(keyB), result.keys.map { it.key })
         assertEquals("Disc B", result.keys[0].label)
         assertEquals(1, result.ignoredLines)
-        assertFalse(result.looksLikeOtp)
     }
 
     @Test

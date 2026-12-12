@@ -46,7 +46,7 @@
     <string name="format_desc_nds_decrypted">.%1$s: secure area and DSi modcrypt decrypted where present. For emulators and editing.</string>
     <string name="nds_trimmed">Trimmed</string>
     <string name="format_desc_nds_trimmed_help">Trimmed: decrypted as above, then cut down to the used size (works with .nds or .dsi).</string>
-    <string name="format_desc_wua">.wua: decrypted disc contents in a compressed archive for Cemu. Needs the disc key and each title\'s title key (or the Wii U common key from otp.bin).</string>
+    <string name="format_desc_wua">.wua: decrypted disc contents in a compressed archive for Cemu. Needs the disc key.</string>
     <string name="format_desc_wux">.wux: the encrypted disc image compressed by storing each distinct sector once. No keys needed.</string>
     <string name="format_desc_wud">.wud: the raw disc image, decompressed from the .wux. No keys needed.</string>
     <string name="format_help">What do these formats mean?</string>
@@ -78,7 +78,7 @@
     <string name="wiiu_cant_decrypt">Can\'t decrypt: check Wii U key setup</string>
     <string name="wiiu_still_no_key">Still no matching key</string>
     <string name="wiiu_no_disc_key">No key in the key database matches disc %1$s</string>
-    <string name="wiiu_no_title_key">No title key or Wii U common key matches title %1$s yet; if the disc data is corrupt, no key will match</string>
+    <string name="wiiu_no_title_key">No title key matches title %1$s yet; if the disc data is corrupt, no key will match</string>
     <string name="wiiu_key_status_ready">Keys match this disc</string>
     <string name="wiiu_format_wux">WUX · %1$s of the disc image size</string>
     <string name="wiiu_image_size">Image size: %1$s</string>
@@ -146,16 +146,8 @@
 
     <string name="settings_decryption_title">Decryption settings</string>
     <string name="wiiu_section_title">Wii U</string>
-    <string name="wiiu_console_files_title">Console files</string>
-    <string name="wiiu_console_stored">Stored, imported %1$s</string>
-    <string name="wiiu_console_not_set">Not set</string>
-    <string name="wiiu_console_help">otp.bin gives the Wii U common key. seeprom.bin is not needed for disc images.</string>
-    <string name="wiiu_import">Import</string>
-    <string name="wiiu_replace">Replace</string>
-    <string name="wiiu_remove">Remove</string>
-    <string name="wiiu_remove_console_title">Remove %1$s?</string>
-    <string name="wiiu_remove_console_message">%1$s will be deleted from the app. You can import it again later.</string>
     <string name="wiiu_keys_label">Keys</string>
+    <string name="wiiu_keys_help">Only disc keys are needed. Title keys are read from the disc itself.</string>
     <plurals name="wiiu_keys_stored_count">
         <item quantity="one">%1$d key stored</item>
         <item quantity="other">%1$d keys stored</item>
@@ -198,28 +190,12 @@
         <item quantity="one">%1$d ticket skipped (personalized)</item>
         <item quantity="other">%1$d tickets skipped (personalized)</item>
     </plurals>
-    <plurals name="wiiu_result_skipped_needs_common">
-        <item quantity="one">%1$d ticket skipped (needs the Wii U common key; import otp.bin)</item>
-        <item quantity="other">%1$d tickets skipped (needs the Wii U common key; import otp.bin)</item>
-    </plurals>
     <string name="wiiu_import_too_large">That file is too large to import.</string>
     <string name="wiiu_vault_unreadable">Could not read that file. It may be damaged.</string>
-    <string name="wiiu_console_imported">Imported %1$s.</string>
-    <plurals name="wiiu_console_wrong_size">
-        <item quantity="one">%1$s must be exactly %2$d bytes (this file is %3$d byte).</item>
-        <item quantity="other">%1$s must be exactly %2$d bytes (this file is %3$d bytes).</item>
-    </plurals>
-    <plurals name="wiiu_console_too_large">
-        <item quantity="one">%1$s is too large: it must be exactly %2$d byte.</item>
-        <item quantity="other">%1$s is too large: it must be exactly %2$d bytes.</item>
-    </plurals>
     <string name="wiiu_store_failed">Could not save the keys. Storage may be full.</string>
-    <string name="wiiu_console_import_failed">Could not import %1$s.</string>
-    <string name="wiiu_console_remove_failed">Could not remove %1$s.</string>
     <string name="wiiu_key_file_too_large">That file is too large to be a key file.</string>
     <string name="wiiu_key_file_read_failed">Could not read that file.</string>
     <string name="wiiu_download_failed">Download failed. Check the URL and your connection, then try again.</string>
-    <string name="wiiu_looks_like_otp">This looks like otp.bin; import it under Console files.</string>
     <string name="wiiu_source_pasted">Pasted</string>
     <string name="wiiu_source_url">URL</string>
     <string name="wiiu_keys_screen_title">Wii U keys</string>
@@ -235,7 +211,6 @@
     <string name="wiiu_no_label">No label</string>
     <string name="wiiu_match_disc">Disc key</string>
     <string name="wiiu_match_title">Title key</string>
-    <string name="wiiu_match_common">Wii U common key</string>
     <string name="wiiu_not_matched">Not matched yet</string>
     <string name="wiiu_keys_search">Search label, title ID, product code or name</string>
     <string name="wiiu_keys_shown">Shown: %1$d/%2$d · Selected: %3$d</string>

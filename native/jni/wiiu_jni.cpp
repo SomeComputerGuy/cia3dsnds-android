@@ -166,7 +166,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbe(
     };
 
     WiiuProbeInfo info;
-    int rc = wiiuProbe((int)inFd, candidates, wenv, info);
+    int rc = wiiuProbe((int)inFd, candidates, wiiuBundledCommonKey(), wenv,
+                       info);
     wipeCandidates(candidates);
 
     if (rc == kWiiuCancelled || info.probeFailed) {
@@ -208,8 +209,48 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProcess(
     /* The entry point never clears g_cancel itself: Kotlin clears
      * it in runNative under nativeJobMutex immediately before this
      * call, so a stop pressed while queued on the lock survives. */
-    int rc = wiiuProcess((int)inFd, (int)outFd, (int)op, candidates, wenv);
+    int rc = wiiuProcess((int)inFd, (int)outFd, (int)op, candidates,
+                         wiiuBundledCommonKey(), wenv);
 
     wipeCandidates(candidates);
     return rc;
+}
+
+/* Unwrap one ticket's title key under the bundled common key (the
+ * vault importer's per-ticket step, the same AES-128-CBC unwrap the
+ * disc matching runs): the caller hands over the ticket's encrypted
+ * title key (16 bytes) and title ID (8 bytes, big-endian), and gets
+ * the decrypted title key back. Null on any malformed input. The
+ * bundled key itself never leaves native. */
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnwrapTicketKey(
+    JNIEnv *env, jobject /*thiz*/, jbyteArray encryptedKey,
+    jbyteArray titleId) {
+    WiiuTicket ticket{};
+    WiiuKey enc{};
+    uint8_t tid[8] = {};
+    if (!readKey(env, encryptedKey, enc)) return nullptr;
+    if (!titleId || env->GetArrayLength(titleId) != 8) {
+        wiiuZeroize(enc);
+        return nullptr;
+    }
+    env->GetByteArrayRegion(titleId, 0, 8, (jbyte *)tid);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        wiiuZeroize(enc);
+        return nullptr;
+    }
+    for (int i = 0; i < 8; i++) {
+        ticket.titleId = (ticket.titleId << 8) | tid[i];
+    }
+    for (int i = 0; i < 16; i++) ticket.encryptedTitleKey[i] = enc[i];
+    wiiuZeroize(enc);
+    WiiuKey titleKey{};
+    wiiuUnwrapTitleKey(ticket, wiiuBundledCommonKey(), titleKey);
+    jbyteArray out = env->NewByteArray(16);
+    if (out) {
+        env->SetByteArrayRegion(out, 0, 16, (const jbyte *)titleKey.data());
+    }
+    wiiuZeroize(titleKey);
+    return out;
 }

@@ -262,16 +262,18 @@ int findDiscKey(WudImage &image,
     return kWiiuDiscKey;
 }
 
+
 /* Match one GM title's key (RESEARCH.md section 9 order): first the
  * candidates whose stored TID equals this title's ID, used directly
- * as the already-decrypted title key; then every candidate as the
- * common key unwrapping the ticket. Each attempt is tested on the
- * FST's first encrypted block, read once for the whole trial.
- * Returns 0 with `out` filled, 32 when no candidate matches, or
- * 13/33/34 from reading the block / cancellation. */
+ * as the already-decrypted title key; then `commonKey` unwrapping
+ * the ticket. Each attempt is tested on the FST's first encrypted
+ * block, read once for the whole trial. Returns 0 with `out`
+ * filled, 32 when neither matches, or 13/33/34 from reading the
+ * block / cancellation. */
 int matchGmTitle(OpenDisc &disc, const GmVolume &gm,
                  const std::vector<WiiuCandidate> &candidates,
-                 const WiiuEnv &env, GmKeyMatch &out) {
+                 const WiiuKey &commonKey, const WiiuEnv &env,
+                 GmKeyMatch &out) {
     uint64_t fstAt = gm.header.partitionByteOffset +
                      (uint64_t)gm.header.fstSector * kWuxSectorSize;
     uint8_t first[16];
@@ -289,20 +291,19 @@ int matchGmTitle(OpenDisc &disc, const GmVolume &gm,
         out.hasTitleKey = true;
         return 0;
     }
-    for (size_t i = 0; i < candidates.size(); i++) {
-        if (env.isCancelled()) return kWiiuCancelled;
+    if (env.isCancelled()) return kWiiuCancelled;
+    {
         WiiuKey titleKey{};
-        wiiuUnwrapTitleKey(gm.ticket, candidates[i].key, titleKey);
-        if (!wiiuFstMagicMatches(first, titleKey)) {
+        wiiuUnwrapTitleKey(gm.ticket, commonKey, titleKey);
+        if (wiiuFstMagicMatches(first, titleKey)) {
+            out.keyIndex = -1;
+            out.source = "common";
+            out.titleKey = titleKey;
+            out.hasTitleKey = true;
             wiiuZeroize(titleKey);
-            continue;
+            return 0;
         }
-        out.keyIndex = (int)i;
-        out.source = "common";
-        out.titleKey = titleKey;
-        out.hasTitleKey = true;
         wiiuZeroize(titleKey);
-        return 0;
     }
     return kWiiuNoTitleKey;
 }
@@ -344,7 +345,8 @@ std::string metaField(const std::vector<uint8_t> &xmlData, const char *tag) {
 /* ---------------- probe ---------------- */
 
 int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
-              const WiiuEnv &env, WiiuProbeInfo &out) {
+              const WiiuKey &commonKey, const WiiuEnv &env,
+              WiiuProbeInfo &out) {
     out = WiiuProbeInfo{};
     /* One image for the whole probe: tier 0 detection, the disc-key
      * trial and the tier 1/2 loads all read through disc.image. On a
@@ -425,15 +427,15 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
     }
 
     /* Tier 2: match a title key for every GM title (TID-matched
-     * title key first, then any candidate as the common key; each
-     * proven by the GM FST magic -- see matchGmTitle). A title with
-     * no matching candidate makes the disc notitlekey; a structural
+     * title key first, then the common key unwrapping the ticket;
+     * each proven by the GM FST magic -- see matchGmTitle). A title
+     * with no matching key makes the disc notitlekey; a structural
      * FST failure past a proven key is corrupt. */
     bool anyMissing = false;
     for (size_t gi = 0; gi < disc.gms.size(); gi++) {
         GmVolume &gm = disc.gms[gi];
         GmKeyMatch match;
-        int mrc = matchGmTitle(disc, gm, candidates, env, match);
+        int mrc = matchGmTitle(disc, gm, candidates, commonKey, env, match);
         if (mrc == kWiiuCancelled) {
             out.probeFailed = true;
             return kWiiuCancelled;
@@ -569,7 +571,7 @@ void wuaWrite(const void *data, size_t length, void *ctxPtr) {
 
 int processWua(int inFd, int outFd,
                const std::vector<WiiuCandidate> &candidates,
-               const WiiuEnv &env) {
+               const WiiuKey &commonKey, const WiiuEnv &env) {
     OpenDisc disc;
     WiiuReadStatus st = disc.image.open(inFd);
     if (st == WiiuReadStatus::IoError) return kWiiuIo;
@@ -595,7 +597,7 @@ int processWua(int inFd, int outFd,
     for (size_t gi = 0; gi < disc.gms.size(); gi++) {
         GmVolume &gm = disc.gms[gi];
         GmKeyMatch match;
-        int mrc = matchGmTitle(disc, gm, candidates, env, match);
+        int mrc = matchGmTitle(disc, gm, candidates, commonKey, env, match);
         if (mrc != 0) return mrc; /* 32 no key for this title, 13/33/34 */
         int lrc = loadMatchedGm(disc, gm, match.titleKey);
         if (lrc != 0) return lrc;
@@ -922,9 +924,17 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
 
 } // namespace
 
+/* The bundled Wii U common key (see wiiu_ops.h for its public
+ * origin). One constant, beside the matching that consumes it. */
+const WiiuKey &wiiuBundledCommonKey() {
+    static const WiiuKey kWiiuCommonKey = {0xD7,0xB0,0x04,0x02,0x65,0x9B,0xA2,0xAB,0xD2,0xCB,0x0D,0xB2,0x7F,0xA2,0xB6,0x56};
+    return kWiiuCommonKey;
+}
+
 int wiiuProbe(int fd, const std::vector<WiiuCandidate> &candidates,
-              const WiiuEnv &env, WiiuProbeInfo &out) {
-    return probeImpl(fd, candidates, env, out);
+              const WiiuKey &commonKey, const WiiuEnv &env,
+              WiiuProbeInfo &out) {
+    return probeImpl(fd, candidates, commonKey, env, out);
 }
 
 std::string wiiuProbeText(const WiiuProbeInfo &info) {
@@ -998,9 +1008,9 @@ std::string wiiuProbeText(const WiiuProbeInfo &info) {
 
 int wiiuProcess(int inFd, int outFd, int op,
                 const std::vector<WiiuCandidate> &candidates,
-                const WiiuEnv &env) {
+                const WiiuKey &commonKey, const WiiuEnv &env) {
     switch (op) {
-        case 1: return processWua(inFd, outFd, candidates, env);
+        case 1: return processWua(inFd, outFd, candidates, commonKey, env);
         case 2: return processWudToWux(inFd, outFd, env);
         case 3: return processWuxToWud(inFd, outFd, env);
         default: return kWiiuNotWiiu;

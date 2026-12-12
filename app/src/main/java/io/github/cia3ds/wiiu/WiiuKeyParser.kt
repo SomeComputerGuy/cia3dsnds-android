@@ -19,10 +19,6 @@ data class ParsedKey(
 data class ParseResult(
     val keys: List<ParsedKey>,
     val ignoredLines: Int = 0,
-    // A 1024-byte import is an otp.bin, which the console-file
-    // importer handles; the key-file importer reports it instead of
-    // parsing it as keys.
-    val looksLikeOtp: Boolean = false,
 )
 
 object WiiuKeyParser {
@@ -56,14 +52,11 @@ object WiiuKeyParser {
     // The binary treatments are for payloads that are not text:
     // a 1024-byte file of key text is a key file that happens to
     // be that size, and a 16-byte text snippet is not a binary
-    // key. Content decides first; only non-text payloads of
-    // exactly the otp.bin or game.key sizes get those meanings.
+    // key. Content decides first; only a non-text payload of
+    // exactly the game.key size gets that meaning.
     fun parseFile(bytes: ByteArray, name: String): ParseResult {
         if (bytes.isText()) {
             return parseText(bytes.toString(Charsets.UTF_8))
-        }
-        if (bytes.size == OTP_SIZE) {
-            return ParseResult(emptyList(), looksLikeOtp = true)
         }
         if (bytes.size == KEY_SIZE) {
             return ParseResult(listOf(ParsedKey(key = bytes.toHex(), label = name)))
@@ -73,7 +66,7 @@ object WiiuKeyParser {
 
     // Strict UTF-8 with no control characters besides tab and
     // line endings (a leading BOM is fine): what key text looks
-    // like, and what otp.bin and binary keys do not.
+    // like, and what a binary key does not.
     private fun ByteArray.isText(): Boolean {
         val text = try {
             Charsets.UTF_8.newDecoder()
@@ -146,5 +139,4 @@ object WiiuKeyParser {
     private val BOM = BOM_CHAR.toString()
     private const val BOM_CHAR = 0xFEFF.toChar()
     private const val KEY_SIZE = 16
-    private const val OTP_SIZE = 1024
 }

@@ -82,6 +82,11 @@ class Cia3ds private constructor(private val appCtx: Context) {
         log: NativeLogCallback?,
     ): Int
 
+    private external fun nativeWiiuUnwrapTicketKey(
+        encryptedTitleKey: ByteArray,
+        titleId: ByteArray,
+    ): ByteArray?
+
     private external fun nativeCancel()
 
     private external fun nativeClearCancel()
@@ -368,7 +373,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
             13 -> DecryptResult.Cancelled
             30 -> DecryptResult.Failure("Not a Wii U disc image, or this output does not apply to this input")
             31 -> DecryptResult.Failure("Disc key missing or does not match this disc")
-            32 -> DecryptResult.Failure("No title key matches this disc: add the game's title key or the Wii U common key (otp.bin) in Settings")
+            32 -> DecryptResult.Failure("No title key matches this disc: add the game's title key in Settings")
             33 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
             34 -> DecryptResult.Failure("Disc data is corrupt (hash or structure check failed)")
             35 -> DecryptResult.Failure("Output file does not support seeking, which WUX writing needs")
@@ -384,6 +389,21 @@ class Cia3ds private constructor(private val appCtx: Context) {
         titleIds: LongArray,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         processWiiu(input, output, op, candidates, titleIds, progressEmit, logEmit)
+    }
+
+    // Unwrap one ticket's title key under the bundled common key
+    // (the vault importer's per-ticket step): `encryptedTitleKey` is
+    // 16 bytes and `titleId` the title ID as 8 big-endian bytes.
+    // The decrypted title key comes back as a fresh array for the
+    // caller to hex-encode and wipe; null on malformed input. The
+    // bundled common key itself never leaves native.
+    fun wiiuUnwrapTicketKey(
+        encryptedTitleKey: ByteArray,
+        titleId: ByteArray,
+    ): ByteArray? = try {
+        nativeWiiuUnwrapTicketKey(encryptedTitleKey, titleId)
+    } catch (e: Throwable) {
+        null
     }
 
     // Runs one blocking native job on an IO thread. Cancelling the
@@ -978,9 +998,9 @@ enum class WiiuProbeState {
 }
 
 // Where a title's key came from (native "title.<i>.keySource=..."):
-// TitleKey is a TID-matched candidate used directly, Common a
-// candidate unwrapping the ticket, None no match. An unrecognized
-// native value is None, so it can never be recorded as a match.
+// TitleKey is a TID-matched candidate used directly, Common the
+// bundled common key unwrapping the ticket, None no match. An
+// unrecognized native value is None, so it can never be recorded as a match.
 enum class WiiuKeySource {
     TitleKey,
     Common,
@@ -998,7 +1018,8 @@ enum class WiiuKeySource {
 data class WiiuTitle(
     val titleId: String = "",
     val version: Int = 0,
-    // keyIndex is the matched candidate, -1 when keySource is None.
+    // keyIndex is the matched candidate, -1 when keySource is Common
+    // (the bundled common key is no candidate) or None.
     val keySource: WiiuKeySource = WiiuKeySource.None,
     val keyIndex: Int = -1,
     val name: String = "",
