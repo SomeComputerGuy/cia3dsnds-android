@@ -26,6 +26,10 @@ This product includes software developed by:
 - file-icon-vectors (https://github.com/dmhendricks/file-icon-vectors),
   MIT License (the vivid archive icons in res/drawable/, converted
   and recoloured; the full text ships in the app as LICENSE-file-icons)
+- microtar (https://github.com/rxi/microtar), MIT License
+  Copyright (c) 2017 rxi (the bundle tar core in native/jni/bundle.h
+  ports its parse_octal and base-256 size reading; the full text
+  ships in the app as LICENSE-microtar)
 - ndstool (https://github.com/devkitPro/ndstool), GNU GPL v3
   by Rafael Vuijk (DarkFader) and devkitPro contributors (vendored under
   native/third_party/ndstool/; the vendored files carry no copyright

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 package io.github.cia3ds.ui
 
 import android.Manifest
@@ -2064,8 +2066,9 @@ private fun PackActionBar(
                     fill = 1f,
                     fillColor = scheme.primary,
                     label = if (state.lastPackMode == PackJobMode.Unpack) {
-                        stringResource(
-                            R.string.pack_unpack_done,
+                        pluralStringResource(
+                            R.plurals.pack_unpack_done,
+                            state.lastUnpackedCount,
                             state.lastUnpackedCount,
                         )
                     } else {

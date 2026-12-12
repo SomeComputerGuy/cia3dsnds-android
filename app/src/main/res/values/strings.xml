@@ -120,6 +120,7 @@
     <string name="about_license_zstd">zstd (BSD-3-Clause)</string>
     <string name="about_license_bzip2">bzip2 (bzip2 licence)</string>
     <string name="about_license_file_icons">file-icon-vectors — MIT License</string>
+    <string name="about_license_microtar">microtar — MIT License</string>
     <string name="about_license_load_failed">Could not load the full license text.</string>
     <string name="about_license_project_ctr">ctrtool, makerom (Project_CTR) — MIT License</string>
     <string name="about_license_libyaml">libyaml — MIT License</string>
@@ -132,7 +133,7 @@
     <string name="about_contributors_title">Contributors</string>
     <string name="about_contributors">• Hinoaaaaaf212 (https://github.com/Hinoaaaaaf212): cia3ds-android\n• SomeComputerGuy (https://github.com/SomeComputerGuy): NDS/DSi support\n\nSource: https://github.com/SomeComputerGuy/cia3dsnds-android</string>
     <string name="about_license_third_party_title">Third-party components</string>
-    <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0-or-later\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• libarchive: BSD-2-Clause (a few parts public domain, CC0 or BSD-3, see the license text)\n• liblzma (xz): 0BSD\n• zstd: BSD-3-Clause\n• bzip2: bzip2 licence\n• file-icon-vectors: MIT\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
+    <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0-or-later\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• libarchive: BSD-2-Clause (a few parts public domain, CC0 or BSD-3, see the license text)\n• liblzma (xz): 0BSD\n• zstd: BSD-3-Clause\n• bzip2: bzip2 licence\n• file-icon-vectors: MIT\n• microtar (rxi): MIT\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
 
     <string name="error_generic">Decryption failed: %1$s</string>
     <string name="error_could_not_start">Could not start: %1$s</string>
@@ -188,13 +189,16 @@
     <string name="notif_pack_done_title">Bundle ready</string>
     <string name="notif_unpack_done_title">Unpacking finished</string>
     <string name="notif_pack_done_text">Bundle created: %1$s</string>
-    <string name="notif_unpack_done_text">%1$d files unpacked</string>
+    <plurals name="notif_unpack_done_text">
+        <item quantity="one">%1$d file unpacked</item>
+        <item quantity="other">%1$d files unpacked</item>
+    </plurals>
     <string name="notif_pack_failed_title">Bundle creation failed</string>
     <string name="notif_unpack_failed_title">Unpacking failed</string>
 
     <string name="pack_pick_hint">Pick a game, update, DLC or bundle.</string>
-    <string name="pack_accepted_formats_game">• Game, update or DLC: .cia, .3ds, .cci, .cxi</string>
-    <string name="pack_accepted_formats_zip">• A .zip holding one of those</string>
+    <string name="pack_accepted_formats_game">• Base game: .cia, .3ds, .cci, .cxi, .app; update or DLC: .cia only</string>
+    <string name="pack_accepted_formats_zip">• An archive (.zip, .7z, .rar, .tar) holding one of those</string>
     <string name="pack_accepted_formats_bundle">• Bundle to unpack: .bcci, .bcxi, .bcia</string>
     <string name="pack_choose_game_or_bundle">Choose game or bundle…</string>
     <string name="pack_choose_game_update_or_dlc">Choose game, update or DLC…</string>
@@ -232,9 +236,9 @@
     <string name="pack_refuse_update_not_cia">Updates must be .cia files.</string>
     <string name="pack_refuse_dlc_not_cia">DLC must be .cia files.</string>
     <string name="pack_refuse_too_many">Too many files — a bundle holds at most 50 entries (including the base game).</string>
-    <string name="pack_refuse_zip_multi">Bundling takes one ROM per zip — this zip has %1$d. Pick a single file instead.</string>
-    <string name="pack_refuse_zip_none">No 3DS ROM found in this zip.</string>
-    <string name="pack_refuse_zip_bundle">Zips holding bundles aren\'t supported — pick the .bcci file directly.</string>
+    <string name="pack_refuse_zip_multi">Bundling takes one ROM per archive — this archive has %1$d. Pick a single file instead.</string>
+    <string name="pack_refuse_zip_none">No 3DS ROM found in this archive.</string>
+    <string name="pack_refuse_zip_bundle">Archives holding bundles aren\'t supported — pick the bundle file itself.</string>
     <string name="pack_refuse_bundle_corrupt">This bundle is corrupt, or not a ROM bundle.</string>
     <string name="pack_refuse_bundle_empty">This bundle has no ROM files to unpack.</string>
 
@@ -245,7 +249,10 @@
     <string name="unpack_stop_title">Stop unpacking?</string>
     <string name="pack_done">Done. Bundle created.</string>
     <string name="pack_done_name">Bundle created: %1$s</string>
-    <string name="pack_unpack_done">Unpacked %1$d files.</string>
+    <plurals name="pack_unpack_done">
+        <item quantity="one">Unpacked %1$d file.</item>
+        <item quantity="other">Unpacked %1$d files.</item>
+    </plurals>
     <string name="pack_decrypting_part">Decrypting %1$s…</string>
     <string name="pack_packing_part">Adding %1$s to the bundle…</string>
     <string name="pack_preparing_part">Preparing %1$s…</string>
