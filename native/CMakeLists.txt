@@ -240,14 +240,15 @@ target_compile_options(ndstool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 # (the WUA export path) plus sha_256: nothing on device reads a WUA
 # back, and the reader's std::filesystem surface is dead weight in
 # the .so. Host tests link the reader separately. The standalone
-# tool's main() is not built.
+# tool's main() is not built. zstd likewise builds only common +
+# compress: the writer only compresses (ZSTD_compress), so the
+# decompress and dictBuilder sources would be compiled on every ABI
+# build solely for the linker to discard them.
 #-----------------------------------------------------------------------------
 set(ZSTD_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib)
 file(GLOB ZSTD_SOURCES
     "${ZSTD_ROOT}/common/*.c"
     "${ZSTD_ROOT}/compress/*.c"
-    "${ZSTD_ROOT}/decompress/*.c"
-    "${ZSTD_ROOT}/dictBuilder/*.c"
 )
 add_library(zstd_static STATIC ${ZSTD_SOURCES})
 target_include_directories(zstd_static PUBLIC

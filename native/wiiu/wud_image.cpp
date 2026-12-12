@@ -9,7 +9,6 @@
 #include "wud_image.h"
 
 #include <algorithm>
-#include <cerrno>
 #include <cstring>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -51,12 +50,8 @@ WiiuReadStatus WudImage::open(int fd) {
     if (fileSize_ < kWuxHeaderSize) return WiiuReadStatus::Ok;
 
     uint8_t header[kWuxHeaderSize];
-    size_t got = 0;
-    while (got < sizeof(header)) {
-        ssize_t n = pread(fd, header + got, sizeof(header) - got, (off_t)got);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return WiiuReadStatus::IoError;
-        got += (size_t)n;
+    if (preadExact(0, header, sizeof(header)) != WiiuReadStatus::Ok) {
+        return WiiuReadStatus::IoError;
     }
     if (loadU32Le(header) != kWuxMagic0 || loadU32Le(header + 4) != kWuxMagic1) {
         return WiiuReadStatus::Ok; /* plain .wud (or not a disc at all) */
@@ -84,17 +79,24 @@ WiiuReadStatus WudImage::open(int fd) {
     if (arrayStart > fileSize_) return WiiuReadStatus::Corrupt;
 
     index_.resize((size_t)count);
-    uint8_t le[4];
-    for (uint64_t i = 0; i < count; i++) {
-        uint64_t off = kWuxHeaderSize + i * 4;
-        size_t g = 0;
-        while (g < 4) {
-            ssize_t n = pread(fd, le + g, 4 - g, (off_t)(off + g));
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return WiiuReadStatus::IoError;
-            g += (size_t)n;
+    /* Load the index in large chunks and decode from memory: a full
+     * disc has ~764k entries, and one pread per 4-byte entry would
+     * dominate the open. The chunk size and the table size are both
+     * multiples of 4 bytes, so no entry straddles a chunk boundary. */
+    {
+        std::vector<uint8_t> chunk(
+            (size_t)std::min<uint64_t>(indexBytes, 256 * 1024));
+        for (uint64_t at = 0; at < indexBytes;) {
+            size_t n = (size_t)std::min<uint64_t>(chunk.size(),
+                                                  indexBytes - at);
+            WiiuReadStatus rc =
+                preadExact(kWuxHeaderSize + at, chunk.data(), n);
+            if (rc != WiiuReadStatus::Ok) return rc;
+            for (size_t k = 0; k < n; k += 4) {
+                index_[(size_t)((at + k) / 4)] = loadU32Le(chunk.data() + k);
+            }
+            at += n;
         }
-        index_[(size_t)i] = loadU32Le(le);
     }
 
     isWux_ = true;
@@ -105,15 +107,11 @@ WiiuReadStatus WudImage::open(int fd) {
 }
 
 WiiuReadStatus WudImage::preadExact(uint64_t physOffset, uint8_t *buf, size_t len) {
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = pread(fd_, buf + done, len - done, (off_t)(physOffset + done));
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) return WiiuReadStatus::IoError;
-        if (n == 0) return WiiuReadStatus::IoError; /* unexpected EOF */
-        done += (size_t)n;
-    }
-    return WiiuReadStatus::Ok;
+    /* The one exact-read loop lives in copy_file.h (pread_all); this
+     * only translates its outcome onto WiiuReadStatus. */
+    CopyOutcome out;
+    bool ok = copy_file_detail::pread_all(fd_, (char *)buf, len, physOffset, out);
+    return ok ? WiiuReadStatus::Ok : WiiuReadStatus::IoError;
 }
 
 void WudImage::notePhysRead(uint64_t physOffset, size_t len) {

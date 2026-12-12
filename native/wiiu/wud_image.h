@@ -31,9 +31,6 @@ public:
     WiiuReadStatus open(int fd);
 
     WiiuReadStatus readAt(uint64_t offset, uint8_t *buf, size_t len);
-    WiiuReadStatus readExactAt(uint64_t offset, uint8_t *buf, size_t len) {
-        return readAt(offset, buf, len);
-    }
 
     int fd() const { return fd_; }
     uint64_t fileSize() const { return fileSize_; }

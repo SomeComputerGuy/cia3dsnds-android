@@ -113,6 +113,39 @@ inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out) {
     return true;
 }
 
+/* Positioned variants of the exact-transfer loops above, for callers
+ * that pread/pwrite explicit ranges (the Wii U image reader and the
+ * WUX writer) instead of streaming. Same EINTR/short-transfer/error
+ * semantics as write_all; `copied` is left alone -- positioned
+ * transfers are not stream bytes, and pwrite callers routinely seek
+ * back over ranges they already wrote. */
+inline bool pwrite_all(int fd, const char *buf, size_t size, uint64_t off,
+                       CopyOutcome &out) {
+    size_t written = 0;
+    while (written < size) {
+        ssize_t n = pwrite(fd, buf + written, size - written,
+                           (off_t)(off + written));
+        if (n < 0 && errno == EINTR) continue;
+        if (n == 0) { out.error = EIO; out.phase = CopyPhase::Write; return false; }
+        if (n < 0) { out.error = errno; out.phase = CopyPhase::Write; return false; }
+        written += (size_t)n;
+    }
+    return true;
+}
+
+inline bool pread_all(int fd, char *buf, size_t size, uint64_t off,
+                      CopyOutcome &out) {
+    size_t read = 0;
+    while (read < size) {
+        ssize_t n = pread(fd, buf + read, size - read, (off_t)(off + read));
+        if (n < 0 && errno == EINTR) continue;
+        if (n == 0) { out.error = EIO; out.phase = CopyPhase::Read; return false; }
+        if (n < 0) { out.error = errno; out.phase = CopyPhase::Read; return false; }
+        read += (size_t)n;
+    }
+    return true;
+}
+
 /* Best-effort page-cache hygiene for a streamed range: write back
  * [off, off+len), wait for that writeback, then drop its cache pages,
  * so a multi-gigabyte copy does not leave gigabytes of dirty pages
