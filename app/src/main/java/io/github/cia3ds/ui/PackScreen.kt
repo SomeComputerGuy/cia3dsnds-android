@@ -2616,18 +2616,24 @@ private fun PackActionBar(
 // a job this state launched or adopted while running -- a
 // finished job must not resurrect onto a fresh pick. The log
 // catch-up is gated tighter still (mayCatchUpPackLog): only a
-// log seen under this tab's Running state, or that very instance
-// again for the final Done catch-up, so a held pack terminal
-// never adopts a Decrypt job's log (the service's one BatchLog
-// is replaced per job). Also mirrors the Decrypt job's running
-// flag, disabling this tab's inputs while a decrypt runs.
+// pack job's own log (isPackJob -- the service's one BatchLog
+// is replaced per job, so a Decrypt job's log must never enter
+// this panel, Running window included), seen under this tab's
+// Running state, that very instance again for the final Done
+// catch-up, or the log of a job this state launched (its
+// Running pass may have been conflated away, or this tab was
+// away while it finished). Also mirrors the Decrypt job's
+// running flag, disabling this tab's inputs while a decrypt
+// runs.
 internal fun mayCatchUpPackLog(
     ps: PackState?,
     jobLog: BatchLog?,
     mirroredPackLog: BatchLog?,
+    ownsPackJob: Boolean,
 ): Boolean {
-    if (jobLog == null) return false
-    return ps is PackState.Running || jobLog === mirroredPackLog
+    if (jobLog == null || !jobLog.isPackJob) return false
+    return ps is PackState.Running ||
+        jobLog === mirroredPackLog || ownsPackJob
 }
 @Composable
 private fun PackMirror(service: DecryptionService?, state: PackUiState) {
@@ -2645,7 +2651,7 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
         // waits for it before consuming against this state (see
         // PackScreen), exactly as the Decrypt mirror settles.
         state.serviceMirrorSettled = ps != null
-        if (mayCatchUpPackLog(ps, jobLog, state.mirroredPackLog)) {
+        if (mayCatchUpPackLog(ps, jobLog, state.mirroredPackLog, state.packLaunched)) {
             state.catchUpPackLog(jobLog!!)
         }
         when (ps) {

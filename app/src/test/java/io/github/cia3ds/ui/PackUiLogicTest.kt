@@ -111,28 +111,44 @@ class PackUiLogicTest {
     }
 
     // -- mayCatchUpPackLog / mayCatchUpDecryptLog: a held
-    // terminal adopts only a log seen under Running (or that
-    // same instance again) -- for Decrypt, also this tab's own
+    // terminal adopts only a pack log seen under Running (or
+    // that same instance again, or this tab's launched job's
+    // log by ownership) -- for Decrypt, also this tab's own
     // launched job's log by ownership -- never the other tab's
-    // job log.
+    // job log, in either Running window.
 
     private fun log() = BatchLog(listOf("header"))
 
+    private fun packLog() = BatchLog(listOf("header"), isPackJob = true)
+
     @Test
     fun packLogCatchUpGating() {
-        val seen = log()
-        val foreign = log()
+        val seen = packLog()
+        val foreign = packLog()
+        val decryptLog = log()
         val running = PackState.Running(1, "", PackJobMode.Pack)
         val done = PackState.Done(
             DecryptResult.Success, PackJobMode.Pack, "out.bcci",
         )
-        assertTrue(mayCatchUpPackLog(running, foreign, seen))
-        assertTrue(mayCatchUpPackLog(done, seen, seen))
-        assertFalse(mayCatchUpPackLog(done, foreign, seen))
+        assertTrue(mayCatchUpPackLog(running, foreign, seen, false))
+        assertTrue(mayCatchUpPackLog(done, seen, seen, false))
+        assertFalse(mayCatchUpPackLog(done, foreign, seen, false))
         assertFalse(
-            mayCatchUpPackLog(PackState.Cancelled(PackJobMode.Pack), foreign, seen),
+            mayCatchUpPackLog(PackState.Cancelled(PackJobMode.Pack), foreign, seen, false),
         )
-        assertFalse(mayCatchUpPackLog(running, null, seen))
+        assertFalse(mayCatchUpPackLog(running, null, seen, false))
+        // Ownership admits a never-seen-Running log of the job
+        // this state launched (a job finished while this tab
+        // was away, or an instant-fail inside one conflation).
+        assertTrue(mayCatchUpPackLog(done, foreign, seen, true))
+        assertTrue(
+            mayCatchUpPackLog(PackState.Cancelled(PackJobMode.Pack), foreign, seen, true),
+        )
+        // A Decrypt job's log never qualifies, ownership or
+        // Running or identity notwithstanding (the Running
+        // window before the pack job's own tagged log lands).
+        assertFalse(mayCatchUpPackLog(running, decryptLog, seen, false))
+        assertFalse(mayCatchUpPackLog(done, decryptLog, decryptLog, true))
     }
 
     @Test
