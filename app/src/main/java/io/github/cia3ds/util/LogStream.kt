@@ -180,7 +180,36 @@ object LogStream {
                 // header landed in the log file. Put the header in
                 // logcat instead, so it is kept somewhere and the
                 // loss to the file is explicit (see the Log.e above).
-                header.forEach { line -> Log.e(TAG, line) }
+                header.forEach { line -> Log.e(TAG, oneLine(line)) }
+            }
+        }
+    }
+
+    // One line's text made safe to print as a line: a display
+    // name (a provider's or an archive entry's) carrying CR/LF
+    // would otherwise forge extra lines in the saved log --
+    // a fake "== ... result ==" line included -- and other
+    // control characters (ESC among them) would ride along
+    // verbatim into the file. CR and LF are escaped (backslash-r
+    // / backslash-n, two characters) so the name still reads as
+    // written, on this one line; every other control character
+    // and DEL becomes '?'. Tab stays: it cannot forge a line,
+    // and columnar engine output uses it. Applied at every
+    // print in this object (the file writer, the append-to-file
+    // path and the no-writer logcat fallback in start), so no
+    // caller -- service, UI or native sink -- can smuggle a line
+    // break past this choke point.
+    private fun oneLine(line: String): String {
+        if (line.none { it.code < 0x20 || it.code == 0x7F }) return line
+        return buildString(line.length) {
+            for (c in line) {
+                when {
+                    c == '\r' -> append("\\r")
+                    c == '\n' -> append("\\n")
+                    c == '\t' -> append(c)
+                    c.code < 0x20 || c.code == 0x7F -> append('?')
+                    else -> append(c)
+                }
             }
         }
     }
@@ -189,7 +218,7 @@ object LogStream {
     fun append(line: String) {
         val w = writer ?: return
         runCatching {
-            w.println(line)
+            w.println(oneLine(line))
             w.flush()
         }
     }
@@ -263,7 +292,7 @@ object LogStream {
         val w = writer
         if (w != null) {
             runCatching {
-                w.println(line)
+                w.println(oneLine(line))
                 w.flush()
             }
             return
@@ -273,7 +302,7 @@ object LogStream {
             // creating it as the log a later line is saved from.
             val f = readableFile(ctx) ?: file(ctx)
             f.parentFile?.mkdirs()
-            PrintWriter(FileWriter(f, true)).use { it.println(line) }
+            PrintWriter(FileWriter(f, true)).use { it.println(oneLine(line)) }
         }
     }
 

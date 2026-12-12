@@ -90,6 +90,7 @@
     <string name="batch_archive_grouped_help">Files go into a new subfolder named after the archive.</string>
     <string name="batch_running">%1$d / %2$d · %3$d%% · %4$s</string>
     <string name="batch_preparing">Preparing files…</string>
+    <string name="pack_running">Bundle job running…</string>
     <string name="batch_cancel">Cancel</string>
     <string name="batch_format_fallback_warning">Non-game files (DLC, patches, system) will be saved as .cia regardless of the selected format.</string>
     <string name="batch_format_unsettled_all">Could not tell whether any file in this archive is 3DS or NDS, so decrypting is not available.</string>
