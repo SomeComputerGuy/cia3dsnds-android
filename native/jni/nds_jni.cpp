@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#include <poll.h>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -221,12 +222,21 @@ int stage_fd_to_path(int fd, const std::string &dest, const Log &sink,
 
 /* Reads up to cap bytes from fd sequentially into prefix (stopping
  * early at EOF, which eof then reports), polling cancelled between
- * chunks. Returns 0 on success (prefix may be short at EOF), 13
+ * chunks and between short poll slices while a read waits for
+ * bytes. Returns 0 on success (prefix may be short at EOF), 13
  * when cancelled and 22 on IO error. Used to settle a pipe-backed
  * fd's first bytes without staging the whole input: the sniff runs
  * on every single-file pick, including plain 3DS files, and a
  * multi-gigabyte .cci from a pipe provider must not be downloaded
- * into the cache just to be told it is not an NDS ROM. */
+ * into the cache just to be told it is not an NDS ROM.
+ *
+ * The wait for each chunk is cancel-aware, as archive_core.cpp's
+ * read_streaming does: a plain blocking read on a stalled pipe
+ * provider (no bytes, no EOF) would never return to the cancel
+ * poll, so a cancelled pick sniff would park past Stop until the
+ * provider moved. poll() in 100 ms slices wakes to poll cancelled
+ * between slices; with no cancel poller the wait is a plain
+ * blocking poll. */
 int read_fd_prefix(int fd, size_t cap, const std::function<bool()> &cancelled,
                    std::vector<uint8_t> &prefix, bool &eof) {
     prefix.clear();
@@ -235,6 +245,30 @@ int read_fd_prefix(int fd, size_t cap, const std::function<bool()> &cancelled,
     while (prefix.size() < cap) {
         if (cancelled && cancelled()) return 13;
         size_t want = std::min(sizeof(buf), cap - prefix.size());
+        /* Wait until the fd is readable (or at EOF / in error), in
+         * cancel slices, then read: a ready poll guarantees the
+         * read below does not block on a stalled provider. */
+        {
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            for (;;) {
+                pfd.revents = 0;
+                int ready;
+                do {
+                    ready = poll(&pfd, 1, cancelled ? 100 : -1);
+                } while (ready < 0 && errno == EINTR);
+                if (ready < 0) return 22;
+                if (ready > 0 && (pfd.revents & POLLNVAL) != 0) return 22;
+                if (ready > 0 &&
+                    (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                    break;
+                }
+                /* A timeout slice: the cancel check, then wait
+                 * again. */
+                if (cancelled && cancelled()) return 13;
+            }
+        }
         ssize_t n;
         do {
             n = ::read(fd, buf, want);
@@ -434,8 +468,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
      * lock-free; it polls the same combined flag during its
      * modcrypt detect pass, the one long pass it runs. The pipe
      * path's bounded prefix read below is lock-free for the same
-     * reason (this call's fd and token only) and polls between
-     * chunks, so a pick sniff settles its prefix -- and a cancel
+     * reason (this call's fd and token only) and polls cancelled
+     * between chunks and between short poll slices while a read
+     * waits for bytes, so a pick sniff settles its prefix -- and a cancel
      * lands -- without ever queueing on the mutex; only a
      * staging-worthy prefix takes the lock, for the staging and
      * extraction legs. */
@@ -779,6 +814,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
          * and META lines below describe is this read's, and a kind
          * change (a TWL CIA appearing under the job) fails as an IO
          * error exactly as a staged copy settling as TWL does. The
+         * post-copy re-sniff below closes the remaining window, the
+         * copy itself. The
          * sniffs are pread only, so the fd offset is where the copy
          * below starts reading. */
         SniffedInput in = sniff_input_fd((int)inFd, 0, cancelled);
@@ -915,6 +952,45 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
                    (unsigned long long)save_out.copied,
                    (unsigned long long)info.file_size);
         return 23;
+    }
+    if (direct_copy) {
+        /* The copy itself is the long window the pre-copy re-sniff
+         * cannot close: a same-size rewrite during the copy (a cloud
+         * provider re-materializing the file mid-job, the scenario
+         * the staged branch above treats as real) passes the
+         * byte-count check while the output holds torn or wholesale
+         * replaced bytes under the pre-rewrite verdict -- a
+         * replacement header claiming a used size past EOF, which
+         * check_complete would refuse on the new bytes, still
+         * succeeding. Re-sniff the input fd now (pread, wants=0,
+         * exactly the pre-copy re-sniff's mask) and compare the
+         * identity fields the verdict was issued on: the
+         * family/title/gamecode the log and META lines report, the
+         * file/used/trim sizes check_complete judged, and the
+         * secure state and unitcode behind them. A mismatch -- or a
+         * re-sniff that no longer settles as a ROM at all -- is the
+         * input changing while copying: rc 23, and Kotlin deletes
+         * the .part output on failure. A cancelled re-sniff returns
+         * 13 like every other leg. Every other path checks the bytes
+         * it processes (the staged re-sniff, the extracted SRL, the
+         * core's header snapshot); this closes the direct copy the
+         * same way. */
+        SniffedInput in = sniff_input_fd((int)inFd, 0, cancelled);
+        if (in.kind == InputKind::Cancelled || cancelled()) {
+            sink.emit("Cancelled by user.");
+            return 13;
+        }
+        const NdsInfo &now = in.info;
+        if (in.kind != InputKind::Rom || now.family != info.family ||
+            now.title != info.title || now.gamecode != info.gamecode ||
+            now.file_size != info.file_size ||
+            now.used_size != info.used_size ||
+            now.trim_size != info.trim_size || now.secure != info.secure ||
+            now.unitcode != info.unitcode) {
+            sink.emit("ERR: input changed while copying (the input no "
+                      "longer sniffs as the copied ROM)");
+            return 23;
+        }
     }
 
     progress.post(100, "Done");
