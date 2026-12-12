@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <memory>
 
 #include <fcntl.h>
@@ -212,6 +213,19 @@ la_int64_t source_seek(struct archive *, void *clientData, la_int64_t offset,
     off_t pos;
     switch (whence) {
         case SEEK_SET:
+            /* A crafted header can hand libarchive a seek offset
+             * near INT64_MAX: the rebase add below must never
+             * overflow into a wrong-but-valid fd position, and a
+             * negative archive-relative position is no position at
+             * all. Reject both before the add. SEEK_END takes its
+             * offset unrebased (a negative there is relative to
+             * the file's end, and lseek itself fails a position
+             * before the file), so no bound is needed there. */
+            if (offset < 0 ||
+                offset > std::numeric_limits<la_int64_t>::max() -
+                              src->startOffset) {
+                return (la_int64_t)ARCHIVE_FAILED;
+            }
             pos = do_lseek(src, src->startOffset + offset, SEEK_SET);
             break;
         case SEEK_END:
@@ -644,6 +658,7 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
     uint64_t headersSeen = 0;
     uint64_t retainedPrefixBytes = 0;
     uint64_t retainedNameBytes = 0;
+    uint64_t totalCounted = 0;
     for (;;) {
         struct archive_entry *entry = nullptr;
         int r = archive_read_next_header(opened.a, &entry);
@@ -758,6 +773,15 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                 }
                 counted += (uint64_t)n;
                 if (counted > limits.maxEntryBytes) {
+                    out.status = ArchiveStatus::ENTRY_TOO_LARGE; return out;
+                }
+                /* The aggregate twin of the per-entry cap above:
+                 * every byte this loop reads through (counted
+                 * entries and kept prefixes alike) charges the
+                 * scan total, so many under-cap entries cannot
+                 * inflate unbounded in aggregate. */
+                totalCounted += (uint64_t)n;
+                if (totalCounted > limits.maxTotalBytes) {
                     out.status = ArchiveStatus::ENTRY_TOO_LARGE; return out;
                 }
                 if (info.prefix.size() < wantKept) {

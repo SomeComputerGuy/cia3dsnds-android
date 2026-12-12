@@ -66,6 +66,25 @@ const val MAX_ARCHIVE_ENTRIES = 10000
 // bomb entry the same way.
 const val MAX_ARCHIVE_ENTRY_BYTES = 16L * 1024 * 1024 * 1024
 
+// The most decompressed bytes one archive scan may inflate across
+// every entry it reads through, whichever reader serves it: the
+// per-entry cap above bounds one entry, but a small highly
+// compressed archive of 10,000 entries could otherwise burn
+// unbounded pick-time CPU inflating entry after entry just to
+// count sizes (Stop is the only brake on a scan the user already
+// abandoned). The budget matches the per-entry cap -- one scan
+// inflates at most as much as one maximum entry -- and refuses
+// the whole archive EntryTooLarge past it, the same refusal a
+// single over-cap entry gets. Only the reads a scan actually
+// inflates count against it: the streaming zip scan reads every
+// entry through, and the native scan reads through each entry it
+// counts or keeps a prefix of; a seekable zip scan inflates only
+// retained prefixes, whose reads the retained-prefix budget
+// already bounds in aggregate, and extraction is a job-time read
+// under the per-entry cap, not a pick-time scan. The native
+// reader receives this value on every scan (ArchiveNative.nativeScan).
+const val MAX_ARCHIVE_TOTAL_BYTES = 16L * 1024 * 1024 * 1024
+
 // Aggregate budget for the prefix bytes one scan retains across all
 // entries (each entry's own keeping is keepBytesFor's): an entry
 // keeps its prefix only when the full ask fits what remains of the
@@ -576,11 +595,11 @@ suspend fun extractArchiveEntryToTemp(
         )
     }
     // The temp is the owner's until its finally (or the job it
-    // was handed to) deletes it: register it with the session so
-    // a sweep on another tab spares it while it is live there.
-    if (extracted is ArchiveExtract.Extracted) {
-        session.trackTempFile(extracted.file)
-    }
+    // was handed to) deletes it: each reader registers it with
+    // the session before it starts writing (see
+    // extractZipEntryToTemp / extractNativeEntryToTemp), so a
+    // sweep on another tab spares it even while the extraction
+    // is still running, not only once it has landed.
     return extracted
 }
 
@@ -1044,7 +1063,9 @@ class StagedArchiveSession {
         reportedSize: Long,
         freeBytes: Long?,
     ): ArchiveStaging =
-        stageForKey(uri.toString()) { stageArchiveToCache(ctx, uri, reportedSize, freeBytes) }
+        stageForKey(uri.toString()) {
+            stageArchiveToCache(ctx, uri, reportedSize, freeBytes, session = this)
+        }
 
     // stageFor's shape over a bare key and stager, so the
     // close-vs-late-stage and duplicate-stage races are unit
@@ -1217,9 +1238,14 @@ class StagedArchiveSession {
 
     // Entry/head temps this session produced and its owner has
     // not finished with yet: extracted entries (registered by
-    // extractArchiveEntryToTemp) and settle head temps written
-    // from retained prefixes. Owners delete these files in their
-    // own finally blocks; tracking only spares them from a sweep
+    // each reader before it starts writing, see
+    // extractZipEntryToTemp / extractNativeEntryToTemp), settle
+    // head temps written from retained prefixes, and the stage
+    // file of a staging copy still running (registered by
+    // stageArchiveToCache before its copy starts, installed in
+    // byUri only when the copy lands). Owners delete these files
+    // in their own finally blocks (a refused stage in its own
+    // refusal paths); tracking only spares them from a sweep
     // on another tab/job while that owner is still using them
     // (a stale path after the owner's delete is harmless: temp
     // names are UUIDs, and close() clears the set).
@@ -1362,12 +1388,18 @@ internal suspend fun copyArchiveStage(
 // ENOSPC inside the write instead, copyArchiveStage), and an
 // ENOSPC write anyway (the volume shrank after the measurement)
 // maps to the same refusal. CancellationException
-// propagates (and the partial stage is deleted first).
+// propagates (and the partial stage is deleted first). The
+// stage file is registered with session (when given) before the
+// copy starts: the copy can run for minutes while the session's
+// map holds nothing for this uri yet, and a sweep on another tab
+// spares only registered files -- registering on install left
+// the whole in-flight stage deletable under its writer.
 internal suspend fun stageArchiveToCache(
     ctx: Context,
     uri: Uri,
     reportedSize: Long,
     freeBytes: Long?,
+    session: StagedArchiveSession? = null,
 ): ArchiveStaging {
     val tmpRoot = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME)
     tmpRoot.mkdirs()
@@ -1382,6 +1414,7 @@ internal suspend fun stageArchiveToCache(
     }
     val capBytes = freeAtStart
     val stage = File(tmpRoot, UUID.randomUUID().toString() + ".stage")
+    session?.trackTempFile(stage)
     return try {
         val input = ctx.contentResolver.openInputStream(uri)
             ?: throw IOException("could not open archive: $uri")
