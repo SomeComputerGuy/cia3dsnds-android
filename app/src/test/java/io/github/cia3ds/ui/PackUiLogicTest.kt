@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 package io.github.cia3ds.ui
 
 import io.github.cia3ds.jni.BundleEntry

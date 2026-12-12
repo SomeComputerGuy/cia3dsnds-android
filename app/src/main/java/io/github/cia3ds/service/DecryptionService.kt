@@ -1433,7 +1433,11 @@ class DecryptionService : Service() {
             ok <= 0 -> getString(R.string.progress_failed)
             request.mode == PackJobMode.Pack ->
                 getString(R.string.pack_done_name, outputLabel)
-            else -> getString(R.string.pack_unpack_done, request.unpackEntries.size)
+            else -> resources.getQuantityString(
+                R.plurals.pack_unpack_done,
+                request.unpackEntries.size,
+                request.unpackEntries.size,
+            )
         }
     }
 
@@ -2820,8 +2824,9 @@ class DecryptionService : Service() {
                 getString(R.string.notif_pack_done_text, outputLabel)
         } else {
             getString(R.string.notif_unpack_done_title) to
-                getString(
-                    R.string.notif_unpack_done_text,
+                resources.getQuantityString(
+                    R.plurals.notif_unpack_done_text,
+                    request.unpackEntries.size,
                     request.unpackEntries.size,
                 )
         }

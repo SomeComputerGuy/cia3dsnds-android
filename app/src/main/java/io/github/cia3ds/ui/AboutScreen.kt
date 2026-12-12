@@ -226,7 +226,10 @@ fun AboutScreen() {
 // GPL text is the COPYING shown above. The archive decoder libraries
 // (libarchive, liblzma, zstd, bzip2) ride this same list: their
 // LICENSE-* assets are generated beside the Project_CTR ones, and
-// the file-icon-vectors MIT text (the archive tile icons) with them.
+// the file-icon-vectors MIT text (the archive tile icons) with them,
+// and microtar's MIT text (LICENSE-microtar, a plain asset: the
+// bundle tar core ports microtar functions rather than vendoring
+// the library, so there is no vendored file to generate it from).
 // The one list drives both the asset load and the boxes, so adding a
 // licence is adding one line here.
 private val licenseAssets = listOf(
@@ -244,6 +247,7 @@ private val licenseAssets = listOf(
     R.string.about_license_zstd to "LICENSE-zstd",
     R.string.about_license_bzip2 to "LICENSE-bzip2",
     R.string.about_license_file_icons to "LICENSE-file-icons",
+    R.string.about_license_microtar to "LICENSE-microtar",
 )
 
 // One license's label and its height-capped scrolling box. The
