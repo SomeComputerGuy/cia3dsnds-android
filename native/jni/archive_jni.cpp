@@ -178,16 +178,18 @@ bool setup_callbacks(JNIEnv *env, jobject callback, JniCallbacks &out) {
     out.prefixMid = env->GetMethodID(cls, "prefixBytesFor", "([B)I");
     out.tileMid = env->GetMethodID(cls, "tileWindowFor", "([B[B)[I");
     out.keepMid = env->GetMethodID(cls, "keepGoing", "(J)Z");
+    /* The transient-head method is optional (an interface default
+     * in Kotlin, absent only where JNI reaches a callback without
+     * it): missing reads as no classification offered. Every
+     * lookup runs on the live class reference, before it is
+     * deleted below. */
+    out.entryMid = env->GetMethodID(cls, "entryHead", "([B[BIJ)Z");
     env->DeleteLocalRef(cls);
     if (out.prefixMid == nullptr || out.tileMid == nullptr
         || out.keepMid == nullptr) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         return false;
     }
-    /* The transient-head method is optional (an interface default
-     * in Kotlin, absent only where JNI reaches a callback without
-     * it): missing reads as no classification offered. */
-    out.entryMid = env->GetMethodID(cls, "entryHead", "([B[BIJ)Z");
     if (out.entryMid == nullptr && env->ExceptionCheck()) {
         env->ExceptionClear();
     }

@@ -62,6 +62,11 @@ private class NativeScanCallback(
     // entries by scanNativeArchive so the pick-time settle reads
     // them instead of re-extracting each entry's head.
     private val settledHeads: MutableMap<Int, NdsVerdict>,
+    // Every entry index a transient head was classified for,
+    // settled or not: stamped headTried on the scan entries so
+    // the settle skips re-reading the identical head bytes for
+    // the Unknown ones (see Archives.kt's ArchiveEntryInfo).
+    private val triedHeads: MutableSet<Int>,
 ) : ArchiveCallback {
     // The previous window ask's time: the elapsed since it (this
     // entry's window read-ahead inside the native scan, plus the
@@ -76,6 +81,7 @@ private class NativeScanCallback(
     override fun entryHead(
         name: ByteArray, head: ByteArray, entryIndex: Int, entrySize: Long,
     ): Boolean {
+        triedHeads.add(entryIndex)
         val verdict = classifyArchiveEntryHead(
             ctx, sanitizedNativeEntryName(name, archiveName), head, entrySize,
             ArchiveKind.Native, entryIndex,
@@ -124,8 +130,10 @@ internal suspend fun scanNativeArchive(
 ): ArchiveScan {
     val job = currentCoroutineContext()[Job]
     // Verdicts settled from transient heads during the scan (see
-    // NativeScanCallback.entryHead), stamped on the entries below.
+    // NativeScanCallback.entryHead), stamped on the entries below,
+    // with every head-tried index beside them.
     val settledHeads = mutableMapOf<Int, NdsVerdict>()
+    val triedHeads = mutableSetOf<Int>()
     // One tile budget per scan pass: a proxy fd takes the time
     // budget, a staged local copy never does (its reads are the
     // cache's own).
@@ -134,7 +142,7 @@ internal suspend fun scanNativeArchive(
             fd,
             NativeScanCallback(
                 ctx, job, archiveName, TileCaptureBudget(proxy = proxy),
-                settledHeads,
+                settledHeads, triedHeads,
             ),
             MAX_ARCHIVE_ENTRIES.toLong(), MAX_ARCHIVE_ENTRY_BYTES,
             MAX_ARCHIVE_TOTAL_BYTES,
@@ -173,7 +181,9 @@ internal suspend fun scanNativeArchive(
         // A verdict settled from this entry's transient head in
         // the scan's one pass stands on the entry (settleTried),
         // so the pick-time settle never re-reads the archive
-        // from its start for it.
+        // from its start for it; a head that settled nothing
+        // still stands (headTried), so the settle never
+        // re-reads the identical head bytes either.
         val headVerdict = settledHeads[index]
         ArchiveEntryInfo(
             name = sanitizedNativeEntryName(nameBytes, archiveName),
@@ -184,6 +194,7 @@ internal suspend fun scanNativeArchive(
             kind = ArchiveKind.Native,
             verdict = headVerdict ?: NdsVerdict.Unknown,
             settleTried = headVerdict != null,
+            headTried = index in triedHeads,
         )
     }
     // The entries the native scan did not count (hardlinks,

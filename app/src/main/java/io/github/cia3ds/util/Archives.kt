@@ -115,8 +115,10 @@ const val MAX_ARCHIVE_ENTRY_BYTES = 16L * 1024 * 1024 * 1024
 // counts or keeps a prefix (or a transient head) of -- and
 // charges the declared remainder of a sized entry whose
 // next-header advance must inflate through it on a stacked
-// filter or a non-seekable source, where libarchive cannot seek
-// past it; a seekable zip scan inflates only
+// filter, a non-seekable source, or in the 7zip/RAR5 format
+// readers (whose skips decode inside the reader -- see
+// archive_core's remainder_must_be_inflated), where libarchive
+// cannot seek past it; a seekable zip scan inflates only
 // retained prefixes, whose reads the retained-prefix budget
 // already bounds in aggregate, and extraction is a job-time read
 // under the per-entry cap, not a pick-time scan. The native
@@ -138,8 +140,11 @@ const val MAX_RETAINED_PREFIX_BYTES = 4 * 1024 * 1024
 // across all entries, the name twin of MAX_RETAINED_PREFIX_BYTES:
 // the native core keeps its two budgets as independent counters
 // (archive_core.h), each capped at its own limit, so past this a
-// scan's later entries keep only the leaf tail their name checks
-// read instead of the whole name. Passed on every native scan
+// scan's later entries keep only the leaf capped at 255 bytes in
+// this file's sanitiser form (stem plus extension -- the form
+// sanitizeArchiveEntryName caps the extracted name to, so the
+// scanned and extracted names agree) instead of the whole name.
+// Passed on every native scan
 // (ArchiveNative.nativeScan) like the prefix budget.
 const val MAX_RETAINED_NAME_BYTES = 4 * 1024 * 1024
 
@@ -201,7 +206,12 @@ sealed interface ArchiveEntryTile {
 // that a settle already ran for this entry, and refused is the
 // settling extraction's refusal when it refused, so batch prep
 // records the outcome the scan already found instead of extracting
-// the entry again to rediscover it. Both default to untried: an
+// the entry again to rediscover it. headTried marks a transient
+// head a sequential scan already classified for this entry (see
+// classifyArchiveEntryHead) without settling it: the settle then
+// skips its bounded-head extract, which would re-read the identical
+// head bytes from the archive start, and goes straight to the
+// whole-entry sniff. Both settle markers default to untried: an
 // entry no settle stamped is settled on demand.
 class ArchiveEntryInfo(
     val name: String,
@@ -214,6 +224,7 @@ class ArchiveEntryInfo(
     val kind: ArchiveKind,
     val settleTried: Boolean = false,
     val settleRefused: ArchiveExtract.Refused? = null,
+    val headTried: Boolean = false,
 )
 
 // Why a whole archive was refused, one plain user message each (see
@@ -931,7 +942,8 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     // bytes were read in the scan's one pass, and re-settling here
     // would re-read the archive from its start for this entry.
     // An Unknown stamp is no stamp -- the retry paths re-settle
-    // those by extraction, as before.
+    // those by extraction, as before (skipping the bounded head
+    // below when the scan's head already classified these bytes).
     if (entry.settleTried && entry.verdict != NdsVerdict.Unknown) {
         return SettledArchiveEntry(entry.verdict, entry.settleRefused)
     }
@@ -961,6 +973,12 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     // time) to sniff a 16 KiB / 0x160 test is the waste this avoids.
     // A full retained prefix that settled nothing skips the head
     // (it already held these bytes) and falls to the whole sniff.
+    // So does a head-tried entry (headTried): a sequential scan
+    // already classified this entry's transient head -- the
+    // identical bytes this head extract would read -- and left it
+    // Unknown, so the head extract could only repeat that verdict
+    // at the cost of a second lead-up inflation from the archive
+    // start; the whole-entry sniff below is the one re-read left.
     val bound = keepBytesFor(entry.name)
     // A retained prefix shorter than the bound is the whole entry:
     // every reader retains to the entry's end when its ask is
@@ -992,7 +1010,7 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     }
     val haveFullPrefix = retainedPrefix != null && bound > 0 &&
         retainedPrefix.size >= bound
-    if (bound > 0 && !haveFullPrefix) {
+    if (bound > 0 && !haveFullPrefix && !entry.headTried) {
         val headExtracted = try {
             extractArchiveEntryToTemp(
                 ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
@@ -1137,6 +1155,7 @@ suspend fun scanSettledArchive(
                     kind = entry.kind,
                     settleTried = true,
                     settleRefused = settled.refused,
+                    headTried = entry.headTried,
                 )
             }
             ArchiveScan.Entries(

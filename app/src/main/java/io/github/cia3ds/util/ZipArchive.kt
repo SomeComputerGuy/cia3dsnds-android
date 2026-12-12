@@ -401,23 +401,47 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
                             if (at < 0) {
                                 null
                             } else {
-                                raf.seek(at)
-                                val bytes = ByteArray(20)
-                                raf.readFully(bytes)
-                                if (!signatureAt(bytes, 0, 0x06, 0x07)) {
+                                // An unreadable locator (past EOF)
+                                // reads as no locator, mirroring
+                                // ZipFile's findEND discarding a
+                                // record it cannot read: the plain
+                                // geometry below then stands instead
+                                // of the whole count aborting to null.
+                                try {
+                                    raf.seek(at)
+                                    val bytes = ByteArray(20)
+                                    raf.readFully(bytes)
+                                    if (!signatureAt(bytes, 0, 0x06, 0x07)) {
+                                        null
+                                    } else {
+                                        u64(bytes, 8)
+                                    }
+                                } catch (_: Throwable) {
                                     null
-                                } else {
-                                    u64(bytes, 8)
                                 }
                             }
                         }
                         if (recordOffset != null &&
                             recordOffset <= Long.MAX_VALUE.toULong()
                         ) {
-                            raf.seek(recordOffset.toLong())
-                            val record = ByteArray(56)
-                            raf.readFully(record)
-                            if (signatureAt(record, 0, 0x06, 0x06)) {
+                            // An unreadable record (its locator
+                            // offset at or past EOF) reads as no
+                            // record, mirroring ZipFile's findEND:
+                            // the plain EOCD geometry and the
+                            // fallback below stand -- a sentinel
+                            // total stays null there, so the
+                            // sane-geometry walk counts the physical
+                            // directory instead of the whole count
+                            // aborting to null and ZipFile opening
+                            // a millions-entry directory unchecked.
+                            val record = try {
+                                raf.seek(recordOffset.toLong())
+                                ByteArray(56).also { raf.readFully(it) }
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            if (record != null &&
+                                signatureAt(record, 0, 0x06, 0x06)) {
                                 val zip64Total = u64(record, 32)
                                 val size64 = u64(record, 40)
                                 val offset64 = u64(record, 48)
@@ -664,7 +688,9 @@ internal suspend fun readBannerWindow(
 // whose retained prefix the budget kept none of, with the head
 // bytes this read-through already inflated: a settled verdict
 // stamps the entry (settleTried) so the pick-time settle reads
-// it instead of re-reading the stream from its start per entry.
+// it instead of re-reading the stream from its start per entry,
+// and any classified head stamps headTried for the same reason
+// when it settles nothing.
 internal suspend fun scanZipEntries(
     input: InputStream,
     fallbackBase: String = "archive",
@@ -800,7 +826,10 @@ internal suspend fun scanZipEntries(
                     // The transient head settles this entry in
                     // this pass when the classifier can (see
                     // onStreamingHead): stamped settleTried so no
-                    // later settle re-reads the stream for it.
+                    // later settle re-reads the stream for it,
+                    // and headTried whenever a head was classified
+                    // at all, settled or not, so an Unknown head
+                    // is never re-read as a bounded-head extract.
                     val headVerdict = if (transient != null && onStreamingHead != null) {
                         onStreamingHead(name, transient.toByteArray(), size, out.size)
                     } else {
@@ -812,6 +841,7 @@ internal suspend fun scanZipEntries(
                             verdict = headVerdict,
                             kind = ArchiveKind.Zip,
                             settleTried = headVerdict != NdsVerdict.Unknown,
+                            headTried = transient != null,
                         ),
                     )
                 } else {
