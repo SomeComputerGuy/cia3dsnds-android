@@ -78,9 +78,12 @@ import io.github.cia3ds.wiiu.downloadKeyText
 import io.github.cia3ds.wiiu.readBytesCapped
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.PushbackInputStream
@@ -205,8 +208,12 @@ data class KeyStoreMessage(val text: String, val isError: Boolean)
 // and Keys screens — not in a screen's rememberCoroutineScope,
 // which disposing the screen would cancel mid-import. Each call
 // is one coroutine, end to end (parse and store included); the
-// outcome is published on `message`, which the composed screen
-// shows and consumes. CancellationException always propagates.
+// outcome is published on `messages`, a buffered one-shot channel
+// the composed screen collects and shows, including successes.
+// One operation at a time: `busy` (read by the screens to disable
+// their actions) is set for the whole coroutine and later calls
+// are dropped while it is up, so results cannot overwrite each
+// other. CancellationException always propagates.
 class KeyStoreUiState(application: Application) : AndroidViewModel(application) {
 
     private val appContext: Context
@@ -214,8 +221,15 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     private val store: WiiuKeyStore
         get() = WiiuKeyStore.get(appContext)
 
-    private val _message = MutableStateFlow<KeyStoreMessage?>(null)
-    val message: StateFlow<KeyStoreMessage?> = _message.asStateFlow()
+    // Buffered one-shot results: a result landing while no
+    // collector is composed (the user switched screens, or is on
+    // the Decrypt screen) waits here until a screen collects it,
+    // instead of being conflated into a single state slot.
+    private val _messages = Channel<KeyStoreMessage>(Channel.BUFFERED)
+    val messages: Flow<KeyStoreMessage> = _messages.receiveAsFlow()
+
+    private val _busy = MutableStateFlow(false)
+    val busy: StateFlow<Boolean> = _busy.asStateFlow()
 
     private val _downloading = MutableStateFlow(false)
     val downloading: StateFlow<Boolean> = _downloading.asStateFlow()
@@ -228,10 +242,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
 
     private val _downloadSucceeded = MutableStateFlow(false)
     val downloadSucceeded: StateFlow<Boolean> = _downloadSucceeded.asStateFlow()
-
-    fun consumeMessage() {
-        _message.value = null
-    }
 
     fun clearUrlError() {
         _urlError.value = null
@@ -246,13 +256,30 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     }
 
     private fun showMessage(text: String, isError: Boolean = false) {
-        _message.value = KeyStoreMessage(text, isError)
+        _messages.trySend(KeyStoreMessage(text, isError))
+    }
+
+    // Runs one operation at a time: while `busy` is up, further
+    // calls are dropped (the screens also disable their actions,
+    // so this is the backstop, not the only guard).
+    private fun launchOp(block: suspend () -> Unit) {
+        if (_busy.value) return
+        _busy.value = true
+        viewModelScope.launch {
+            try {
+                block()
+            } finally {
+                _busy.value = false
+            }
+        }
     }
 
     fun addKeysFromText(text: String, source: String) {
-        viewModelScope.launch {
+        launchOp {
             val parsed = withContext(Dispatchers.IO) { WiiuKeyParser.parseText(text) }
-            addParsedKeys(parsed, source)
+            if (!addParsedKeys(parsed, source)) {
+                showMessage(appContext.getString(R.string.wiiu_store_failed), isError = true)
+            }
         }
     }
 
@@ -264,14 +291,14 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     // copy and wiped when the batch is read.
     fun importKeyFiles(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        viewModelScope.launch {
+        launchOp {
             val commonKey = try {
                 withContext(Dispatchers.IO) { store.commonKey() }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 showMessage(appContext.getString(R.string.wiiu_store_failed), isError = true)
-                return@launch
+                return@launchOp
             }
             val read = try {
                 withContext(Dispatchers.IO) {
@@ -295,7 +322,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                             appContext.getString(R.string.wiiu_store_failed),
                             isError = true,
                         )
-                        return@launch
+                        return@launchOp
                     }
                     showMessage(
                         formatAddResult(
@@ -334,7 +361,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     }
 
     fun importConsoleFile(kind: ConsoleFile, uri: Uri) {
-        viewModelScope.launch {
+        launchOp {
             val result = try {
                 store.importConsoleFile(kind, uri)
             } catch (e: CancellationException) {
@@ -344,7 +371,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                     appContext.getString(R.string.wiiu_console_import_failed, kind.fileName),
                     isError = true,
                 )
-                return@launch
+                return@launchOp
             }
             when (result) {
                 is ConsoleImportResult.Success ->
@@ -377,7 +404,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     }
 
     fun removeConsoleFile(kind: ConsoleFile) {
-        viewModelScope.launch {
+        launchOp {
             val removed = try {
                 store.removeConsoleFile(kind)
             } catch (e: CancellationException) {
@@ -398,7 +425,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     // onResult, and a failed delete is reported here instead of
     // looking done while the rows stay put.
     fun deleteKeys(keys: Collection<String>, onResult: (Boolean) -> Unit) {
-        viewModelScope.launch {
+        launchOp {
             val deleted = try {
                 store.delete(keys)
                 true
@@ -416,9 +443,12 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     }
 
     // Downloads, parses and stores in this one coroutine. On
-    // failure the dialog stays up: urlError carries the
-    // downloader's fixed message there. On success
-    // downloadSucceeded tells the dialog to close and clear.
+    // any failure the dialog stays up with its fields intact:
+    // urlError carries the message there (the downloader's, or
+    // the store-failure text when the download worked but the
+    // keys could not be saved). Only a stored download sets
+    // downloadSucceeded, which tells the dialog to close and
+    // clear.
     fun downloadKeys(url: String, auth: UrlAuth) {
         val host = try {
             java.net.URI(url).host?.takeIf { it.isNotEmpty() }
@@ -427,35 +457,45 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         } catch (e: Exception) {
             null
         } ?: appContext.getString(R.string.wiiu_source_url)
-        viewModelScope.launch {
+        launchOp {
             _downloading.value = true
-            val result = downloadKeyText(url, auth)
-            _downloading.value = false
-            result.fold(
-                onSuccess = { text ->
-                    val parsed = withContext(Dispatchers.IO) {
-                        WiiuKeyParser.parseText(text)
-                    }
-                    addParsedKeys(parsed, host)
-                    _downloadSucceeded.value = true
-                },
-                onFailure = { e ->
-                    _urlError.value = e.message
-                        ?.takeIf { it.isNotBlank() }
-                        ?: appContext.getString(R.string.wiiu_download_failed)
-                },
-            )
+            try {
+                val result = downloadKeyText(url, auth)
+                result.fold(
+                    onSuccess = { text ->
+                        val parsed = withContext(Dispatchers.IO) {
+                            WiiuKeyParser.parseText(text)
+                        }
+                        if (addParsedKeys(parsed, host)) {
+                            _downloadSucceeded.value = true
+                        } else {
+                            _urlError.value =
+                                appContext.getString(R.string.wiiu_store_failed)
+                        }
+                    },
+                    onFailure = { e ->
+                        _urlError.value = e.message
+                            ?.takeIf { it.isNotBlank() }
+                            ?: appContext.getString(R.string.wiiu_download_failed)
+                    },
+                )
+            } finally {
+                _downloading.value = false
+            }
         }
     }
 
-    private suspend fun addParsedKeys(parsed: ParseResult, source: String) {
+    // True when the keys were stored (and the success result
+    // shown); false on a store failure, with no message sent —
+    // the caller reports it where it belongs (the settings card
+    // for pasted text, the URL dialog for a download).
+    private suspend fun addParsedKeys(parsed: ParseResult, source: String): Boolean {
         val result = try {
             store.add(parsed.keys, source)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            showMessage(appContext.getString(R.string.wiiu_store_failed), isError = true)
-            return
+            return false
         }
         showMessage(
             formatAddResult(
@@ -465,6 +505,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                 ignoredLines = parsed.ignoredLines,
             ),
         )
+        return true
     }
 }
 
