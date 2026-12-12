@@ -22,7 +22,9 @@
  * cancelled job, never poisons the next caller, and a stop pressed
  * for a job queued on g_process_mutex behind a preview or sniff is
  * not lost to an entry-point clear after the lock. No native entry
- * point clears it itself; nativePreview never clears or polls it.
+ * point clears it itself; nativePreview never clears it, and polls
+ * it only to kill its ctrtool icon child early (the preview then
+ * falls back to its sniff fields), never to abandon the preview.
  * Defined in cia3ds_jni.cpp. */
 extern std::atomic<bool> g_cancel;
 
