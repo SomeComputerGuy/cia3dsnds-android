@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MIT AND GPL-3.0-only */
+/* Moved from upstream cia3ds-android's native/jni/cia3ds_jni.cpp (MIT); this fork's changes GPL-3.0. */
+
 #pragma once
 
 #include <jni.h>
@@ -13,11 +16,58 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "io_util.h"
 #include "log.h"
 
 /* JNI plumbing shared by cia3ds_jni.cpp and nds_jni.cpp: the progress
  * and log callbacks, jstring conversion, and the staging-dir helpers.
  * Kept here so a fix to any of it lands once, in both entry points. */
+
+/* Replace every invalid UTF-8 sequence with '?' so NewStringUTF
+ * accepts the result: tool output can carry arbitrary bytes (a
+ * Latin-1 filename in an error message), and one bad sequence used
+ * to make the whole line fail and vanish. Valid UTF-8 -- including
+ * 4-byte sequences -- passes through unchanged; overlong forms,
+ * surrogate code points and values past U+10FFFF count as invalid.
+ * Each invalid byte becomes one '?'. */
+inline std::string utf8_sanitised(const std::string &text) {
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x80) {
+            out.push_back((char)c);
+            ++i;
+            continue;
+        }
+        size_t len;
+        uint32_t cp;
+        uint32_t min_cp;
+        if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; min_cp = 0x80; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; min_cp = 0x800; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; min_cp = 0x10000; }
+        else { out.push_back('?'); ++i; continue; }
+        bool valid = i + len <= text.size();
+        for (size_t k = 1; valid && k < len; ++k) {
+            unsigned char cc = (unsigned char)text[i + k];
+            if ((cc & 0xC0) != 0x80) { valid = false; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (valid && (cp < min_cp || cp > 0x10FFFF
+                      || (cp >= 0xD800 && cp <= 0xDFFF))) {
+            valid = false;
+        }
+        if (!valid) {
+            out.push_back('?');
+            ++i;
+            continue;
+        }
+        out.append(text, i, len);
+        i += len;
+    }
+    return out;
+}
 
 struct ProgressReporter {
     JNIEnv *env;
@@ -26,7 +76,7 @@ struct ProgressReporter {
 
     void post(int percent, const std::string &msg) const {
         if (!callback || !onProgress) return;
-        jstring jmsg = env->NewStringUTF(msg.c_str());
+        jstring jmsg = env->NewStringUTF(utf8_sanitised(msg).c_str());
         if (!jmsg) {
             if (env->ExceptionCheck()) env->ExceptionClear();
             return;
@@ -39,24 +89,32 @@ struct ProgressReporter {
     }
 };
 
+/* The one callback-method lookup: GetObjectClass, then GetMethodID,
+ * with the same clear-and-log on failure in every factory below. */
+inline jmethodID callback_method(JNIEnv *env, jobject cb, const char *name,
+                                 const char *sig) {
+    jclass cls = env->GetObjectClass(cb);
+    if (!cls) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "GetObjectClass for %s failed", name);
+        return nullptr;
+    }
+    jmethodID method = env->GetMethodID(cls, name, sig);
+    if (!method && env->ExceptionCheck()) {
+        env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "GetMethodID %s failed", name);
+    }
+    env->DeleteLocalRef(cls);
+    return method;
+}
+
 inline ProgressReporter progress_reporter(JNIEnv *env, jobject callback) {
     ProgressReporter progress{env, callback, nullptr};
     if (callback) {
-        jclass cls = env->GetObjectClass(callback);
-        if (!cls) {
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetObjectClass for onProgress failed");
-            return progress;
-        }
-        progress.onProgress = env->GetMethodID(cls, "onProgress",
-                                               "(ILjava/lang/String;)V");
-        if (!progress.onProgress && env->ExceptionCheck()) {
-            env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetMethodID onProgress failed");
-        }
-        env->DeleteLocalRef(cls);
+        progress.onProgress = callback_method(
+            env, callback, "onProgress", "(ILjava/lang/String;)V");
     }
     return progress;
 }
@@ -69,7 +127,7 @@ struct LogSink : Log {
     void emit(const std::string &line) const override {
         __android_log_print(ANDROID_LOG_INFO, "cia3ds-jni", "%s", line.c_str());
         if (!callback || !onLine) return;
-        jstring jline = env->NewStringUTF(line.c_str());
+        jstring jline = env->NewStringUTF(utf8_sanitised(line).c_str());
         if (!jline) {
             if (env->ExceptionCheck()) env->ExceptionClear();
             return;
@@ -86,20 +144,8 @@ inline LogSink log_sink(JNIEnv *env, jobject callback) {
     sink.callback = callback;
     sink.onLine = nullptr;
     if (callback) {
-        jclass cls = env->GetObjectClass(callback);
-        if (!cls) {
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetObjectClass for onLine failed");
-            return sink;
-        }
-        sink.onLine = env->GetMethodID(cls, "onLine", "(Ljava/lang/String;)V");
-        if (!sink.onLine && env->ExceptionCheck()) {
-            env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetMethodID onLine failed");
-        }
-        env->DeleteLocalRef(cls);
+        sink.onLine = callback_method(env, callback, "onLine",
+                                      "(Ljava/lang/String;)V");
     }
     return sink;
 }
@@ -144,23 +190,37 @@ struct SeedFetcher {
     }
 };
 
+/* Per-call sniff cancel token distinct from g_cancel (cancel_flag.h):
+ * the sniff's own token polls the caller job's cancellation, never
+ * g_cancel, so a cancelled sniff cannot poison a job queued behind
+ * it on g_process_mutex. */
+struct CancelPoller {
+    JNIEnv *env;
+    jobject callback;
+    jmethodID isCancelled;
+
+    bool cancelled() const {
+        if (!callback || !isCancelled) return false;
+        jboolean r = env->CallBooleanMethod(callback, isCancelled);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return r == JNI_TRUE;
+    }
+};
+
+inline CancelPoller cancel_poller(JNIEnv *env, jobject callback) {
+    CancelPoller poller{env, callback, nullptr};
+    if (callback) {
+        poller.isCancelled = callback_method(env, callback, "isCancelled",
+                                             "()Z");
+    }
+    return poller;
+}
+
 inline SeedFetcher seed_fetcher(JNIEnv *env, jobject callback) {
     SeedFetcher fetcher{env, callback, nullptr};
     if (callback) {
-        jclass cls = env->GetObjectClass(callback);
-        if (!cls) {
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetObjectClass for onFetch failed");
-            return fetcher;
-        }
-        fetcher.onFetch = env->GetMethodID(cls, "onFetch", "(Ljava/lang/String;)[B");
-        if (!fetcher.onFetch && env->ExceptionCheck()) {
-            env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetMethodID onFetch failed");
-        }
-        env->DeleteLocalRef(cls);
+        fetcher.onFetch = callback_method(env, callback, "onFetch",
+                                          "(Ljava/lang/String;)[B");
     }
     return fetcher;
 }
@@ -215,8 +275,15 @@ inline bool jstring_to_string(JNIEnv *env, jstring value, std::string &out) {
     return true;
 }
 
+/* Every string crossing to Kotlin goes through here, so sanitise
+ * once, here: a caller passing foreign bytes (a bundle entry name)
+ * must not reach NewStringUTF raw and fail -- or carry lone
+ * surrogates from CESU-8-shaped input -- while the callers that
+ * already pass safe text (ascii_only, hex IDs) pass through
+ * unchanged. */
 inline jstring new_string_or_empty(JNIEnv *env, const char *text) {
-    jstring result = env->NewStringUTF(text);
+    std::string clean = utf8_sanitised(text ? text : "");
+    jstring result = env->NewStringUTF(clean.c_str());
     if (!result && env->ExceptionCheck()) {
         env->ExceptionClear();
         result = env->NewStringUTF("");
@@ -226,6 +293,23 @@ inline jstring new_string_or_empty(JNIEnv *env, const char *text) {
 
 /* Removes the staging dir on scope exit. */
 struct WorkGuard {
+    /* The destructor rmtree()s p, so a copy would delete the same
+     * tree twice (a helper taking or returning a guard by value
+     * would erase the caller's live work dir at helper exit) and a
+     * move would leave the source naming the same dir; every caller
+     * is a fixed-scope local, so both are deleted, like Argv's and
+     * StdoutCapture's. A default-constructed guard names nothing --
+     * the destructor skips an empty p -- so a caller that sets the
+     * dir up only conditionally (the preview's pwork, created only
+     * when the ctrtool icon run happens) declares it up front and
+     * assigns p once, like FdGuard's fd. */
+    WorkGuard() = default;
+    explicit WorkGuard(const std::string &path) : p(path) {}
+    WorkGuard(const WorkGuard &) = delete;
+    WorkGuard &operator=(const WorkGuard &) = delete;
+    WorkGuard(WorkGuard &&) = delete;
+    WorkGuard &operator=(WorkGuard &&) = delete;
+
     std::string p;
     ~WorkGuard() { if (!p.empty()) rmtree(p); }
 };
@@ -241,12 +325,6 @@ inline bool prepare_work_dir(const std::string &tmp_dir, const std::string &work
     struct stat st;
     return stat(work.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
-
-/* Closes an fd the caller opened itself on scope exit. */
-struct FdGuard {
-    int fd = -1;
-    ~FdGuard() { if (fd >= 0) ::close(fd); }
-};
 
 /* Hands a tool a /proc/self/fd/<dup> path to inFd instead of a
  * staged copy, when inFd is a seekable regular file whose fd path

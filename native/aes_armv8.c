@@ -1,6 +1,7 @@
 #include "aes_armv8.h"
 
 #include <stddef.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #ifdef __aarch64__
@@ -9,17 +10,26 @@
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
 
-static int g_have_aes = -1;
+/* _Atomic, not a plain int: available() is reached both under the
+ * process mutex (decrypt calls) and without it (nativeCiaProfile),
+ * so concurrent first calls raced on the cache. Relaxed is enough --
+ * every writer stores the same value getauxval reports. */
+static _Atomic int g_have_aes = -1;
 
 int cia3ds_aes_arm_available(void) {
-    if (g_have_aes < 0) {
+    int v = atomic_load_explicit(&g_have_aes, memory_order_relaxed);
+    if (v < 0) {
         unsigned long hw = getauxval(AT_HWCAP);
-        g_have_aes = (hw & HWCAP_AES) ? 1 : 0;
+        v = (hw & HWCAP_AES) ? 1 : 0;
+        atomic_store_explicit(&g_have_aes, v, memory_order_relaxed);
     }
-    return g_have_aes;
+    return v;
 }
 
-void cia3ds_aes_arm_encrypt(int nr, const uint8_t *rk,
+/* The AES intrinsics below carry target("aes") themselves: callers only
+ * reach them after cia3ds_aes_arm_available() passes (HWCAP_AES), so no
+ * other translation unit needs the crypto extension. */
+void __attribute__((target("aes"))) cia3ds_aes_arm_encrypt(int nr, const uint8_t *rk,
                             const uint8_t *in, uint8_t *out) {
     uint8x16_t state = vld1q_u8(in);
     for (int i = 0; i < nr - 1; ++i) {
@@ -31,7 +41,7 @@ void cia3ds_aes_arm_encrypt(int nr, const uint8_t *rk,
     vst1q_u8(out, state);
 }
 
-void cia3ds_aes_arm_decrypt(int nr, const uint8_t *rk,
+void __attribute__((target("aes"))) cia3ds_aes_arm_decrypt(int nr, const uint8_t *rk,
                             const uint8_t *in, uint8_t *out) {
     uint8x16_t state = vld1q_u8(in);
     for (int i = 0; i < nr - 1; ++i) {
@@ -43,7 +53,7 @@ void cia3ds_aes_arm_decrypt(int nr, const uint8_t *rk,
     vst1q_u8(out, state);
 }
 
-void cia3ds_aes_armv8_build_dec_schedule(uint8_t *out_rk,
+void __attribute__((target("aes"))) cia3ds_aes_armv8_build_dec_schedule(uint8_t *out_rk,
                                          const uint8_t *fwd_rk,
                                          int nr) {
     vst1q_u8(out_rk, vld1q_u8(fwd_rk + nr * 16));

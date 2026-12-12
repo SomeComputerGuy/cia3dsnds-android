@@ -3,10 +3,11 @@
     native <methods>;
 }
 
-# Progress / log / seed callbacks invoked from native code
+# Progress / log / seed / sniff-cancel callbacks invoked from native code
 -keep class io.github.cia3ds.jni.NativeProgressCallback { *; }
 -keep class io.github.cia3ds.jni.NativeLogCallback { *; }
 -keep class io.github.cia3ds.jni.NativeSeedFetcherCallback { *; }
+-keep class io.github.cia3ds.jni.NativeSniffCancelCallback { *; }
 -keep class io.github.cia3ds.jni.Cia3ds { *; }
 -keep class io.github.cia3ds.jni.DecryptResult { *; }
 
@@ -31,3 +32,20 @@
 -keep class io.github.cia3ds.jni.WiiuFolderTitle { *; }
 -keep class io.github.cia3ds.jni.WiiuFolderAccess { *; }
 -keep class io.github.cia3ds.jni.WiiuTreeFolderAccess { *; }
+# Archive results are constructed and filled from native code (JNI
+# FindClass + no-arg ctor + GetFieldID), and ArchiveCallback methods
+# are looked up by name, so these must survive shrinking.
+-keep class io.github.cia3ds.jni.ArchiveScanResult { *; }
+-keep class io.github.cia3ds.jni.ArchiveExtractResult { *; }
+-keep class io.github.cia3ds.jni.ArchiveCallback { *; }
+-keep class io.github.cia3ds.jni.ArchiveNative { *; }
+
+# CiaProfileResult is constructed and filled from native code too
+# (nativeCiaProfile: FindClass + no-arg ctor + GetFieldID
+# kind/alreadyDecrypted/isNcsd).
+-keep class io.github.cia3ds.jni.Cia3ds$CiaProfileResult { *; }
+
+# BundleListResult is constructed and filled from native code
+# (nativeListBundle: FindClass + no-arg ctor + GetFieldID), so its
+# name, ctor and fields must survive.
+-keep class io.github.cia3ds.jni.Cia3ds$BundleListResult { *; }

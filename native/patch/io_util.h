@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MIT AND GPL-3.0-only */
+/* Moved from upstream cia3ds-android's native/jni/cia3ds_jni.cpp (MIT); this fork's changes GPL-3.0. */
+
 #pragma once
 
 #include <errno.h>
@@ -6,8 +9,9 @@
 #include <stdint.h>
 #include <unistd.h>
 
-/* pread/pwrite loops and little-endian loads shared by the patch layer
- * (nds_core.cpp, nds_modcrypt.c) and metadata_sniff.cpp: each transfer
+/* pread/pwrite loops, little-endian loads and (C++ only) FdGuard,
+ * shared by the patch layer (nds_core.cpp, nds_modcrypt.c) and
+ * metadata_sniff.cpp: each transfer
  * retries on EINTR and the helpers report whether the full count
  * moved. Header-only so both the C and C++ callers can share one copy
  * instead of restating the loop (each restatement is one more place a
@@ -46,3 +50,23 @@ static inline uint32_t rd_u32_le(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
          | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+
+#ifdef __cplusplus
+/* Closes an fd the caller opened itself on scope exit, so every
+ * return path releases it. */
+struct FdGuard {
+    /* The destructor closes fd, so a copy would close it twice (the
+     * second close landing on whatever open since reused the number)
+     * and a move would do the same from the moved-from shell; every
+     * caller parks a dup in a fixed-scope local and assigns .fd, so
+     * both are deleted, as for Argv and StdoutCapture. */
+    FdGuard() = default;
+    FdGuard(const FdGuard &) = delete;
+    FdGuard &operator=(const FdGuard &) = delete;
+    FdGuard(FdGuard &&) = delete;
+    FdGuard &operator=(FdGuard &&) = delete;
+
+    int fd = -1;
+    ~FdGuard() { if (fd >= 0) close(fd); }
+};
+#endif

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Vivid tar file icon (dmhendricks/file-icon-vectors, MIT; dist/icons/vivid/tar.svg at commit 9b4b95928f7ff8d73bf45edf34862386e3c48ea5), converted to a vector drawable and recoloured #4d1b9b -> #0A4F8A. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="72dp"
+    android:height="96dp"
+    android:viewportWidth="72"
+    android:viewportHeight="96">
+    <path
+        android:fillColor="#FF0A4F8A"
+        android:pathData="M0 2L0 94C0 95.1 0.9 96 2 96L70 96C71.1 96 72 95.1 72 94L72 28L50 28C48.9 28 48 27.1 48 26L48 0L2 0C0.9 0 0 0.9 0 2Z" />
+    <path
+        android:fillColor="#FF0A4F8A"
+        android:pathData="M71.9 24C71.8 23.6 71.7 23.3 71.5 23L52 1.2L52 24L71.9 24Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M6 41L66 41L66 90L6 90ZM8.9 9.3L5.7 9.3L5.7 6.4L15.3 6.4L15.3 9.3L12.1 9.3L12.1 20.7L8.9 20.7L8.9 9.3ZM19.4 6.4L23 6.4L26.6 20.7L23.3 20.7L22.7 17.7L19.7 17.7L19.1 20.7L15.8 20.7L19.4 6.4ZM22.2 15L21.6 12.2C21.4 11.3 21.2 9.7 21.2 9.7L21.1 9.7C21.1 9.7 20.9 11.2 20.7 12.2L20.2 15L22.2 15ZM29.1 6.4L33.6 6.4C34.2 6.4 34.9 6.5 35.5 6.8C36.9 7.4 37.9 8.9 37.9 10.8C37.9 12.5 37.1 14.1 35.9 14.8C35.9 14.8 36.1 15 36.4 15.7L38.7 20.7L35.1 20.7L33.1 15.9L32.3 15.9L32.3 20.7L29 20.7L29 6.4ZM33 13C33.9 13 34.6 12.3 34.6 11.1C34.6 10.4 34.4 9.9 34 9.6C33.7 9.4 33.4 9.3 33.1 9.3L32.4 9.3L32.4 13L33 13Z" />
+    <path
+        android:fillColor="#FF0A4F8A"
+        android:pathData="M43.6 68.3L36.3 64.9L51 58L58.3 61.4L51 64.9L43.6 68.3ZM51 51.2L43.7 47.8L36.4 51.2L51 58.1L58.3 54.7L51 51.2ZM28.9 61.4L21.6 58L14.3 61.4L29 68.3L36.3 64.9L28.9 61.4ZM28.9 54.6L36.2 51.2L28.9 47.8L14.2 54.7L21.5 58.1L28.9 54.6ZM51 66.9L44.4 69.9L43.6 70.3L42.8 69.9L36.2 66.9L29.6 69.9L28.8 70.3L28 69.9L21.4 66.9L21.4 77.6L36.1 85.3L51 77.6L51 66.9Z" />
+</vector>

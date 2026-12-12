@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 #pragma once
 
 #include <functional>
@@ -6,11 +8,13 @@
 #include "log.h"
 
 /* Extracts the SRL (content 0) from a DSiWare (TWL) CIA at cia_path by
- * running the vendored ctrtool in-process (--contents; it titlekey-
- * decrypts the content while extracting). The extracted file is
- * verified against expected_sha256_hex (the TMD content-0 hash from
- * metadata_sniff, selected by its index field) and left at
- * work_dir + "/content.srl", whose path is returned in out_srl_path.
+ * running the vendored ctrtool in a forked child (--contents; it
+ * titlekey-decrypts the content while extracting; tool_child.h), so a
+ * cancel kills the extraction instead of waiting it out in-process.
+ * The extracted file is verified against expected_sha256_hex (the
+ * TMD content-0 hash from metadata_sniff, selected by its index
+ * field) and left at work_dir + "/content.srl", whose path is
+ * returned in out_srl_path.
  * An empty expected hash is an extraction failure, not a skipped
  * check: this re-hash is the only hard content gate (ctrtool runs
  * without --verify), so an unverifiable extraction is refused.

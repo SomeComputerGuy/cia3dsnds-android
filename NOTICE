@@ -13,6 +13,23 @@ This product includes software developed by:
   license text is COPYING)
 - mbedTLS 2.x (3DSGuy fork, vendored under ctrtool/deps/libmbedtls and
   makerom/deps/libmbedtls), Apache License 2.0
+- libarchive 3.8.11 (https://github.com/libarchive/libarchive), BSD-2-Clause
+  (a few parts public domain, CC0 or BSD-3, see the license text;
+  vendored under native/third_party/libarchive/; the full text ships
+  in the app as LICENSE-libarchive)
+- liblzma from xz 5.8.5 (https://github.com/tukaani-project/xz), 0BSD
+  (vendored under native/third_party/liblzma/; full text as LICENSE-xz)
+- zstd 1.6.0 (https://github.com/facebook/zstd), BSD-3-Clause
+  (vendored under native/third_party/zstd/; full text as LICENSE-zstd)
+- bzip2 1.0.8 (https://sourceware.org/pub/bzip2/), bzip2 licence
+  (vendored under native/third_party/bzip2/; full text as LICENSE-bzip2)
+- file-icon-vectors (https://github.com/dmhendricks/file-icon-vectors),
+  MIT License (the vivid archive icons in res/drawable/, converted
+  and recoloured; the full text ships in the app as LICENSE-file-icons)
+- microtar (https://github.com/rxi/microtar), MIT License
+  Copyright (c) 2017 rxi (the bundle tar core in native/jni/bundle.h
+  ports its parse_octal and base-256 size reading; the full text
+  ships in the app as LICENSE-microtar)
 - ndstool (https://github.com/devkitPro/ndstool), GNU GPL v3
   by Rafael Vuijk (DarkFader) and devkitPro contributors (vendored under
   native/third_party/ndstool/; the vendored files carry no copyright
@@ -27,11 +44,13 @@ This product includes software developed by:
 
 The bundled seeddb.bin is a data file of encryption seeds (title ID / seed
 pairs) generated from console system data with d0k3's SEEDconv
-(https://github.com/d0k3/SEEDconv); copies are circulated by the 3DS
-community (see ihaveamac's SeedDB list in 3DS-rom-tools). It contains no
-code and carries no license text of its own. The original Windows tool that
-inspired this port is "Batch CIA 3DS Decryptor" by matiffeder, with the
-"Redux" rewrite by xxmichibxx.
+(https://github.com/d0k3/SEEDconv). This copy is ihaveamac's SeedDB list,
+seeddb/seeddb.bin in 3DS-rom-tools at commit
+ab7a398512e565b94436ea82093f3ed1639bcd08 (2023-03-17), unchanged:
+https://github.com/ihaveamac/3DS-rom-tools/blob/ab7a398512e565b94436ea82093f3ed1639bcd08/seeddb/seeddb.bin
+It contains no code and carries no license text of its own. The original
+Windows tool that inspired this port is "Batch CIA 3DS Decryptor" by
+matiffeder, with the "Redux" rewrite by xxmichibxx.
 
 The closed-source decrypt.exe shipped with the original Redux distribution
 has been replaced in this port by an open-source NCCH-flags patcher
@@ -44,5 +63,7 @@ implementation above. The SHA1-HMAC key and construction used for
 modcrypt state detection are taken from devkitPro ndstool
 (source/ndscreate.cpp, GPL-3.0), the same project as the vendored
 secure-area crypto above. The combined app is therefore distributed
-under GPL-3.0 (see COPYING), while cia3ds-android's own code remains
-MIT under LICENSE.
+under GPL-3.0 (see COPYING). Upstream cia3ds-android's original code
+remains under the MIT License (see LICENSE). This fork's additions
+(the NDS/DSi code, the archive reading code, the Bundle code and any
+other code new in this fork) are under GPL-3.0.

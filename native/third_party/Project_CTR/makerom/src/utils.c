@@ -215,6 +215,24 @@ u64 GetFileSize64(char *filename)
 #endif
 }
 
+/* cia3ds: see utils.h. Missing files (in particular a not yet created
+ * output) never alias anything. */
+bool SameFile(const char *a, const char *b)
+{
+	if(a == NULL || b == NULL)
+		return false;
+#ifdef _WIN32
+	struct _stat64 sta, stb;
+	if( _stat64(a, &sta) != 0 || _stat64(b, &stb) != 0)
+		return false;
+#else
+	struct stat sta, stb;
+	if( stat(a, &sta) != 0 || stat(b, &stb) != 0)
+		return false;
+#endif
+	return sta.st_dev == stb.st_dev && sta.st_ino == stb.st_ino;
+}
+
 int makedir(const char* dir)
 {
 #ifdef _WIN32

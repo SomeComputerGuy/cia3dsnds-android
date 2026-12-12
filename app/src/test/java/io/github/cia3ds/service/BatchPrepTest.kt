@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 package io.github.cia3ds.service
 
 import io.github.cia3ds.jni.DecryptResult
@@ -65,8 +67,79 @@ class BatchPrepTest {
         assertEquals("Game (2)", name)
     }
 
-    // --- cleanup decisions: which prep-created outputs are taken
-    // back, and which items a cancel still owns ---
+    @Test
+    fun reservationAloneUniquifiesLaterItems() {
+        // Prep reserves names only (the folder listing is taken
+        // before any file exists, and stays that listing for the
+        // whole prep): a later item with the same candidate must
+        // still uniquify against the earlier item's reservation
+        // alone, so the service creating each file at its item's
+        // start cannot hand one name to two items.
+        val used = mutableSetOf<String>()
+        val existing = emptySet<String>()
+        assertEquals(
+            "Game-decrypted.nds",
+            resolveBatchOutputName("Game-decrypted.nds", used, existing),
+        )
+        assertEquals(
+            "Game-decrypted (2).nds",
+            resolveBatchOutputName("Game-decrypted.nds", used, existing),
+        )
+    }
+
+    @Test
+    fun leftoverPartDoesNotTakeFinalName() {
+        // A ".part" stranded by a process death mid-item is in
+        // the next prep's folder listing, but it is not the
+        // finished output: the final name is still free and must
+        // be reserved as-is, not uniquified to "(2)".
+        val used = mutableSetOf<String>()
+        val name = resolveBatchOutputName(
+            "Game-decrypted.nds", used, setOf("game-decrypted.nds.part"),
+        )
+        assertEquals("Game-decrypted.nds", name)
+    }
+
+    @Test
+    fun partNameAppendsPartToFinalName() {
+        // The in-progress name carries the reserved name whole,
+        // suffix last, so the success rename targets the exact
+        // reserved final name.
+        assertEquals("Game-decrypted.nds.part", batchOutputPartName("Game-decrypted.nds"))
+        assertEquals("Game.part", batchOutputPartName("Game"))
+    }
+
+    // --- grouped-folder reuse: an existing folder from an earlier
+    // run must be found again (and reused as a tree document, so
+    // createFile works in it) instead of a second folder being
+    // created beside it ---
+
+    @Test
+    fun groupedFolderMatchIgnoresCase() {
+        // Output folder already holds "games/" from a previous
+        // grouped run; batching "Games.zip" must reuse it, on the
+        // case-insensitive providers (FAT/SD) this runs against.
+        val children = listOf(
+            ListedChild("games", "child:games", true),
+            ListedChild("notes.txt", "child:notes", false),
+        )
+        assertEquals(
+            "child:games",
+            findGroupedFolderChild(children, "Games")?.documentId,
+        )
+    }
+
+    @Test
+    fun groupedFolderMatchRequiresDirectory() {
+        val children = listOf(
+            ListedChild("Games", "child:games-file", false),
+        )
+        assertEquals(null, findGroupedFolderChild(children, "Games"))
+        assertEquals(null, findGroupedFolderChild(children, "Other"))
+    }
+
+    // --- cleanup decisions: which outputs are taken back, and
+    // which items a cancel still owns ---
 
     @Test
     fun onlySuccessKeepsItsOutput() {

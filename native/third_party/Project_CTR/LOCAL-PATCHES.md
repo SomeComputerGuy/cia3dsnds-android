@@ -5,7 +5,7 @@ upstream 3DSGuy/Project_CTR. The app builds it in place for Android, so a
 re-vendor must re-apply every hunk below or the app loses the behaviour
 listed (commit hashes are this repo's, where each hunk landed).
 
-## Page-cache hygiene behind streaming writes (46f9601, d3c4ba3, df37bd9, 17b4e55)
+## Page-cache hygiene behind streaming writes (46f9601, d3c4ba3, df37bd9, 17b4e55, 471d73e, e8abb49)
 
 A multi-gigabyte streaming copy otherwise leaves gigabytes of dirty pages
 in the page cache, and Android's lmkd kills other background apps under
@@ -61,14 +61,30 @@ A TWL CIA holds an SRL instead of NCCH partitions. `CiaProcess.cpp` /
 "TWL title processing not supported" throw when only `--contents`
 extraction was requested (already done by then), but still fail callers
 that asked for NCCH regions, whose output would otherwise silently
-never be written.
+never be written. An explicitly passed `-i`/`--info` also counts as a
+region request (`Settings` records `opt.info_explicit`, threaded
+through `main.cpp`'s CIA branch), so an info-only request on a TWL
+title fails as upstream did, while the default info output -- and the
+app's `--contents`-only TWL path -- are unaffected.
 
 ## makerom: stream file-backed content instead of loading it (d9487f0, 1e940d7, c1e67ef, 86a57bb, 7f21c691, 177d556, 21d4ebc)
 
 CIA/CCI contents can be large, so makerom streams them from disk
 (`cia.c`, `ncsd.c`, the `fileBacked` fields in `cia_build.h` /
 `ncsd_build.h`, `cardinfo.c`, `makerom.c`) instead of loading each NCCH
-into the heap. 21d4ebc fixes a crash in that streaming path.
+into the heap. 21d4ebc fixes a crash in that streaming path. Streaming
+keeps the upstream semantics that matter: secondary CIA contents get
+the programId check/rewrite and DLC Optional flag (rewritten headers
+are kept in memory in `cia_build.h`'s `header`/`headerModified` and
+hashed/streamed from there, inputs never modified), CCI partitions
+similarly emit their retitled header from memory at the output offset,
+and an encrypted CIA build falls back to the in-memory path in
+`makerom.c` (streaming cannot encrypt). An output path aliasing a
+content input is refused (`SameFile` in `utils.c`) before the "wb"
+open truncates it. The NCCH0 prefix read in `cia.c` covers only the
+header, exheader/access descriptor, ExeFS header and icon for
+plaintext partitions, and every copy out of it is bounds-checked
+against its length.
 
 ## makerom: `-content <path>:<index>` parsing (47f2b05)
 
@@ -81,4 +97,11 @@ form that prompted the fix).
 Both vendored mbedtls copies (`ctrtool/deps/libmbedtls/src/aes.c` and
 `makerom/deps/libmbedtls/src/aes.c`) dispatch to the app's ARMv8
 hardware-AES backend in `native/aes_armv8.c` (outside this tree) on
-arm64.
+arm64. Both copies' `include/mbedtls/aes.h` also gain
+`hw_dec_rk[16*15]` / `hw_dec_rk_valid` fields in `mbedtls_aes_context`
+under `__aarch64__ && CIA3DS_HW_AES` (a struct-layout change): a
+re-vendor that patches only the `.c` files fails to compile on arm64.
+`CIA3DS_HW_AES` must therefore stay a global compile definition
+(`native/CMakeLists.txt`) so every target agrees on the layout. Only
+the ctrtool copy is built; makerom links that same `mbedtls_static`
+(makerom's copy is byte-identical and kept unbuilt).

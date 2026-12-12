@@ -22,6 +22,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -64,6 +65,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     val ctx = LocalContext.current
     val templateState = LocalOutputTemplate.current
     var template by templateState
+    val themePref = LocalThemePref.current
     val scroll = rememberScrollState()
     val store = remember { WiiuKeyStore.get(ctx) }
     val revision by store.revision.collectAsState()
@@ -141,6 +143,48 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    stringResource(R.string.settings_appearance_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                // A flow row, not a plain row: at a narrow window
+                // (or a large font scale) the three chips do not
+                // fit the card's inner width on one line, and a
+                // dropped chip would be clipped off unreachable.
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val options = listOf(
+                        ThemePref.System to R.string.settings_appearance_system,
+                        ThemePref.Light to R.string.settings_appearance_light,
+                        ThemePref.Dark to R.string.settings_appearance_dark,
+                    )
+                    options.forEach { (value, labelRes) ->
+                        FilterChip(
+                            selected = themePref.value == value,
+                            onClick = {
+                                themePref.value = value
+                                saveThemePref(ctx, value)
+                            },
+                            label = { Text(stringResource(labelRes)) },
+                        )
+                    }
+                }
+            }
+        }
+
         Card(
             modifier = Modifier.fillMaxWidth(),
             elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),

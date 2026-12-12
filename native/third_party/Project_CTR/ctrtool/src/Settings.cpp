@@ -75,8 +75,9 @@ private:
 class FlagOptionHandler : public tc::cli::OptionParser::IOptionHandler
 {
 public:
-	FlagOptionHandler(bool& flag, const std::vector<std::string>& opts) : 
+	FlagOptionHandler(bool& flag, const std::vector<std::string>& opts, bool* also_set = nullptr) :
 		mFlag(flag),
+		mAlsoSet(also_set),
 		mOptStrings(opts),
 		mOptRegexPatterns()
 	{}
@@ -99,9 +100,14 @@ public:
 		}
 
 		mFlag = true;
+		/* cia3ds: optionally also record that the flag was passed
+		 * explicitly (for flags whose default is already true). */
+		if (mAlsoSet != nullptr)
+			*mAlsoSet = true;
 	}
 private:
 	bool& mFlag;
+	bool* mAlsoSet;
 	std::vector<std::string> mOptStrings;
 	std::vector<std::string> mOptRegexPatterns;
 };
@@ -427,7 +433,7 @@ void ctrtool::SettingsInitializer::parse_args(const std::vector<std::string>& ar
 
 
 	// get option flags
-	opts.registerOptionHandler(std::shared_ptr<FlagOptionHandler>(new FlagOptionHandler(opt.info, {"-i", "--info"})));
+	opts.registerOptionHandler(std::shared_ptr<FlagOptionHandler>(new FlagOptionHandler(opt.info, {"-i", "--info"}, &opt.info_explicit)));
 	opts.registerOptionHandler(std::shared_ptr<FlagOptionHandler>(new FlagOptionHandler(opt.verbose, {"-v", "--verbose"})));
 	opts.registerOptionHandler(std::shared_ptr<FlagOptionHandler>(new FlagOptionHandler(mSuppressOutput, {"-q", "--quiet"})));
 	opts.registerOptionHandler(std::shared_ptr<FlagOptionHandler>(new FlagOptionHandler(opt.plain, {"-p", "--plain"})));

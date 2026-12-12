@@ -70,6 +70,15 @@ typedef struct
 		bool keyFound;
 		const char *filePath[CIA_MAX_CONTENT];
 
+		/* cia3ds: streaming imports allocate these for content.count
+		 * entries (each header is one ncch_hdr). header[i] holds a
+		 * secondary NCCH header whose programId was rewritten to
+		 * NCCH0's; headerModified[i] marks it. The rewritten header
+		 * is hashed and streamed from memory, the rest of the file
+		 * from disk, so input files are never modified. */
+		u8 *header;
+		bool *headerModified;
+
 		u64 fileSize[CIA_MAX_CONTENT];
 
 		/* Misc Records */

@@ -138,4 +138,4 @@ struct Header
  * FixHeaderCRC/ShowInfo/HashAndCompareWithList declarations are
  * dropped (their definitions in header.cpp are not vendored and
  * nothing here calls them). DetectRomType's declaration is dropped
- * too: it is a static helper inside encryption.cpp now. */
+ * too (see encryption.cpp). */

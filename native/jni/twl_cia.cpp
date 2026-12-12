@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 #include "twl_cia.h"
 
 #include <cerrno>
@@ -10,14 +12,18 @@
 
 #include "argv.h"
 #include "stdout_capture.h"
+#include "tool_child.h"
 
 int ctrtool_main(int argc, char *argv[], char *envp[]);
 
 namespace {
 
 /* Lowercase hex SHA-256 of the file at path; false when it cannot be
- * read or hashed. */
-bool sha256_file_hex(const std::string &path, std::string &out_hex) {
+ * read or hashed, or when cancelled fires mid-read (the caller
+ * re-checks its own cancel flag to tell a cancel from a read error
+ * and answer 13 instead of the IO error). */
+bool sha256_file_hex(const std::string &path, std::string &out_hex,
+                     const std::function<bool()> &cancelled) {
     FILE *f = fopen(path.c_str(), "rb");
     if (!f) return false;
     mbedtls_sha256_context ctx;
@@ -25,6 +31,7 @@ bool sha256_file_hex(const std::string &path, std::string &out_hex) {
     bool ok = mbedtls_sha256_starts_ret(&ctx, 0) == 0;
     uint8_t buf[65536];
     while (ok) {
+        if (cancelled && cancelled()) { ok = false; break; }
         size_t n = fread(buf, 1, sizeof(buf), f);
         if (n > 0 && mbedtls_sha256_update_ret(&ctx, buf, n) != 0) ok = false;
         if (n < sizeof(buf)) break;
@@ -64,16 +71,23 @@ int twl_cia_extract_srl(const std::string &cia_path,
      * crypto never applies (ctrtool only reads a seeddb when the
      * flag is given, and fails the extraction when it is missing). */
     sink.emit("twl: $ ctrtool " + contents_arg + " " + cia_path);
-    int rc;
+    int rc = 1;
+    bool tool_done;
     std::string captured;
     {
         StdoutCapture cap(work_dir + "/tool.log");
         Argv argv({"ctrtool", contents_arg, cia_path});
         char *empty_envp[] = {nullptr};
-        rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
+        /* Forked like every other tool run (tool_child.h): a Stop
+         * pressed during the extraction SIGKILLs the child within
+         * 100 ms instead of waiting out the run in-process. */
+        tool_done = run_tool_in_child(
+            [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp); },
+            cancelled_now, rc);
         captured = cap.read();
     }
     sink.emitBlock(captured);
+    if (!tool_done) return 13;
     sink.emit("twl: [ctrtool --contents exit=" + std::to_string(rc) + "]");
     if (rc != 0) {
         sink.emit("ERR: ctrtool could not extract the title from this DSiWare CIA.");
@@ -120,7 +134,8 @@ int twl_cia_extract_srl(const std::string &cia_path,
     std::string extracted = work_dir + "/" + found;
     {
         std::string actual;
-        if (!sha256_file_hex(extracted, actual)) {
+        if (!sha256_file_hex(extracted, actual, cancelled_now)) {
+            if (cancelled_now()) return 13;
             sink.emit("ERR: cannot read the extracted title content to verify "
                  "its hash.");
             return 22;
@@ -132,6 +147,7 @@ int twl_cia_extract_srl(const std::string &cia_path,
         }
         sink.emit("twl: extracted content matches the TMD hash");
     }
+    if (cancelled_now()) return 13;
 
     out_srl_path = work_dir + "/content.srl";
     if (rename(extracted.c_str(), out_srl_path.c_str()) != 0) {

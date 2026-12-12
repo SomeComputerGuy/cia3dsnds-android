@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 #ifndef CIA3DS_NDS_MODCRYPT_H
 #define CIA3DS_NDS_MODCRYPT_H
 
@@ -55,25 +57,47 @@ enum NdsModcryptState {
     NDS_MODCRYPT_STATE_DECRYPTED,    /* stored bytes match the digests */
     NDS_MODCRYPT_STATE_ENCRYPTED,    /* only modcrypt-decrypted bytes match */
     NDS_MODCRYPT_STATE_UNKNOWN,      /* neither form matches */
+    /* The state was not checked at all (the sniff skipped the detect
+     * pass, or a truncated/IO-error stop came first): no finding,
+     * unlike NONE, which is a checked "no areas". */
+    NDS_MODCRYPT_STATE_UNCHECKED,
 };
 
 /* Detects the modcrypt state of the ROM behind fd (read only; the fd
  * position is left alone). header must point to at least 0x4000 bytes
  * and areas[] is the pair nds_modcrypt_areas derived from it (both
- * sizes zero reports NONE, as the disabled case did when this
- * function read the descriptors itself). The ARM9i digest is checked
+ * sizes zero reports NONE). The ARM9i digest is checked
  * over the ARM9i binary (header 0x1C0 / 0x1CC) and the ARM7i digest
  * over the ARM7i binary (0x1D0 / 0x1DC); the decrypted form XORs
  * every byte with the keystream of each modcrypt area overlapping
  * it, mirroring nds_modcrypt_apply. A binary with size 0, one lying
- * outside file_size, or one overlapped by no modcrypt area (its
- * stored and decrypted forms are then identical) gives no evidence.
- * Returns 0 with *state_out set (UNKNOWN on any read failure),
- * EINVAL for NULL arguments. */
+ * outside file_size, one overlapped by no modcrypt area (its stored
+ * and decrypted forms are then identical), or one whose digests
+ * match neither form gives no evidence. A DECRYPTED or ENCRYPTED
+ * verdict requires evidence covering every nonzero area: each such
+ * area must be spanned by the union of the binaries whose digest
+ * matched that form, and no checked binary overlapping it may have
+ * matched neither form (such an overlap contests the area), so an
+ * area the matched binaries do not fully span reports UNKNOWN
+ * rather than riding on another binary's verdict. The one
+ * exception is the trailing padding of an area's final AES block:
+ * an area size is the binary size rounded up to a multiple of 16
+ * (GBATEK, "DSi Cartridge Header"), so when the area size is a
+ * multiple of 16 and the matched binaries reach into that final
+ * block, the fewer-than-16 bytes past their end count as covered
+ * even though no digest covers them. progress, when non-NULL, is
+ * called with a percentage 0..100 across the examined binaries
+ * and may return nonzero to abort. Returns 0 with *state_out set
+ * (UNKNOWN when the digests match neither form, or the evidence
+ * does not cover every nonzero area), ECANCELED when progress
+ * requested an abort, EIO on any read or crypto failure (the state
+ * could not be checked), EINVAL for NULL arguments. */
 int nds_modcrypt_detect_state(int fd, const uint8_t *header,
                               const struct NdsModcryptArea areas[2],
                               uint64_t file_size,
-                              enum NdsModcryptState *state_out);
+                              enum NdsModcryptState *state_out,
+                              int (*progress)(void *ctx, int percent),
+                              void *ctx);
 
 #ifdef __cplusplus
 }

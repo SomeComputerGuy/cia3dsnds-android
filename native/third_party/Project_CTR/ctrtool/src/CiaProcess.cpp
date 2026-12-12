@@ -115,11 +115,14 @@ void ctrtool::CiaProcess::setShowSyscallName(bool show_name)
 	mNcchProcess.setShowSyscallName(show_name);
 }
 
-void ctrtool::CiaProcess::setNcchRegionProcessOutputMode(NcchProcess::NcchRegion region, bool show_info, bool show_fs, const tc::Optional<tc::io::Path>& bin_extract_path, const tc::Optional<tc::io::Path>& fs_extract_path)
+void ctrtool::CiaProcess::setNcchRegionProcessOutputMode(NcchProcess::NcchRegion region, bool show_info, bool show_fs, const tc::Optional<tc::io::Path>& bin_extract_path, const tc::Optional<tc::io::Path>& fs_extract_path, bool info_explicit)
 {
-	// show_info is not counted: Settings defaults it on for every
-	// run, so it cannot tell a region request from none.
-	if (show_fs || bin_extract_path.isSet() || fs_extract_path.isSet())
+	// show_info alone is not counted: Settings defaults it on for every
+	// run, so it cannot tell a region request from none. An explicitly
+	// passed -i/--info (info_explicit) does count, restoring the
+	// upstream failure for an info-only request on a TWL title while
+	// leaving the default (--contents) path working.
+	if ((show_info && info_explicit) || show_fs || bin_extract_path.isSet() || fs_extract_path.isSet())
 	{
 		mNcchOutputRequested = true;
 	}

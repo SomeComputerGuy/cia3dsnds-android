@@ -27,7 +27,14 @@ int main(int argc, char *argv[])
 
 	// CIA/CCI output can stream imported NCCH files directly from disk. Avoid
 	// loading content 0 (often several gigabytes) into the process heap.
+	/* cia3ds: streaming cannot encrypt (EncryptContent refuses
+	 * file-backed content), so a CIA build that asked for encryption
+	 * (RSF EnableCrypt or a title key) falls back to the in-memory
+	 * path instead of always failing. */
+	bool encrypt_cia = set->common.outFormat == CIA
+		&& (set->common.rsfSet.Option.EnableCrypt || set->cia.titleKey != NULL);
 	bool stream_ncch = !set->ncch.buildNcch0
+		&& !encrypt_cia
 		&& set->common.workingFileType == infile_ncch
 		&& (set->common.outFormat == CIA || set->common.outFormat == CCI);
 
@@ -44,6 +51,9 @@ int main(int argc, char *argv[])
 			FILE *ncch0 = fopen(set->common.contentPath[0],"rb");
 			
 			ncch_hdr hdr;
+			/* cia3ds: zero-init so a short header read cannot feed
+			 * stack garbage to GetNcchSize below. */
+			memset(&hdr, 0, sizeof(hdr));
 			ReadNcchHdr(&hdr,ncch0);
 			calcSize = GetNcchSize(&hdr);
 			if(calcSize != fileSize){

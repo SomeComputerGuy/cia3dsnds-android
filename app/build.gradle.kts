@@ -5,9 +5,22 @@ plugins {
 }
 
 // Package the repo-root license texts as assets so the About screen can
-// show both full texts. Releases ship only the APK, so a "see COPYING"
+// show the full texts. Releases ship only the APK, so a "see COPYING"
 // pointer in the app would reach nobody. The repo-root files stay the
 // one copy of each text; these generated assets are copies of them.
+// The vendored third-party license files compiled into libcia3ds.so
+// (see native/CMakeLists.txt) ship the same way, renamed per component
+// so the flat assets cannot collide: Project_CTR's MIT text (the
+// makerom/LICENSE file covers ctrtool too), libyaml's, libfmt's,
+// libtoolchain's, libnintendo-n3ds's and libbroadon-es's MIT texts,
+// and mbedTLS's full Apache text. ndstool's vendored COPYING is
+// identical to the root COPYING and libblz has no license file of its
+// own (a GPL-3.0-or-later header in blz.c), so the root COPYING is
+// the full GPL text for both and ships once, above. The archive
+// decoder libraries vendored under native/third_party/ (libarchive,
+// liblzma, zstd, bzip2) ship the same way, each under its own
+// LICENSE-* name in the list below. The file-icon-vectors icons
+// (drawables, not native code) ship their MIT text the same way.
 // The subclass only adds the output directory AGP's
 // addGeneratedSourceDirectory needs to wire: it sets this property to
 // build/generated/assets/syncLicenseAssets and makes the asset tasks
@@ -22,8 +35,35 @@ abstract class SyncLicenseAssets : Sync() {
     abstract val outputDir: DirectoryProperty
 }
 
+// Source file to asset name for every text above. Sync silently
+// skips a missing source, so fail configuration here instead of
+// shipping an APK without a notice after a re-vendor renames one.
+val licenseAssets = listOf(
+    rootProject.file("COPYING") to "COPYING",
+    rootProject.file("LICENSE") to "LICENSE",
+    rootProject.file("native/third_party/Project_CTR/makerom/LICENSE") to "Project_CTR-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/makerom/deps/libyaml/LICENSE") to "libyaml-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libfmt/LICENSE.rst") to "libfmt-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libtoolchain/LICENSE") to "libtoolchain-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libnintendo-n3ds/LICENSE") to "libnintendo-n3ds-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libbroadon-es/LICENSE") to "libbroadon-es-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libmbedtls/apache-2.0.txt") to "mbedTLS-APACHE-2.0",
+    rootProject.file("native/third_party/libarchive/COPYING") to "LICENSE-libarchive",
+    rootProject.file("native/third_party/liblzma/COPYING.0BSD") to "LICENSE-xz",
+    rootProject.file("native/third_party/zstd/LICENSE") to "LICENSE-zstd",
+    rootProject.file("native/third_party/bzip2/LICENSE") to "LICENSE-bzip2",
+    rootProject.file("native/third_party/file-icons/LICENSE") to "LICENSE-file-icons",
+)
+licenseAssets.forEach { (file, _) ->
+    require(file.isFile) { "license file not found: $file" }
+}
+
 val syncLicenseAssets = tasks.register<SyncLicenseAssets>("syncLicenseAssets") {
-    from(rootProject.file("COPYING"), rootProject.file("LICENSE"))
+    licenseAssets.forEach { (file, name) ->
+        from(file) {
+            rename(file.name, name)
+        }
+    }
     into(outputDir)
 }
 
@@ -36,8 +76,8 @@ android {
         applicationId = "io.github.somecomputerguy.cia3dsnds"
         minSdk = 24
         targetSdk = 35
-        versionCode = 36
-        versionName = "1.0.18"
+        versionCode = 40
+        versionName = "1.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -134,10 +174,9 @@ androidComponents {
 }
 
 dependencies {
-    implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.core)
     implementation(libs.androidx.core.splashscreen)
     implementation(libs.androidx.documentfile)
     implementation(libs.kotlinx.coroutines.android)
@@ -145,11 +184,9 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
-    implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
 
-    debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
 }

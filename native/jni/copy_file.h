@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MIT AND GPL-3.0-only */
+/* Moved from upstream cia3ds-android's native/jni/cia3ds_jni.cpp (MIT); this fork's changes GPL-3.0. */
+
 #pragma once
 
 #include <algorithm>
@@ -7,6 +10,7 @@
 #include <fcntl.h>
 #include <functional>
 #include <memory>
+#include <poll.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -71,8 +75,11 @@
  * On failure `error` is the errno that stopped the copy, `phase`
  * says where (open/read/write/flush; a destination close failure
  * counts as flush), and `copied`/`total` say how far it got (total
- * is the source size when the source is a regular file, else 0;
- * range copies accumulate into an outcome the caller presets).
+ * is the source size when the source is a regular file, else the
+ * caller's total_hint when one was given, else 0; the hint feeds
+ * progress only and is never the expected byte count, so a wrong
+ * hint cannot fail a good copy; range copies accumulate into an
+ * outcome the caller presets).
  * Callers turn this into the log line and user message with
  * emit_copy_error; the copy helpers themselves stay quiet. */
 
@@ -91,7 +98,8 @@ struct CopyOutcome {
  * destination at the end and drops its pages behind the stream
  * (final-output copies only), `progress` receives 0..100 over the
  * bytes copied (only when the total is known), `cancelled` aborts
- * the copy between chunks. */
+ * the copy between chunks and while a pipe-backed read or write is
+ * stalled (the poll slices in copy_loop/write_all). */
 struct CopyOptions {
     bool flush = false;
     std::function<void(int)> progress;
@@ -100,9 +108,61 @@ struct CopyOptions {
 
 namespace copy_file_detail {
 
-inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out) {
+/* Waits until fd is ready for `events` or the copy is cancelled,
+ * polling in 100 ms slices (archive_core.cpp's read_streaming shape):
+ * a plain blocking read/write on a pipe whose SAF provider stalls
+ * (no bytes, no EOF) never returns to the loop-top cancel check, so
+ * Stop would hang the job with g_process_mutex held and every queued
+ * job behind it. True when ready; false with out settled -- cancelled
+ * (ECANCELED) when the hook fired, else the poll errno in the phase
+ * the caller names. Only called when a cancelled hook exists --
+ * without one there is nobody to hear, and the plain blocking call
+ * keeps its old behaviour. */
+inline bool wait_ready(int fd, short events, const CopyOptions &opts,
+                       CopyOutcome &out, CopyPhase phase) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    for (;;) {
+        pfd.revents = 0;
+        int ready;
+        do {
+            ready = poll(&pfd, 1, 100);
+        } while (ready < 0 && errno == EINTR);
+        if (ready < 0) {
+            out.error = errno;
+            out.phase = phase;
+            return false;
+        }
+        if (ready > 0 && (pfd.revents & POLLNVAL) != 0) {
+            out.error = EBADF;
+            out.phase = phase;
+            return false;
+        }
+        if (ready > 0
+            && (pfd.revents & (events | POLLHUP | POLLERR)) != 0) {
+            return true;
+        }
+        if (opts.cancelled && opts.cancelled()) {
+            out.cancelled = true;
+            out.error = ECANCELED;
+            out.phase = phase;
+            return false;
+        }
+    }
+}
+
+inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out,
+                      const CopyOptions &opts = {}) {
     size_t written = 0;
     while (written < size) {
+        /* A pipe-backed destination can stall a plain write the same
+         * way a pipe-backed source stalls a read: wait cancel-aware
+         * (poll slices) when a cancelled hook exists. */
+        if (opts.cancelled
+            && !wait_ready(fd, POLLOUT, opts, out, CopyPhase::Write)) {
+            return false;
+        }
         ssize_t n = write(fd, buf + written, size - written);
         if (n < 0 && errno == EINTR) continue;
         if (n == 0) { out.error = EIO; out.phase = CopyPhase::Write; return false; }
@@ -260,14 +320,32 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
             want = (size_t)std::min<uint64_t>(kBuf, expected - range_off);
         }
         ssize_t n;
-        do {
-            n = use_pread ? pread(in_fd, buf.get(), want,
-                                  (off_t)(range_start + range_off))
-                          : read(in_fd, buf.get(), want);
-        } while (n < 0 && errno == EINTR);
+        if (use_pread) {
+            do {
+                n = pread(in_fd, buf.get(), want,
+                          (off_t)(range_start + range_off));
+            } while (n < 0 && errno == EINTR);
+        } else if (opts.cancelled) {
+            /* Sequential read: wait cancel-aware so a stalled pipe
+             * provider (no bytes, no EOF) cannot hold the job past
+             * Stop -- the loop-top check above is only reached once
+             * a read returns. Range (pread) copies read regular
+             * files only, where a stalled provider cannot park the
+             * read the same way, and keep the plain call. */
+            if (!wait_ready(in_fd, POLLIN, opts, out, CopyPhase::Read)) {
+                return false;
+            }
+            do {
+                n = read(in_fd, buf.get(), want);
+            } while (n < 0 && errno == EINTR);
+        } else {
+            do {
+                n = read(in_fd, buf.get(), want);
+            } while (n < 0 && errno == EINTR);
+        }
         if (n < 0) { out.error = errno; out.phase = CopyPhase::Read; return false; }
         if (n == 0) break;
-        if (!write_all(out_fd, buf.get(), (size_t)n, out)) return false;
+        if (!write_all(out_fd, buf.get(), (size_t)n, out, opts)) return false;
         if ((src_drops || dst_drops)
             && out.copied - start_copied - dropped >= kDropStride) {
             uint64_t len = out.copied - start_copied - dropped;
@@ -278,7 +356,10 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
             dropped += len;
         }
         if (opts.progress && out.total > 0) {
-            opts.progress((int)(out.copied * 100 / out.total));
+            /* Clamped: a total_hint that undershoots the real stream
+             * (a provider-reported size) must not post past 100. */
+            uint64_t pct = out.copied * 100 / out.total;
+            opts.progress(pct > 100 ? 100 : (int)pct);
         }
     }
     if (expected > 0 && out.copied - start_copied != expected) {
@@ -317,14 +398,25 @@ inline bool close_dest_checked(int dest, bool ok, CopyOutcome &out) {
 
 } // namespace copy_file_detail
 
+/* total_hint is the caller's best-known source size for a
+ * non-regular source (a pipe-backed SAF fd whose provider reported
+ * its size to Kotlin): it becomes out.total when fstat gives no
+ * regular size, so progress (and only progress) has a denominator.
+ * It is not passed to copy_loop as the expected count -- how many
+ * bytes actually arrive stays unverified, exactly as for any
+ * non-regular source, and the progress percentage is clamped at
+ * 100 in copy_loop in case the hint undershoots. 0 (the default,
+ * unknown) keeps the old behaviour: total 0, no progress posts. */
 inline bool copy_fd_to_path(int fd, const std::string &path, CopyOutcome &out,
-                            const CopyOptions &opts = {}) {
+                            const CopyOptions &opts = {},
+                            uint64_t total_hint = 0) {
     out = CopyOutcome{};
     if (fd < 0) { out.error = EBADF; return false; }
-    out.total = copy_file_detail::regular_size(fd);
+    uint64_t regular = copy_file_detail::regular_size(fd);
+    out.total = regular != 0 ? regular : total_hint;
     int dest = copy_file_detail::open_dest(path, out);
     if (dest < 0) return false;
-    bool ok = copy_file_detail::copy_loop(fd, dest, out, opts, out.total, false, 0);
+    bool ok = copy_file_detail::copy_loop(fd, dest, out, opts, regular, false, 0);
     if (ok && opts.flush) ok = copy_file_detail::flush_dest(dest, out);
     out.ok = copy_file_detail::close_dest_checked(dest, ok, out);
     return out.ok;
@@ -333,9 +425,14 @@ inline bool copy_fd_to_path(int fd, const std::string &path, CopyOutcome &out,
 /* copy_fd_to_path for a caller that already read a leading prefix
  * from fd (the fd offset sits just past it) to settle whether the
  * whole input is worth staging: writes the prefix first, then the
- * rest of fd. `out` carries the prefix bytes in copied/total like a
- * normal copy, so progress and the read-phase byte count see the
- * whole file. */
+ * rest of fd. Written for the one caller that exists -- the
+ * pipe-backed sniff staging in nds_jni.cpp, whose fd is not a
+ * regular file -- so the input's total size is unknown: out.total
+ * stays 0, there is no progress total and no byte-count verification
+ * (copy_loop only posts progress and only verifies when the expected
+ * count is non-zero), and out.copied counts the prefix plus the rest
+ * of the fd. The staged-file sniff downstream is what validates the
+ * result. */
 inline bool copy_prefix_then_fd_to_path(int fd, const uint8_t *prefix,
                                         size_t prefix_len,
                                         const std::string &path,
@@ -343,9 +440,6 @@ inline bool copy_prefix_then_fd_to_path(int fd, const uint8_t *prefix,
                                         const CopyOptions &opts = {}) {
     out = CopyOutcome{};
     if (fd < 0) { out.error = EBADF; return false; }
-    uint64_t size = copy_file_detail::regular_size(fd);
-    out.total = size;
-    uint64_t expected = size > prefix_len ? size - prefix_len : 0;
     int dest = copy_file_detail::open_dest(path, out);
     if (dest < 0) return false;
     bool ok = true;
@@ -355,10 +449,10 @@ inline bool copy_prefix_then_fd_to_path(int fd, const uint8_t *prefix,
         ok = false;
     } else if (prefix_len > 0) {
         ok = copy_file_detail::write_all(dest, (const char *)prefix,
-                                         prefix_len, out);
+                                         prefix_len, out, opts);
     }
     if (ok) {
-        ok = copy_file_detail::copy_loop(fd, dest, out, opts, expected,
+        ok = copy_file_detail::copy_loop(fd, dest, out, opts, 0,
                                          false, 0);
     }
     if (ok && opts.flush) ok = copy_file_detail::flush_dest(dest, out);

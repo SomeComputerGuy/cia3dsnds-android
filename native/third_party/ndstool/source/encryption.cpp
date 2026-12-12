@@ -406,35 +406,19 @@ static int decrypt_arm9(u32 cardheader_gamecode, unsigned char *data)
 	return 0;
 }
 
-/* cia3ds patch: follows upstream header.cpp's DetectRomType, vendored
- * here as a static helper taking the open file and header as parameters
- * instead of upstream's fNDS/header globals (see DecryptSecureArea).
- * Returns -1 on a failed read/seek: DecryptSecureArea treats anything
- * below ROMTYPE_ENCRSECURE as "no secure area" and returns -1. */
-static int DetectRomType(FILE *fNDS, Header &header)
-{
-	if (fseek(fNDS, 0x4000, SEEK_SET) != 0) return -1;
-	unsigned int data[3] = {0, 0, 0};
-	if (fread(data, 1, sizeof(data), fNDS) != sizeof(data)) return -1;
-	if (header.arm9_rom_offset < 0x4000) return ROMTYPE_HOMEBREW;
-	if (data[0] == 0x00000000 && data[1] == 0x00000000) return ROMTYPE_MULTIBOOT;
-	if (data[0] == 0xE7FFDEFF && data[1] == 0xE7FFDEFF) return ROMTYPE_NDSDUMPED;
-	if (fseek(fNDS, 0x200, SEEK_SET) != 0) return -1;
-	for (int i = 0x200; i < 0x4000; i++) {
-		int c = fgetc(fNDS);
-		if (c == EOF) return ferror(fNDS) ? -1 : ROMTYPE_ENCRSECURE;
-		if (c) return ROMTYPE_MASKROM;
-	}
-	return ROMTYPE_ENCRSECURE;
-}
-
 /*
  * DecryptSecureArea
  * (cia3ds patch: the upstream encrypt direction is dropped -- the app
  * never re-encrypts -- and it returns 0/1/-1 instead of exit()ing,
  * prints nothing; any failed read/write/seek/flush of the staged
  * file returns -1. The file and header are locals, not upstream's
- * process-wide fNDS/header globals.)
+ * process-wide fNDS/header globals. Upstream's DetectRomType call is
+ * also dropped: the core's sniff has already validated the secure
+ * area before calling this (it only calls for an encrypted secure
+ * area), so re-deriving the ROM type here -- a second header read and
+ * a scan of 0x200..0x4000 -- would only repeat that verdict. The
+ * two words at 0x4000 keep upstream's already-decrypted (0) and
+ * no-secure-area (-1) outcomes; the caller never passes the latter.)
  */
 int DecryptSecureArea(const char *ndsfilename)
 {
@@ -443,37 +427,43 @@ int DecryptSecureArea(const char *ndsfilename)
 	FILE *fNDS = fopen(ndsfilename, "r+b");	// cia3ds patch: local, was the fNDS global
 	if (!fNDS) return -1;	// cia3ds patch: no fprintf/exit
 	if (fread(&header, 512, 1, fNDS) != 1) { fclose(fNDS); return -1; }	// cia3ds patch
-	int romType = DetectRomType(fNDS, header);
 	unsigned char data[0x4000];
 	if (fseek(fNDS, 0x4000, SEEK_SET) != 0 || fread(data, 1, 0x4000, fNDS) != 0x4000) { fclose(fNDS); return -1; }	// cia3ds patch
 
-	if (romType == ROMTYPE_NDSDUMPED)
+	// cia3ds patch: the caller vouches for an encrypted secure area.
+	// The two words at 0x4000 keep upstream's already-decrypted (0)
+	// and no-secure-area (-1) outcomes; the caller never passes
+	// the latter.
+	u32 secure_words[2];
+	memcpy(secure_words, data, sizeof(secure_words));
+	if (secure_words[0] == 0xE7FFDEFF && secure_words[1] == 0xE7FFDEFF)
 	{
-		// cia3ds patch: already decrypted, was printf("Already decrypted.\n")
+		fclose(fNDS);
+		return 0;	// cia3ds patch: already decrypted, was printf("Already decrypted.\n")
 	}
-	else if (romType >= ROMTYPE_ENCRSECURE)		// includes ROMTYPE_MASKROM
-	{
-		if (decrypt_arm9(*(u32 *)header.gamecode, data)) { fclose(fNDS); return 1; }
-
-		// clear data after header
-		if (fseek(fNDS, 0x200, SEEK_SET) != 0) goto io_error;	// cia3ds patch
-		for (unsigned int i=0x200; i<0x4000; i++) if (fputc(0, fNDS) == EOF) goto io_error;	// cia3ds patch
-
-		// write secure 0x800
-		if (fseek(fNDS, 0x4000, SEEK_SET) != 0) goto io_error;	// cia3ds patch
-		if (fwrite(data, 1, 0x800, fNDS) != 0x800) goto io_error;	// cia3ds patch
-
-		// write header
-		if (fseek(fNDS, 0, SEEK_SET) != 0) goto io_error;	// cia3ds patch
-		if (fwrite(&header, 512, 1, fNDS) != 1) goto io_error;	// cia3ds patch
-
-		// cia3ds patch: was printf("Decrypted.\n")
-	}
-	else
+	if (secure_words[0] == 0 && secure_words[1] == 0)
 	{
 		fclose(fNDS);
 		return -1;	// cia3ds patch: no secure area, was fprintf/exit
 	}
+
+	if (decrypt_arm9(*(u32 *)header.gamecode, data)) { fclose(fNDS); return 1; }
+
+	// clear data after header
+	if (fseek(fNDS, 0x200, SEEK_SET) != 0) goto io_error;	// cia3ds patch
+	// cia3ds patch: one fwrite of a zero buffer, was 0x3E00 fputc calls
+	static const unsigned char zeros[0x3E00] = {0};
+	if (fwrite(zeros, 1, sizeof(zeros), fNDS) != sizeof(zeros)) goto io_error;	// cia3ds patch
+
+	// write secure 0x800
+	if (fseek(fNDS, 0x4000, SEEK_SET) != 0) goto io_error;	// cia3ds patch
+	if (fwrite(data, 1, 0x800, fNDS) != 0x800) goto io_error;	// cia3ds patch
+
+	// write header
+	if (fseek(fNDS, 0, SEEK_SET) != 0) goto io_error;	// cia3ds patch
+	if (fwrite(&header, 512, 1, fNDS) != 1) goto io_error;	// cia3ds patch
+
+	// cia3ds patch: was printf("Decrypted.\n")
 
 	// cia3ds patch: buffered writes must reach the file (and flush
 	// cleanly) before success is reported; a short buffered tail at

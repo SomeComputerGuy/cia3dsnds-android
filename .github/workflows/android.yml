@@ -1,8 +1,11 @@
 name: build
 
+permissions:
+  contents: read
+
 on:
   push:
-    branches: [nds-support]
+    branches: [nds-support, release]
     tags: ['v*']
   pull_request:
     branches: [nds-support, release]
@@ -12,8 +15,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Check tag, versionName, versionCode and release notes agree
@@ -47,13 +51,13 @@ jobs:
           fi
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: platform-tools
 
@@ -62,22 +66,13 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;28.2.13676358" "cmake;4.1.2"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
 
-      - name: Unit tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
-
-      - name: Lint debug (full checks)
-        run: ./gradlew :app:lintDebug --no-daemon
-
-      - name: Lint release (vital checks)
-        run: ./gradlew :app:lintVitalRelease --no-daemon
-
-      - name: Build debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+      - name: Unit tests, lint and debug APK
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon
 
       - name: Upload debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cia3dsnds-debug
           path: app/build/outputs/apk/debug/*.apk
@@ -89,16 +84,18 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: platform-tools
 
@@ -107,7 +104,7 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;28.2.13676358" "cmake;4.1.2"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
 
       - name: Decode keystore
         env:
@@ -124,13 +121,17 @@ jobs:
           suffix=$(printf '%s' "$GITHUB_REF_NAME" | sed -n 's/^v[^-]*-\(.*\)$/-\1/p')
           ./gradlew :app:assembleRelease --no-daemon -PversionNameSuffix="$suffix"
 
+      - name: Delete decoded keystore
+        if: always()
+        run: rm -f "$GITHUB_WORKSPACE/release.keystore"
+
       - name: Name the APK after the tag
         run: |
           cp app/build/outputs/apk/release/app-release.apk \
              "app/build/outputs/apk/release/cia3dsnds-${GITHUB_REF_NAME}.apk"
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           body_path: release-notes/${{ github.ref_name }}.md
           prerelease: ${{ contains(github.ref_name, '-') }}

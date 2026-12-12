@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 /* DSi modcrypt (GBATEK, "DSi Cartridge Header" / "Modcrypt (AES-CTR)").
  *
  * The regions described at header 0x220..0x22F are XORed with an AES-CTR
@@ -7,8 +9,10 @@
  *   Key = ROL42((Key_X XOR Key_Y) + FFFEFB4E295902582A680F5F1A4F3E79)
  * with Key_X = "Nintendo" || gamecode || reversed(gamecode) and
  * Key_Y = header[0x350..0x35F]; debug titles (0x1C bit2 set, or 0x1BF
- * bit7 set) use header[0x00..0x0F] directly. No key material is built
- * in here. Area 1's IV is header[0x300..0x30F], area 2's is
+ * bit7 set) use header[0x00..0x0F] directly. The AES key is derived
+ * per title from header fields plus GBATEK's fixed scrambler constant;
+ * the only other fixed key is ndstool's HMAC-SHA1 key used for state
+ * detection, below. Area 1's IV is header[0x300..0x30F], area 2's is
  * header[0x314..0x323]; the DSi AES engine works on byte-reversed
  * keys and counters, incremented big-endian over the reversed bytes
  * (equivalently little-endian over the header bytes).
@@ -301,15 +305,22 @@ static const uint8_t kHmacSha1Key[64] = {
  * composing keystreams exactly as nds_modcrypt_apply applies the
  * areas in turn, through the same modcrypt_xor_segment) to another.
  * Sets *stored_match / *decrypted_match when a form's digest equals
- * the 20 bytes at header+digest_off. Returns 0,
- * or -1 on a read/crypto failure (caller treats the binary as no
- * evidence). */
+ * the 20 bytes at header+digest_off. progress, when non-NULL, is
+ * polled at the top of every chunk (mirroring nds_modcrypt_apply)
+ * with the percentage of total bytes streamed so far (*done_io,
+ * advanced here by each chunk); a nonzero answer aborts. Returns 0,
+ * ECANCELED when progress requested an abort, or -1 on a
+ * read/crypto failure (caller fails the whole detect with EIO; no
+ * verdict is drawn from partial evidence). */
 static int binary_digest_matches(int fd, const uint8_t *header,
                                  uint32_t region_off, uint32_t region_size,
                                  const struct NdsModcryptArea areas[2],
                                  uint32_t digest_off,
                                  mbedtls_aes_context *aes,
-                                 int *stored_match, int *decrypted_match) {
+                                 int *stored_match, int *decrypted_match,
+                                 int (*progress)(void *ctx, int percent),
+                                 void *ctx, uint64_t *done_io,
+                                 uint64_t total_bytes) {
     mbedtls_md_context_t stored;
     mbedtls_md_context_t decrypted;
     uint8_t buf[HMAC_CHUNK];
@@ -338,6 +349,12 @@ static int binary_digest_matches(int fd, const uint8_t *header,
     uint64_t pos = region_off;
     uint32_t remaining = region_size;
     while (remaining > 0 && rc == 0) {
+        if (progress != NULL && total_bytes > 0 &&
+            progress(ctx, (int)(*done_io * 100 / total_bytes)) != 0) {
+            mbedtls_md_free(&stored);
+            mbedtls_md_free(&decrypted);
+            return ECANCELED;
+        }
         size_t want = remaining < HMAC_CHUNK ? remaining : HMAC_CHUNK;
         if (!pread_full(fd, buf, want, pos)) {
             rc = -1;
@@ -365,6 +382,7 @@ static int binary_digest_matches(int fd, const uint8_t *header,
             rc = -1;
             break;
         }
+        *done_io += want;
         pos += want;
         remaining -= (uint32_t)want;
     }
@@ -388,10 +406,52 @@ static int binary_digest_matches(int fd, const uint8_t *header,
     return (stored_ok && decrypted_ok) ? 0 : -1;
 }
 
+/* Whether the union of the checked binaries that matched one form
+ * (the stored form when use_stored, the decrypted form otherwise)
+ * spans every byte of area. At most two binaries are checked, so the
+ * union test is a short sweep: repeatedly extend the covered prefix
+ * with any matching binary that starts at or before it. The last
+ * bytes of an area need no binary of their own when they are the
+ * trailing padding of the final AES block: a modcrypt area size is
+ * the binary size rounded up to a multiple of 16 (GBATEK, "DSi
+ * Cartridge Header": usually min(4000h,ARM9iSize+Fh AND not Fh)), so
+ * a retail area can end up to 15 bytes past its binary, inside the
+ * block the binary's last bytes already vouched for. That padding
+ * counts as covered when the area size is a multiple of 16 and the
+ * covered prefix reaches into the final block; a whole extra block
+ * (16 or more uncovered bytes) or an interior gap still fails. */
+static int area_spanned(int use_stored, const struct NdsModcryptArea *area,
+                        const uint32_t region_offs[2],
+                        const uint32_t region_sizes[2],
+                        const int bin_stored[2],
+                        const int bin_decrypted[2]) {
+    uint64_t end = (uint64_t)area->offset + area->size;
+    uint64_t covered = area->offset;
+    for (int iter = 0; iter < 2; iter++) {
+        uint64_t best = covered;
+        for (int i = 0; i < 2; i++) {
+            if (use_stored ? !bin_stored[i] : !bin_decrypted[i]) continue;
+            uint64_t begin = region_offs[i];
+            uint64_t bin_end = begin + region_sizes[i];
+            if (begin <= covered && bin_end > best) best = bin_end;
+        }
+        if (best == covered) break;
+        covered = best;
+    }
+    if (covered >= end) return 1;
+    /* end - covered < 16 means the covered prefix reaches into the
+     * area's final 16-byte block (and, area->size being a nonzero
+     * multiple of 16 here, at least one byte of that block is
+     * covered): the uncovered tail is that block's padding only. */
+    return area->size % 16 == 0 && end - covered < 16;
+}
+
 int nds_modcrypt_detect_state(int fd, const uint8_t *header,
                               const struct NdsModcryptArea areas[2],
                               uint64_t file_size,
-                              enum NdsModcryptState *state_out) {
+                              enum NdsModcryptState *state_out,
+                              int (*progress)(void *ctx, int percent),
+                              void *ctx) {
     if (fd < 0 || header == NULL || areas == NULL || state_out == NULL) return EINVAL;
     *state_out = NDS_MODCRYPT_STATE_UNKNOWN;
     if (areas[0].size == 0 && areas[1].size == 0) {
@@ -407,7 +467,7 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
     mbedtls_aes_init(&aes);
     if (mbedtls_aes_setkey_enc(&aes, key_rev, 128) != 0) {
         mbedtls_aes_free(&aes);
-        return 0;   /* state stays UNKNOWN */
+        return EIO;
     }
 
     static const struct {
@@ -418,8 +478,14 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
         {HEADER_ARM9I_OFFSET, HEADER_ARM9I_SIZE, HEADER_HMAC_ARM9I},
         {HEADER_ARM7I_OFFSET, HEADER_ARM7I_SIZE, HEADER_HMAC_ARM7I},
     };
-    int decrypted_evidence = 0;
-    int encrypted_evidence = 0;
+    /* The binaries worth streaming (in file, nonzero, overlapping a
+     * modcrypt area), worked out before any HMAC runs so the progress
+     * percentage has its total. overlaps_mask[i] says which areas
+     * binary i overlaps, for the coverage check below. */
+    uint32_t region_offs[2] = {0, 0};
+    uint32_t region_sizes[2] = {0, 0};
+    unsigned int overlaps_mask[2] = {0, 0};
+    uint64_t total_bytes = 0;
     for (int i = 0; i < 2; i++) {
         uint32_t region_off = rd_u32_le(header + binaries[i].offset_field);
         uint32_t region_size = rd_u32_le(header + binaries[i].size_field);
@@ -430,36 +496,105 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
         /* A binary overlapped by no modcrypt area has identical stored
          * and decrypted forms, so its digest match (e.g. a plain ARM7i
          * when only part of ARM9i is modcrypted) says nothing about the
-         * areas' state. Any overlap, even partial, still counts. */
-        int overlaps = 0;
-        for (int a = 0; a < 2 && !overlaps; a++) {
+         * areas' state. Any overlap, even partial, still gets the
+         * binary streamed; whether its verdict covers an area is the
+         * spanning check below, not the overlap. */
+        unsigned int mask = 0;
+        for (int a = 0; a < 2; a++) {
             if (areas[a].size == 0) continue;
             uint64_t area_begin = areas[a].offset;
             uint64_t area_end = area_begin + areas[a].size;
-            overlaps = area_begin < (uint64_t)region_off + region_size &&
-                       (uint64_t)region_off < area_end;
+            if (area_begin < (uint64_t)region_off + region_size &&
+                (uint64_t)region_off < area_end) {
+                mask |= 1u << a;
+            }
         }
-        if (!overlaps) {
+        if (mask == 0) {
             continue;   /* no evidence from this binary */
         }
+        region_offs[i] = region_off;
+        region_sizes[i] = region_size;
+        overlaps_mask[i] = mask;
+        total_bytes += region_size;
+    }
+
+    int decrypted_evidence = 0;
+    int encrypted_evidence = 0;
+    /* Which form each checked binary matched (both zero for a binary
+     * excluded above or matching neither form), for the coverage
+     * check below. */
+    int bin_stored[2] = {0, 0};
+    int bin_decrypted[2] = {0, 0};
+    uint64_t done = 0;
+    for (int i = 0; i < 2; i++) {
+        if (overlaps_mask[i] == 0) continue;
         int stored_match = 0;
         int decrypted_match = 0;
-        if (binary_digest_matches(fd, header, region_off, region_size,
-                                  areas, binaries[i].digest_off, &aes,
-                                  &stored_match, &decrypted_match) != 0) {
-            continue;   /* read failure: no evidence */
+        int drc = binary_digest_matches(fd, header, region_offs[i],
+                                        region_sizes[i], areas,
+                                        binaries[i].digest_off, &aes,
+                                        &stored_match, &decrypted_match,
+                                        progress, ctx, &done, total_bytes);
+        if (drc == ECANCELED) {
+            mbedtls_aes_free(&aes);
+            return ECANCELED;
+        }
+        if (drc != 0) {
+            /* A failed read/HMAC is no verdict at all: fail the
+             * detect with EIO rather than let the other binary's
+             * evidence alone decide the state. */
+            mbedtls_aes_free(&aes);
+            return EIO;
         }
         if (stored_match) {
+            bin_stored[i] = 1;
             decrypted_evidence = 1;
         } else if (decrypted_match) {
+            bin_decrypted[i] = 1;
             encrypted_evidence = 1;
         }
+        /* Matched neither form: no evidence; the coverage check
+         * below treats this binary as contesting every area it
+         * overlaps. */
     }
+    int cancelled_final = progress != NULL && total_bytes > 0 &&
+                          progress(ctx, 100) != 0;
     mbedtls_aes_free(&aes);
+    if (cancelled_final) return ECANCELED;
 
-    if (decrypted_evidence && !encrypted_evidence) {
+    /* Coverage is spanning, not overlap: an area is covered for a
+     * form only when the binaries that matched that form together
+     * span it (areas may run past the binaries into data no digest
+     * vouches for, beyond the final AES block's padding -- see
+     * area_spanned), and a checked binary overlapping the area but
+     * matching neither form contests it -- its bytes in the overlap
+     * are neither the stored nor the decrypted form, so no other
+     * binary's match vouches for them. Either failure reports
+     * UNKNOWN rather than letting one binary's verdict ride over
+     * bytes it never vouched for. */
+    int all_stored = 1;
+    int all_decrypted = 1;
+    int contested = 0;
+    for (int a = 0; a < 2; a++) {
+        if (areas[a].size == 0) continue;
+        for (int i = 0; i < 2; i++) {
+            if ((overlaps_mask[i] & (1u << a)) && !bin_stored[i] &&
+                !bin_decrypted[i]) {
+                contested = 1;
+            }
+        }
+        if (!area_spanned(1, &areas[a], region_offs, region_sizes,
+                          bin_stored, bin_decrypted)) {
+            all_stored = 0;
+        }
+        if (!area_spanned(0, &areas[a], region_offs, region_sizes,
+                          bin_stored, bin_decrypted)) {
+            all_decrypted = 0;
+        }
+    }
+    if (!contested && all_stored && !encrypted_evidence) {
         *state_out = NDS_MODCRYPT_STATE_DECRYPTED;
-    } else if (encrypted_evidence && !decrypted_evidence) {
+    } else if (!contested && all_decrypted && !decrypted_evidence) {
         *state_out = NDS_MODCRYPT_STATE_ENCRYPTED;
     }
     return 0;

@@ -38,16 +38,10 @@ add_compile_options(
     $<$<CONFIG:Release>:-ffunction-sections>
     $<$<CONFIG:Release>:-fdata-sections>
 )
-if(ANDROID_ABI STREQUAL "arm64-v8a")
-    add_compile_options($<$<CONFIG:Release>:-march=armv8-a+crypto+aes>)
-elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
-    add_compile_options($<$<CONFIG:Release>:-mfpu=neon>)
-endif()
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 
-# Android bionic does not ship libiconv. Define a tiny shim that passes UTF-8 through
-# unchanged, which is sufficient for makerom's only use of iconv (filename conversion).
-add_compile_definitions(CIA3DS_BUILD=1)
+# CIA3DS_HW_AES must be a global definition: the vendored mbedtls aes.h
+# changes mbedtls_aes_context layout under it, so every target must agree.
 add_compile_definitions(CIA3DS_HW_AES=1)
 # 64-bit off_t on armeabi-v7a too: without this bionic's off_t is 32-bit and
 # every explicit file offset past 2 GiB truncates (lseek/pread/fseeko in our
@@ -64,8 +58,10 @@ set(MAKEROM_ROOT ${CTR_ROOT}/makerom)
 
 #-----------------------------------------------------------------------------
 # Vendored mbedTLS 2.x (the 3DSGuy fork shipped under ctrtool/deps/libmbedtls).
-# Used by libtoolchain (ctrtool side). makerom ships its own copy of crypto
-# code under makerom/src/crypto.c, so we only need this single mbedtls.
+# The single copy used by both ctrtool (via libtoolchain) and makerom
+# (makerom_static links mbedtls_static): makerom's own byte-identical copy
+# under makerom/deps/libmbedtls is not built -- compiling it too would put
+# duplicate mbedtls symbols in the .so, resolved only by archive order.
 #-----------------------------------------------------------------------------
 set(MBEDTLS_ROOT ${CTRTOOL_ROOT}/deps/libmbedtls)
 file(GLOB MBEDTLS_SOURCES "${MBEDTLS_ROOT}/src/*.c")
@@ -99,9 +95,6 @@ target_include_directories(toolchain_static PUBLIC
     ${MBEDTLS_ROOT}/include
 )
 target_link_libraries(toolchain_static PUBLIC fmt_static mbedtls_static)
-target_compile_definitions(toolchain_static PUBLIC
-    FMT_HEADER_ONLY=0
-)
 
 #-----------------------------------------------------------------------------
 # libbroadon-es (placeholder Dummy.cpp; needed to satisfy ctrtool's include).
@@ -156,22 +149,19 @@ target_compile_definitions(ctrtool_static PRIVATE main=ctrtool_main)
 target_compile_options(ctrtool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 
 #-----------------------------------------------------------------------------
-# makerom: vendored mbedtls (separate copy under makerom/deps/libmbedtls),
-# libblz, libyaml, plus its src/. Built into a static lib with renamed main().
+# makerom: libblz, libyaml, plus its src/. Built into a static lib with
+# renamed main(). It links the single mbedtls_static above.
+#
+# iconv: makerom's oschar.c includes the NDK <iconv.h> and calls iconv(),
+# but bionic has no libiconv. Nobody includes patch/iconv_shim.h for
+# makerom; the shim works by link-time symbols -- patch/iconv_shim.c in
+# the cia3ds target below provides iconv_open/iconv/iconv_close. The shim
+# accepts only UTF-8<->UTF-8 pairs (a byte-copy passthrough) and fails
+# closed on every other pair, returning (iconv_t)-1/EINVAL. The only
+# iconv conversions are oschar.c's UTF-16 helpers, reached only from
+# makerom's RomFS directory code (romfs_fs.c), which our -i partition
+# rebuild never calls, so no live path converts.
 #-----------------------------------------------------------------------------
-set(MAKEROM_MBEDTLS_ROOT ${MAKEROM_ROOT}/deps/libmbedtls)
-file(GLOB MAKEROM_MBEDTLS_SOURCES "${MAKEROM_MBEDTLS_ROOT}/library/*.c")
-if(NOT MAKEROM_MBEDTLS_SOURCES)
-    file(GLOB MAKEROM_MBEDTLS_SOURCES "${MAKEROM_MBEDTLS_ROOT}/src/*.c")
-endif()
-add_library(makerom_mbedtls_static STATIC ${MAKEROM_MBEDTLS_SOURCES})
-target_compile_options(makerom_mbedtls_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
-target_include_directories(makerom_mbedtls_static PUBLIC
-    ${MAKEROM_MBEDTLS_ROOT}/include
-)
-target_include_directories(makerom_mbedtls_static PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(makerom_mbedtls_static PUBLIC cia3ds_hw_aes_static)
-
 set(BLZ_ROOT ${MAKEROM_ROOT}/deps/libblz)
 file(GLOB BLZ_SOURCES "${BLZ_ROOT}/src/*.c")
 add_library(blz_static STATIC ${BLZ_SOURCES})
@@ -185,14 +175,9 @@ target_compile_options(yaml_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 target_include_directories(yaml_static PUBLIC ${YAML_ROOT}/include)
 target_compile_definitions(yaml_static PRIVATE
     HAVE_CONFIG_H=0
-    YAML_VERSION_MAJOR=0
-    YAML_VERSION_MINOR=2
-    YAML_VERSION_PATCH=5
-    YAML_VERSION_STRING="0.2.5"
 )
 
-# Build makerom proper. oschar.c uses iconv(); patch it via a wrapper header
-# defined in patch/iconv_shim.h that supplies a UTF-8-passthrough no-op.
+# Build makerom proper.
 file(GLOB MAKEROM_SOURCES "${MAKEROM_ROOT}/src/*.c")
 list(REMOVE_ITEM MAKEROM_SOURCES "${MAKEROM_ROOT}/src/makerom.c")
 add_library(makerom_static STATIC
@@ -201,19 +186,17 @@ add_library(makerom_static STATIC
 )
 target_include_directories(makerom_static PUBLIC
     ${MAKEROM_ROOT}/src
-    ${MAKEROM_MBEDTLS_ROOT}/include
+    ${MBEDTLS_ROOT}/include
     ${BLZ_ROOT}/include
     ${YAML_ROOT}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/patch
 )
 target_link_libraries(makerom_static PUBLIC
-    makerom_mbedtls_static
+    mbedtls_static
     blz_static
     yaml_static
 )
 target_compile_definitions(makerom_static PRIVATE
     main=makerom_main
-    NO_ICONV=1
 )
 target_compile_options(makerom_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 
@@ -242,13 +225,15 @@ target_compile_options(ndstool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 # the .so. Host tests link the reader separately. The standalone
 # tool's main() is not built. zstd likewise builds only common +
 # compress: the writer only compresses (ZSTD_compress), so the
-# decompress and dictBuilder sources would be compiled on every ABI
-# build solely for the linker to discard them.
+# dictBuilder sources would be compiled on every ABI build solely
+# for the linker to discard them. The decompress sources are built
+# too: libarchive's .zst filter reads through the same library.
 #-----------------------------------------------------------------------------
 set(ZSTD_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib)
 file(GLOB ZSTD_SOURCES
     "${ZSTD_ROOT}/common/*.c"
     "${ZSTD_ROOT}/compress/*.c"
+    "${ZSTD_ROOT}/decompress/*.c"
 )
 add_library(zstd_static STATIC ${ZSTD_SOURCES})
 target_include_directories(zstd_static PUBLIC
@@ -260,7 +245,10 @@ target_include_directories(zstd_static PUBLIC
 )
 target_compile_options(zstd_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 # The x86_64 BMI2 assembly fast loop is not built; the C loop is.
-target_compile_definitions(zstd_static PRIVATE ZSTD_DISABLE_ASM=1)
+target_compile_definitions(zstd_static PRIVATE
+    ZSTD_DISABLE_ASM=1
+    ZSTD_LEGACY_SUPPORT=0
+)
 
 set(ZARCHIVE_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive)
 add_library(zarchive_static STATIC
@@ -272,11 +260,139 @@ target_compile_options(zarchive_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 target_link_libraries(zarchive_static PUBLIC zstd_static)
 
 #-----------------------------------------------------------------------------
+# Archive reading: vendored libarchive (read side only: 7zip/rar/rar5/tar/raw
+# formats and gzip/bzip2/xz/lzma/zstd filters, registered explicitly in
+# archive_core.cpp) plus decoder-only liblzma and bzip2 and the zstd library above. See the
+# README.md in each third_party directory for sources and licences.
+#-----------------------------------------------------------------------------
+set(LIBLZMA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/liblzma)
+add_library(lzma_static STATIC
+    ${LIBLZMA_ROOT}/common/common.c
+    ${LIBLZMA_ROOT}/common/block_util.c
+    ${LIBLZMA_ROOT}/common/filter_common.c
+    ${LIBLZMA_ROOT}/common/index.c
+    ${LIBLZMA_ROOT}/common/stream_flags_common.c
+    ${LIBLZMA_ROOT}/common/vli_size.c
+    ${LIBLZMA_ROOT}/common/alone_decoder.c
+    ${LIBLZMA_ROOT}/common/block_decoder.c
+    ${LIBLZMA_ROOT}/common/block_header_decoder.c
+    ${LIBLZMA_ROOT}/common/filter_decoder.c
+    ${LIBLZMA_ROOT}/common/filter_flags_decoder.c
+    ${LIBLZMA_ROOT}/common/index_hash.c
+    ${LIBLZMA_ROOT}/common/stream_decoder.c
+    ${LIBLZMA_ROOT}/common/stream_flags_decoder.c
+    ${LIBLZMA_ROOT}/common/vli_decoder.c
+    ${LIBLZMA_ROOT}/check/check.c
+    ${LIBLZMA_ROOT}/check/crc32_fast.c
+    ${LIBLZMA_ROOT}/check/crc64_fast.c
+    ${LIBLZMA_ROOT}/check/sha256.c
+    ${LIBLZMA_ROOT}/lz/lz_decoder.c
+    ${LIBLZMA_ROOT}/lzma/lzma_decoder.c
+    ${LIBLZMA_ROOT}/lzma/lzma2_decoder.c
+    ${LIBLZMA_ROOT}/delta/delta_common.c
+    ${LIBLZMA_ROOT}/delta/delta_decoder.c
+    ${LIBLZMA_ROOT}/simple/simple_coder.c
+    ${LIBLZMA_ROOT}/simple/simple_decoder.c
+    ${LIBLZMA_ROOT}/simple/x86.c
+    ${LIBLZMA_ROOT}/simple/powerpc.c
+    ${LIBLZMA_ROOT}/simple/ia64.c
+    ${LIBLZMA_ROOT}/simple/arm.c
+    ${LIBLZMA_ROOT}/simple/armthumb.c
+    ${LIBLZMA_ROOT}/simple/arm64.c
+    ${LIBLZMA_ROOT}/simple/sparc.c
+    ${LIBLZMA_ROOT}/simple/riscv.c
+)
+target_include_directories(lzma_static PUBLIC
+    ${LIBLZMA_ROOT}/api
+    ${LIBLZMA_ROOT}/common
+    ${LIBLZMA_ROOT}/check
+    ${LIBLZMA_ROOT}/lz
+    ${LIBLZMA_ROOT}/lzma
+    ${LIBLZMA_ROOT}/rangecoder
+    ${LIBLZMA_ROOT}/delta
+    ${LIBLZMA_ROOT}/simple
+    ${LIBLZMA_ROOT}/tuklib
+)
+target_compile_definitions(lzma_static PRIVATE
+    HAVE_CHECK_CRC32=1
+    HAVE_CHECK_CRC64=1
+    HAVE_CHECK_SHA256=1
+    HAVE_STDINT_H=1
+    HAVE_STDBOOL_H=1
+    HAVE_INTTYPES_H=1
+    HAVE_DECODER_LZMA1=1
+    HAVE_DECODER_LZMA2=1
+    HAVE_DECODER_X86=1
+    HAVE_DECODER_POWERPC=1
+    HAVE_DECODER_IA64=1
+    HAVE_DECODER_ARM=1
+    HAVE_DECODER_ARMTHUMB=1
+    HAVE_DECODER_ARM64=1
+    HAVE_DECODER_SPARC=1
+    HAVE_DECODER_RISCV=1
+    HAVE_DECODER_DELTA=1
+    TUKLIB_SYMBOL_PREFIX=lzma_
+)
+target_compile_options(lzma_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
+
+set(BZIP2_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/bzip2)
+add_library(bzip2_static STATIC
+    ${BZIP2_ROOT}/bzlib.c
+    ${BZIP2_ROOT}/decompress.c
+    ${BZIP2_ROOT}/huffman.c
+    ${BZIP2_ROOT}/crctable.c
+    ${BZIP2_ROOT}/randtable.c
+)
+target_include_directories(bzip2_static PUBLIC ${BZIP2_ROOT})
+target_compile_options(bzip2_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
+
+set(LIBARCHIVE_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libarchive)
+add_library(libarchive_static STATIC
+    ${LIBARCHIVE_ROOT}/archive_acl.c
+    ${LIBARCHIVE_ROOT}/archive_blake2s_ref.c
+    ${LIBARCHIVE_ROOT}/archive_blake2sp_ref.c
+    ${LIBARCHIVE_ROOT}/archive_check_magic.c
+    ${LIBARCHIVE_ROOT}/archive_crc32.c
+    ${LIBARCHIVE_ROOT}/archive_entry.c
+    ${LIBARCHIVE_ROOT}/archive_entry_sparse.c
+    ${LIBARCHIVE_ROOT}/archive_entry_xattr.c
+    ${LIBARCHIVE_ROOT}/archive_ppmd7.c
+    ${LIBARCHIVE_ROOT}/archive_random.c
+    ${LIBARCHIVE_ROOT}/archive_read.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_filter_bzip2.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_filter_gzip.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_filter_xz.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_filter_zstd.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_format_7zip.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_format_rar.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_format_rar5.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_format_raw.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_format_tar.c
+    ${LIBARCHIVE_ROOT}/archive_string.c
+    ${LIBARCHIVE_ROOT}/archive_string_sprintf.c
+    ${LIBARCHIVE_ROOT}/archive_time.c
+    ${LIBARCHIVE_ROOT}/archive_util.c
+    ${LIBARCHIVE_ROOT}/archive_virtual.c
+)
+target_include_directories(libarchive_static PUBLIC ${LIBARCHIVE_ROOT})
+target_compile_definitions(libarchive_static PRIVATE
+    PLATFORM_CONFIG_H="archive_config.h"
+)
+target_compile_options(libarchive_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
+target_link_libraries(libarchive_static PUBLIC
+    lzma_static
+    zstd_static
+    bzip2_static
+    z
+)
+
+#-----------------------------------------------------------------------------
 # Our code: NCCH-flags patcher, NDS core (secure-area via the vendored
 # ndstool_static above, DSi modcrypt in patch/nds_modcrypt.c) and the
 # JNI surface.
 #-----------------------------------------------------------------------------
 add_library(cia3ds SHARED
+    jni/bundle_jni.cpp
     jni/cia3ds_jni.cpp
     jni/nds_jni.cpp
     jni/wiiu_jni.cpp
@@ -286,6 +402,8 @@ add_library(cia3ds SHARED
     wiiu/wiiu_ops.cpp
     jni/metadata_sniff.cpp
     jni/twl_cia.cpp
+    jni/archive_core.cpp
+    jni/archive_jni.cpp
     patch/ncch_flags.c
     patch/nds_core.cpp
     patch/nds_modcrypt.c
@@ -303,6 +421,7 @@ target_link_libraries(cia3ds PRIVATE
     ndstool_static
     zstd_static
     zarchive_static
+    libarchive_static
     cia3ds_hw_aes_static
     log
     android

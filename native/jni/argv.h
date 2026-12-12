@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MIT AND GPL-3.0-only */
+/* Moved from upstream cia3ds-android's native/jni/cia3ds_jni.cpp (MIT); this fork's changes GPL-3.0. */
+
 #pragma once
 
 #include <initializer_list>
@@ -13,6 +16,15 @@
  * no JNI headers for it. */
 class Argv {
 public:
+    /* ptrs_ points into owned_'s strings, so a copy or move would leave
+     * it aiming at the source object's buffers (an SSO string's inline
+     * buffer moves with its owner); every caller builds one in place
+     * and never moves it, so both are deleted rather than rebuilt. */
+    Argv(const Argv &) = delete;
+    Argv &operator=(const Argv &) = delete;
+    Argv(Argv &&) = delete;
+    Argv &operator=(Argv &&) = delete;
+
     explicit Argv(std::initializer_list<std::string> list) : owned_(list) {
         rebuild();
     }

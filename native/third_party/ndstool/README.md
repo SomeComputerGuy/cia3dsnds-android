@@ -12,14 +12,16 @@ License: GPL-3.0 (see COPYING).
 Only the secure-area decryption and CRC code is built, as the
 `ndstool_static` CMake target; the CLI, ROM creation/extraction and
 banner code are not used, and neither is the secure-area encryption
-direction. The header helper `encryption.cpp` calls (`DetectRomType`)
-lives in upstream's `header.cpp`, which is not vendored: ours is a
-static helper in `encryption.cpp` itself, following `header.cpp`
-there and taking the open file and header as parameters.
-`DecryptSecureArea` keeps both in locals (the header zeroed on entry,
-exactly as the old caller-side reset of the upstream `header` global
-did), and the Blowfish state is per-call too, so concurrent calls
-share no mutable state and need no lock.
+direction. Upstream's `DetectRomType` (in its `header.cpp`) is not
+vendored either: the core's sniff validates the secure area before
+`DecryptSecureArea` is called, so re-deriving the ROM type there
+would only repeat that verdict. The two words at 0x4000 keep
+upstream's already-decrypted (0) and no-secure-area (-1) outcomes; the
+caller never passes the latter.
+`DecryptSecureArea` keeps its file and header in locals (the header
+zeroed on entry, exactly as the old caller-side reset of the upstream
+`header` global did), and the Blowfish state is per-call too, so
+concurrent calls share no mutable state and need no lock.
 
 - `source/encryption.cpp`, `source/encryption.h` - secure-area
   Blowfish decryption (with the built-in `encr_data` card hash table)
@@ -49,8 +51,15 @@ with a `cia3ds patch` comment:
   longer declared in `encryption.h`: `DecryptSecureArea` is the one
   entry point this vendoring exports, so the generic names cannot
   collide with future vendored components at static-link time.
-  `DecryptSecureArea` checks the result of every
-  `fread`/`fseek`/`fputc`/`fwrite` on the staged file, plus
+  Upstream's `DetectRomType` call is dropped (the core's sniff has
+  already validated the secure area, and this is only called for an
+  encrypted secure area): the 0x200..0x4000 scan goes with it, and
+  the 0x3E00 zero fill is one `fwrite` of a zero buffer instead
+  of one `fputc` per byte. The two words at 0x4000 keep upstream's
+  already-decrypted (0) and no-secure-area (-1) outcomes; the
+  caller never passes the latter. `DecryptSecureArea` checks the
+  result of every
+  `fread`/`fseek`/`fwrite` on the staged file, plus
   `fflush`/`ferror` before reporting success, so a failed write
   (e.g. ENOSPC) returns -1 instead of silently corrupting the ROM.
 - The `printf`/`fprintf` status messages are removed; the caller logs
@@ -75,12 +84,12 @@ with a `cia3ds patch` comment:
   are dropped -- the `MAX_FILEMASKS`/`BANNER_*` defines and the
   `header`/`fNDS` globals alike, with the `<sys/stat.h>`,
   `<dirent.h>`, `<fcntl.h>`, `<vector>` and `<utility>` includes
-  that only served them (the ROM-type constants stay;
-  `DecryptSecureArea` uses them).
+  that only served them, and the `ROMTYPE_*` defines (nothing names
+  a ROM type any more).
 - `header.h`: the `CalcHeaderCRC`/`CalcLogoCRC`/`CalcSecureAreaCRC`
   declarations are dropped with the encrypt direction (their only
   callers were the encrypt branch), and so are the `Country`/`Maker`
   tables with their `extern`s and the
   `FixHeaderCRC`/`ShowInfo`/`HashAndCompareWithList` declarations
   (no definitions are vendored); `DetectRomType`'s declaration goes
-  too, as the helper is static in `encryption.cpp` now.
+  too, as the helper itself is not vendored.

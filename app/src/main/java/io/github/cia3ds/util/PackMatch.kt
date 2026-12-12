@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package io.github.cia3ds.util
+
+import io.github.cia3ds.jni.TitleKind
+import java.util.Locale
+
+// The pure matching rules for one Pack bundle: which parts may sit
+// together in a bundle Azahar will boot, and why not when they may
+// not. No Android types (only TitleKind), so the rules are JVM
+// unit-testable like BatchPrep's name policy. The truth is the
+// title ID itself: the high 32 bits say what a file is (game
+// 00040000, update 0004000e, DLC 0004008c -- the same derivation
+// TitleKind comes from natively), and the low 32 bits say which
+// game it belongs to (Azahar's update lookup is
+// 0004000E | (program_id & 0xFFFFFFFF), so an update or DLC whose
+// low half differs from the base's would never be served to it).
+
+// One picked part as the matcher sees it: sniffed facts only, in
+// native container terms ("cia" | "ncsd" | "ncch").
+data class MatchPart(
+    val titleId: String,
+    val kind: TitleKind,
+    val container: String,
+    val isTwl: Boolean,
+    val alreadyDecrypted: Boolean,
+)
+
+enum class RefusalKind {
+    BaseMissingId,
+    BaseNotGame,
+    BaseIsDemo,
+    BaseIsSystem,
+    BaseIsDsiWare,
+    PartMissingId,
+    PartIsDsiWare,
+    UpdateNotCia,
+    DlcNotCia,
+    UpdateWrongKind,
+    UpdateMismatch,
+    SecondUpdate,
+    DlcWrongKind,
+    DlcMismatch,
+    DuplicateTitle,
+    TooManyEntries,
+    BaseEncryptedNcch,
+}
+
+data class Refusal(
+    val kind: RefusalKind,
+    val titleId: String = "",
+    val otherTitleId: String = "",
+    // The refused part's own sniffed kind, for the wrong-kind
+    // messages: carried from MatchPart.kind (the native
+    // classify_kind derivation) instead of re-deriving a kind
+    // from the title ID in the UI, where a second hand-copied
+    // high-word table had already drifted from the native one.
+    val partKind: TitleKind = TitleKind.Unknown,
+)
+
+sealed interface MatchOutcome {
+    data object Empty : MatchOutcome
+    data class Ok(val bundleExtension: String) : MatchOutcome
+    data class Refused(val refusal: Refusal) : MatchOutcome
+}
+
+// Azahar lists at most 50 bundle entries (tar_file.cpp GetFileList),
+// metadata included, so a bundle this app writes may hold at most
+// 48 parts besides the metadata and the main ROM.
+const val MAX_BUNDLE_ENTRIES = 50
+
+fun tidHigh(tid: String): String =
+    tid.take(8).lowercase(Locale.ROOT)
+
+fun tidLow32(tid: String): String =
+    tid.takeLast(8).lowercase(Locale.ROOT)
+
+// The three part slots, in display order. A pick is sorted into
+// its slot by title-ID high (see classifyPartSlot) whatever
+// chooser it came from, so the parts can be picked in any order
+// and always read Base game, Update, DLC.
+enum class PartSlot {
+    Base,
+    Update,
+    Dlc,
+}
+
+// The slot a part belongs in, from its title ID alone (the same
+// highs matchParts checks): game 00040000, update 0004000e, DLC
+// 0004008c. Null for every other high (and a missing ID): the
+// caller keeps such a pick in the slot it was picked for, so the
+// matcher's wrong-kind / demo / system refusals read as they
+// always have instead of a second hand-copied wording here.
+fun classifyPartSlot(titleId: String): PartSlot? = when (tidHigh(titleId)) {
+    "00040000" -> PartSlot.Base
+    "0004000e" -> PartSlot.Update
+    "0004008c" -> PartSlot.Dlc
+    else -> null
+}
+
+fun isValidTitleId(tid: String): Boolean =
+    tid.length == 16 && tid.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+fun upperTitleId(tid: String): String =
+    tid.uppercase(Locale.ROOT)
+
+// DSiWare (TWL) title IDs carry bit 47 in the high word; the sniff's
+// isTwl flag derives from it too, and this checks the ID itself so
+// a part whose sniff said nothing still refuses correctly. Bit 47
+// of the 64-bit ID is bit 15 of the high 32 bits (0x8000), the same
+// test native applies as (title_id >> 47) & 1 (metadata_sniff.h).
+// Internal so the Pack pick's toMatchPart shares this one test
+// instead of re-copying the mask.
+internal fun isDsiWareTitleId(tid: String): Boolean {
+    val high = tidHigh(tid).toIntOrNull(16) ?: return false
+    return high and 0x0000_8000 != 0
+}
+
+private fun refused(
+    kind: RefusalKind,
+    titleId: String = "",
+    otherTitleId: String = "",
+    partKind: TitleKind = TitleKind.Unknown,
+): MatchOutcome = MatchOutcome.Refused(Refusal(kind, titleId, otherTitleId, partKind))
+
+// Decides one candidate bundle. Evaluation order is pinned (first
+// refusal wins): base sanity (when a base is present), the entry
+// cap, the update, then the DLCs in pick order. Versions never
+// refuse -- Azahar does not check them when serving an update or
+// DLC, and updates are cumulative -- so MatchPart carries no
+// version at all (the display version lives on PackPartInfo,
+// beside the tile).
+//
+// Parts may be picked in any order, so an update or DLC can be
+// present before the base game: the belonging checks then run
+// between whatever parts are present (the base when there is one,
+// else the update, else the first DLC is the reference the low
+// halves must agree with). Present parts that agree but no base
+// yet is Empty (still waiting for the base), never Ok.
+fun matchParts(
+    base: MatchPart?,
+    update: MatchPart?,
+    dlcs: List<MatchPart>,
+): MatchOutcome {
+    if (base == null && update == null && dlcs.isEmpty()) {
+        return MatchOutcome.Empty
+    }
+    val reference = base ?: update ?: dlcs.first()
+
+    // Base sanity, when a base is present. The demo/system
+    // readings run before the generic not-a-game backstop so a
+    // demo (high 00040002) reads as a demo, not as a generic
+    // wrong kind.
+    if (base != null) {
+        if (!isValidTitleId(base.titleId)) {
+            return refused(RefusalKind.BaseMissingId)
+        }
+        if (base.isTwl || isDsiWareTitleId(base.titleId)) {
+            return refused(RefusalKind.BaseIsDsiWare, base.titleId)
+        }
+        if (base.kind == TitleKind.Demo) {
+            return refused(RefusalKind.BaseIsDemo, base.titleId)
+        }
+        if (base.kind == TitleKind.System) {
+            return refused(RefusalKind.BaseIsSystem, base.titleId)
+        }
+        if (tidHigh(base.titleId) != "00040000") {
+            return refused(RefusalKind.BaseNotGame, base.titleId, partKind = base.kind)
+        }
+        // An encrypted bare NCCH base (.cxi/.app) cannot be packed:
+        // the decrypt pipeline behind the pack job takes CIA and
+        // NCSD inputs only and refuses a bare NCCH at both its
+        // sniff points, so accepting it here would fail the job
+        // after the user commits. Refuse up front, with that
+        // reason, instead. (A decrypted NCCH packs as-is below.)
+        if (base.container == "ncch" && !base.alreadyDecrypted) {
+            return refused(RefusalKind.BaseEncryptedNcch, base.titleId)
+        }
+    }
+
+    // The writer's cap: metadata + main + parts (see
+    // MAX_BUNDLE_ENTRIES). Checked before the parts so an over-long
+    // pick list refuses for its size, not its last member's kind.
+    if (2 + (if (update != null) 1 else 0) + dlcs.size > MAX_BUNDLE_ENTRIES) {
+        return refused(RefusalKind.TooManyEntries)
+    }
+
+    if (update != null) {
+        if (!isValidTitleId(update.titleId)) {
+            return refused(RefusalKind.PartMissingId)
+        }
+        if (update.isTwl || isDsiWareTitleId(update.titleId)) {
+            return refused(RefusalKind.PartIsDsiWare, update.titleId)
+        }
+        if (update.container != "cia") {
+            return refused(RefusalKind.UpdateNotCia, update.titleId)
+        }
+        if (tidHigh(update.titleId) != "0004000e") {
+            return refused(
+                RefusalKind.UpdateWrongKind, update.titleId,
+                partKind = update.kind,
+            )
+        }
+        if (tidLow32(update.titleId) != tidLow32(reference.titleId)) {
+            return refused(
+                RefusalKind.UpdateMismatch,
+                update.titleId,
+                reference.titleId,
+            )
+        }
+    }
+
+    val seenTitleIds = mutableSetOf<String>()
+    base?.let { seenTitleIds += it.titleId.lowercase(Locale.ROOT) }
+    update?.let { seenTitleIds += it.titleId.lowercase(Locale.ROOT) }
+    for (dlc in dlcs) {
+        if (!isValidTitleId(dlc.titleId)) {
+            return refused(RefusalKind.PartMissingId)
+        }
+        if (dlc.isTwl || isDsiWareTitleId(dlc.titleId)) {
+            return refused(RefusalKind.PartIsDsiWare, dlc.titleId)
+        }
+        if (dlc.container != "cia") {
+            return refused(RefusalKind.DlcNotCia, dlc.titleId)
+        }
+        // A second update for this game in a DLC slot: the one
+        // update slot is taken (or this file is simply in the wrong
+        // slot when it is not) -- either way it is not DLC, and
+        // when an update already rides along the user-facing reason
+        // is the duplicate, so it is told apart here.
+        if (tidHigh(dlc.titleId) == "0004000e" &&
+            update != null &&
+            tidLow32(dlc.titleId) == tidLow32(reference.titleId)
+        ) {
+            return refused(RefusalKind.SecondUpdate, dlc.titleId)
+        }
+        if (tidHigh(dlc.titleId) != "0004008c") {
+            return refused(
+                RefusalKind.DlcWrongKind, dlc.titleId,
+                partKind = dlc.kind,
+            )
+        }
+        if (tidLow32(dlc.titleId) != tidLow32(reference.titleId)) {
+            return refused(
+                RefusalKind.DlcMismatch,
+                dlc.titleId,
+                reference.titleId,
+            )
+        }
+        // Azahar serves only the first CIA registered for a title
+        // ID, so a repeated ID (base, update or an earlier DLC)
+        // would silently shadow the later file: refuse it.
+        if (!seenTitleIds.add(dlc.titleId.lowercase(Locale.ROOT))) {
+            return refused(RefusalKind.DuplicateTitle, dlc.titleId)
+        }
+    }
+
+    // The parts present agree, but a bundle needs its base game:
+    // still the empty state until one lands in the base slot.
+    if (base == null) return MatchOutcome.Empty
+
+    // A decrypted bare CXI packs as the main of a .bcxi; everything
+    // else produces (or already is) a CCI main in a .bcci (an
+    // encrypted CXI never reaches here: refused above).
+    val ext = if (base.container == "ncch" && base.alreadyDecrypted) {
+        "bcxi"
+    } else {
+        "bcci"
+    }
+    return MatchOutcome.Ok(ext)
+}
+
+// What the collect-mode verdict spot under the slots says: the
+// picked files belong together, they do not, or nothing yet (no
+// part picked, parts still loading, a base-only pick, or parts
+// that agree but no base has landed -- the bottom bar already
+// says that one). A pick still showing its error on a slot
+// suppresses the valid verdict: the screen must not claim the
+// files belong together while a refused file sits on screen
+// (the refused file itself is in no slot, so creating a bundle
+// from the valid tiles without it stays as it was). The detailed
+// refusal reason is not this spot's text (it goes to the log
+// once, at the UI layer); this is only the state of it.
+enum class BundleVerdict {
+    Valid,
+    Invalid,
+    None,
+}
+
+fun bundleVerdict(
+    match: MatchOutcome,
+    hasOptional: Boolean,
+    hasSlotError: Boolean,
+    anyPart: Boolean,
+    anyLoading: Boolean,
+): BundleVerdict {
+    if (!anyPart && !anyLoading) return BundleVerdict.None
+    return when {
+        match is MatchOutcome.Refused -> BundleVerdict.Invalid
+        hasSlotError && anyPart -> BundleVerdict.Invalid
+        match is MatchOutcome.Ok && hasOptional && !hasSlotError ->
+            BundleVerdict.Valid
+        else -> BundleVerdict.None
+    }
+}
+
+// What the one choose button below the tiles can still accept,
+// named in Base / Update / DLC order: the missing kinds, with
+// DLC always addable (up to the entry cap the matcher refuses
+// past). The button's origin slot is the first missing kind
+// (the trailing DLC selector once base and update are in), so a
+// part that classifies to nothing lands where its refusal reads
+// for the kind the label asked for.
+enum class ChooseKind {
+    Game,
+    Update,
+    Dlc,
+}
+
+fun chooseKinds(hasBase: Boolean, hasUpdate: Boolean): List<ChooseKind> {
+    val kinds = mutableListOf<ChooseKind>()
+    if (!hasBase) kinds += ChooseKind.Game
+    if (!hasUpdate) kinds += ChooseKind.Update
+    kinds += ChooseKind.Dlc
+    return kinds
+}
+
+fun chooseOriginSlot(hasBase: Boolean, hasUpdate: Boolean): PartSlot = when {
+    !hasBase -> PartSlot.Base
+    !hasUpdate -> PartSlot.Update
+    else -> PartSlot.Dlc
+}
+
