@@ -6,9 +6,6 @@ import org.json.JSONException
 import java.io.IOException
 import java.io.InputStream
 import java.util.zip.GZIPInputStream
-import javax.crypto.Cipher
-import javax.crypto.spec.IvParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 // What a picked key file turned out to be, decided from its first
 // bytes alone, never from its name: a gzip archive, a plain tar
@@ -36,12 +33,10 @@ data class VaultParseResult(
     val keys: List<ParsedKey> = emptyList(),
     val ignoredEntries: Int = 0,
     val skippedPersonalized: Int = 0,
-    val skippedNeedsCommonKey: Int = 0,
 ) {
     override fun toString(): String =
         "VaultParseResult(keys=${keys.size}, ignoredEntries=$ignoredEntries, " +
-            "skippedPersonalized=$skippedPersonalized, " +
-            "skippedNeedsCommonKey=$skippedNeedsCommonKey)"
+            "skippedPersonalized=$skippedPersonalized)"
 }
 
 // The backup-tool package format: a gzipped (or plain) tar holding
@@ -138,17 +133,18 @@ object WiiuVaultParser {
             bytes.size >= 4 && isTicketSignature(bytes)
 
     // Streams one package: gzip-wrapped when `gzipped`, plain tar
-    // otherwise. The caller owns `input`; `commonKey` supplies the
-    // Wii U common key (a copy the caller wipes when done) and is
-    // only called when a ticket entry actually needs it, so an
-    // import holding no tickets never fetches one. Decrypted title
+    // otherwise. The caller owns `input`; `unwrapTitleKey` unwraps
+    // one ticket's title key (sixteen encrypted bytes and the title
+    // ID as eight big-endian bytes in, the decrypted key out) and
+    // is only called when a ticket entry actually needs it, so an
+    // import holding no tickets never unwraps. Decrypted title
     // keys are wiped here as soon as their hex form exists. An
     // archive that ends before its zero-block terminator is
     // truncated, however cleanly: Corrupt, nothing usable in it.
     suspend fun parseArchive(
         input: InputStream,
         gzipped: Boolean,
-        commonKey: suspend () -> ByteArray?,
+        unwrapTitleKey: (encryptedKey: ByteArray, titleId: ByteArray) -> ByteArray?,
     ): VaultParseResult {
         val decompressed: InputStream = if (gzipped) {
             try {
@@ -167,7 +163,6 @@ object WiiuVaultParser {
         val keys = ArrayList<ParsedKey>()
         var ignored = 0
         var skippedPersonalized = 0
-        var skippedNeedsCommonKey = 0
         val header = ByteArray(HEADER_BYTES)
         var entries = 0
         // A GNU long-name ('L') or pax ('x') record carries the next
@@ -234,7 +229,6 @@ object WiiuVaultParser {
                                 keys += parsed.keys
                                 ignored += parsed.ignoredEntries
                                 skippedPersonalized += parsed.skippedPersonalized
-                                skippedNeedsCommonKey += parsed.skippedNeedsCommonKey
                             } finally {
                                 bytes.fill(0)
                             }
@@ -246,11 +240,10 @@ object WiiuVaultParser {
                             }
                             val bytes = counted.readEntryBytes(size.toInt())
                             try {
-                                val parsed = parseTicket(bytes, commonKey())
+                                val parsed = parseTicket(bytes, unwrapTitleKey)
                                 keys += parsed.keys
                                 ignored += parsed.ignoredEntries
                                 skippedPersonalized += parsed.skippedPersonalized
-                                skippedNeedsCommonKey += parsed.skippedNeedsCommonKey
                             } finally {
                                 bytes.fill(0)
                             }
@@ -275,7 +268,7 @@ object WiiuVaultParser {
         // archive, even at a clean entry boundary: its later
         // entries are missing, so nothing in it may be stored.
         if (!sawEndOfArchive) throw VaultImportException(VaultImportError.Corrupt)
-        return VaultParseResult(keys, ignored, skippedPersonalized, skippedNeedsCommonKey)
+        return VaultParseResult(keys, ignored, skippedPersonalized)
     }
 
     // The loose `json` file (and the package's json entry): a JSON
@@ -327,22 +320,24 @@ object WiiuVaultParser {
     }
 
     // One ticket: personalized tickets are skipped (their title key
-    // is wrapped for one console), and so is a ticket when no Wii U
-    // common key is available; the encrypted title key is never
-    // stored. Otherwise the title key is unwrapped with AES-128-CBC
-    // (IV = title ID as eight big-endian bytes plus eight zero
-    // bytes) and handed back as a title-key row for its title ID.
-    // A ticket that is not a ticket by content counts as ignored.
-    fun parseTicket(bytes: ByteArray, commonKey: ByteArray?): VaultParseResult {
+    // is wrapped for one console); otherwise `unwrapTitleKey`
+    // unwraps the encrypted title key (AES-128-CBC under the Wii U
+    // common key, IV = title ID as eight big-endian bytes plus
+    // eight zero bytes; the app's bundled key lives in native and
+    // never reaches this parser) and the result is handed back as
+    // a title-key row for its title ID. A ticket that is not a
+    // ticket by content counts as ignored, and a ticket whose
+    // unwrap yields the wrong size is corrupt.
+    fun parseTicket(
+        bytes: ByteArray,
+        unwrapTitleKey: (encryptedKey: ByteArray, titleId: ByteArray) -> ByteArray?,
+    ): VaultParseResult {
         if (!isTicket(bytes)) {
             return VaultParseResult(ignoredEntries = 1)
         }
         val deviceId = bytes.u32be(TICKET_DEVICE_OFFSET)
         if (deviceId != 0L) {
             return VaultParseResult(skippedPersonalized = 1)
-        }
-        if (commonKey == null || commonKey.size != KEY_BYTES) {
-            return VaultParseResult(skippedNeedsCommonKey = 1)
         }
         val titleId = bytes.copyOfRange(
             TICKET_TITLE_ID_OFFSET,
@@ -352,16 +347,13 @@ object WiiuVaultParser {
             TICKET_KEY_OFFSET,
             TICKET_KEY_OFFSET + KEY_BYTES,
         )
-        val iv = ByteArray(KEY_BYTES)
         try {
-            titleId.copyInto(iv)
-            val cipher = Cipher.getInstance("AES/CBC/NoPadding")
-            cipher.init(
-                Cipher.DECRYPT_MODE,
-                SecretKeySpec(commonKey, "AES"),
-                IvParameterSpec(iv),
-            )
-            val plain = cipher.doFinal(encrypted)
+            val plain = unwrapTitleKey(encrypted, titleId)
+                ?: throw VaultImportException(VaultImportError.Corrupt)
+            if (plain.size != KEY_BYTES) {
+                plain.fill(0)
+                throw VaultImportException(VaultImportError.Corrupt)
+            }
             try {
                 return VaultParseResult(
                     keys = listOf(
@@ -373,11 +365,12 @@ object WiiuVaultParser {
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: VaultImportException) {
+            throw e
         } catch (e: Exception) {
             throw VaultImportException(VaultImportError.Corrupt)
         } finally {
             encrypted.fill(0)
-            iv.fill(0)
             titleId.fill(0)
         }
     }

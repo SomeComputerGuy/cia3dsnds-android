@@ -51,15 +51,10 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.prefs.DEFAULT_OUTPUT_TEMPLATE
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.prefs.saveOutputTemplate
-import io.github.cia3ds.wiiu.ConsoleFile
-import io.github.cia3ds.wiiu.ConsoleFileInfo
 import io.github.cia3ds.wiiu.UrlAuth
 import io.github.cia3ds.wiiu.WiiuKeyStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 private enum class UrlAuthChoice { None, Basic, Bearer }
 
@@ -77,16 +72,12 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     val urlError by keyStoreState.urlError.collectAsState()
     val downloadSucceeded by keyStoreState.downloadSucceeded.collectAsState()
 
-    // Null until the first load lands: "0 keys stored" and "Not set"
-    // would be claims the store has not made yet, flashed on every
-    // entry while keys.json parses.
+    // Null until the first load lands: "0 keys stored" would be a
+    // claim the store has not made yet, flashed on every entry
+    // while keys.json parses.
     var keyCount by remember { mutableStateOf<Int?>(null) }
-    var otpInfo by remember { mutableStateOf<ConsoleFileInfo?>(null) }
-    var seepromInfo by remember { mutableStateOf<ConsoleFileInfo?>(null) }
-    var consoleLoaded by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var messageIsError by remember { mutableStateOf(false) }
-    var removeKind by remember { mutableStateOf<ConsoleFile?>(null) }
     var showPaste by remember { mutableStateOf(false) }
     var pasteText by remember { mutableStateOf("") }
     var showUrl by remember { mutableStateOf(false) }
@@ -128,32 +119,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     }
 
     LaunchedEffect(revision) {
-        val loaded = withContext(Dispatchers.IO) {
-            Triple(
-                store.keys().size,
-                store.consoleFileInfo(ConsoleFile.Otp),
-                store.consoleFileInfo(ConsoleFile.Seeprom),
-            )
-        }
-        keyCount = loaded.first
-        otpInfo = loaded.second
-        seepromInfo = loaded.third
-        consoleLoaded = true
-    }
-
-    // One launcher per console kind, sharing the view-model
-    // import: the kind must not ride in a plain remember variable,
-    // which process death under the picker would lose while the
-    // activity-result registry still redelivers the picked file.
-    val otpLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) keyStoreState.importConsoleFile(ConsoleFile.Otp, uri)
-    }
-    val seepromLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) keyStoreState.importConsoleFile(ConsoleFile.Seeprom, uri)
+        keyCount = withContext(Dispatchers.IO) { store.keys().size }
     }
 
     // Multi-select: the same picker takes a keys.txt, a backup
@@ -240,35 +206,14 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    stringResource(R.string.wiiu_console_files_title),
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                ConsoleFileRow(
-                    kind = ConsoleFile.Otp,
-                    info = otpInfo,
-                    loading = !consoleLoaded,
-                    enabled = !busy,
-                    onImport = { otpLauncher.launch(arrayOf("*/*")) },
-                    onRemove = { removeKind = ConsoleFile.Otp },
-                )
-                ConsoleFileRow(
-                    kind = ConsoleFile.Seeprom,
-                    info = seepromInfo,
-                    loading = !consoleLoaded,
-                    enabled = !busy,
-                    onImport = { seepromLauncher.launch(arrayOf("*/*")) },
-                    onRemove = { removeKind = ConsoleFile.Seeprom },
-                )
-                Text(
-                    stringResource(R.string.wiiu_console_help),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
                     stringResource(R.string.wiiu_keys_label),
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    stringResource(R.string.wiiu_keys_help),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -329,36 +274,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                 }
             }
         }
-    }
-
-    removeKind?.let { kind ->
-        AlertDialog(
-            onDismissRequest = { removeKind = null },
-            title = {
-                Text(stringResource(R.string.wiiu_remove_console_title, kind.fileName))
-            },
-            text = {
-                Text(stringResource(R.string.wiiu_remove_console_message, kind.fileName))
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        removeKind = null
-                        keyStoreState.removeConsoleFile(kind)
-                    },
-                ) {
-                    Text(
-                        stringResource(R.string.wiiu_remove),
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { removeKind = null }) {
-                    Text(stringResource(R.string.wiiu_action_cancel))
-                }
-            },
-        )
     }
 
     if (showPaste) {
@@ -560,56 +475,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                 }
             },
         )
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ConsoleFileRow(
-    kind: ConsoleFile,
-    info: ConsoleFileInfo?,
-    loading: Boolean,
-    enabled: Boolean,
-    onImport: () -> Unit,
-    onRemove: () -> Unit,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(kind.fileName, style = MaterialTheme.typography.bodyMedium)
-        // Until the first load lands there is no status to show:
-        // "Not set" (and its Import button) would be a guess.
-        if (loading) return@Column
-        val status = if (info == null) {
-            stringResource(R.string.wiiu_console_not_set)
-        } else {
-            val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(info.importedAt))
-            stringResource(R.string.wiiu_console_stored, date)
-        }
-        Text(
-            status,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(
-                onClick = onImport,
-                enabled = enabled,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(if (info == null) R.string.wiiu_import else R.string.wiiu_replace))
-            }
-            if (info != null) {
-                TextButton(
-                    onClick = onRemove,
-                    enabled = enabled,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text(
-                        stringResource(R.string.wiiu_remove),
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            }
-        }
     }
 }
 

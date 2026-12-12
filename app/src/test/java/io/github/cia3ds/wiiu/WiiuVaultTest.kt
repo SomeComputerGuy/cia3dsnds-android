@@ -31,6 +31,17 @@ class WiiuVaultTest {
     private fun randomHexKey(): String = randomBytes(16).toHex()
 
     private val commonKey = randomBytes(16)
+
+    // The test stand-in for the app's bundled-key unwrap: AES-128-CBC
+    // under the random commonKey above (IV = title ID + zero bytes).
+    private val unwrapTicketKey: (ByteArray, ByteArray) -> ByteArray? =
+        { encrypted, titleId ->
+            val iv = ByteArray(16)
+            titleId.copyInto(iv)
+            val cipher = Cipher.getInstance("AES/CBC/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(commonKey, "AES"), IvParameterSpec(iv))
+            cipher.doFinal(encrypted)
+        }
     private val jsonKeyOne = randomHexKey()
     private val jsonKeyTwo = randomHexKey()
     private val ticketKeyOne = randomHexKey()
@@ -182,7 +193,7 @@ class WiiuVaultTest {
         val result = WiiuVaultParser.parseArchive(
             ByteArrayInputStream(gzip(sampleTar())),
             gzipped = true,
-            commonKey = { commonKey },
+            unwrapTitleKey = unwrapTicketKey,
         )
         // 2 json rows + 4 unwrapped tickets (one repeats a json key).
         assertEquals(6, result.keys.size)
@@ -202,21 +213,19 @@ class WiiuVaultTest {
         // entries, and the 3 unusable json rows.
         assertEquals(9, result.ignoredEntries)
         assertEquals(1, result.skippedPersonalized)
-        assertEquals(0, result.skippedNeedsCommonKey)
         assertFalse(result.toString().contains(jsonKeyOne))
     }
 
     @Test
-    fun plainTarAndNoCommonKeyCountsTicketsSkipped() = runBlocking {
+    fun plainTarImportsTickets() = runBlocking {
         val result = WiiuVaultParser.parseArchive(
             ByteArrayInputStream(sampleTar()),
             gzipped = false,
-            commonKey = { null },
+            unwrapTitleKey = unwrapTicketKey,
         )
-        assertEquals(2, result.keys.size)
+        assertEquals(6, result.keys.size)
         assertEquals(9, result.ignoredEntries)
         assertEquals(1, result.skippedPersonalized)
-        assertEquals(4, result.skippedNeedsCommonKey)
     }
 
     @Test
@@ -243,7 +252,7 @@ class WiiuVaultTest {
         val result = WiiuVaultParser.parseArchive(
             ByteArrayInputStream(tar),
             gzipped = false,
-            commonKey = { commonKey },
+            unwrapTitleKey = unwrapTicketKey,
         )
         assertEquals(listOf(ticketKeyLong), result.keys.filter { it.titleId == tidLong }.map { it.key })
         assertEquals(listOf(ticketKeyOne), result.keys.filter { it.titleId == tidTicketOne }.map { it.key })
@@ -256,29 +265,24 @@ class WiiuVaultTest {
         assertEquals(2, result.keys.size)
         assertEquals(3, result.ignoredEntries)
         assertEquals(0, result.skippedPersonalized)
-        assertEquals(0, result.skippedNeedsCommonKey)
     }
 
     @Test
-    fun looseTicketNeedsCommonKeyAndSkipsPersonalized() {
+    fun looseTicketUnwrapsAndSkipsPersonalized() {
         val plain = ticket(tidTicketOne, ticketKeyOne)
-        val withKey = WiiuVaultParser.parseTicket(plain, commonKey)
-        assertEquals(listOf(ticketKeyOne), withKey.keys.map { it.key })
-        assertEquals(listOf(tidTicketOne), withKey.keys.map { it.titleId })
-
-        val withoutKey = WiiuVaultParser.parseTicket(plain, null)
-        assertTrue(withoutKey.keys.isEmpty())
-        assertEquals(1, withoutKey.skippedNeedsCommonKey)
+        val unwrapped = WiiuVaultParser.parseTicket(plain, unwrapTicketKey)
+        assertEquals(listOf(ticketKeyOne), unwrapped.keys.map { it.key })
+        assertEquals(listOf(tidTicketOne), unwrapped.keys.map { it.titleId })
 
         val personalized = WiiuVaultParser.parseTicket(
             ticket(tidPersonalized, ticketKeyPersonalized, personalized = true),
-            commonKey,
+            unwrapTicketKey,
         )
         assertTrue(personalized.keys.isEmpty())
         assertEquals(1, personalized.skippedPersonalized)
 
         // Not a ticket by content: an ignored entry, not a skip.
-        val garbage = WiiuVaultParser.parseTicket(ByteArray(848) { 0x61 }, commonKey)
+        val garbage = WiiuVaultParser.parseTicket(ByteArray(848) { 0x61 }, unwrapTicketKey)
         assertEquals(1, garbage.ignoredEntries)
         assertFalse(WiiuVaultParser.isTicket(ByteArray(848) { 0x61 }))
         assertTrue(WiiuVaultParser.isTicket(ticket(tidTicketBig, ticketKeyBig, size = 2640)))
@@ -319,7 +323,7 @@ class WiiuVaultTest {
     fun capsStopTheImport() = runBlocking {
         suspend fun expectTooLarge(tar: ByteArray) {
             val error = try {
-                WiiuVaultParser.parseArchive(ByteArrayInputStream(tar), false) { commonKey }
+                WiiuVaultParser.parseArchive(ByteArrayInputStream(tar), false, unwrapTicketKey)
                 null
             } catch (e: VaultImportException) {
                 e
@@ -356,7 +360,7 @@ class WiiuVaultTest {
     fun truncatedAndGarbageArchivesAreCorrupt() = runBlocking {
         suspend fun expectCorrupt(bytes: ByteArray, gzipped: Boolean) {
             val error = try {
-                WiiuVaultParser.parseArchive(ByteArrayInputStream(bytes), gzipped) { commonKey }
+                WiiuVaultParser.parseArchive(ByteArrayInputStream(bytes), gzipped, unwrapTicketKey)
                 null
             } catch (e: VaultImportException) {
                 e
@@ -394,23 +398,13 @@ class WiiuVaultTest {
     }
 
     @Test
-    fun packageImportsIntoTheStoreWithCommonKeyFromOtp() = runBlocking {
+    fun packageImportsIntoTheStore() = runBlocking {
         val dir = tmp.newFolder()
-        val store = WiiuKeyStore(dir) { null }
-        val otp = ByteArray(1024)
-        commonKey.copyInto(otp, 0x0E0)
-        store.importConsoleFile(ConsoleFile.Otp) { ByteArrayInputStream(otp) }
-
-        // commonKey() hands out a copy: mutating it must not reach
-        // the store's cached bytes.
-        val handed = store.commonKey()!!
-        handed.fill(0)
-        assertTrue(store.commonKey()!!.contentEquals(commonKey))
-
+        val store = WiiuKeyStore(dir)
         val parsed = WiiuVaultParser.parseArchive(
             ByteArrayInputStream(gzip(sampleTar())),
             gzipped = true,
-            commonKey = { store.commonKey() },
+            unwrapTitleKey = unwrapTicketKey,
         )
         val added = store.addAll(parsed.keys.map { SourcedKey(it, "vault.tar.gz") })
         assertEquals(5, added.added)
@@ -422,16 +416,6 @@ class WiiuVaultTest {
         assertEquals(ticketKeyBig, rows[tidTicketBig]?.key)
         assertEquals(ticketKeyLong, rows[tidLong]?.key)
         assertEquals(5, store.keys().size)
-    }
-
-    @Test
-    fun commonKeyFallsBackToTheDatabaseCommonRow() = runBlocking {
-        val dir = tmp.newFolder()
-        val store = WiiuKeyStore(dir) { null }
-        assertNull(store.commonKey())
-        store.add(listOf(ParsedKey(key = commonKey.toHex(), label = "common")), source = "pasted")
-        store.recordMatches(listOf(KeyMatch(commonKey.toHex(), KeyRole.Common)))
-        assertTrue(store.commonKey()!!.contentEquals(commonKey))
     }
 
     private companion object {

@@ -313,7 +313,6 @@ private fun matchLine(row: WiiuKey): String {
     val roleText = when (row.role) {
         KeyRole.Disc -> stringResource(R.string.wiiu_match_disc)
         KeyRole.Title -> stringResource(R.string.wiiu_match_title)
-        KeyRole.Common -> stringResource(R.string.wiiu_match_common)
         null -> return stringResource(R.string.wiiu_not_matched)
     }
     // A title key is identified by the title it unlocked: its name
