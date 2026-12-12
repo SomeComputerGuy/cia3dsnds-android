@@ -10,6 +10,8 @@
 
 #include "wiiu_folders.h"
 
+#include "wiiu_wua.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -19,6 +21,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <unordered_set>
+
+#include <mbedtls/sha1.h>
+#include <mbedtls/sha256.h>
 
 namespace {
 
@@ -237,7 +242,7 @@ int openNusVolume(const WiiuNusTitle &title,
 
     const WiiuTmdContent &c0 = *vol.byIndex[0];
     if (c0.size < 0x20 || c0.size > kFstMaxBytes) return kWiiuCorrupt;
-    const bool hashedFlag = (c0.type & 0x2000) != 0;
+    const bool hashedFlag = (c0.type & 0x0002) != 0;
 
     vol.sourceImpl =
         std::make_unique<NusContentSource>(title.openContent, ids);
@@ -365,6 +370,164 @@ int openNusVolume(const WiiuNusTitle &title,
     if (rc != 0) return rc;
     /* One FST cluster per TMD content (Cemu OpenFST). */
     if (vol.fst.clusters.size() != count) return kWiiuCorrupt;
+    return 0;
+}
+
+
+/* Verify every content of an opened NUS volume against its TMD
+ * (Bundle inputs only; the Decrypt folder path keeps its probe-
+ * level proof). Hashed contents (type 0x0002): the .h3 file must
+ * be present, its digest must equal the TMD content hash (SHA-1
+ * when type 0x2000 is set, SHA-256 otherwise -- JNUSLib
+ * DataProviderUtils.saveContentH3Hash, Cemu FST.cpp OpenFST), and
+ * every H3 entry must cover its H2 block: SHA-1 of the 16 H2
+ * hashes in the first hashed block of each 4096-block group
+ * (JNUSLib HashUtil.checkFileChunkHashes). Raw contents: SHA-1 /
+ * SHA-256 over the decrypted content in order (Cemu FST.cpp
+ * GetDecryptedRawBlock). Any absence or mismatch refuses the
+ * title (34) with the content ID in the log. */
+void logContentRefusal(const WiiuEnv &env, const char *what,
+                       uint32_t contentId) {
+    if (!env.log) return;
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "content %08x: %s", contentId, what);
+    env.log->emit(buf);
+}
+
+int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
+                      const WiiuEnv &env) {
+    if (!vol.fst.hasKey) return kWiiuCorrupt;
+    const uint32_t count = vol.tmd.contentCount;
+    for (uint32_t idx = 0; idx < count; idx++) {
+        if (env.isCancelled()) return kWiiuCancelled;
+        const WiiuTmdContent &c = *vol.byIndex[idx];
+        const uint64_t stored = vol.sourceImpl->discSize(idx);
+        if (vol.sourceImpl->ioFailed()) return kWiiuIo;
+        if (stored == 0) {
+            logContentRefusal(env, "missing .app file", c.contentId);
+            return kWiiuCorrupt;
+        }
+        const bool useSha1 = (c.type & 0x2000) != 0;
+        if ((c.type & 0x0002) != 0) {
+            /* Hashed: .h3 present, digest, then H3 covers H2. */
+            if (!nus.openH3) {
+                logContentRefusal(env, "missing .h3 file", c.contentId);
+                return kWiiuCorrupt;
+            }
+            FdGuard guard;
+            guard.fd = nus.openH3(c.contentId);
+            if (guard.fd == -2) return kWiiuIo;
+            if (guard.fd < 0) {
+                logContentRefusal(env, "missing .h3 file", c.contentId);
+                return kWiiuCorrupt;
+            }
+            std::vector<uint8_t> h3;
+            int rc = readFdWhole(guard.fd, 32 * 1024 * 1024, env, h3);
+            if (rc != 0) return rc;
+            uint8_t digest[32];
+            if (useSha1) {
+                mbedtls_sha1(h3.data(), h3.size(), digest);
+                if (std::memcmp(digest, c.hash, 20) != 0) {
+                    logContentRefusal(env, ".h3 hash mismatch", c.contentId);
+                    return kWiiuCorrupt;
+                }
+            } else {
+                mbedtls_sha256(h3.data(), h3.size(), digest, 0);
+                if (std::memcmp(digest, c.hash, 32) != 0) {
+                    logContentRefusal(env, ".h3 hash mismatch", c.contentId);
+                    return kWiiuCorrupt;
+                }
+            }
+            const uint64_t blocks = (stored + 0xFFFF) / 0x10000;
+            uint8_t hashArea[0x400];
+            const uint8_t zeroIv[16] = {};
+            for (uint64_t group = 0; group < blocks; group += 4096) {
+                if (env.isCancelled()) return kWiiuCancelled;
+                WiiuReadStatus st = vol.source.readCluster(
+                    idx, group * 0x10000, hashArea, sizeof(hashArea));
+                if (st == WiiuReadStatus::IoError) return kWiiuIo;
+                if (st != WiiuReadStatus::Ok) {
+                    logContentRefusal(env, "unreadable hashed block",
+                                      c.contentId);
+                    return kWiiuCorrupt;
+                }
+                if (!wiiuAesCbcDecryptInPlace(hashArea, sizeof(hashArea),
+                                              vol.fst.key, zeroIv)) {
+                    return kWiiuIo;
+                }
+                /* H2[16] at +640 of this block's hash area hash to
+                 * the group's H3 entry (JNUSLib checkFileChunkHashes:
+                 * H3 index ((block/4096)%16) into the .h3 file). */
+                const size_t entryIdx = (size_t)((group / 4096) % 16);
+                if (h3.size() < entryIdx * 20 + 20) {
+                    logContentRefusal(env, ".h3 file too short",
+                                      c.contentId);
+                    return kWiiuCorrupt;
+                }
+                uint8_t h3Digest[20];
+                mbedtls_sha1(hashArea + 640, 320, h3Digest);
+                if (std::memcmp(h3Digest, h3.data() + entryIdx * 20, 20) != 0) {
+                    logContentRefusal(env, ".h3 does not cover its H2 block",
+                                      c.contentId);
+                    return kWiiuCorrupt;
+                }
+            }
+            continue;
+        }
+        /* Raw: hash the decrypted content in order. */
+        WiiuFileEntry entry;
+        entry.clusterIndex = (uint16_t)idx;
+        entry.offset = 0;
+        entry.size = (uint32_t)std::min<uint64_t>(c.size, 0xFFFFFFFFull);
+        mbedtls_sha1_context sha1Ctx;
+        mbedtls_sha256_context sha256Ctx;
+        if (useSha1) {
+            mbedtls_sha1_init(&sha1Ctx);
+            mbedtls_sha1_starts_ret(&sha1Ctx);
+        } else {
+            mbedtls_sha256_init(&sha256Ctx);
+            mbedtls_sha256_starts_ret(&sha256Ctx, 0);
+        }
+        std::vector<uint8_t> buf(1024 * 1024);
+        uint64_t done = 0;
+        int rc = 0;
+        while (done < c.size) {
+            if (env.isCancelled()) {
+                rc = kWiiuCancelled;
+                break;
+            }
+            size_t want = (size_t)std::min<uint64_t>(buf.size(), c.size - done);
+            rc = wiiuReadFileAt(vol.source, vol.fst, entry, done, buf.data(),
+                                want);
+            if (rc != 0) break;
+            if (useSha1) {
+                mbedtls_sha1_update_ret(&sha1Ctx, buf.data(), want);
+            } else {
+                mbedtls_sha256_update_ret(&sha256Ctx, buf.data(), want);
+            }
+            done += want;
+        }
+        uint8_t digest[32];
+        if (useSha1) {
+            mbedtls_sha1_finish_ret(&sha1Ctx, digest);
+            mbedtls_sha1_free(&sha1Ctx);
+            if (rc == 0 && std::memcmp(digest, c.hash, 20) != 0) {
+                logContentRefusal(env, "content hash mismatch", c.contentId);
+                return kWiiuCorrupt;
+            }
+        } else {
+            mbedtls_sha256_finish_ret(&sha256Ctx, digest);
+            mbedtls_sha256_free(&sha256Ctx);
+            if (rc == 0 && std::memcmp(digest, c.hash, 32) != 0) {
+                logContentRefusal(env, "content hash mismatch", c.contentId);
+                return kWiiuCorrupt;
+            }
+        }
+        if (rc != 0) {
+            logContentRefusal(env, "unreadable content", c.contentId);
+            return rc;
+        }
+    }
     return 0;
 }
 
@@ -729,34 +892,29 @@ int streamPlainFile(const WiiuPlainTitle &title, size_t index,
     return 0;
 }
 
-} // namespace
+/* Prepare every folder title into the bundle (the loop the
+ * folders-to-WUA export and the Bundle writer share). With
+ * `verify`, each NUS title's contents are checked against its
+ * TMD before anything is written. */
+int prepareFolderTitles(const std::vector<WiiuFolderTitle> &titles,
+                        const std::vector<WiiuCandidate> &candidates,
+                        const WiiuKey &commonKey, const WiiuEnv &env,
+                        bool verify, WiiuPreparedBundle &out) {
 
-int wiiuProbeFolder(const WiiuFolderTitle &title,
-                    const std::vector<WiiuCandidate> &candidates,
-                    const WiiuKey &commonKey, const WiiuEnv &env,
-                    WiiuProbeInfo &out) {
-    if (const WiiuNusTitle *nus = std::get_if<WiiuNusTitle>(&title)) {
-        return probeNus(*nus, candidates, commonKey, env, out);
-    }
-    return probePlain(std::get<WiiuPlainTitle>(title), env, out);
-}
-
-int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
-                     const std::vector<WiiuCandidate> &candidates,
-                     const WiiuKey &commonKey, const WiiuEnv &env) {
-    if (titles.empty()) return kWiiuNotWiiu;
-
-    /* NUS volumes stay alive here until the write finishes; the
-     * prepared stream callbacks reference them. */
+    /* NUS volumes stay alive in the bundle until the write
+     * finishes; the prepared stream callbacks reference them. */
     std::vector<std::unique_ptr<NusVolume>> nusVolumes;
-    std::vector<WiiuPreparedTitle> prepared;
-    prepared.reserve(titles.size());
+    out.titles.reserve(titles.size());
 
     for (const auto &input : titles) {
         if (const WiiuNusTitle *nus = std::get_if<WiiuNusTitle>(&input)) {
             auto vol = std::make_unique<NusVolume>();
             int rc = openNusVolume(*nus, candidates, commonKey, env, *vol);
             if (rc != 0) return rc;
+            if (verify) {
+                rc = verifyNusContents(*vol, *nus, env);
+                if (rc != 0) return rc;
+            }
 
             WiiuPreparedTitle preparedTitle;
             preparedTitle.folderId = vol->tmd.titleId;
@@ -791,7 +949,7 @@ int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
                 };
                 preparedTitle.files.push_back(std::move(file));
             }
-            prepared.push_back(std::move(preparedTitle));
+            out.titles.push_back(std::move(preparedTitle));
             nusVolumes.push_back(std::move(vol));
             continue;
         }
@@ -828,8 +986,63 @@ int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
             };
             preparedTitle.files.push_back(std::move(file));
         }
-        prepared.push_back(std::move(preparedTitle));
+        out.titles.push_back(std::move(preparedTitle));
     }
 
-    return wiiuWriteWua(outFd, prepared, env);
+
+    out.keepAlive.push_back([vols = std::make_shared<
+                                 std::vector<std::unique_ptr<NusVolume>>>(
+                                 std::move(nusVolumes))] {});
+    return 0;
+}
+
+} // namespace
+
+int wiiuProbeFolder(const WiiuFolderTitle &title,
+                    const std::vector<WiiuCandidate> &candidates,
+                    const WiiuKey &commonKey, const WiiuEnv &env,
+                    WiiuProbeInfo &out) {
+    if (const WiiuNusTitle *nus = std::get_if<WiiuNusTitle>(&title)) {
+        return probeNus(*nus, candidates, commonKey, env, out);
+    }
+    return probePlain(std::get<WiiuPlainTitle>(title), env, out);
+}
+
+int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
+                     const std::vector<WiiuCandidate> &candidates,
+                     const WiiuKey &commonKey, const WiiuEnv &env) {
+    if (titles.empty()) return kWiiuNotWiiu;
+    WiiuPreparedBundle bundle;
+    int rc = prepareFolderTitles(titles, candidates, commonKey, env,
+                                 false, bundle);
+    if (rc != 0) return rc;
+    return wiiuWriteWua(outFd, bundle.titles, env);
+}
+
+int wiiuBundleToWua(int outFd,
+                    const std::vector<WiiuTitleSource> &sources,
+                    const std::vector<WiiuCandidate> &candidates,
+                    const WiiuKey &commonKey, const WiiuEnv &env) {
+    if (sources.empty()) return kWiiuNotWiiu;
+    /* Every source prepared first (NUS verification included), so
+     * a refused title fails before the writer touches the output;
+     * then the one WUA writer over the whole list, in order. */
+    WiiuPreparedBundle bundle;
+    for (const auto &source : sources) {
+        if (env.isCancelled()) return kWiiuCancelled;
+        int rc = 0;
+        if (const auto *disc = std::get_if<WiiuDiscTitle>(&source)) {
+            rc = wiiuPrepareDisc(disc->fd, candidates, commonKey, env,
+                                 bundle);
+        } else if (const auto *folder =
+                       std::get_if<WiiuFolderTitle>(&source)) {
+            rc = prepareFolderTitles({*folder}, candidates, commonKey, env,
+                                     true, bundle);
+        } else {
+            const auto &wua = std::get<WiiuWuaTitle>(source);
+            rc = wiiuPrepareWuaTitle(wua.fd, "", env, bundle);
+        }
+        if (rc != 0) return rc;
+    }
+    return wiiuWriteWua(outFd, bundle.titles, env);
 }

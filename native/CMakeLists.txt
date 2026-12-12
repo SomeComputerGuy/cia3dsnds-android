@@ -219,11 +219,11 @@ target_compile_options(ndstool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 #-----------------------------------------------------------------------------
 # zstd (facebook/zstd v1.5.7, BSD-3-Clause; see NOTICE) and ZArchive
 # (Exzap/ZArchive, MIT-0; see NOTICE), vendored unmodified under
-# third_party/. The Android library builds only the ZArchive writer
-# (the WUA export path) plus sha_256: nothing on device reads a WUA
-# back, and the reader's std::filesystem surface is dead weight in
-# the .so. Host tests link the reader separately. The standalone
-# tool's main() is not built. zstd likewise builds only common +
+# third_party/. The Android library builds the ZArchive writer
+# (the WUA export path), the reader (Bundle .wua inputs and the
+# unpack list; the engine reaches it through an fd stream, never
+# OpenFromFile), plus sha_256. The standalone tool's main() is not
+# built. zstd likewise builds only common +
 # compress: the writer only compresses (ZSTD_compress), so the
 # dictBuilder sources would be compiled on every ABI build solely
 # for the linker to discard them. The decompress sources are built
@@ -253,6 +253,7 @@ target_compile_definitions(zstd_static PRIVATE
 set(ZARCHIVE_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive)
 add_library(zarchive_static STATIC
     ${ZARCHIVE_ROOT}/src/zarchivewriter.cpp
+    ${ZARCHIVE_ROOT}/src/zarchivereader.cpp
     ${ZARCHIVE_ROOT}/src/sha_256.c
 )
 target_include_directories(zarchive_static PUBLIC ${ZARCHIVE_ROOT}/include)
@@ -400,6 +401,7 @@ add_library(cia3ds SHARED
     wiiu/wiiu_disc.cpp
     wiiu/wiiu_folders.cpp
     wiiu/wiiu_ops.cpp
+    wiiu/wiiu_wua.cpp
     jni/metadata_sniff.cpp
     jni/twl_cia.cpp
     jni/archive_core.cpp

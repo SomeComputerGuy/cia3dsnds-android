@@ -21,8 +21,13 @@
 struct WiiuNusTitle {
     std::vector<uint8_t> tmd;    /* title.tmd bytes */
     std::vector<uint8_t> ticket; /* title.tik/cetk bytes; empty = none */
-    /* Open the .app file of one content ID (fd, or -1 on failure). */
+    /* Open the .app file of one content ID (fd, -1 when the file
+     * is absent, -2 on a provider failure). */
     std::function<int(uint32_t contentId)> openContent;
+    /* Open the .h3 file of one content ID the same way; empty when
+     * the caller cannot supply .h3 files, which the Bundle
+     * verification then refuses for hashed contents. */
+    std::function<int(uint32_t contentId)> openH3;
 };
 
 struct WiiuPlainFile {
@@ -65,3 +70,28 @@ int wiiuProbeFolder(const WiiuFolderTitle &title,
 int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
                      const std::vector<WiiuCandidate> &candidates,
                      const WiiuKey &commonKey, const WiiuEnv &env);
+
+/* One Bundle title source (Pack mode): a disc image (its GM
+ * title), one title folder, or a .wua holding exactly one title.
+ * The fd of the disc/.wua kinds is borrowed: the engine never
+ * closes it. */
+struct WiiuDiscTitle {
+    int fd = -1;
+};
+
+struct WiiuWuaTitle {
+    int fd = -1;
+};
+
+using WiiuTitleSource =
+    std::variant<WiiuDiscTitle, WiiuFolderTitle, WiiuWuaTitle>;
+
+/* Write one WUA holding every title source, in list order, each
+ * under its own root folder (the Bundle shape: base, update, DLC).
+ * NUS folder contents are verified against their TMD before a
+ * byte is written (see wiiu_folders.cpp). Returns 0, or
+ * 13/30/31/32/33/34 as documented in wiiu_ops.h. */
+int wiiuBundleToWua(int outFd,
+                    const std::vector<WiiuTitleSource> &sources,
+                    const std::vector<WiiuCandidate> &candidates,
+                    const WiiuKey &commonKey, const WiiuEnv &env);
