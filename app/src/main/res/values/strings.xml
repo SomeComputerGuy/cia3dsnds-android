@@ -89,6 +89,15 @@
     <string name="wiiu_key_status_ready">Keys match this disc</string>
     <string name="wiiu_format_wux">WUX · %1$s</string>
     <string name="wiiu_probe_failed">Could not read this disc image.</string>
+    <string name="wiiu_pick_folder">Choose a Wii U folder</string>
+    <string name="wiiu_folder_not_title">Not a Wii U title folder</string>
+    <string name="wiiu_folder_pick_one">Pick one title folder</string>
+    <string name="wiiu_folder_kind_nus">NUS (encrypted)</string>
+    <string name="wiiu_folder_kind_installed">Installed (decrypted)</string>
+    <string name="wiiu_folder_probe_failed">Could not read this folder.</string>
+    <string name="wiiu_folder_key_ready">Keys match this title</string>
+    <string name="wiiu_folder_no_keys_needed">No keys needed</string>
+    <string name="wiiu_folder_help_corrupt">• If the folder data is corrupt, no key will match.</string>
     <string name="multi_pick_verdict_unsettled">Not identified yet</string>
     <string name="multi_pick_unsettled_all">Could not tell what type any picked file is, so decrypting is not available.</string>
 

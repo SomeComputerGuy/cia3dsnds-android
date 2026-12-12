@@ -127,6 +127,10 @@ import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.spaceChargeBytes
 import io.github.cia3ds.util.wiiuChargedDestBytes
 import io.github.cia3ds.util.wiiuSpaceDestBytes
+import io.github.cia3ds.util.WiiuFolderKind
+import io.github.cia3ds.util.WiiuFolderPrep
+import io.github.cia3ds.util.prepareWiiuFolder
+import io.github.cia3ds.util.wiiuTreeDisplayName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -139,7 +143,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
-enum class InputMode { None, SingleFile, Zip, MultiPick }
+enum class InputMode { None, SingleFile, Zip, MultiPick, WiiuFolder }
 
 // One file a multi-pick did not take as a batch item, listed as
 // skipped in the tile's file list: a .zip (never expanded inside a
@@ -213,6 +217,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // Names of .wud/.wux entries skipped out of a picked zip (a zip
     // never batches a Wii U image; pick it on its own instead).
     var zipSkippedWiiuNames by mutableStateOf<List<String>>(emptyList())
+    // The picked Wii U title folder (InputMode.WiiuFolder): its
+    // tree Uri, display name, detected kind and listed size. The
+    // settled folder probe lands in wiiuInfo like a disc's (its
+    // container is Nus/Folder); a folder that is no title keeps
+    // wiiuFolderError (the card's subtitle) with no probe info.
+    // The output is always WUA (wiiuFormat stays Wua): a folder
+    // has no container conversion like a disc image does.
+    var wiiuFolderUri by mutableStateOf<Uri?>(null)
+    var wiiuFolderName by mutableStateOf<String?>(null)
+    var wiiuFolderKind by mutableStateOf<WiiuFolderKind?>(null)
+    var wiiuFolderSize by mutableStateOf(0L)
+    var wiiuFolderError by mutableStateOf<String?>(null)
     private var wiiuRevisionJob: Job? = null
     // The Wii U probe's own job slot (not the NDS sniff's): one
     // probe runs at a time here. A probe requested while one is in
@@ -334,6 +350,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         wiiuKeyFeedback = null
         wiiuFormat = WiiuOp.Wua
         zipSkippedWiiuNames = emptyList()
+        wiiuFolderUri = null
+        wiiuFolderName = null
+        wiiuFolderKind = null
+        wiiuFolderSize = 0L
+        wiiuFolderError = null
         singleFileUri = null
         singleFileName = null
         singleFileSize = 0L
@@ -406,9 +427,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // settled: the Wii U card and format row show, the 3DS/NDS rows
     // and the unsettled treatment do not.
     fun isWiiuSingle(): Boolean =
-        inputMode == InputMode.SingleFile &&
-            singleFileName?.isWiiuImageName() == true &&
-            wiiuInfo != null
+        (inputMode == InputMode.SingleFile &&
+            singleFileName?.isWiiuImageName() == true && wiiuInfo != null) ||
+            (inputMode == InputMode.WiiuFolder &&
+                wiiuFolderUri != null && wiiuInfo != null)
 
     // The estimated output size of the chosen Wii U job, from the
     // settled probe (see wiiuSpaceDestBytes): the space preflight's
@@ -418,7 +440,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun wiiuOutputBytesEstimate(): Long {
         val info = wiiuInfo ?: return 0L
         val estimate = wiiuSpaceDestBytes(wiiuFormat, info.dataBytes, info.imageSize)
-        return wiiuChargedDestBytes(estimate, singleFileSize)
+        val fallbackSize = if (inputMode == InputMode.WiiuFolder) {
+            wiiuFolderSize
+        } else {
+            singleFileSize
+        }
+        return wiiuChargedDestBytes(estimate, fallbackSize)
     }
 
     // The {name} for a Wii U output: the first title's name (else its
@@ -436,7 +463,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (fromTitle.isNotBlank()) return fromTitle
         val product = info?.productCode?.trim().orEmpty()
         if (product.isNotBlank()) return product
-        return singleFileName?.substringBeforeLast('.') ?: "decrypted"
+        return singleFileName?.substringBeforeLast('.')
+            ?: wiiuFolderName?.trim()?.ifBlank { null }
+            ?: "decrypted"
     }
 
     // A single decrypt is a one-item job handed to the foreground
@@ -504,6 +533,27 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     verdict = entry.verdict,
                     isCia = entry.name.isCiaName(),
                     isThreeDsRom = entry.name.isThreeDsRomName(),
+                )
+            }
+            InputMode.WiiuFolder -> {
+                val treeUri = wiiuFolderUri ?: return
+                BatchItem(
+                    source = BatchSource.Direct(treeUri),
+                    output = outUri,
+                    displayName = wiiuFolderName ?: "folder",
+                    // The listed folder size the space preflight
+                    // charged (see wiiuOutputBytesEstimate)
+                    // when the probe reported no estimate.
+                    inputSizeBytes = inputBytes,
+                    verdict = ndsVerdict,
+                    // A picked title folder converts to WUA only:
+                    // the service re-reads the tree and the key
+                    // candidates at run time (keys never ride on
+                    // the item), exactly as for a disc image.
+                    wiiuOp = WiiuOp.Wua,
+                    wiiuOutputBytes = wiiuOutputBytesEstimate(),
+                    wiiuFolderUri = treeUri,
+                    wiiuFolderKind = wiiuFolderKind,
                 )
             }
             InputMode.MultiPick -> return
@@ -634,6 +684,35 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // A picked Wii U title folder (the tree picker forwards only
+    // the Uri): the display name is read on IO, the folder
+    // installs as the current input, and its probe (detection,
+    // title build, then the native folder probe) runs through
+    // the same probe slot as a disc's. No persistable grant is
+    // taken: the read grant covers the job itself. Generation-
+    // guarded like acceptPickedUris.
+    fun acceptWiiuFolder(treeUri: Uri) {
+        val acceptGeneration = inputGeneration
+        viewModelScope.launch {
+            val name = withContext(Dispatchers.IO) {
+                runCatchingCancellable {
+                    wiiuTreeDisplayName(appContext, treeUri)
+                }.getOrNull()
+            }
+            if (inputGeneration != acceptGeneration) return@launch
+            resetForNewInput()
+            inputMode = InputMode.WiiuFolder
+            wiiuFolderUri = treeUri
+            wiiuFolderName = name
+            // Until the probe settles, mark it detecting so the
+            // unsettled state never flashes as a failure for a
+            // just-picked folder (as for a single file).
+            previewLoading = true
+            ensureWiiuRevisionWatch()
+            startWiiuProbe()
+        }
+    }
+
     // The single-file sniff + 3DS preview, in viewModelScope like
     // the zip/multi scans: launched once per install (and again on
     // the failed-sniff retry), it survives the screen leaving
@@ -653,6 +732,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // button), plus the key-store revision watch that re-probes
         // it when the stored keys change.
         if (singleFileName?.isWiiuImageName() == true) {
+            ensureWiiuRevisionWatch()
+            startWiiuProbe()
+            return
+        }
+        // A picked title folder probes the same way (the probe
+        // re-detects and rebuilds its title), so the failed-probe
+        // retry is this same entry point.
+        if (inputMode == InputMode.WiiuFolder) {
             ensureWiiuRevisionWatch()
             startWiiuProbe()
             return
@@ -708,10 +795,49 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // The store and the probe each switch to IO themselves; this
     // runs in viewModelScope. CancellationException propagates.
     private suspend fun probeWiiuAndApply(generation: Int): WiiuInfo? {
-        val uri = singleFileUri ?: return null
         val store = WiiuKeyStore.get(appContext)
         val candidates = store.candidates()
-        val probe = Cia3ds.get(appContext).wiiuProbe(uri, candidates.keys, candidates.titleIds)
+        val probe: WiiuProbe = if (inputMode == InputMode.WiiuFolder) {
+            // A picked title folder: detect and build its title
+            // on IO (one root listing per probe, so a folder
+            // changed since the pick is seen as it is now), then
+            // the native folder probe over it. A folder that is
+            // no title (or a parent of titles) settles here with
+            // its message on the card, no probe info: the retry
+            // re-detects.
+            val treeUri = wiiuFolderUri ?: return null
+            when (val prep = withContext(Dispatchers.IO) {
+                prepareWiiuFolder(appContext, treeUri)
+            }) {
+                is WiiuFolderPrep.Title -> {
+                    if (inputGeneration != generation) return null
+                    wiiuFolderKind = prep.kind
+                    wiiuFolderSize = prep.sizeBytes
+                    wiiuFolderError = null
+                    Cia3ds.get(appContext).wiiuProbeFolder(
+                        prep.title, candidates.keys, candidates.titleIds,
+                    )
+                }
+                WiiuFolderPrep.NotTitle, WiiuFolderPrep.SeveralTitles -> {
+                    if (inputGeneration != generation) return null
+                    wiiuFolderError = appContext.getString(
+                        if (prep == WiiuFolderPrep.NotTitle) {
+                            R.string.wiiu_folder_not_title
+                        } else {
+                            R.string.wiiu_folder_pick_one
+                        },
+                    )
+                    wiiuInfo = null
+                    wiiuProbeFailed = false
+                    wiiuKeyFeedback = null
+                    return null
+                }
+                WiiuFolderPrep.Failed -> WiiuProbe.Failed("cannot read this folder")
+            }
+        } else {
+            val uri = singleFileUri ?: return null
+            Cia3ds.get(appContext).wiiuProbe(uri, candidates.keys, candidates.titleIds)
+        }
         if (inputGeneration != generation) return null
         return when (probe) {
             is WiiuProbe.Failed -> {
@@ -760,7 +886,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // check, so a superseded probe cannot clear it underneath the
     // probe that replaced the input.
     fun startWiiuProbe(onSettled: ((WiiuInfo?) -> Unit)? = null) {
-        if (singleFileUri == null) return
+        if (singleFileUri == null && wiiuFolderUri == null) return
         if (wiiuProbeJob?.isActive == true) {
             wiiuProbePending = true
             if (onSettled != null) wiiuSettledCallback = onSettled
@@ -900,7 +1026,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // Runs through the one probe helper (startWiiuProbe), so a tap
     // landing mid-probe coalesces instead of cancelling it.
     fun onWiiuBlockedTap(onReady: () -> Unit) {
-        if (singleFileUri == null) return
+        if (singleFileUri == null && wiiuFolderUri == null) return
         wiiuKeyFeedback = null
         startWiiuProbe { info ->
             if (info?.ready == true) {
@@ -924,12 +1050,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         requestNotifications: () -> Unit,
     ) {
         val pickGeneration = inputGeneration
-        val inputBytes = if (inputMode == InputMode.SingleFile) {
-            singleFileSize
-        } else {
-            zipEntries.firstOrNull()?.size ?: 0L
+        val inputBytes = when (inputMode) {
+            InputMode.SingleFile -> singleFileSize
+            InputMode.WiiuFolder -> wiiuFolderSize
+            InputMode.Zip -> zipEntries.firstOrNull()?.size ?: 0L
+            else -> 0L
         }
-        val spaceName = singleFileName ?: zipEntries.firstOrNull()?.name ?: "input"
+        val spaceName = singleFileName ?: wiiuFolderName
+            ?: zipEntries.firstOrNull()?.name ?: "input"
         // The one display verdict (see effectiveNdsVerdict). The
         // service re-checks space on the verdict it dispatches on.
         val (spaceIsNds, spaceIsTwlCia) = spaceFlagsForVerdict(
@@ -1473,6 +1601,9 @@ fun DecryptScreen(state: DecryptUiState) {
     var requestedFormat by state::requestedFormat
     var zipGrouped by state::zipGrouped
     var zipSkippedWiiuNames by state::zipSkippedWiiuNames
+    var wiiuFolderUri by state::wiiuFolderUri
+    var wiiuFolderName by state::wiiuFolderName
+    var wiiuFolderError by state::wiiuFolderError
 
     var isRunning by state::isRunning
     var runningJob by state::runningJob
@@ -1631,6 +1762,7 @@ fun DecryptScreen(state: DecryptUiState) {
     fun retrySniff() {
         when (inputMode) {
             InputMode.SingleFile -> state.startSingleSniff()
+            InputMode.WiiuFolder -> state.startSingleSniff()
             InputMode.Zip -> state.retrySingleZipSniff()
             InputMode.MultiPick, InputMode.None -> {}
         }
@@ -1645,6 +1777,15 @@ fun DecryptScreen(state: DecryptUiState) {
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         state.acceptPickedUris(uris, R.string.single_pick_rejected_other)
+    }
+
+    // The Wii U title-folder picker, beside the file picker: the
+    // callback only forwards the tree Uri (acceptance runs its
+    // detection and probe on IO in the state).
+    val pickWiiuFolder = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) state.acceptWiiuFolder(uri)
     }
 
     // The job notification is the only progress display while the
@@ -1726,6 +1867,7 @@ fun DecryptScreen(state: DecryptUiState) {
         // stays disabled until a retry settles it.
         val singleUnsettled = !isBatch && when (inputMode) {
             InputMode.SingleFile -> singleFileUri != null
+            InputMode.WiiuFolder -> wiiuFolderUri != null
             InputMode.Zip -> zipEntryCount == 1
             InputMode.MultiPick -> false
             InputMode.None -> false
@@ -1737,6 +1879,12 @@ fun DecryptScreen(state: DecryptUiState) {
         val wiiuProbeFailedSingle = inputMode == InputMode.SingleFile &&
             singleFileName?.isWiiuImageName() == true &&
             state.wiiuProbeFailed && state.wiiuInfo == null
+        // The folder twin: a folder probe that failed to settle,
+        // or a folder that settled as no title, gets the same
+        // retry-only treatment under its card.
+        val wiiuFolderFailedSingle = inputMode == InputMode.WiiuFolder &&
+            state.wiiuInfo == null &&
+            (state.wiiuProbeFailed || wiiuFolderError != null)
         val singleDetecting = singleUnsettled && (previewLoading || zipScanning)
         // A settled Wii U single: its own card and row, neither the
         // 3DS nor the NDS one (its verdict stays Unknown -- it is
@@ -1775,6 +1923,7 @@ fun DecryptScreen(state: DecryptUiState) {
             !batchNoSettled &&
             when (inputMode) {
                 InputMode.SingleFile -> singleFileUri != null
+                InputMode.WiiuFolder -> wiiuFolderUri != null && state.wiiuInfo != null
                 InputMode.Zip -> pickedZipUri != null && zipEntryCount > 0
                 InputMode.MultiPick -> multiPickEntries.isNotEmpty()
                 else -> false
@@ -1785,6 +1934,7 @@ fun DecryptScreen(state: DecryptUiState) {
                 } else {
                     val baseName = when (inputMode) {
                         InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
+                        InputMode.WiiuFolder -> wiiuFolderName
                         InputMode.Zip -> zipEntries.firstOrNull()?.name?.substringAfterLast('/')?.substringBeforeLast('.')
                         else -> null
                     } ?: "decrypted"
@@ -1823,6 +1973,13 @@ fun DecryptScreen(state: DecryptUiState) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                OutlinedButton(
+                    enabled = !inputSwitchDisabled,
+                    onClick = { pickWiiuFolder.launch(null) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.wiiu_pick_folder))
+                }
             }
             if (inputMode == InputMode.Zip) {
                 if (zipScanning) {
@@ -1846,15 +2003,25 @@ fun DecryptScreen(state: DecryptUiState) {
             // The loaded input's tile takes the pick button's place;
             // its X unloads the input and brings the button back.
             val clear = ClearAction(onClick = clearInput, enabled = !inputSwitchDisabled)
-            if (inputMode == InputMode.SingleFile &&
-                singleFileName?.isWiiuImageName() == true
+            if ((inputMode == InputMode.SingleFile &&
+                    singleFileName?.isWiiuImageName() == true) ||
+                inputMode == InputMode.WiiuFolder
             ) {
                 WiiuPreviewCard(
                     info = state.wiiuInfo,
-                    failed = state.wiiuProbeFailed,
-                    fileName = singleFileName ?: "?",
+                    failed = state.wiiuProbeFailed || wiiuFolderError != null,
+                    fileName = if (inputMode == InputMode.WiiuFolder) {
+                        wiiuFolderName ?: "?"
+                    } else {
+                        singleFileName ?: "?"
+                    },
                     clear = clear,
                     selectedOp = wiiuFormat,
+                    failedMessage = wiiuFolderError ?: if (inputMode == InputMode.WiiuFolder) {
+                        stringResource(R.string.wiiu_folder_probe_failed)
+                    } else {
+                        null
+                    },
                 )
             } else if (inputMode == InputMode.SingleFile) {
                 if (info != null) {
@@ -2046,7 +2213,7 @@ fun DecryptScreen(state: DecryptUiState) {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    } else if (wiiuProbeFailedSingle) {
+                    } else if (wiiuProbeFailedSingle || wiiuFolderFailedSingle) {
                         // The Wii U card above already carries the
                         // failure line; only the retry is missing.
                         TextButton(
@@ -2088,7 +2255,11 @@ fun DecryptScreen(state: DecryptUiState) {
                     WiiuFormatRow(
                         label = stringResource(R.string.format_label_wiiu),
                         op = wiiuFormat,
-                        otherOp = if (wiiuInfo.container == WiiuContainer.Wux) {
+                        // A title folder converts to WUA only: no
+                        // other-container chip (null).
+                        otherOp = if (inputMode == InputMode.WiiuFolder) {
+                            null
+                        } else if (wiiuInfo.container == WiiuContainer.Wux) {
                             WiiuOp.Wud
                         } else {
                             WiiuOp.Wux
@@ -2326,6 +2497,8 @@ fun DecryptScreen(state: DecryptUiState) {
                     fillColor = scheme.primary,
                     label = when {
                         wiiuBlocked -> stringResource(R.string.wiiu_cant_decrypt)
+                        wiiuFolderFailedSingle -> wiiuFolderError
+                            ?: stringResource(R.string.wiiu_folder_probe_failed)
                         singleDetecting -> stringResource(R.string.nds_format_detecting)
                         wiiuProbeFailedSingle -> stringResource(R.string.wiiu_probe_failed)
                         singleUnsettled -> stringResource(R.string.nds_format_unsettled)
@@ -2694,13 +2867,42 @@ private fun NdsPreviewCard(info: NdsInfo, clear: ClearAction) {
 // it either.
 @Composable
 private fun wiiuBlockReason(info: WiiuInfo): String = when {
-    info.ready -> stringResource(R.string.wiiu_key_status_ready)
+    // An installed folder is already decrypted: no key is needed
+    // at all, whatever the probe's key fields say.
+    info.container == WiiuContainer.Folder -> stringResource(R.string.wiiu_folder_no_keys_needed)
+    info.ready -> stringResource(
+        if (info.container == WiiuContainer.Nus) {
+            R.string.wiiu_folder_key_ready
+        } else {
+            R.string.wiiu_key_status_ready
+        },
+    )
+    // A NUS folder has no disc key to miss: only its title key
+    // can be unmatched.
+    info.container == WiiuContainer.Nus -> stringResource(R.string.wiiu_no_title_key)
     info.discKeyIndex < 0 -> stringResource(R.string.wiiu_no_disc_key)
     else -> stringResource(R.string.wiiu_no_title_key)
 }
 
 @Composable
 private fun wiiuBlockDetail(info: WiiuInfo): List<String> = when {
+    info.container == WiiuContainer.Folder -> listOf(
+        stringResource(R.string.wiiu_folder_no_keys_needed),
+    )
+    info.container == WiiuContainer.Nus && info.ready -> listOf(
+        stringResource(R.string.wiiu_folder_key_ready),
+    )
+    info.container == WiiuContainer.Nus -> listOf(
+        stringResource(
+            R.string.wiiu_no_title_key_detail,
+            info.titles.firstOrNull { it.keySource == WiiuKeySource.None }?.titleId
+                ?.ifBlank { null }
+                ?: info.titles.firstOrNull()?.titleId?.ifBlank { null }
+                ?: "?",
+        ),
+        stringResource(R.string.wiiu_folder_help_corrupt),
+        stringResource(R.string.wiiu_help_add_title_keys),
+    )
     info.ready -> listOf(stringResource(R.string.wiiu_key_status_ready))
     info.discKeyIndex < 0 -> listOf(
         stringResource(
@@ -2736,6 +2938,7 @@ private fun WiiuPreviewCard(
     fileName: String,
     clear: ClearAction,
     selectedOp: WiiuOp,
+    failedMessage: String? = null,
 ) {
     val icon = remember(info?.iconBytes) { info?.iconBytes?.let { decodeWiiuIcon(it) } }
     var showKeysHelp by remember { mutableStateOf(false) }
@@ -2795,7 +2998,8 @@ private fun WiiuPreviewCard(
                 if (info == null) {
                     if (failed) {
                         Text(
-                            text = stringResource(R.string.wiiu_not_supported),
+                            text = failedMessage
+                                ?: stringResource(R.string.wiiu_not_supported),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
@@ -2816,6 +3020,8 @@ private fun WiiuPreviewCard(
                             )
                         }
                         WiiuContainer.Wud -> "WUD"
+                        WiiuContainer.Nus -> stringResource(R.string.wiiu_folder_kind_nus)
+                        WiiuContainer.Folder -> stringResource(R.string.wiiu_folder_kind_installed)
                         WiiuContainer.Unknown -> ""
                     }
                     val productLine = buildList {
@@ -2837,7 +3043,14 @@ private fun WiiuPreviewCard(
                         )
                     }
                     val factLine = buildList {
-                        if (formatPart.isNotEmpty()) add(formatPart)
+                        // The container part sits on the fact line
+                        // only when it is not already the subtitle
+                        // (a folder has no product line, so its
+                        // kind is the subtitle and must not repeat
+                        // here, pushing the title ID off the line).
+                        if (formatPart.isNotEmpty() && productLine.isNotEmpty()) {
+                            add(formatPart)
+                        }
                         if (info.container == WiiuContainer.Wud && info.imageSize > 0) {
                             add(formatBytes(info.imageSize))
                         }
@@ -2845,6 +3058,17 @@ private fun WiiuPreviewCard(
                             if (title.titleId.isNotBlank()) {
                                 add("${title.titleId} · v${title.version}")
                             }
+                        }
+                        // A folder's size comes last, after the
+                        // title ID: at narrow widths the line
+                        // ellipsizes its tail, and the ID (who the
+                        // title is) must survive whole before the
+                        // size (how big) is cut.
+                        if ((info.container == WiiuContainer.Nus ||
+                                info.container == WiiuContainer.Folder) &&
+                            info.dataBytes > 0
+                        ) {
+                            add(formatBytes(info.dataBytes))
                         }
                     }.joinToString("  ·  ")
                     if (factLine.isNotEmpty()) {
@@ -3178,27 +3402,33 @@ private fun NdsFormatRow(
 
 // The one Wii U output selector, the Wii U twin of ThreeDsFormatRow:
 // WUA (the decrypted Cemu archive, the default) beside the other
-// container -- WUX for a .wud input, WUD for a .wux one.
+// container -- WUX for a .wud input, WUD for a .wux one. A title
+// folder has no other container: otherOp is null there and WUA
+// is the only chip.
 @Composable
 private fun WiiuFormatRow(
     label: String,
     op: WiiuOp,
-    otherOp: WiiuOp,
+    otherOp: WiiuOp?,
     onOpChange: (WiiuOp) -> Unit,
     enabled: Boolean,
 ) {
     FormatHeader(
         label = label,
-        help = listOf(
-            stringResource(R.string.format_desc_wua),
-            stringResource(
-                if (otherOp == WiiuOp.Wux) {
-                    R.string.format_desc_wux
-                } else {
-                    R.string.format_desc_wud
-                }
-            ),
-        ),
+        help = buildList {
+            add(stringResource(R.string.format_desc_wua))
+            if (otherOp != null) {
+                add(
+                    stringResource(
+                        if (otherOp == WiiuOp.Wux) {
+                            R.string.format_desc_wux
+                        } else {
+                            R.string.format_desc_wud
+                        },
+                    ),
+                )
+            }
+        },
     )
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -3210,12 +3440,14 @@ private fun WiiuFormatRow(
             enabled = enabled,
             label = { Text(".${WiiuOp.Wua.extension}") },
         )
-        FilterChip(
-            selected = op == otherOp,
-            onClick = { onOpChange(otherOp) },
-            enabled = enabled,
-            label = { Text(".${otherOp.extension}") },
-        )
+        if (otherOp != null) {
+            FilterChip(
+                selected = op == otherOp,
+                onClick = { onOpChange(otherOp) },
+                enabled = enabled,
+                label = { Text(".${otherOp.extension}") },
+            )
+        }
     }
 }
 

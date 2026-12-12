@@ -1087,21 +1087,22 @@ sealed interface WiiuProbe {
     data class Parsed(val info: WiiuInfo) : WiiuProbe
 }
 
-// The disc image's container (native "container=wud|wux"); Unknown
-// when the probe found no disc image. Folder probes report
-// "nus"/"folder" here as Unknown for now: the native string stays
-// available verbatim in WiiuInfo.containerRaw, and the enum gains
-// its folder values together with the DecryptScreen branches that
-// consume them (that exhaustive `when` lives with the folder UI).
+// The input's container (native "container=..."): a disc image's
+// wud/wux, a picked title folder's nus (encrypted) or folder
+// (installed/decrypted); Unknown when the probe found neither.
 enum class WiiuContainer {
     Wud,
     Wux,
+    Nus,
+    Folder,
     Unknown;
 
     companion object {
         fun fromNative(s: String?): WiiuContainer = when (s) {
             "wud" -> Wud
             "wux" -> Wux
+            "nus" -> Nus
+            "folder" -> Folder
             else -> Unknown
         }
     }
@@ -1168,9 +1169,7 @@ data class WiiuTitle(
 data class WiiuInfo(
     val container: WiiuContainer = WiiuContainer.Unknown,
     // The native container string verbatim ("wud", "wux", "nus" or
-    // "folder"; "" when none): folder probes read "nus"/"folder"
-    // here until WiiuContainer grows those values with their UI
-    // branches.
+    // "folder"; "" when none).
     val containerRaw: String = "",
     val fileSize: Long = 0,
     val imageSize: Long = 0,
@@ -1187,8 +1186,7 @@ data class WiiuInfo(
     val iconBytes: ByteArray? = null,
 ) {
     val isWiiu: Boolean
-        get() = container != WiiuContainer.Unknown ||
-            containerRaw == "nus" || containerRaw == "folder"
+        get() = container != WiiuContainer.Unknown
     val ready: Boolean get() = state == WiiuProbeState.Ready
 
     companion object {
