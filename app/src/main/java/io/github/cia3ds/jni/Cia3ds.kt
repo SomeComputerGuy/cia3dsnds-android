@@ -54,6 +54,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         seedDbPath: String,
         tmpDir: String,
         seedFetcher: NativeSeedFetcherCallback?,
+        sniffCancel: NativeSniffCancelCallback,
     ): PreviewResult?
 
     private external fun nativeNdsInfo(
@@ -405,9 +406,13 @@ class Cia3ds private constructor(private val appCtx: Context) {
         try {
             currentCoroutineContext().ensureActive()
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
-                ?: return@withContext null
+                ?: run {
+                    Log.e("Cia3ds", "ciaProfile: cannot open input")
+                    return@withContext null
+                }
             pfd.use { pfd ->
                 val r = nativeCiaProfile(pfd.fd) ?: return@use null
+                currentCoroutineContext().ensureActive()
                 CiaProfile(
                     kind = TitleKind.fromNative(r.kind),
                     alreadyDecrypted = r.alreadyDecrypted,
@@ -417,6 +422,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         } catch (t: CancellationException) {
             throw t
         } catch (t: Throwable) {
+            Log.e("Cia3ds", "ciaProfile failed", t)
             null
         }
     }
@@ -1034,17 +1040,31 @@ class Cia3ds private constructor(private val appCtx: Context) {
         close()
     }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 
+    // A failure (seed-db setup, open, native) is logged before the
+    // null it settles as: a swallowed failure reads exactly like the
+    // settled not-a-3DS null this returns for a non-3DS input (the
+    // ndsInfo shape: explicit failure, never folded into the
+    // settled verdict). Cancellation propagates: the per-call sniff
+    // token below carries this call's job cancellation into the
+    // native icon run, and the isCancelled recheck after it throws
+    // instead of returning a preview for a caller already gone.
     suspend fun preview(input: Uri): GamePreview? = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             ensureSeedDb()
+            currentCoroutineContext().ensureActive()
             val tmpDir = appCtx.cacheDir.resolve("cia3ds-preview")
                 .apply { mkdirs() }.absolutePath
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
-                ?: return@runCatching null
+                ?: run {
+                    Log.e("Cia3ds", "preview: cannot open input")
+                    return@withContext null
+                }
             pfd.use {
                 // The job collecting this preview: its cancellation
                 // is what the seed callback below polls between CDN
-                // attempts (see decrypt's callback for the same wiring).
+                // attempts (see decrypt's callback for the same
+                // wiring) and what the sniff token polls for the
+                // native icon run.
                 val callerJob = currentCoroutineContext().job
                 val fetcher = SeedFetcher(appCtx)
                 val scb = NativeSeedFetcherCallback { tid ->
@@ -1060,8 +1080,19 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         null
                     }
                 }
-                val r = nativePreview(it.fd, seedDbFile().absolutePath, tmpDir, scb)
+                // The preview's own token polls the caller job,
+                // never g_cancel (the ndsInfo pattern): a cancelled
+                // preview kills its icon child without poisoning a
+                // job queued behind it, and a stale g_cancel cannot
+                // kill this preview's icon child either.
+                val sniffCancel = NativeSniffCancelCallback { callerJob.isCancelled }
+                val r = nativePreview(
+                    it.fd, seedDbFile().absolutePath, tmpDir, scb, sniffCancel,
+                )
                     ?: return@use null
+                if (callerJob.isCancelled) {
+                    throw CancellationException()
+                }
                 val icon = r.iconRgba?.takeIf { bytes -> bytes.size == 48 * 48 * 4 }?.let { bytes ->
                     Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888).apply {
                         copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
@@ -1080,7 +1111,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     contentSize = r.contentSize,
                 )
             }
-        }.getOrNull()
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            Log.e("Cia3ds", "preview failed", t)
+            null
+        }
     }
 
     // In noBackupFilesDir, not cacheDir and not filesDir: the
@@ -1349,9 +1385,10 @@ fun interface NativeSeedFetcherCallback {
     fun onFetch(titleIdHex: String): ByteArray?
 }
 
-// Polled by nativeNdsInfo's slow paths between chunks and by
-// nativeListBundle's walk alike: the call's own token polls the
-// caller job's cancellation, never g_cancel.
+// Polled by nativeNdsInfo's slow paths between chunks, by
+// nativePreview's icon run, and by nativeListBundle's walk alike:
+// the call's own token polls the caller job's cancellation, never
+// g_cancel.
 fun interface NativeSniffCancelCallback {
     fun isCancelled(): Boolean
 }

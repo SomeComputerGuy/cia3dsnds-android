@@ -258,8 +258,13 @@ bool bundle_session_cancelled() {
  * (the append's over its entry bytes); the service maps them onto
  * the job's slices. */
 
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeBundleBegin(
+/* The session/list/unpack entry bodies, factored out of their JNI
+ * entries so each entry runs under catch(...): an exception escaping
+ * across JNI (a bad_alloc from a copy or the marshalling below)
+ * aborts the process, so the thin entries settle any escape as
+ * BUNDLE_IO_ERROR (JNI_FALSE for the prefix test) instead -- the
+ * nativeListBundle shape this file already had. */
+static jint bundle_begin_impl(
     JNIEnv *env, jobject /*thiz*/, jint outFd, jbyteArray metadata,
     jint entryCount, jobject progressCallback, jobject logCallback) {
 
@@ -292,7 +297,21 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeBundleBegin(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeBundleAppend(
+Java_io_github_cia3ds_jni_Cia3ds_nativeBundleBegin(
+    JNIEnv *env, jobject thiz, jint outFd, jbyteArray metadata,
+    jint entryCount, jobject progressCallback, jobject logCallback) {
+    try {
+        return bundle_begin_impl(env, thiz, outFd, metadata, entryCount,
+                                 progressCallback, logCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeBundleBegin: exception escaped");
+        return BUNDLE_IO_ERROR;
+    }
+}
+
+static jint bundle_append_impl(
     JNIEnv *env, jobject /*thiz*/, jint outFd, jint inFd,
     jstring jName, jlong size, jobject progressCallback,
     jobject logCallback) {
@@ -320,7 +339,22 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeBundleAppend(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePlaceholder(
+Java_io_github_cia3ds_jni_Cia3ds_nativeBundleAppend(
+    JNIEnv *env, jobject thiz, jint outFd, jint inFd,
+    jstring jName, jlong size, jobject progressCallback,
+    jobject logCallback) {
+    try {
+        return bundle_append_impl(env, thiz, outFd, inFd, jName, size,
+                                  progressCallback, logCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeBundleAppend: exception escaped");
+        return BUNDLE_IO_ERROR;
+    }
+}
+
+static jint bundle_placeholder_impl(
     JNIEnv *env, jobject /*thiz*/, jint outFd, jobject progressCallback,
     jobject logCallback) {
 
@@ -342,7 +376,21 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePlaceholder(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePatch(
+Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePlaceholder(
+    JNIEnv *env, jobject thiz, jint outFd, jobject progressCallback,
+    jobject logCallback) {
+    try {
+        return bundle_placeholder_impl(env, thiz, outFd, progressCallback,
+                                       logCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeBundlePlaceholder: exception escaped");
+        return BUNDLE_IO_ERROR;
+    }
+}
+
+static jint bundle_patch_impl(
     JNIEnv *env, jobject /*thiz*/, jint outFd, jlong offset,
     jstring jName, jlong size, jobject progressCallback,
     jobject logCallback) {
@@ -374,7 +422,22 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePatch(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePad(
+Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePatch(
+    JNIEnv *env, jobject thiz, jint outFd, jlong offset,
+    jstring jName, jlong size, jobject progressCallback,
+    jobject logCallback) {
+    try {
+        return bundle_patch_impl(env, thiz, outFd, offset, jName, size,
+                                 progressCallback, logCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeBundlePatch: exception escaped");
+        return BUNDLE_IO_ERROR;
+    }
+}
+
+static jint bundle_pad_impl(
     JNIEnv *env, jobject /*thiz*/, jint outFd, jlong size,
     jobject progressCallback, jobject logCallback) {
 
@@ -393,7 +456,21 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePad(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeBundleFinish(
+Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePad(
+    JNIEnv *env, jobject thiz, jint outFd, jlong size,
+    jobject progressCallback, jobject logCallback) {
+    try {
+        return bundle_pad_impl(env, thiz, outFd, size, progressCallback,
+                               logCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeBundlePad: exception escaped");
+        return BUNDLE_IO_ERROR;
+    }
+}
+
+static jint bundle_finish_impl(
     JNIEnv *env, jobject /*thiz*/, jint outFd, jlong totalWritten,
     jobject progressCallback, jobject logCallback) {
 
@@ -414,6 +491,21 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeBundleFinish(
     }
     sink.emitf("wrote %lld bytes to output", (long long)totalWritten);
     return BUNDLE_OK;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeBundleFinish(
+    JNIEnv *env, jobject thiz, jint outFd, jlong totalWritten,
+    jobject progressCallback, jobject logCallback) {
+    try {
+        return bundle_finish_impl(env, thiz, outFd, totalWritten,
+                                  progressCallback, logCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeBundleFinish: exception escaped");
+        return BUNDLE_IO_ERROR;
+    }
 }
 
 namespace {
@@ -611,10 +703,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeListBundle(JNIEnv *env,
  * whole archive the Pack tab then lists exactly once. An end
  * record (an empty archive) reads as not a bundle, matching the
  * lister's empty-list verdict. */
-extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeIsBundlePrefix(JNIEnv *env,
-                                                     jobject /*thiz*/,
-                                                     jbyteArray jPrefix) {
+static jboolean bundle_prefix_impl(JNIEnv *env, jobject /*thiz*/,
+                                   jbyteArray jPrefix) {
     ByteArrayGuard prefix(env, jPrefix);
     if (!prefix.ok() || prefix.len < 512) return JNI_FALSE;
     BundleListEntry entry;
@@ -625,8 +715,21 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeIsBundlePrefix(JNIEnv *env,
     return is_end ? JNI_FALSE : JNI_TRUE;
 }
 
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeUnpackEntry(
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeIsBundlePrefix(JNIEnv *env,
+                                                     jobject thiz,
+                                                     jbyteArray jPrefix) {
+    try {
+        return bundle_prefix_impl(env, thiz, jPrefix);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeIsBundlePrefix: exception escaped");
+        return JNI_FALSE;
+    }
+}
+
+static jint unpack_entry_impl(
     JNIEnv *env, jobject /*thiz*/, jint inFd, jint outFd,
     jlong offset, jlong size, jobject progressCallback,
     jobject logCallback) {
@@ -679,4 +782,20 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeUnpackEntry(
                (long long)size, (long long)offset);
     progress.post(100, "");
     return BUNDLE_OK;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeUnpackEntry(
+    JNIEnv *env, jobject thiz, jint inFd, jint outFd,
+    jlong offset, jlong size, jobject progressCallback,
+    jobject logCallback) {
+    try {
+        return unpack_entry_impl(env, thiz, inFd, outFd, offset, size,
+                                 progressCallback, logCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "nativeUnpackEntry: exception escaped");
+        return BUNDLE_IO_ERROR;
+    }
 }

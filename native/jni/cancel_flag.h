@@ -13,19 +13,22 @@
  * (staging/extraction) paths, which poll it alongside their own
  * per-call sniff token (jni_util.h CancelPoller: the sniff's own
  * token polls the caller job's cancellation, never g_cancel, so a
- * cancelled sniff cannot poison a job queued behind it), and by
- * nativeListBundle (in the bundle walk and between enrichment
- * sniffs). Kotlin clears it under nativeJobMutex immediately before
- * the native call -- in runNative for the jobs, and in ndsInfo and
- * listBundle for the sniffs (whose wrappers bypass runNative) -- so
+ * cancelled sniff cannot poison a job queued behind it).
+ * nativeListBundle polls its own per-call token in the walk and
+ * between enrichment sniffs, never this flag. Kotlin clears it
+ * under nativeJobMutex immediately before
+ * the native call -- in runNative for the jobs, and in ndsInfo
+ * for the sniff (whose wrapper bypasses runNative) -- so
  * a cancel pressed while no job was running, or left over from a
  * cancelled job, never poisons the next caller, and a stop pressed
  * for a job queued on g_process_mutex behind a preview or sniff is
  * not lost to an entry-point clear after the lock. No native entry
- * point clears it itself; nativePreview never clears it, and polls
- * it only to kill its ctrtool icon child early (the preview then
- * falls back to its sniff fields), never to abandon the preview.
- * Defined in cia3ds_jni.cpp. */
+ * point clears it itself; nativePreview neither clears nor polls it
+ * -- it polls its own per-call token (the caller job's cancellation,
+ * passed like nativeNdsInfo's sniff token) to kill its ctrtool icon
+ * child early, so a stale flag can never poison a preview and a
+ * cancelled preview never sets the flag a queued job polls. Defined
+ * in cia3ds_jni.cpp. */
 extern std::atomic<bool> g_cancel;
 
 /* Serializes every entry point that runs a job or extracts/previews
