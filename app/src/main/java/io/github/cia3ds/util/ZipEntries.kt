@@ -378,27 +378,45 @@ suspend fun settleZipEntryVerdict(ctx: Context, zipUri: Uri, entry: ZipEntryInfo
     }
 }
 
+// The pick-time zip index and its skipped Wii U images: entries is
+// the batchable 3DS/NDS entries with settled verdicts; skippedWiiuNames
+// is every .wud/.wux entry name in scan order (a zip never batches a
+// Wii U image -- it is picked on its own instead).
+data class SettledZipScan(
+    val entries: List<ZipEntryInfo>,
+    val skippedWiiuNames: List<String>,
+)
+
 // Pick-time zip index: one scan of the archive, kept in UI state so
-// batch prep never re-scans the zip per entry. Only supported inputs
-// are indexed, matching what the pickers accept. Each surviving
-// entry's verdict is settled here, once, and stored on the entry:
-// composition, the format rows, naming and batch prep then all read
-// the stored verdict instead of paying another classification per
-// use. The retained prefix bytes are dropped once the verdict
-// settles; only an entry whose settling sniff failed (verdict still
-// Unknown) keeps them, for the settling sniff's .cia re-check at
-// batch prep.
-suspend fun scanSettledZip(ctx: Context, uri: Uri): List<ZipEntryInfo> {
+// batch prep never re-scans the zip per entry. The scan itself makes
+// the one pass over names: Wii U images are partitioned out as
+// skipped (never settled -- settling is the 3DS/NDS batch path's
+// work), supported 3DS/NDS names are indexed, anything else is not
+// indexed at all. Each surviving entry's verdict is settled here,
+// once, and stored on the entry: composition, the format rows,
+// naming and batch prep then all read the stored verdict instead of
+// paying another classification per use. The retained prefix bytes
+// are dropped once the verdict settles; only an entry whose settling
+// sniff failed (verdict still Unknown) keeps them, for the settling
+// sniff's .cia re-check at batch prep.
+suspend fun scanSettledZip(ctx: Context, uri: Uri): SettledZipScan {
     val out = mutableListOf<ZipEntryInfo>()
-    for (entry in scanZip(ctx, uri).filter { it.name.isSupportedInputName() }) {
-        val verdict = settleZipEntryVerdict(ctx, uri, entry)
-        out += ZipEntryInfo(
-            entry.name,
-            entry.size,
-            entry.index,
-            prefix = if (verdict == NdsVerdict.Unknown) entry.prefix else null,
-            verdict = verdict,
-        )
+    val skippedWiiuNames = mutableListOf<String>()
+    for (entry in scanZip(ctx, uri)) {
+        when {
+            entry.name.isWiiuImageName() -> skippedWiiuNames += entry.name
+            entry.name.isSupportedInputName() -> {
+                val verdict = settleZipEntryVerdict(ctx, uri, entry)
+                out += ZipEntryInfo(
+                    entry.name,
+                    entry.size,
+                    entry.index,
+                    prefix = if (verdict == NdsVerdict.Unknown) entry.prefix else null,
+                    verdict = verdict,
+                )
+            }
+            else -> Unit
+        }
     }
-    return out
+    return SettledZipScan(out, skippedWiiuNames)
 }
