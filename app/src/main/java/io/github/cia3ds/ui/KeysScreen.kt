@@ -26,7 +26,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,40 +37,53 @@ import io.github.cia3ds.R
 import io.github.cia3ds.wiiu.KeyRole
 import io.github.cia3ds.wiiu.WiiuKey
 import io.github.cia3ds.wiiu.WiiuKeyStore
-import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun KeysScreen() {
+fun KeysScreen(keyStoreState: KeyStoreUiState) {
     val ctx = LocalContext.current
     val store = remember { WiiuKeyStore.get(ctx) }
     val revision by store.revision.collectAsState()
-    val scope = rememberCoroutineScope()
+    val storeMessage by keyStoreState.message.collectAsState()
 
-    var keys by remember { mutableStateOf<List<WiiuKey>>(emptyList()) }
+    // Null until the first load lands: emptyList would render
+    // "No keys stored yet" over a database that simply has not
+    // been read yet.
+    var keys by remember { mutableStateOf<List<WiiuKey>?>(null) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDelete by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
+    var storeError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(revision) {
-        keys = store.keys()
-        selected = selected.intersect(keys.mapTo(HashSet()) { it.key })
+        val loaded = store.keys()
+        keys = loaded
+        selected = selected.intersect(loaded.mapTo(HashSet()) { it.key })
     }
 
+    LaunchedEffect(storeMessage) {
+        storeMessage?.let { outcome ->
+            if (outcome.isError) storeError = outcome.text
+            keyStoreState.consumeMessage()
+        }
+    }
+
+    val loadedKeys = keys.orEmpty()
     // Filtering runs over the whole stored list (which can be
     // several thousand rows), so it is remembered on the keys and
     // the trimmed query instead of redoing the scan per recompose.
     val trimmedQuery = query.trim()
-    val filtered = remember(keys, trimmedQuery) {
+    val filtered = remember(loadedKeys, trimmedQuery) {
         if (trimmedQuery.isEmpty()) {
-            keys
+            loadedKeys
         } else {
-            keys.filter { row ->
+            loadedKeys.filter { row ->
                 row.label.contains(trimmedQuery, ignoreCase = true) ||
                     row.titleId?.contains(trimmedQuery, ignoreCase = true) == true ||
+                    row.productCode?.contains(trimmedQuery, ignoreCase = true) == true ||
                     row.matchedProduct?.contains(trimmedQuery, ignoreCase = true) == true ||
                     row.matchedName?.contains(trimmedQuery, ignoreCase = true) == true
             }
@@ -80,7 +92,7 @@ fun KeysScreen() {
     val filteredKeys = remember(filtered) { filtered.mapTo(HashSet()) { it.key } }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        if (keys.isNotEmpty()) {
+        if (loadedKeys.isNotEmpty()) {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -126,16 +138,25 @@ fun KeysScreen() {
             }
         }
 
-        if (keys.isNotEmpty()) {
+        storeError?.let { error ->
             Text(
-                text = stringResource(R.string.wiiu_keys_shown, filtered.size, keys.size, selected.size),
+                error,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+
+        if (loadedKeys.isNotEmpty()) {
+            Text(
+                text = stringResource(R.string.wiiu_keys_shown, filtered.size, loadedKeys.size, selected.size),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 8.dp, bottom = 8.dp),
             )
         }
 
-        if (keys.isEmpty()) {
+        if (keys?.isEmpty() == true) {
             Column(
                 modifier = Modifier.fillMaxSize().padding(top = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -238,9 +259,12 @@ fun KeysScreen() {
                     onClick = {
                         confirmDelete = false
                         val toDelete = selected
-                        selected = emptySet()
-                        scope.launch {
-                            runCatching { store.delete(toDelete) }
+                        storeError = null
+                        // The delete runs in the app-level view
+                        // model (it survives leaving this screen);
+                        // the selection clears only when it lands.
+                        keyStoreState.deleteKeys(toDelete) { deleted ->
+                            if (deleted) selected = selected - toDelete
                         }
                     },
                 ) {

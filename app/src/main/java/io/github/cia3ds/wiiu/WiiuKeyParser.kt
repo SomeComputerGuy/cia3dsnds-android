@@ -9,7 +9,12 @@ data class ParsedKey(
     val label: String = "",
     val titleId: String? = null,
     val productCode: String? = null,
-)
+) {
+    // A parsed key holds a secret; keep its toString() from ever
+    // printing the whole value into a log or a state dump.
+    override fun toString(): String =
+        "ParsedKey(key=${key.take(4)}…, label=$label, titleId=$titleId, productCode=$productCode)"
+}
 
 data class ParseResult(
     val keys: List<ParsedKey>,
@@ -48,7 +53,15 @@ object WiiuKeyParser {
         return ParseResult(keys, ignored)
     }
 
+    // The binary treatments are for payloads that are not text:
+    // a 1024-byte file of key text is a key file that happens to
+    // be that size, and a 16-byte text snippet is not a binary
+    // key. Content decides first; only non-text payloads of
+    // exactly the otp.bin or game.key sizes get those meanings.
     fun parseFile(bytes: ByteArray, name: String): ParseResult {
+        if (bytes.isText()) {
+            return parseText(bytes.toString(Charsets.UTF_8))
+        }
         if (bytes.size == OTP_SIZE) {
             return ParseResult(emptyList(), looksLikeOtp = true)
         }
@@ -56,6 +69,25 @@ object WiiuKeyParser {
             return ParseResult(listOf(ParsedKey(key = bytes.toHex(), label = name)))
         }
         return parseText(bytes.toString(Charsets.UTF_8))
+    }
+
+    // Strict UTF-8 with no control characters besides tab and
+    // line endings (a leading BOM is fine): what key text looks
+    // like, and what otp.bin and binary keys do not.
+    private fun ByteArray.isText(): Boolean {
+        val text = try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(this))
+                .toString()
+        } catch (e: java.nio.charset.CharacterCodingException) {
+            return false
+        }
+        return text.all { ch ->
+            ch == '\t' || ch == '\n' || ch == '\r' ||
+                (ch.code >= 0x20 && ch.code != 0x7F) || ch == BOM_CHAR
+        }
     }
 
     private sealed interface LineResult {
@@ -111,7 +143,8 @@ object WiiuKeyParser {
     }
 
     private const val HEX = "0123456789abcdefABCDEF"
-    private val BOM = 0xFEFF.toChar().toString()
+    private val BOM = BOM_CHAR.toString()
+    private const val BOM_CHAR = 0xFEFF.toChar()
     private const val KEY_SIZE = 16
     private const val OTP_SIZE = 1024
 
