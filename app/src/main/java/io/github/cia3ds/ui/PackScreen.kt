@@ -781,6 +781,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     closePartSession(info)
                     return
                 }
+                // A landed part supersedes a bundle picked
+                // earlier in this batch, as a base landing does:
+                // left set, this part would sit in a slot the
+                // bundle-mode screen never renders, and clearing
+                // the bundle later would discard it unseen.
+                bundle = null
                 updateSlot.error = null
                 updateSlot.part = info
                 refreshEmptyDlcSlot()
@@ -794,13 +800,24 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // a fresh trailing selector follows it. A
                 // repeated DLC title lands the same way and the
                 // matcher refuses it as a duplicate, as before.
+                // The origin slot must still be listed: a base
+                // replacement earlier in this batch cleared
+                // dlcSlots while sparing this job, and landing in
+                // that orphaned slot would vanish off-screen --
+                // an unlisted origin falls through to the
+                // first-empty/new-slot path below.
                 val originDlc = slot.takeIf {
-                    it !== baseSlot && it !== updateSlot && it.part == null
+                    it !== baseSlot && it !== updateSlot &&
+                        it in dlcSlots && it.part == null
                 }
                 val dlcSlot = originDlc ?: dlcSlots.firstOrNull {
                     it.part == null && !it.loading
                 } ?: PackSlotState(nextSlotId++, R.string.pack_dlc_label)
                     .also { dlcSlots += it }
+                // The bundle supersede the Update branch states:
+                // a landed DLC is visible in collect mode, never
+                // trapped under a bundle picked earlier.
+                bundle = null
                 dlcSlot.error = null
                 dlcSlot.part = info
                 refreshEmptyDlcSlot()
