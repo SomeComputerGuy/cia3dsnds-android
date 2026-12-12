@@ -1725,7 +1725,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 packCancelReason = null
                 lastPackMode = request.mode
                 appendPackLogLine(
-                    appContext.getString(R.string.error_generic, msg),
+                    appContext.getString(R.string.error_could_not_start, msg),
                 )
                 request.output?.let { deleteOutputAsync(it) }
             }
@@ -1741,7 +1741,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // the wording goes into the log itself (once),
                 // never over it.
                 appendPackLogLine(
-                    appContext.getString(R.string.error_generic, msg),
+                    appContext.getString(R.string.error_could_not_start, msg),
                 )
                 request.output?.let { deleteOutputAsync(it) }
             }
@@ -1755,7 +1755,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         lastPackResult = null
         packCancelReason = null
         lastPackMode = request.mode
-        appendPackLogLine(appContext.getString(R.string.error_generic, msg))
+        appendPackLogLine(appContext.getString(R.string.error_could_not_start, msg))
         request.output?.let { deleteOutputAsync(it) }
     }
 
