@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -60,10 +61,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -1821,35 +1824,14 @@ fun DecryptScreen(state: DecryptUiState) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            singleFileError?.let { msg ->
-                Text(
-                    msg,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
             if (inputMode == InputMode.Zip) {
                 if (zipScanning) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-                if (!zipScanning && zipEntries.isEmpty() && zipSkippedWiiuNames.isEmpty()) {
-                    Text(
-                        stringResource(R.string.batch_zip_no_files),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
                 }
             }
             if (inputMode == InputMode.MultiPick) {
                 if (multiPickScanning) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-                if (!multiPickScanning && multiPickEntries.isEmpty()) {
-                    Text(
-                        stringResource(R.string.multi_pick_no_convertible),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
                 }
             }
 
@@ -1973,6 +1955,7 @@ fun DecryptScreen(state: DecryptUiState) {
                         title = entry.name,
                         subtitle = stringResource(R.string.multi_pick_verdict_unsettled),
                         icon = null,
+                        unsupported = true,
                         clear = ClearAction(
                             onClick = { state.removeMultiPickEntry(entry) },
                             enabled = tileClearEnabled,
@@ -1991,6 +1974,12 @@ fun DecryptScreen(state: DecryptUiState) {
                         ),
                         icon = null,
                         reserveIconSlot = false,
+                        unsupported = !skipped.isWiiu && !skipped.isZip,
+                        formatIconRes = if (skipped.isWiiu) {
+                            R.drawable.ic_wiiu_disc
+                        } else {
+                            null
+                        },
                         clear = ClearAction(
                             onClick = { state.removeMultiPickSkipped(skipped) },
                             enabled = tileClearEnabled,
@@ -2013,6 +2002,7 @@ fun DecryptScreen(state: DecryptUiState) {
                         subtitle = stringResource(R.string.wiiu_skipped_reason),
                         icon = null,
                         reserveIconSlot = false,
+                        formatIconRes = R.drawable.ic_wiiu_disc,
                     )
                 }
             }
@@ -2158,6 +2148,34 @@ fun DecryptScreen(state: DecryptUiState) {
 
             }
 
+            // Per-pick error and refusal messages sit at the
+            // bottom of the left block, never above the tiles.
+            singleFileError?.let { msg ->
+                Text(
+                    msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (inputMode == InputMode.Zip &&
+                !zipScanning && zipEntries.isEmpty() && zipSkippedWiiuNames.isEmpty()
+            ) {
+                Text(
+                    stringResource(R.string.batch_zip_no_files),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (inputMode == InputMode.MultiPick &&
+                !multiPickScanning && multiPickEntries.isEmpty()
+            ) {
+                Text(
+                    stringResource(R.string.multi_pick_no_convertible),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
             Box(modifier = Modifier.fillMaxWidth())
         }
         val statusLogContent: @Composable ColumnScope.() -> Unit = {
@@ -2230,10 +2248,12 @@ fun DecryptScreen(state: DecryptUiState) {
             val stopLabel = stringResource(R.string.stop_decrypting)
             val tapToStop = stringResource(R.string.tap_to_stop)
             // WUA chosen but the probe found no disc/title key
-            // match: the pill goes greyed with the setup label and
-            // the specific reason under it, yet stays tappable --
-            // a tap re-probes and runs the normal flow once the
-            // keys match (see onWiiuBlockedTap).
+            // match: the pill goes greyed with the setup label,
+            // yet stays tappable -- a tap re-probes and runs the
+            // normal flow once the keys match (see
+            // onWiiuBlockedTap). The specific reason is the
+            // card's short key line and its ? pop-up, not a
+            // second line under the pill.
             val wiiuBlocked = showWiiuRow && wiiuFormat == WiiuOp.Wua &&
                 wiiuInfo?.ready != true
             val pill: ProgressPillState = when {
@@ -2322,13 +2342,6 @@ fun DecryptScreen(state: DecryptUiState) {
             }
             Column(modifier = Modifier.fillMaxWidth()) {
                 ProgressPill(pill, modifier = Modifier.fillMaxWidth())
-                if (wiiuBlocked && wiiuInfo != null) {
-                    Text(
-                        text = wiiuBlockReason(wiiuInfo),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
                 state.wiiuKeyFeedback?.let { feedback ->
                     Text(
                         text = feedback,
@@ -2522,6 +2535,14 @@ private fun PreviewCard(
     reserveIconSlot: Boolean = true,
     filterQuality: FilterQuality = FilterQuality.Low,
     clear: ClearAction? = null,
+    // An unsupported (or unidentified) file's tile: a red X in
+    // the icon slot, at the game icons' size and place, instead
+    // of an empty slot.
+    unsupported: Boolean = false,
+    // A format icon for a tile with no game artwork (a skipped
+    // Wii U image in a multi-pick or a zip): the same slot at
+    // the same size.
+    formatIconRes: Int? = null,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -2536,7 +2557,7 @@ private fun PreviewCard(
             // The 3DS card always reserves the 48dp slot (spinner
             // while reading, empty when there is no icon); the NDS
             // card is text-only without a banner icon.
-            if (icon != null || reserveIconSlot) {
+            if (icon != null || reserveIconSlot || unsupported || formatIconRes != null) {
                 Box(
                     modifier = Modifier
                         .size(48.dp)
@@ -2552,6 +2573,20 @@ private fun PreviewCard(
                             contentDescription = null,
                             contentScale = ContentScale.Fit,
                             filterQuality = filterQuality,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else if (unsupported) {
+                        Icon(
+                            imageVector = Icons.Filled.Cancel,
+                            contentDescription = stringResource(R.string.unsupported_file),
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else if (formatIconRes != null) {
+                        Icon(
+                            painter = painterResource(formatIconRes),
+                            contentDescription = null,
+                            tint = Color.Unspecified,
                             modifier = Modifier.fillMaxSize(),
                         )
                     } else if (loading) {
@@ -2573,7 +2608,11 @@ private fun PreviewCard(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        // The unsupported reason is longer than a
+                        // narrow tile is wide: let it wrap whole
+                        // to two lines instead of ellipsising
+                        // mid-word.
+                        maxLines = if (unsupported) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -2648,31 +2687,48 @@ private fun NdsPreviewCard(info: NdsInfo, clear: ClearAction) {
 }
 
 // The specific "why not" line for a Wii U probe with no key match,
-// shared by the card's key-status line and the greyed run button's
-// reason line. The title-key wording does not claim the keys are
-// wrong for sure: a corrupt GM partition fails the same trial, so
-// no key would match it either.
+// shown short on the card; the detail behind it (which disc or
+// title, what to do) is the ? pop-up's wiiuBlockDetail below. The
+// title-key wording does not claim the keys are wrong for sure: a
+// corrupt GM partition fails the same trial, so no key would match
+// it either.
 @Composable
 private fun wiiuBlockReason(info: WiiuInfo): String = when {
     info.ready -> stringResource(R.string.wiiu_key_status_ready)
-    info.discKeyIndex < 0 -> stringResource(
-        R.string.wiiu_no_disc_key,
-        info.productCode.ifBlank { "?" },
+    info.discKeyIndex < 0 -> stringResource(R.string.wiiu_no_disc_key)
+    else -> stringResource(R.string.wiiu_no_title_key)
+}
+
+@Composable
+private fun wiiuBlockDetail(info: WiiuInfo): List<String> = when {
+    info.ready -> listOf(stringResource(R.string.wiiu_key_status_ready))
+    info.discKeyIndex < 0 -> listOf(
+        stringResource(
+            R.string.wiiu_no_disc_key_detail,
+            info.productCode.ifBlank { "?" },
+        ),
+        stringResource(R.string.wiiu_help_add_disc_keys),
     )
-    else -> stringResource(
-        R.string.wiiu_no_title_key,
-        info.titles.firstOrNull { it.keySource == WiiuKeySource.None }?.titleId
-            ?.ifBlank { null }
-            ?: info.productCode.ifBlank { "?" },
+    else -> listOf(
+        stringResource(
+            R.string.wiiu_no_title_key_detail,
+            info.titles.firstOrNull { it.keySource == WiiuKeySource.None }?.titleId
+                ?.ifBlank { null }
+                ?: info.productCode.ifBlank { "?" },
+        ),
+        stringResource(R.string.wiiu_help_corrupt),
+        stringResource(R.string.wiiu_help_add_title_keys),
     )
 }
 
 // The Wii U twin of the preview cards: the same surface-variant
-// card, with the disc icon (when the probe could read one), the
-// title name or product code as its heading, and one line per fact
-// the probe settled without keys (tier 0) or with them (tiers 1-2).
-// A failed probe shows the file name and the failure line; the
-// unsettled/retry treatment below the card is that failure's too.
+// card and 48dp icon slot (the disc icon when the probe could
+// read one, a disc icon when it could not, a red X when the file
+// is not a Wii U image at all), the title name or product code as
+// its heading, one subtitle line, one fact line, and the short
+// key-status line whose ? explains a missing key. A failed probe
+// keeps the file name and the short unsupported line; the retry
+// below the card is that failure's too.
 @Composable
 private fun WiiuPreviewCard(
     info: WiiuInfo?,
@@ -2682,6 +2738,7 @@ private fun WiiuPreviewCard(
     selectedOp: WiiuOp,
 ) {
     val icon = remember(info?.iconBytes) { info?.iconBytes?.let { decodeWiiuIcon(it) } }
+    var showKeysHelp by remember { mutableStateOf(false) }
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
@@ -2692,22 +2749,36 @@ private fun WiiuPreviewCard(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (icon != null) {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(8.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(8.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (icon != null) {
                     Image(
                         bitmap = icon.asImageBitmap(),
                         contentDescription = null,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize(),
                     )
+                } else if (failed && info == null) {
+                    Icon(
+                        imageVector = Icons.Filled.Cancel,
+                        contentDescription = stringResource(R.string.unsupported_file),
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else if (info != null) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_wiiu_disc),
+                        contentDescription = null,
+                        tint = Color.Unspecified,
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 }
-                Spacer(Modifier.width(12.dp))
             }
+            Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 val heading = info?.titles?.firstOrNull()
                     ?.let { it.name.ifBlank { it.shortName } }
@@ -2724,13 +2795,15 @@ private fun WiiuPreviewCard(
                 if (info == null) {
                     if (failed) {
                         Text(
-                            text = stringResource(R.string.wiiu_probe_failed),
+                            text = stringResource(R.string.wiiu_not_supported),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 } else {
-                    val formatLine = when (info.container) {
+                    val formatPart = when (info.container) {
                         WiiuContainer.Wux -> {
                             val pct = if (info.imageSize > 0) {
                                 info.fileSize * 1000 / info.imageSize
@@ -2745,63 +2818,69 @@ private fun WiiuPreviewCard(
                         WiiuContainer.Wud -> "WUD"
                         WiiuContainer.Unknown -> ""
                     }
-                    Text(
-                        text = formatLine,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (info.imageSize > 0) {
-                        Text(
-                            text = stringResource(
-                                R.string.wiiu_image_size,
-                                formatBytes(info.imageSize),
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
                     val productLine = buildList {
                         info.productCode.ifBlank { null }?.let { add(it) }
                         info.regionHint.ifBlank { null }?.let { add(it) }
                     }.joinToString("  ·  ")
-                    if (productLine.isNotEmpty()) {
+                    // One subtitle line that fits: the product
+                    // code and region identify the disc; the
+                    // container and its size facts sit on the
+                    // fact line below.
+                    val subtitle = productLine.ifEmpty { formatPart }
+                    if (subtitle.isNotEmpty()) {
                         Text(
-                            text = productLine,
+                            text = subtitle,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    info.titles.forEach { title ->
-                        if (title.titleId.isNotBlank()) {
-                            Text(
-                                text = "${title.titleId} · v${title.version}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                    val factLine = buildList {
+                        if (formatPart.isNotEmpty()) add(formatPart)
+                        if (info.container == WiiuContainer.Wud && info.imageSize > 0) {
+                            add(formatBytes(info.imageSize))
                         }
+                        info.titles.forEach { title ->
+                            if (title.titleId.isNotBlank()) {
+                                add("${title.titleId} · v${title.version}")
+                            }
+                        }
+                    }.joinToString("  ·  ")
+                    if (factLine.isNotEmpty()) {
+                        Text(
+                            text = factLine,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     // The key line is an error only for the blocked
                     // WUA run: on a keyless format (WUX/WUD) no key is
                     // needed, so the same words stay informational.
-                    Text(
-                        text = wiiuBlockReason(info),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (!info.ready && selectedOp == WiiuOp.Wua) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    // Its ? pop-up carries the detail (see
+                    // wiiuBlockDetail).
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = wiiuBlockReason(info),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (!info.ready && selectedOp == WiiuOp.Wua) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (!info.ready) {
+                            HelpButton(
+                                contentDescription = stringResource(R.string.wiiu_keys_screen_title),
+                                onClick = { showKeysHelp = true },
+                            )
+                        }
+                    }
                 }
             }
             IconButton(onClick = clear.onClick, enabled = clear.enabled) {
@@ -2811,6 +2890,13 @@ private fun WiiuPreviewCard(
                 )
             }
         }
+    }
+    if (showKeysHelp && info != null) {
+        HelpDialog(
+            title = stringResource(R.string.wiiu_keys_screen_title),
+            help = wiiuBlockDetail(info),
+            onDismiss = { showKeysHelp = false },
+        )
     }
 }
 
@@ -2960,6 +3046,38 @@ private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes:
 
 private const val TAG = "cia3ds-ui"
 
+// The ? help button every help row shares: the outlined-?
+// icon at 20.dp inside a standard IconButton (its 48.dp touch
+// target), labelled for accessibility by the caller.
+@Composable
+internal fun HelpButton(contentDescription: String, onClick: () -> Unit) {
+    IconButton(onClick = onClick) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
+            contentDescription = contentDescription,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+// The dialog every ? opens: its title, one paragraph per help
+// line, and the usual OK dismiss.
+@Composable
+internal fun HelpDialog(title: String, help: List<String>, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(android.R.string.ok)) }
+        },
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                help.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            }
+        },
+    )
+}
+
 // An output-format heading with a help button at its right edge: the
 // per-format explanations live in a dialog instead of under the chips.
 @Composable
@@ -2974,26 +3092,16 @@ private fun FormatHeader(label: String, help: List<String>) {
             style = MaterialTheme.typography.labelLarge,
             modifier = Modifier.weight(1f),
         )
-        IconButton(onClick = { showHelp = true }, modifier = Modifier.size(32.dp)) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
-                contentDescription = stringResource(R.string.format_help),
-                modifier = Modifier.size(20.dp),
-            )
-        }
+        HelpButton(
+            contentDescription = stringResource(R.string.format_help),
+            onClick = { showHelp = true },
+        )
     }
     if (showHelp) {
-        AlertDialog(
-            onDismissRequest = { showHelp = false },
-            confirmButton = {
-                TextButton(onClick = { showHelp = false }) { Text(stringResource(android.R.string.ok)) }
-            },
-            title = { Text(label) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    help.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
-                }
-            },
+        HelpDialog(
+            title = label,
+            help = help,
+            onDismiss = { showHelp = false },
         )
     }
 }

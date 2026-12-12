@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Disc icon for a Wii U image tile with no disc artwork: a plain
+     disc in the rc3 file-icon blue. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <path
+        android:fillColor="#FF0F78B4"
+        android:pathData="M24,2C36.15,2 46,11.85 46,24C46,36.15 36.15,46 24,46C11.85,46 2,36.15 2,24C2,11.85 11.85,2 24,2Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M24,17C27.87,17 31,20.13 31,24C31,27.87 27.87,31 24,31C20.13,31 17,27.87 17,24C17,20.13 20.13,17 24,17Z" />
+</vector>
