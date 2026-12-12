@@ -196,11 +196,17 @@ SniffedInput sniff_extracted_srl_fd(
 /* Stages fd to dest (which must be writable), reporting the copy's
  * raw 0..100 percentage to progress when the total is known and
  * polling cancelled between chunks. The total is the fd's regular
- * size when it has one; for a non-regular fd total_hint (the size
- * Kotlin's provider reported, 0 when unknown) is the progress
- * denominator instead, and with neither the copy reports no
- * percentage at all -- progress is simply never called, which is
- * the honest outcome for a stream of unknown length. Returns 0 on
+ * size when it has one (which is also the count the copy verifies
+ * against); for a non-regular fd total_hint (the size Kotlin's
+ * provider reported, 0 when unknown) is both the progress
+ * denominator and the expected count, so a provider that ends its
+ * stream early -- or runs past the size it reported -- fails the
+ * staging as a read error instead of staging a truncated (or
+ * over-long) file that downstream size checks, taken from the
+ * staged file itself, would happily certify. With neither, the copy
+ * reports no percentage at all -- progress is simply never called,
+ * which is the honest outcome for a stream of unknown length -- and
+ * only the staging cap in copy_file.h bounds it. Returns 0 on
  * success, 13 when cancelled and 22 on IO error (already logged
  * through sink). */
 int stage_fd_to_path(int fd, const std::string &dest, const Log &sink,
@@ -211,7 +217,7 @@ int stage_fd_to_path(int fd, const std::string &dest, const Log &sink,
     opts.progress = progress;
     opts.cancelled = cancelled;
     CopyOutcome out;
-    if (!copy_fd_to_path(fd, dest, out, opts, total_hint)) {
+    if (!copy_fd_to_path(fd, dest, out, opts, total_hint, total_hint)) {
         if (!out.cancelled) {
             emit_copy_error(sink, "staging input to the working file",
                             out, false);
@@ -811,9 +817,17 @@ static jint process_nds_impl(
      * it reported none; a non-positive hint is unknown): fstat gives
      * no total for a pipe, so the hint is the staging leg's progress
      * denominator when present, and with no hint the leg reports no
-     * percentage during the copy (see leg_progress). The hint is
-     * progress-only -- copy_file.h never verifies the streamed byte
-     * count against it. */
+     * percentage during the copy (see leg_progress). stage_fd_to_path
+     * also verifies the streamed count against the hint when one is
+     * known: a provider that ends early past every header-declared
+     * area would otherwise stage a short file the staged sniff
+     * certifies at its own (short) size, and the truncated output
+     * would ship as success. A hint that drifted from the bytes the
+     * provider now serves therefore fails the staging as a read
+     * error (re-pick the input) rather than truncating silently --
+     * the same trade the regular-fd path already makes against its
+     * fstat size. With no hint the count stays unverified and only
+     * the staging cap bounds the copy. */
     std::string staged_input;
     if (!regular) {
         staged_input = work + "/input.bin";
@@ -847,7 +861,6 @@ static jint process_nds_impl(
     }
 
     std::string staged;
-    bool direct_copy = false;
     if (is_twl) {
         /* Pipe-backed input was already staged above (progress up to
          * 40): extraction starts at that ceiling instead of jumping
@@ -898,38 +911,16 @@ static jint process_nds_impl(
                    meta.title_version.empty() ? "0" : meta.title_version.c_str());
     } else if (!staged_input.empty()) {
         staged = staged_input;
-    } else if ((int)ops == 0) {
-        /* No transform requested, so no writable mutation target is
-         * needed: every write in the core is ops-gated (secure and
-         * modcrypt decrypt, trim, the header-CRC fix), and at ops 0
-         * the staged copy would only be copied again to the output.
-         * Copy the input fd straight to the output fd below instead,
-         * after the one ops-agnostic core check (a file shorter than
-         * the used size its header claims, 23) applied from the
-         * re-sniffed info. The re-sniff is the staged path's
-         * discipline without the staging copy: a provider rewrite
-         * between the opening sniff read and this second read must
-         * not be certified by the first header, so the info the log
-         * and META lines below describe is this read's, and a kind
-         * change (a TWL CIA appearing under the job) fails as an IO
-         * error exactly as a staged copy settling as TWL does. The
-         * post-copy re-sniff below closes the remaining window, the
-         * copy itself. The
-         * sniffs are pread only, so the fd offset is where the copy
-         * below starts reading. */
-        SniffedInput in = sniff_input_fd((int)inFd, 0, cancelled);
-        if (in.kind == InputKind::Twl) {
-            sink.emit("ERR: the re-sniffed input does not match the "
-                      "sniffed input");
-            return 22;
-        }
-        if (int rc = reject_input_kind(sink, in.kind, false, in.io_errno);
-            rc != 0) {
-            return rc;
-        }
-        info = in.info;
-        direct_copy = true;
     } else {
+        /* Every op set stages, ops 0 included: the output is copied
+         * from the staged snapshot the re-sniff below judged, never
+         * streamed straight from the provider fd, where a same-size
+         * rewrite during the copy could splice old and new bodies
+         * under a header verdict neither half was checked against
+         * (the post-copy re-sniff that used to guard the direct copy
+         * compared header fields only). The core at ops 0 mutates
+         * nothing and runs the same completeness and staged-size
+         * checks, so the pass-through stays byte-faithful. */
         staged = work + "/input.nds";
         progress.post(5, "Staging input");
         int src = stage_fd_to_path((int)inFd, staged, sink,
@@ -985,29 +976,17 @@ static jint process_nds_impl(
                (unsigned long long)info.file_size);
 
     auto core_log = [&](const std::string &line) { sink.emit(line); };
-    if (direct_copy) {
-        /* The core's ops-agnostic truncated-dump check, from the
-         * re-sniffed info in hand. */
-        if (int rc = nds_check_complete(info, core_log); rc != 0) {
-            return rc;
-        }
-        if (cancelled()) {
-            sink.emit("Cancelled by user.");
-            return 13;
-        }
-    } else {
-        auto core_progress = [&](int pct) {
-            progress.post(45 + pct * 40 / 100, "Processing");
-        };
-        int rc = nds_process_staged(staged.c_str(), (int)ops, info,
-                                    core_log, core_progress, cancelled);
-        if (rc == 13) {
-            sink.emit("Cancelled by user.");
-            return 13;
-        }
-        if (rc != 0) {
-            return rc;
-        }
+    auto core_progress = [&](int pct) {
+        progress.post(45 + pct * 40 / 100, "Processing");
+    };
+    int crc = nds_process_staged(staged.c_str(), (int)ops, info,
+                                core_log, core_progress, cancelled);
+    if (crc == 13) {
+        sink.emit("Cancelled by user.");
+        return 13;
+    }
+    if (crc != 0) {
+        return crc;
     }
 
     sink.emitf("META: family=%s", info.family.c_str());
@@ -1024,13 +1003,11 @@ static jint process_nds_impl(
     save_opts.flush = true;
     save_opts.progress = saving_progress;
     save_opts.cancelled = cancelled;
-    /* The direct ops-0 copy streams the input fd itself; every
-     * other path copies the processed staged file. */
-    bool saved = direct_copy
-                     ? copy_fd_to_fd((int)inFd, (int)outFd, save_out,
-                                     save_opts)
-                     : copy_path_to_fd(staged, (int)outFd, save_out,
-                                       save_opts);
+    /* Every path copies the processed staged file: the output holds
+     * exactly the bytes the staged re-sniff judged and the core
+     * processed, verified against the staged size by the copy
+     * helper, never a second streaming read of the provider fd. */
+    bool saved = copy_path_to_fd(staged, (int)outFd, save_out, save_opts);
     if (!saved) {
         if (save_out.cancelled) {
             sink.emit("Cancelled by user.");
@@ -1038,66 +1015,6 @@ static jint process_nds_impl(
         }
         emit_copy_error(sink, "writing the output", save_out, true);
         return 22;
-    }
-    /* The direct copy's own size expectation is the re-sniffed
-     * file size: the copy helper verifies against the size it
-     * fstats at copy time, so a provider truncation between the
-     * re-sniff and the copy (including one leaving the helper no
-     * size to verify against at all) is caught here instead of
-     * shipping a short output under the re-sniffed verdict. */
-    if (direct_copy && save_out.copied != info.file_size) {
-        sink.emitf("ERR: input changed size while copying "
-                   "(%llu bytes copied, re-sniffed size %llu)",
-                   (unsigned long long)save_out.copied,
-                   (unsigned long long)info.file_size);
-        return 23;
-    }
-    if (direct_copy) {
-        /* The copy itself is the long window the pre-copy re-sniff
-         * cannot close: a same-size rewrite during the copy (a cloud
-         * provider re-materializing the file mid-job, the scenario
-         * the staged branch above treats as real) passes the
-         * byte-count check while the output holds torn or wholesale
-         * replaced bytes under the pre-rewrite verdict -- a
-         * replacement header claiming a used size past EOF, which
-         * check_complete would refuse on the new bytes, still
-         * succeeding. Re-sniff the input fd now (pread, wants=0,
-         * exactly the pre-copy re-sniff's mask) and compare the
-         * identity fields the verdict was issued on: the
-         * family/title/gamecode the log and META lines report, the
-         * file/used/trim sizes check_complete judged, and the
-         * secure state and unitcode behind them. A mismatch -- or a
-         * re-sniff settling as Twl/NotRom/Truncated -- is the
-         * input changing while copying: rc 23, and Kotlin deletes
-         * the .part output on failure. An IoError is not a changed
-         * input but an unreadable one (the provider fd died in the
-         * gap after a verified-size copy): it routes through
-         * reject_input_kind like every other process edge, rc 22
-         * with the sniff's errno, instead of blaming the change.
-         * A cancelled re-sniff returns
-         * 13 like every other leg. Every other path checks the bytes
-         * it processes (the staged re-sniff, the extracted SRL, the
-         * core's header snapshot); this closes the direct copy the
-         * same way. */
-        SniffedInput in = sniff_input_fd((int)inFd, 0, cancelled);
-        if (in.kind == InputKind::Cancelled || cancelled()) {
-            sink.emit("Cancelled by user.");
-            return 13;
-        }
-        if (in.kind == InputKind::IoError) {
-            return reject_input_kind(sink, in.kind, false, in.io_errno);
-        }
-        const NdsInfo &now = in.info;
-        if (in.kind != InputKind::Rom || now.family != info.family ||
-            now.title != info.title || now.gamecode != info.gamecode ||
-            now.file_size != info.file_size ||
-            now.used_size != info.used_size ||
-            now.trim_size != info.trim_size || now.secure != info.secure ||
-            now.unitcode != info.unitcode) {
-            sink.emit("ERR: input changed while copying (the input no "
-                      "longer sniffs as the copied ROM)");
-            return 23;
-        }
     }
 
     progress.post(100, "Done");
