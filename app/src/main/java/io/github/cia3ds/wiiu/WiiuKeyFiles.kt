@@ -1,5 +1,7 @@
 package io.github.cia3ds.wiiu
 
+import io.github.cia3ds.util.StreamTooLargeException
+import io.github.cia3ds.util.readBytesCapped
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
