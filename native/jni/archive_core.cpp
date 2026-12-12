@@ -499,9 +499,10 @@ bool entry_is_dropped(struct archive_entry *entry) {
 }
 
 /* The leaf's last 255 bytes (after the last '/' or '\'), snapped
- * to a UTF-8 character boundary: the term the retained-name
- * budget keeps past its limit, and the whole of a dropped name
- * the scan retains (the caller sanitises to the same leaf). */
+ * to a UTF-8 character boundary: the whole of a dropped name the
+ * scan retains (the caller sanitises to the same leaf). Counted
+ * entries past the name budget keep leaf_capped_255 below
+ * instead. */
 std::string leaf_tail_255(const std::string &name) {
     size_t slash = name.find_last_of("/\\");
     std::string tail = slash == std::string::npos
@@ -518,6 +519,49 @@ std::string leaf_tail_255(const std::string &name) {
         if (start > 0) tail.erase(0, start);
     }
     return tail;
+}
+
+/* The leaf capped at 255 bytes in the caller's sanitiser form
+ * (util/FileNames.kt sanitizeArchiveEntryName): the stem's first
+ * bytes beside the extension, the excess off the stem's end, and
+ * an extension filling the cap takes the whole leaf's first 255
+ * bytes -- never the leaf's last 255 bytes above. The
+ * retained-name budget keeps this form past its limit so the
+ * scanned name and the extracted name (the full name through the
+ * same sanitiser) cap identically and the caller's
+ * expected-name check agrees. A cut never splits a UTF-8
+ * character: a trailing sequence the cut broke is dropped. */
+std::string leaf_capped_255(const std::string &name) {
+    size_t slash = name.find_last_of("/\\");
+    std::string leaf = slash == std::string::npos
+                           ? name
+                           : name.substr(slash + 1);
+    if (leaf.size() <= 255) return leaf;
+    auto unsplit = [](std::string part) {
+        size_t i = part.size();
+        while (i > 0 && ((unsigned char)part[i - 1] & 0xC0) == 0x80)
+            --i;
+        if (i == 0) return std::string();
+        unsigned char lead = (unsigned char)part[i - 1];
+        size_t want = (lead & 0x80) == 0 ? 1
+                      : (lead & 0xE0) == 0xC0 ? 2
+                      : (lead & 0xF0) == 0xE0 ? 3
+                      : (lead & 0xF8) == 0xF0 ? 4 : 1;
+        if (i - 1 + want > part.size()) part.resize(i - 1);
+        return part;
+    };
+    size_t dot = leaf.rfind('.');
+    if (dot != std::string::npos && dot > 0) {
+        std::string ext = leaf.substr(dot);
+        if (ext.size() < 255) {
+            std::string stem = leaf.substr(0, dot);
+            if (stem.size() > 255 - ext.size())
+                stem.resize(255 - ext.size());
+            return unsplit(std::move(stem)) + ext;
+        }
+    }
+    leaf.resize(255);
+    return unsplit(std::move(leaf));
 }
 
 bool entry_is_encrypted(struct archive_entry *entry) {
@@ -646,6 +690,22 @@ bool fd_seekable(int fd) {
     return fstat(fd, &st) == 0 && S_ISREG(st.st_mode) != 0;
 }
 
+/* Whether advancing past a sized entry's unread remainder must
+ * inflate it: on a stacked filter or a non-seekable source
+ * libarchive cannot seek past the data, and the 7zip and RAR5
+ * format readers decode-and-discard the remainder inside the
+ * reader itself (7zip's skip_stream past folder 0, RAR5's solid
+ * skip extracting to dispose) whatever the source -- an
+ * unfiltered seekable skip in any other format is a bare seek
+ * and charges nothing. The scan charges the declared remainder
+ * where this holds, before the advance inflates it. */
+bool remainder_must_be_inflated(OpenedArchive &opened,
+                                const std::string &format) {
+    return archive_filter_count(opened.a) > 1 ||
+           !opened.source.seekable || format == "7-Zip" ||
+           format == "RAR5";
+}
+
 }  // namespace
 
 ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
@@ -700,19 +760,20 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
             /* Hardlinks and symlink/other non-regular entries are
              * not counted (extract indexes counted entries only,
              * so the indexes stay aligned), but their names are
-             * retained -- leaf tail only, like a budget-spent
-             * entry name -- so the caller can name them as
-             * skipped instead of listing fewer files than the
-             * archive holds. A nameless drop names nothing. */
+             * retained -- leaf tail only -- so the caller can
+             * name them as skipped instead of listing fewer
+             * files than the archive holds. A nameless drop
+             * names nothing. */
             if (entry_is_dropped(entry)) {
                 std::string name = leaf_tail_255(
                     entry_name(entry, out.format == "raw"));
                 if (!name.empty()) droppedNames.push_back(std::move(name));
             }
             /* A dropped entry carrying a payload the next-header
-             * advance must inflate through (a stacked filter or a
-             * non-seekable source, as for counted entries below)
-             * is read through here and charged to the same
+             * advance must inflate through (see
+             * remainder_must_be_inflated: a stacked filter, a
+             * non-seekable source, or the 7zip/RAR5 readers) is
+             * read through here and charged to the same
              * aggregate budget, chunk by chunk: entries with no
              * payload (the ordinary link/directory shapes) read
              * 0 at once and charge nothing. */
@@ -720,8 +781,7 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                 int64_t droppedDeclared =
                     (int64_t)archive_entry_size(entry);
                 if (droppedDeclared > 0 &&
-                    (archive_filter_count(opened.a) > 1 ||
-                     !opened.source.seekable)) {
+                    remainder_must_be_inflated(opened, out.format)) {
                     for (;;) {
                         la_ssize_t n = archive_read_data(
                             opened.a, chunk.data(), chunk.size());
@@ -756,20 +816,23 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
         /* Aggregate retention budget for names, mirroring the prefix
          * budget below: an entry keeps its whole name only when it
          * fits what remains of maxRetainedNameBytes across the
-         * scan; past that it keeps only its leaf's last 255 bytes
-         * (after the last '/' or '\'), enough for the extension and
-         * the caller's 255-byte sanitised leaf, so ordinary archives
-         * keep exact names while a hostile index (10,000 entries
-         * with ~4 KiB pax names) cannot hold ~40 MiB of names here,
-         * to be copied again across JNI before the caller cuts each
-         * to 255 bytes. */
+         * scan; past that it keeps only its leaf capped at 255
+         * bytes in the caller's sanitiser form (see
+         * leaf_capped_255: stem first bytes plus extension, as the
+         * sanitiser caps the extracted full name, so the scanned
+         * and extracted names agree), enough for the extension
+         * and the caller's 255-byte sanitised leaf, so ordinary
+         * archives keep exact names while a hostile index (10,000
+         * entries with ~4 KiB pax names) cannot hold ~40 MiB of
+         * names here, to be copied again across JNI before the
+         * caller cuts each to 255 bytes. */
         {
             uint64_t remainingName =
                 limits.maxRetainedNameBytes > retainedNameBytes
                     ? limits.maxRetainedNameBytes - retainedNameBytes
                     : 0;
             if ((uint64_t)info.name.size() > remainingName) {
-                info.name = leaf_tail_255(info.name);
+                info.name = leaf_capped_255(info.name);
             }
             retainedNameBytes += info.name.size();
         }
@@ -899,24 +962,22 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
             countedThisEntry = counted;
         }
         /* Charge the part of this entry the scan skips over
-         * without reading: on a stacked filter or a
-         * non-seekable source libarchive cannot seek past a
-         * sized entry's data, so its next-header advance
-         * inflates the remainder (a tar.gz skip reads-and-
-         * discards through the gzip filter, which registers no
-         * skip/seek). Charging the declared remainder here,
-         * before that advance, bounds the inflated total by
-         * the budget exactly as the counted reads above do;
+         * without reading: where the next-header advance must
+         * inflate the remainder (see remainder_must_be_inflated:
+         * a stacked filter, a non-seekable source, or the
+         * 7zip/RAR5 format readers, whose solid skips decode
+         * inside the reader), charging the declared remainder
+         * here, before that advance, bounds the inflated total
+         * by the budget exactly as the counted reads above do;
          * the crossing entry is refused before libarchive
-         * inflates it at all. An unfiltered seekable skip is a
-         * bare seek and charges nothing, as before, and a
-         * sizeless entry was counted whole above (remainder
-         * 0). totalCounted never passes the budget (every
-         * charge refuses first), so the subtraction form
+         * inflates it at all. An unfiltered seekable skip in any
+         * other format is a bare seek and charges nothing, as
+         * before, and a sizeless entry was counted whole above
+         * (remainder 0). totalCounted never passes the budget
+         * (every charge refuses first), so the subtraction form
          * cannot underflow. */
         if (sizeSet && declared >= 0 &&
-            (archive_filter_count(opened.a) > 1 ||
-             !opened.source.seekable)) {
+            remainder_must_be_inflated(opened, out.format)) {
             uint64_t remainder =
                 (uint64_t)declared > countedThisEntry
                     ? (uint64_t)declared - countedThisEntry

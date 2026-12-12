@@ -48,14 +48,15 @@ struct ArchiveLimits {
     /* Aggregate decompressed bytes one scan may read through
      * (counted entries and kept prefixes, across every entry):
      * past it the scan refuses ENTRY_TOO_LARGE. A skipped
-     * remainder the next-header advance must inflate through (a
-     * stacked filter, or a non-seekable source) charges its
-     * declared size here too, before the advance; an
-     * unfiltered seekable skip charges nothing. The scan-only
-     * twin of maxEntryBytes, so a bomb of many small entries
-     * cannot burn unbounded pick-time CPU one under-cap entry at
-     * a time. Extract reads one entry under maxEntryBytes alone
-     * and ignores this field. */
+     * remainder the next-header advance must inflate through
+     * (a stacked filter, a non-seekable source, or the 7zip /
+     * RAR5 format readers, which decode-and-discard inside the
+     * reader) charges its declared size here too, before the
+     * advance; any other unfiltered seekable skip charges
+     * nothing. The scan-only twin of maxEntryBytes, so a bomb of
+     * many small entries cannot burn unbounded pick-time CPU one
+     * under-cap entry at a time. Extract reads one entry under
+     * maxEntryBytes alone and ignores this field. */
     uint64_t maxTotalBytes;
     /* Aggregate bytes of entry prefixes retained across one scan.
      * An entry keeps its prefix only when the full ask fits the
@@ -66,10 +67,11 @@ struct ArchiveLimits {
     /* Aggregate bytes of entry names retained across one scan,
      * mirroring the prefix budget. An entry keeps its whole
      * (per-entry-capped) name only when it fits the remaining
-     * budget; past it the entry keeps only the last 255 bytes of
-     * its leaf (after the last '/'), which carries the extension
-     * the name checks read and fits the sanitised 255-byte leaf
-     * the caller keeps. 0 retains only those leaf tails. */
+     * budget; past it the entry keeps only its leaf capped at
+     * 255 bytes in the caller's sanitiser form (stem first bytes
+     * plus extension, the form the caller sanitises the
+     * extracted full name to, so scanned and extracted names
+     * agree). 0 retains only those capped leaves. */
     uint64_t maxRetainedNameBytes;
 };
 
