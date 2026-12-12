@@ -444,4 +444,73 @@ class BatchLogTest {
         applyRead(mirror, finalRead)
         assertEquals(visible(log), mirror)
     }
+
+    @Test
+    fun controlCharactersInNamesAreEscapedInStoredLines() {
+        // A CR/LF-carrying name must not forge extra panel lines:
+        // titles, appended lines and finish summary lines are
+        // escaped at the BatchLog store (CR/LF as backslash-r /
+        // backslash-n, other controls as '?', tab kept).
+        val log = BatchLog(listOf("H"), maxLinesPerItem = 10)
+        log.beginItem(0, 1, "a\nb\rc\u0001d\te.cia")
+        log.append("x\ny")
+        val summary = log.finish(
+            listOf(BatchResult("a\nb.cia", DecryptResult.Failure("boom\nnow"))),
+            { _, _, _ -> "done" },
+            alreadyDecryptedWord = { "already decrypted" },
+            cancelledWord = { "cancelled" },
+        )
+        assertEquals(listOf("", "done", "a\\nb.cia: boom\\nnow"), summary)
+        assertEquals(
+            listOf(
+                "H", "== 1/1 a\\nb\\rc?d\te.cia ==", "x\\ny",
+                "", "done", "a\\nb.cia: boom\\nnow",
+            ),
+            visible(log),
+        )
+    }
+
+    @Test
+    fun oldestClosedBodiesAreEvictedPastTheTotalCap() {
+        // Bodies past maxTotalBodyLines evict oldest-closed-first,
+        // whole, behind one placeholder line; titles and the open
+        // section stay, and a cursor caught up before the eviction
+        // keeps slicing the remainder without resyncing.
+        val log = BatchLog(
+            listOf("H"), maxLinesPerItem = 10, maxTotalBodyLines = 6,
+        )
+        val mirror = mutableListOf<String>()
+        log.beginItem(0, 3, "a")
+        log.append("a1")
+        log.append("a2")
+        var read = log.readFrom(0)
+        applyRead(mirror, read)
+        log.beginItem(1, 3, "b")
+        log.append("b1")
+        log.append("b2")
+        log.append("b3")
+        log.beginItem(2, 3, "c")
+        log.append("c1")
+        log.append("c2")
+        log.append("c3")
+        // Stored bodies: a=2, b=3, c=3 (8 > 6): appending past
+        // the cap evicts a's closed body whole (placeholder,
+        // stored drops by one), then b's on the next append.
+        val all = visible(log)
+        assertEquals("H", all[0])
+        assertEquals("... 2 lines evicted", log.bodyFrom(0, 0).lines.single())
+        assertEquals(2, log.bodyFrom(0, 0).offset)
+        assertEquals("... 3 lines evicted", log.bodyFrom(1, 0).lines.single())
+        assertEquals(3, log.bodyFrom(1, 0).offset)
+        assertEquals(listOf("c1", "c2", "c3"), log.bodyFrom(2, 0).lines)
+        // A fresh (resync) mirror lands on the degraded log.
+        mirror.clear()
+        read = log.readFrom(-1)
+        applyRead(mirror, read)
+        assertEquals(all, mirror)
+        // The pre-eviction cursor (at the end of a's body, 4)
+        // still maps: the slice is everything stored after it.
+        val tail = log.readFrom(4)
+        assertFalse(tail.resynced)
+    }
 }

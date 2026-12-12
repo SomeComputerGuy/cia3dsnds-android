@@ -236,7 +236,10 @@ private fun reserveBatchOutputName(
 // A grouped subdirectory created here is deleted again when prep
 // stops early (cancel at the loop's ensureActive, losing the
 // scope, or any failure), or when it ends up reserving nothing
-// (every entry unsettled or a decided no-op).
+// (every entry unsettled or a decided no-op). Reserved items
+// carry its uri (BatchItem.createdDirUri) so the caller's
+// abandonment cleanup deletes it too when no job ever
+// dispatches them (deleteBatchOutputs).
 
 suspend fun buildBatchItemsForArchive(
     ctx: Context,
@@ -272,6 +275,7 @@ suspend fun buildBatchItemsForArchive(
         output: Uri?,
         outputName: String? = null,
         outputDirUri: Uri? = null,
+        createdDirUri: Uri? = null,
         prepFailure: DecryptResult.Failure? = null,
     ): BatchItem = BatchItem(
         source = BatchSource.ArchiveEntry(
@@ -281,6 +285,7 @@ suspend fun buildBatchItemsForArchive(
         output = output,
         outputName = outputName,
         outputDirUri = outputDirUri,
+        createdDirUri = createdDirUri,
         displayName = "$archiveName / ${entry.name.substringAfterLast('/')}",
         inputSizeBytes = entry.size,
         verdict = verdict,
@@ -449,6 +454,12 @@ suspend fun buildBatchItemsForArchive(
                     output = null,
                     outputName = reservedName,
                     outputDirUri = targetDir.uri,
+                    // The grouped folder when prep created it
+                    // (null when it reused one): the caller's
+                    // abandonment cleanup takes the still-empty
+                    // folder back with the undispatched items
+                    // (deleteBatchOutputs).
+                    createdDirUri = createdDir?.uri,
                 ),
             )
         }
@@ -631,10 +642,14 @@ private fun deleteCreatedGroupedFolder(ctx: Context, dir: DocumentFile) {
 
 // Deletes the pre-created outputs of items that will not be
 // dispatched (prep superseded by a newer input, or the foreground
-// service refusing to start). A deferred batch item created
+// service refusing to start), and the grouped folder prep
+// created for them (BatchItem.createdDirUri) when it is still
+// empty here -- an abandoned prep reserved names in it but no
+// job ever wrote into it, so leaving it strands an empty folder
+// in the user's output folder. A deferred batch item created
 // nothing yet -- prep reserves names only, and the service
 // creates each output at its item's start -- so for batch items
-// this takes nothing back; a single-file item's picker-created
+// this takes no file back; a single-file item's picker-created
 // output is the file still taken back here. Runs on the caller;
 // DocumentFile deletes are binder calls, so callers dispatch it
 // on IO.
@@ -662,6 +677,33 @@ fun deleteBatchOutputs(ctx: Context, items: List<BatchItem>) {
                     "ERR: could not delete output for ${item.displayName}",
                 )
             }
+        }
+    }
+    // The grouped folders prep created for these items, once
+    // each: reserved items of one archive share the one folder
+    // they were named into. Checked and logged like the output
+    // deletes above (deleteCreatedGroupedFolder's twin): a
+    // refused delete leaks the empty folder just as a throwing
+    // one does. Only undispatched items reach this cleanup, so
+    // the folder holds nothing a job wrote.
+    items.mapNotNull { it.createdDirUri }.distinct().forEach { dirUri ->
+        val dir = runCatching { DocumentFile.fromTreeUri(ctx, dirUri) }
+            .getOrNull()
+            ?: runCatching { DocumentFile.fromSingleUri(ctx, dirUri) }
+                .getOrNull()
+        val result = runCatching { dir?.delete() }
+        if (result.getOrNull() != true) {
+            val failure = result.exceptionOrNull()
+            Log.e(
+                "cia3ds-batch",
+                "could not delete empty grouped folder $dirUri: " +
+                    (failure?.message ?: "delete refused"),
+                failure,
+            )
+            LogStream.appendUiLine(
+                ctx,
+                "ERR: could not delete empty grouped folder $dirUri",
+            )
         }
     }
 }
