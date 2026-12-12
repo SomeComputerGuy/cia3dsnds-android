@@ -463,6 +463,40 @@ bool entry_is_counted(struct archive_entry *entry) {
     return hardlink == nullptr || hardlink[0] == '\0';
 }
 
+/* A not-counted entry whose name the scan reports as dropped: a
+ * hardlink (a regular entry carrying a target, counted nowhere --
+ * its data is the target's, never this entry's own) and every
+ * symlink / fifo / device / socket entry. Directories are neither
+ * counted nor dropped: an archive full of them drops nothing. */
+bool entry_is_dropped(struct archive_entry *entry) {
+    mode_t type = archive_entry_filetype(entry);
+    if (type == AE_IFREG) return !entry_is_counted(entry);
+    return type == AE_IFLNK || type == AE_IFIFO || type == AE_IFCHR ||
+           type == AE_IFBLK || type == AE_IFSOCK;
+}
+
+/* The leaf's last 255 bytes (after the last '/' or '\'), snapped
+ * to a UTF-8 character boundary: the term the retained-name
+ * budget keeps past its limit, and the whole of a dropped name
+ * the scan retains (the caller sanitises to the same leaf). */
+std::string leaf_tail_255(const std::string &name) {
+    size_t slash = name.find_last_of("/\\");
+    std::string tail = slash == std::string::npos
+                           ? name
+                           : name.substr(slash + 1);
+    if (tail.size() > 255) {
+        tail.erase(0, tail.size() - 255);
+        /* Snap to a UTF-8 character boundary: never
+         * keep leading continuation bytes. */
+        size_t start = 0;
+        while (start < tail.size() &&
+               (tail[start] & 0xC0) == 0x80)
+            ++start;
+        if (start > 0) tail.erase(0, start);
+    }
+    return tail;
+}
+
 bool entry_is_encrypted(struct archive_entry *entry) {
     return archive_entry_is_encrypted(entry) ||
            archive_entry_is_data_encrypted(entry) ||
@@ -606,6 +640,7 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
 
     std::vector<char> chunk(64 * 1024);
     std::vector<ArchiveEntryInfo> entries;
+    std::vector<std::string> droppedNames;
     uint64_t headersSeen = 0;
     uint64_t retainedPrefixBytes = 0;
     uint64_t retainedNameBytes = 0;
@@ -634,7 +669,21 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
         }
         if (!check_bid(opened, out.format, out)) return out;
         if (entry == nullptr) continue;
-        if (!entry_is_counted(entry)) continue;
+        if (!entry_is_counted(entry)) {
+            /* Hardlinks and symlink/other non-regular entries are
+             * not counted (extract indexes counted entries only,
+             * so the indexes stay aligned), but their names are
+             * retained -- leaf tail only, like a budget-spent
+             * entry name -- so the caller can name them as
+             * skipped instead of listing fewer files than the
+             * archive holds. A nameless drop names nothing. */
+            if (entry_is_dropped(entry)) {
+                std::string name = leaf_tail_255(
+                    entry_name(entry, out.format == "raw"));
+                if (!name.empty()) droppedNames.push_back(std::move(name));
+            }
+            continue;
+        }
         if (entry_is_encrypted(entry)) {
             out.status = ArchiveStatus::ENCRYPTED; out.message = "encrypted entry";
             return out;
@@ -663,21 +712,7 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                     ? limits.maxRetainedNameBytes - retainedNameBytes
                     : 0;
             if ((uint64_t)info.name.size() > remainingName) {
-                size_t slash = info.name.find_last_of("/\\");
-                std::string tail = slash == std::string::npos
-                                       ? info.name
-                                       : info.name.substr(slash + 1);
-                if (tail.size() > 255) {
-                    tail.erase(0, tail.size() - 255);
-                    /* Snap to a UTF-8 character boundary: never
-                     * keep leading continuation bytes. */
-                    size_t start = 0;
-                    while (start < tail.size() &&
-                           (tail[start] & 0xC0) == 0x80)
-                        ++start;
-                    if (start > 0) tail.erase(0, start);
-                }
-                info.name = std::move(tail);
+                info.name = leaf_tail_255(info.name);
             }
             retainedNameBytes += info.name.size();
         }
@@ -754,6 +789,7 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
     }
     out.status = ArchiveStatus::OK;
     out.entries = std::move(entries);
+    out.droppedNames = std::move(droppedNames);
     return out;
 }
 

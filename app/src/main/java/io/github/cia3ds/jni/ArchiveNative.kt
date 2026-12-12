@@ -53,7 +53,13 @@ interface ArchiveCallback {
 // prefixes[i] the retained leading bytes (null when 0 were asked
 // for or the full ask exceeds the scan's remaining prefix budget
 // -- no partial prefixes --, the short bytes themselves when the
-// entry is shorter).
+// entry is shorter). droppedNames holds the names (same UTF-8
+// bytes) of the entries the scan did not count -- hardlinks and
+// symlink/other non-regular, non-directory entries -- in header
+// order, so the caller can name them as skipped instead of the
+// archive quietly holding fewer files than it lists. A null
+// result (only when even the IO_ERROR result could not be built)
+// maps to Unreadable in the caller, never a stray NPE.
 class ArchiveScanResult {
     @JvmField var status: Int = ArchiveStatus.IO_ERROR
     @JvmField var message: String? = null
@@ -62,6 +68,7 @@ class ArchiveScanResult {
     @JvmField var names: Array<ByteArray> = emptyArray()
     @JvmField var sizes: LongArray = LongArray(0)
     @JvmField var prefixes: Array<ByteArray?> = emptyArray()
+    @JvmField var droppedNames: Array<ByteArray> = emptyArray()
 }
 
 // One native extraction: status is an ArchiveStatus code and
@@ -96,9 +103,9 @@ object ArchiveNative {
     @JvmStatic external fun nativeScan(
         fd: Int, callback: ArchiveCallback, maxEntries: Long, maxEntryBytes: Long,
         maxRetainedPrefixBytes: Long, maxRetainedNameBytes: Long,
-    ): ArchiveScanResult
+    ): ArchiveScanResult?
     @JvmStatic external fun nativeExtract(
         fd: Int, entryIndex: Int, expectedSize: Long, outFd: Int, callback: ArchiveCallback,
         maxEntries: Long, maxEntryBytes: Long, maxBytes: Long,
-    ): ArchiveExtractResult
+    ): ArchiveExtractResult?
 }

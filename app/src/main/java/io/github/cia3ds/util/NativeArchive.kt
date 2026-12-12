@@ -85,7 +85,7 @@ internal suspend fun scanNativeArchive(
 ): ArchiveScan {
     val job = currentCoroutineContext()[Job]
     val callback = NativeScanCallback(job, archiveName)
-    fun scanFd(fd: Int): ArchiveScanResult = ArchiveNative.nativeScan(
+    fun scanFd(fd: Int): ArchiveScanResult? = ArchiveNative.nativeScan(
         fd, callback, MAX_ARCHIVE_ENTRIES.toLong(), MAX_ARCHIVE_ENTRY_BYTES,
         MAX_RETAINED_PREFIX_BYTES.toLong(), MAX_RETAINED_NAME_BYTES.toLong(),
     )
@@ -125,7 +125,16 @@ internal suspend fun scanNativeArchive(
             kind = ArchiveKind.Native,
         )
     }
-    return ArchiveScan.Entries(entries)
+    // The entries the native scan did not count (hardlinks,
+    // symlinks and other non-regular, non-directory entries),
+    // sanitised like the counted names: carried as this scan's
+    // skipped names so the pick names them instead of quietly
+    // counting fewer files than the archive holds. scanSettledArchive
+    // folds in the counted-but-unsupported names beside these.
+    val droppedNames = result.droppedNames
+        .filter { it.isNotEmpty() }
+        .map { sanitizedNativeEntryName(it, archiveName) }
+    return ArchiveScan.Entries(entries, skippedEntryNames = droppedNames)
 }
 
 // Extracts one native entry to a fresh temp under tmpRoot, at most
@@ -157,7 +166,7 @@ internal suspend fun extractNativeEntryToTemp(
 ): ArchiveExtract {
     val job = currentCoroutineContext()[Job]
     val callback = NativeExtractCallback(job)
-    fun extractFd(fd: Int, outFd: Int): ArchiveExtractResult =
+    fun extractFd(fd: Int, outFd: Int): ArchiveExtractResult? =
         ArchiveNative.nativeExtract(
             fd, entryIndex, expectedSize, outFd, callback,
             MAX_ARCHIVE_ENTRIES.toLong(), MAX_ARCHIVE_ENTRY_BYTES,
@@ -194,6 +203,13 @@ internal suspend fun extractNativeEntryToTemp(
     } catch (t: Throwable) {
         runCatching { tmp.delete() }
         Log.w(TAG, "native archive extract failed", t)
+        return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
+    }
+    // A null native result (even the IO_ERROR result could not
+    // be built across JNI) is the designed Unreadable refusal,
+    // never a null dereference against a non-null type.
+    if (result == null) {
+        runCatching { tmp.delete() }
         return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
     }
     if (result.status == ArchiveStatus.CANCELLED) {
