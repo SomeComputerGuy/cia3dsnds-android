@@ -222,8 +222,12 @@ internal suspend fun scanZipEntries(
 // entryIndex (scan order, counting the same entries scanZipEntries
 // counted) to out, stopping with ZipCopyLimitExceeded past
 // limitBytes (the entry's known size and the per-entry cap, see
-// extractZipEntryToTemp). Returns the bytes copied, or -1 when the
-// zip has no entry there. Identity is the index, not the name: an
+// extractZipEntryToTemp). Entries skipped on the way to the target
+// are discarded under maxEntryBytes (the per-entry cap by default):
+// a skipped entry past it stops the same way, EntryTooLarge, even
+// when the archive changed since the capped scan counted it smaller.
+// Returns the bytes copied, or -1 when the zip has no entry there.
+// Identity is the index, not the name: an
 // archive holding two entries under one name extracts each entry's
 // own bytes. Fallback for providers whose descriptor cannot seek.
 internal suspend fun extractZipEntry(
@@ -231,6 +235,7 @@ internal suspend fun extractZipEntry(
     entryIndex: Int,
     out: OutputStream,
     limitBytes: Long = Long.MAX_VALUE,
+    maxEntryBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
 ): Long {
     ZipInputStream(input).use { zin ->
         var index = 0
@@ -249,7 +254,7 @@ internal suspend fun extractZipEntry(
                 // discard loop checks between chunks, like the copy
                 // loop for the target entry itself. (nextEntry closes
                 // the current entry itself.)
-                zin.discardCancellable()
+                zin.discardCancellable(maxEntryBytes)
             }
             entry = zin.nextEntry
         }
@@ -260,8 +265,12 @@ internal suspend fun extractZipEntry(
 // A bounded zip copy stopped past its limit, before the chunk that
 // crossed it was written -- the zip twin of the native reader
 // stopping at its declared size / size cap. The caller picks the
-// refusal (see zipCopyLimitRefusal).
-internal class ZipCopyLimitExceeded : Exception("zip entry exceeds its size limit")
+// refusal (see zipCopyLimitRefusal), except where settledRefusal
+// already carries it: a skipped entry discarded past the per-entry
+// cap is EntryTooLarge whatever the target entry's known size is.
+internal class ZipCopyLimitExceeded(
+    val settledRefusal: ArchiveRefusal? = null,
+) : Exception("zip entry exceeds its size limit")
 
 // The refusal a bounded zip copy reports: data past the entry's
 // known size disagrees with its header, so Damaged (the native
@@ -307,12 +316,24 @@ internal suspend fun InputStream.copyToCancellable(
 // Reads the rest of this stream to its end (the current zip entry)
 // without writing it, checking for cancellation between chunks --
 // the skip half of extractZipEntry, with the same bounds on cancel
-// latency as copyToCancellable.
-internal suspend fun InputStream.discardCancellable() {
+// latency as copyToCancellable. Counts what it discards and stops
+// with ZipCopyLimitExceeded(EntryTooLarge) before a chunk that
+// would take the total past limitBytes (the per-entry cap by
+// default), so a skipped entry is never inflated unbounded on the
+// strength of an earlier scan's count.
+internal suspend fun InputStream.discardCancellable(
+    limitBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
+) {
     val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+    var discarded = 0L
     while (true) {
         currentCoroutineContext().ensureActive()
-        if (read(buf) <= 0) break
+        val read = read(buf)
+        if (read <= 0) break
+        if (discarded + read > limitBytes) {
+            throw ZipCopyLimitExceeded(ArchiveRefusal.EntryTooLarge)
+        }
+        discarded += read
     }
 }
 
@@ -531,7 +552,7 @@ internal suspend fun extractSeekableZipEntry(
             SeekableZipExtract.Copied(copied)
         }
     } catch (t: ZipCopyLimitExceeded) {
-        SeekableZipExtract.Refused(zipCopyLimitRefusal(knownSize))
+        SeekableZipExtract.Refused(t.settledRefusal ?: zipCopyLimitRefusal(knownSize))
     } catch (t: CancellationException) {
         throw t
     } catch (t: Throwable) {
@@ -658,7 +679,7 @@ internal suspend fun extractZipEntryToTemp(
                 true
             }
         } catch (t: ZipCopyLimitExceeded) {
-            refusal = zipCopyLimitRefusal(entrySize)
+            refusal = t.settledRefusal ?: zipCopyLimitRefusal(entrySize)
             runCatching { tmp.delete() }
             false
         } catch (t: CancellationException) {

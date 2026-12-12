@@ -170,8 +170,16 @@ internal suspend fun extractNativeEntryToTemp(
         val inPfd = ctx.contentResolver.openFileDescriptor(inUri, "r")
             ?: return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
         inPfd.use { descriptor ->
-            ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_WRITE_ONLY)
-                .use { outPfd -> extractFd(descriptor.fd, outPfd.fd) }
+            // archiveEntryTempFile only builds the (UUID-named, so
+            // never pre-existing) path: MODE_CREATE|MODE_TRUNCATE
+            // makes this open create it, the same create-and-truncate
+            // semantics the zip reader's tmp.outputStream() has.
+            ParcelFileDescriptor.open(
+                tmp,
+                ParcelFileDescriptor.MODE_WRITE_ONLY or
+                    ParcelFileDescriptor.MODE_CREATE or
+                    ParcelFileDescriptor.MODE_TRUNCATE,
+            ).use { outPfd -> extractFd(descriptor.fd, outPfd.fd) }
         }
     } catch (t: CancellationException) {
         runCatching { tmp.delete() }
