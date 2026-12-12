@@ -131,6 +131,6 @@ object ArchiveNative {
     ): ArchiveScanResult?
     @JvmStatic external fun nativeExtract(
         fd: Int, entryIndex: Int, expectedSize: Long, outFd: Int, callback: ArchiveCallback,
-        maxEntries: Long, maxEntryBytes: Long, maxBytes: Long,
+        maxEntries: Long, maxEntryBytes: Long, maxTotalBytes: Long, maxBytes: Long,
     ): ArchiveExtractResult?
 }

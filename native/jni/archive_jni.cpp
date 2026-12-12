@@ -25,7 +25,8 @@
 
 /* The decoder memory limit the vendored libarchive patches read
  * (archive_config.h): the plain RAM-based default from
- * archive_core (RAM/4, capped at 512 MiB on 32-bit), computed
+ * archive_core (RAM/4, capped at 512 MiB on every ABI and split
+ * between the archive operations live at once), computed
  * from the machine on each call. The app sets no other value. */
 extern "C" uint64_t cia3ds_archive_memlimit_bytes(void) {
     return archive_default_mem_limit();
@@ -564,12 +565,14 @@ extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_ArchiveNative_nativeExtract(
     JNIEnv *env, jclass, jint fd, jint entryIndex, jlong expectedSize,
     jint outFd, jobject callback, jlong maxEntries, jlong maxEntryBytes,
-    jlong maxBytes) {
+    jlong maxTotalBytes, jlong maxBytes) {
     JniCallbacks cb;
     ArchiveLimits limits;
     limits.maxEntries = (int64_t)limit_or_zero(maxEntries);
     limits.maxEntryBytes = limit_or_zero(maxEntryBytes);
-    limits.maxTotalBytes = 0;  /* one entry: no aggregate (see archive_core.h) */
+    /* The run-up aggregate (see archive_core.h): the caller's
+     * total, charged over the entries skipped before the target. */
+    limits.maxTotalBytes = limit_or_zero(maxTotalBytes);
     limits.maxRetainedPrefixBytes = 0;
     limits.maxRetainedNameBytes = 0;
     ArchiveExtractOutcome outcome;
