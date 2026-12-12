@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -80,7 +82,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -890,9 +894,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             deleteOutputAsync(outUri)
             return
         }
+        // Every return below that does not hand outUri to the
+        // service takes the picker's still-empty output back: no
+        // job will ever write it (the missing-input returns, like
+        // the refusals above).
         val item = when (inputMode) {
             InputMode.SingleFile -> {
-                val inUri = singleFileUri ?: return
+                val inUri = singleFileUri ?: run {
+                    deleteOutputAsync(outUri)
+                    return
+                }
                 val name = singleFileName ?: "input"
                 BatchItem(
                     source = BatchSource.Direct(inUri),
@@ -916,8 +927,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 )
             }
             InputMode.Archive -> {
-                val archiveUri = pickedArchiveUri ?: return
-                val entry = archiveEntries.firstOrNull() ?: return
+                val archiveUri = pickedArchiveUri ?: run {
+                    deleteOutputAsync(outUri)
+                    return
+                }
+                val entry = archiveEntries.firstOrNull() ?: run {
+                    deleteOutputAsync(outUri)
+                    return
+                }
                 val entryBase = entry.name.substringAfterLast('/').ifBlank { "entry.bin" }
                 BatchItem(
                     source = BatchSource.ArchiveEntry(
@@ -936,8 +953,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     stagedArchiveBytes = archiveStagedBytes,
                 )
             }
-            InputMode.MultiPick -> return
-            InputMode.None -> return
+            InputMode.MultiPick -> {
+                deleteOutputAsync(outUri)
+                return
+            }
+            InputMode.None -> {
+                deleteOutputAsync(outUri)
+                return
+            }
         }
         if (!DecryptionService.launch(appContext)) {
             val msg = appContext.getString(R.string.error_service_start_failed)
@@ -1001,10 +1024,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // Delete a just-created (still empty) single output the service
     // will never write: a refusal or a missing service above. The
     // delete is a binder call, so it runs on IO, not in the picker
-    // callback that reached this path.
+    // callback that reached this path. NonCancellable, like the
+    // take-backs in the batch prep path: the delete is the whole
+    // point of the call, so clearing this ViewModel (which cancels
+    // viewModelScope) must not cancel it and leave the empty file
+    // the picker created behind.
     private fun deleteOutputAsync(uri: Uri) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            withContext(NonCancellable + Dispatchers.IO) {
                 runCatching { DocumentFile.fromSingleUri(appContext, uri)?.delete() }
             }
         }
@@ -1012,10 +1039,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     // The batch twin of deleteOutputAsync: prep-created outputs a
     // dispatch will never own (a superseded pending start, a
-    // service refusal at dispatch) are taken back on IO.
+    // service refusal at dispatch) are taken back on IO, under
+    // NonCancellable for the same reason.
     private fun deleteOutputsAsync(items: List<BatchItem>) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
+            withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
         }
     }
 
@@ -4246,6 +4274,7 @@ internal fun HelpButton(contentDescription: String, onClick: () -> Unit) {
 // starting "• " is a bullet: the bullet stands alone and the
 // text after it wraps under itself, not under the bullet, at a
 // narrow width.
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun HelpDialog(
     title: String,
@@ -4266,11 +4295,33 @@ internal fun HelpDialog(
                         Row {
                             Text("•", style = MaterialTheme.typography.bodyMedium)
                             Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = line.substring(2),
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f),
-                            )
+                            // One Text per word, trailing space
+                            // included, in a flow row: a word
+                            // (an extension like ".tar.zst") then
+                            // wraps whole, so the line breaker can
+                            // only break at the spaces between
+                            // words, never inside a word after a
+                            // '.'. The words' own semantics are
+                            // replaced by the whole line's text,
+                            // exactly as the single Text read.
+                            val body = line.substring(2)
+                            val words = body.split(" ")
+                            FlowRow(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clearAndSetSemantics { text = AnnotatedString(body) },
+                            ) {
+                                words.forEachIndexed { index, word ->
+                                    Text(
+                                        text = if (index < words.lastIndex) {
+                                            "$word "
+                                        } else {
+                                            word
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                }
+                            }
                         }
                     } else {
                         Text(line, style = MaterialTheme.typography.bodyMedium)

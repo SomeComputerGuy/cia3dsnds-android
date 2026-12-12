@@ -313,11 +313,22 @@ suspend fun buildBatchItemsForArchive(
                 ?: if (children == null) {
                     // The same case-insensitive match on the fallback
                     // listing (findFile would miss "games" for
-                    // "Games" on a case-insensitive provider).
+                    // "Games" on a case-insensitive provider), rebuilt
+                    // as a tree document exactly as the primary path
+                    // above rebuilds its folder: a listFiles() child
+                    // is a single-uri document, which reports
+                    // isDirectory but whose createFile throws, so
+                    // grouped outputs into it would fail per item.
                     outDir.listFiles().firstOrNull {
                         it.isDirectory &&
                             it.name?.equals(archiveBaseName, ignoreCase = true) == true
-                    }
+                    }?.let { folder ->
+                        val (treeUri, _) = treePartsOf(ctx, outDir.uri) ?: return@let null
+                        val childUri = DocumentsContract.buildDocumentUriUsingTree(
+                            treeUri, DocumentsContract.getDocumentId(folder.uri),
+                        )
+                        DocumentFile.fromTreeUri(ctx, childUri)
+                    }?.takeIf { it.isDirectory }
                 } else {
                     null
                 }

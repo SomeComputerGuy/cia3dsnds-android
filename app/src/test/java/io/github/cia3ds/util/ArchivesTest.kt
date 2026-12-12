@@ -865,6 +865,39 @@ class ArchivesTest {
         )
     }
 
+    @Test
+    fun streamingExtractRefusesSkippedEntryPastTheCap() {
+        // The first entry inflates past the (test) cap on its way
+        // to the target second: the discard stops EntryTooLarge
+        // instead of completing, and nothing reaches out.
+        val target = ByteArray(7) { 9 }
+        val bytes = zipBytesOf("big.bin" to ByteArray(300) { 7 }, "game.nds" to target)
+        val out = ByteArrayOutputStream()
+        try {
+            runBlocking {
+                extractZipEntry(
+                    ByteArrayInputStream(bytes), 1, out, maxEntryBytes = 10L,
+                )
+            }
+            fail("streaming discard past the cap must stop")
+        } catch (e: ZipCopyLimitExceeded) {
+            assertEquals(ArchiveRefusal.EntryTooLarge, e.settledRefusal)
+            assertEquals(0, out.size())
+        }
+        // At the cap the skipped entry discards whole and the
+        // target behind it copies intact.
+        val whole = ByteArrayOutputStream()
+        assertEquals(
+            target.size.toLong(),
+            runBlocking {
+                extractZipEntry(
+                    ByteArrayInputStream(bytes), 1, whole, maxEntryBytes = 300L,
+                )
+            },
+        )
+        assertTrue(target.contentEquals(whole.toByteArray()))
+    }
+
     // --- the seekable extract over an open ZipFile: known-size
     // selection, the limit-vs-Damaged refusal split, short data ---
 

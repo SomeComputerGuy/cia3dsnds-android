@@ -155,10 +155,12 @@ target_compile_options(ctrtool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 # iconv: makerom's oschar.c includes the NDK <iconv.h> and calls iconv(),
 # but bionic has no libiconv. Nobody includes patch/iconv_shim.h for
 # makerom; the shim works by link-time symbols -- patch/iconv_shim.c in
-# the cia3ds target below provides UTF-8-passthrough
-# iconv_open/iconv/iconv_close. The only iconv conversions are oschar.c's
-# UTF-16 helpers, reached only from makerom's RomFS directory code
-# (romfs_fs.c), which our -i partition rebuild never calls.
+# the cia3ds target below provides iconv_open/iconv/iconv_close. The shim
+# accepts only UTF-8<->UTF-8 pairs (a byte-copy passthrough) and fails
+# closed on every other pair, returning (iconv_t)-1/EINVAL. The only
+# iconv conversions are oschar.c's UTF-16 helpers, reached only from
+# makerom's RomFS directory code (romfs_fs.c), which our -i partition
+# rebuild never calls, so no live path converts.
 #-----------------------------------------------------------------------------
 set(BLZ_ROOT ${MAKEROM_ROOT}/deps/libblz)
 file(GLOB BLZ_SOURCES "${BLZ_ROOT}/src/*.c")
