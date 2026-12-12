@@ -574,6 +574,13 @@ int mbedtls_aes_setkey_enc( mbedtls_aes_context *ctx, const unsigned char *key,
         default : return( MBEDTLS_ERR_AES_INVALID_KEY_LENGTH );
     }
 
+#if defined(__aarch64__) && defined(CIA3DS_HW_AES)
+    /* cia3ds: a fresh encryption schedule invalidates any hardware
+     * decryption schedule left over from an earlier setkey_dec, so a
+     * later ECB decrypt cannot mix this key's nr with that schedule. */
+    ctx->hw_dec_rk_valid = 0;
+#endif
+
 #if !defined(MBEDTLS_AES_ROM_TABLES)
     if( aes_init_done == 0 )
     {
