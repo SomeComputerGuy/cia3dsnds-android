@@ -27,15 +27,20 @@
  * metadata_sniff.*, and this file only moves fds, arrays and
  * callbacks across the boundary -- the same split as
  * cia3ds_jni.cpp/nds_jni.cpp. The job halves of the session
- * writer and the list/unpack entry points
+ * writer and the unpack entry point
  * serialize on g_process_mutex and poll
- * g_cancel (the lister in the walk and between enrichment sniffs,
- * the session steps through the copy options); nativeIsBundlePrefix
+ * g_cancel (the session steps through the copy options); the
+ * lister serializes likewise but polls its own per-call token
+ * (jni_util.h CancelPoller: the caller job's cancellation,
+ * never g_cancel, so a running job's stop cannot abort an
+ * uncancelled list queued behind it on the mutex) in the walk
+ * and between enrichment sniffs;
+ * nativeIsBundlePrefix
  * does neither -- it touches no shared state, like the other
  * prefix tests (cancel_flag.h). None of them clears the flag
  * (Kotlin clears it under nativeJobMutex immediately before a
- * job call, and in listBundle's wrapper before the list -- the
- * read-only sniffs never clear it, like nativePreview). */
+ * job call; the read-only sniffs never clear it, like
+ * nativePreview, and the lister never polls it at all). */
 
 namespace {
 
@@ -413,7 +418,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeBundleFinish(
 
 namespace {
 
-jobject list_bundle_result(JNIEnv *env, jint inFd) {
+jobject list_bundle_result(JNIEnv *env, jint inFd, jobject jListCancel) {
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
     if (inFd < 0) return nullptr;
@@ -422,8 +427,15 @@ jobject list_bundle_result(JNIEnv *env, jint inFd) {
 
     std::vector<BundleListEntry> listed;
     bool more_than_50 = false;
+    /* The list's own token (jni_util.h CancelPoller: the caller
+     * job's cancellation, never g_cancel), as nativeNdsInfo's
+     * slow paths poll theirs: this walk blocks on
+     * g_process_mutex behind a running job, and the global flag
+     * would read that job's stop -- or a stale flag a cancelled
+     * job left set -- as this pick's own cancellation. */
+    CancelPoller list_cancel = cancel_poller(env, jListCancel);
     auto cancelled = [&]() -> bool {
-        return g_cancel.load(std::memory_order_relaxed);
+        return list_cancel.cancelled();
     };
     int rc = bundle_list_fd(inFd, (uint64_t)st.st_size, listed,
                             more_than_50, cancelled);
@@ -566,14 +578,15 @@ jobject list_bundle_result(JNIEnv *env, jint inFd) {
 extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeListBundle(JNIEnv *env,
                                                   jobject /*thiz*/,
-                                                  jint inFd) {
+                                                  jint inFd,
+                                                  jobject jListCancel) {
     /* A bad_alloc escaping across JNI aborts the process: the
      * lister's allocations (entries, names, the JNI arrays) are
      * the ones a crafted bundle can inflate, so the walk runs
      * under catch(...) and settles as the IO error it is (the
      * caller renders a null result the same way). */
     try {
-        return list_bundle_result(env, inFd);
+        return list_bundle_result(env, inFd, jListCancel);
     } catch (...) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         jclass cls = nullptr;
