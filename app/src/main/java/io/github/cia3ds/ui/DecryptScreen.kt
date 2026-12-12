@@ -168,8 +168,8 @@ import io.github.cia3ds.util.spaceChargeBytes
 import io.github.cia3ds.util.wiiuChargedDestBytes
 import io.github.cia3ds.util.wiiuSpaceDestBytes
 import io.github.cia3ds.util.WiiuFolderKind
-import io.github.cia3ds.util.WiiuFolderPrep
-import io.github.cia3ds.util.prepareWiiuFolder
+import io.github.cia3ds.util.WiiuFolderProbePrep
+import io.github.cia3ds.util.prepareWiiuFolderForProbe
 import io.github.cia3ds.util.wiiuTreeDisplayName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -200,6 +200,65 @@ internal fun wiiuProbeFailureFor(info: WiiuInfo): WiiuProbeFailure? = when {
     !info.isWiiu -> WiiuProbeFailure.NotDisc
     info.state == WiiuProbeState.Corrupt -> WiiuProbeFailure.Corrupt
     else -> null
+}
+
+// Which single Wii U input a settled failure belongs to, derived
+// once from the state (the screen body, the bottom bar and the
+// preview card all read the same derivation, so the pill label,
+// the retry row and the card icon cannot drift apart): a disc
+// image whose probe failed (Disc), or a title folder whose
+// probe failed or that settled as no title (Folder).
+enum class WiiuFailureKind { Disc, Folder }
+
+internal fun wiiuFailureKindOf(
+    inputMode: InputMode,
+    singleFileName: String?,
+    info: WiiuInfo?,
+    failure: WiiuProbeFailure?,
+    folderError: String?,
+): WiiuFailureKind? = when {
+    inputMode == InputMode.SingleFile &&
+        singleFileName?.isWiiuImageName() == true &&
+        failure != null && info == null -> WiiuFailureKind.Disc
+    inputMode == InputMode.WiiuFolder && info == null &&
+        (failure != null || folderError != null) -> WiiuFailureKind.Folder
+    else -> null
+}
+
+// The preview card's red-X mark, from the same state: a disc
+// that is not a Wii U image at all, or a folder settle with no
+// probe failure (its failedMessage is always present then --
+// the folder error, or the generic could-not-read line).
+internal fun wiiuUnsupportedMarkOf(
+    inputMode: InputMode,
+    info: WiiuInfo?,
+    failure: WiiuProbeFailure?,
+): Boolean = info == null &&
+    (failure == WiiuProbeFailure.NotDisc ||
+        (failure == null && inputMode == InputMode.WiiuFolder))
+
+// Whether a key-store change cannot change this settle, so the
+// revision watch skips its re-probe (the manual retry still
+// re-checks): a settled installed folder (it needs no keys), a
+// disc or folder probe that settled NotDisc/Corrupt (no key
+// change alters a structural verdict), a folder that settled
+// as no title, and an installed folder still pending or failed
+// (its kind is known, and it needs no keys either way).
+internal fun wiiuSettleKeyIndependent(
+    inputMode: InputMode,
+    info: WiiuInfo?,
+    failure: WiiuProbeFailure?,
+    folderError: String?,
+    folderKind: WiiuFolderKind?,
+): Boolean = when {
+    info?.container == WiiuContainer.Folder -> true
+    failure == WiiuProbeFailure.NotDisc ||
+        failure == WiiuProbeFailure.Corrupt -> true
+    inputMode == InputMode.WiiuFolder && info == null &&
+        folderError != null -> true
+    inputMode == InputMode.WiiuFolder && info == null &&
+        folderKind == WiiuFolderKind.Installed -> true
+    else -> false
 }
 
 // A fingerprint of the candidate keys/title IDs a probe ran with:
@@ -985,6 +1044,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             (inputMode == InputMode.WiiuFolder &&
                 wiiuFolderUri != null && wiiuInfo != null)
 
+    // The settled Wii U failure of the current single input, if
+    // any (see wiiuFailureKindOf): the one derivation the screen
+    // body and the bottom bar read.
+    fun wiiuFailureKind(): WiiuFailureKind? = wiiuFailureKindOf(
+        inputMode, singleFileName, wiiuInfo, wiiuProbeFailure, wiiuFolderError,
+    )
+
+    // Whether the preview card shows its red-X unsupported mark
+    // for the current single input (see wiiuUnsupportedMarkOf).
+    fun wiiuShowUnsupportedMark(): Boolean =
+        wiiuUnsupportedMarkOf(inputMode, wiiuInfo, wiiuProbeFailure)
+
     // The estimated output size of the chosen Wii U job, from the
     // settled probe (see wiiuSpaceDestBytes): the space preflight's
     // destination charge, carried on the BatchItem to the service.
@@ -1730,30 +1801,42 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             )
         }
         val probe: WiiuProbe = if (inputMode == InputMode.WiiuFolder) {
-            // A picked title folder: detect and build its title
-            // on IO (one root listing per probe, so a folder
-            // changed since the pick is seen as it is now), then
-            // the native folder probe over it. A folder that is
-            // no title (or a parent of titles) settles here with
-            // its message on the card, no probe info: the retry
-            // re-detects.
+            // A picked title folder: detect and prepare it on IO
+            // (one root listing per probe, so a folder changed
+            // since the pick is seen as it is now), then probe it
+            // -- a NUS folder natively over its built title, an
+            // installed folder in Kotlin from its identity files
+            // alone (no whole-tree walk; the run enumerates).
+            // A folder that is no title (or a parent of titles)
+            // settles here with its message on the card, no probe
+            // info: the retry re-detects.
             val treeUri = wiiuFolderUri ?: return null
             when (val prep = withContext(Dispatchers.IO) {
-                prepareWiiuFolder(appContext, treeUri)
+                prepareWiiuFolderForProbe(appContext, treeUri)
             }) {
-                is WiiuFolderPrep.Title -> {
+                is WiiuFolderProbePrep.Nus -> {
                     if (inputGeneration != generation) return null
-                    wiiuFolderKind = prep.kind
+                    wiiuFolderKind = WiiuFolderKind.Nus
                     wiiuFolderSize = prep.sizeBytes
                     wiiuFolderError = null
                     Cia3ds.get(appContext).wiiuProbeFolder(
                         prep.title, candidates.keys, candidates.titleIds,
                     )
                 }
-                WiiuFolderPrep.NotTitle, WiiuFolderPrep.SeveralTitles -> {
+                is WiiuFolderProbePrep.Installed -> {
+                    if (inputGeneration != generation) return null
+                    wiiuFolderKind = WiiuFolderKind.Installed
+                    // The size is the run's to measure (the probe
+                    // does not walk the tree); the service charges
+                    // the size its own run-time build enumerates.
+                    wiiuFolderSize = 0L
+                    wiiuFolderError = null
+                    WiiuProbe.Parsed(prep.info)
+                }
+                WiiuFolderProbePrep.NotTitle, WiiuFolderProbePrep.SeveralTitles -> {
                     if (inputGeneration != generation) return null
                     wiiuFolderError = appContext.getString(
-                        if (prep == WiiuFolderPrep.NotTitle) {
+                        if (prep == WiiuFolderProbePrep.NotTitle) {
                             R.string.wiiu_folder_not_title
                         } else {
                             R.string.wiiu_folder_pick_one
@@ -1765,7 +1848,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     wiiuKeyFeedback = null
                     return null
                 }
-                WiiuFolderPrep.Failed -> WiiuProbe.Failed("cannot read this folder")
+                WiiuFolderProbePrep.Failed -> WiiuProbe.Failed("cannot read this folder")
             }
         } else {
             val uri = singleFileUri ?: return null
@@ -1777,6 +1860,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 Log.e(TAG, "ERR: Wii U probe failed: ${probe.reason}")
                 wiiuInfo = null
                 wiiuProbeFailure = WiiuProbeFailure.Engine
+                // This settle's own cause only: a folder error
+                // from an earlier settle must not outlive it on
+                // the card and the pill.
+                wiiuFolderError = null
                 wiiuIcon = null
                 wiiuKeyFeedback = null
                 null
@@ -1788,6 +1875,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     Log.e(TAG, "ERR: Wii U probe did not settle a disc: state=${info.state} failure=$failure")
                     wiiuInfo = null
                     wiiuProbeFailure = failure
+                    wiiuFolderError = null
                     wiiuIcon = null
                     wiiuKeyFeedback = null
                     null
@@ -1850,6 +1938,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             Log.e(TAG, "ERR: Wii U probe failed", t)
                             wiiuInfo = null
                             wiiuProbeFailure = WiiuProbeFailure.Engine
+                            wiiuFolderError = null
                             wiiuIcon = null
                             wiiuKeyFeedback = null
                         }
@@ -1933,8 +2022,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // fingerprint unchanged -- the probe's own match recording,
     // a label-only edit -- cannot change a probe outcome and is
     // skipped (see wiiuCandidatesFingerprint), as is any bump
-    // while a settled installed folder is showing: it needs no
-    // keys at all, so no key change can change its result. A
+    // whose settle no key change can alter (see
+    // wiiuSettleKeyIndependent: a settled installed folder, a
+    // structural NotDisc/Corrupt verdict, a folder that is no
+    // title, an installed folder still pending or failed; the
+    // manual retry re-checks those). A
     // bump landing while a probe runs coalesces into that
     // probe's pending re-probe instead of cancelling it (see
     // startWiiuProbe). Collected in the ViewModel while a Wii U
@@ -1954,8 +2046,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     return@collect
                 }
                 if (inputGeneration != watchGeneration) return@collect
-                if (inputMode == InputMode.WiiuFolder &&
-                    wiiuInfo?.container == WiiuContainer.Folder
+                if (wiiuSettleKeyIndependent(
+                        inputMode, wiiuInfo, wiiuProbeFailure,
+                        wiiuFolderError, wiiuFolderKind,
+                    )
                 ) {
                     return@collect
                 }
@@ -3161,16 +3255,10 @@ fun DecryptScreen(
         // A Wii U single whose probe failed is unsettled in the same
         // sense (its verdict stays Unknown), but it is not an NDS
         // question: its card already carries the Wii U failure line,
-        // and below the card it gets only the retry re-probe.
-        val wiiuFailureSingle = inputMode == InputMode.SingleFile &&
-            singleFileName?.isWiiuImageName() == true &&
-            state.wiiuProbeFailure != null && state.wiiuInfo == null
-        // The folder twin: a folder probe that failed to settle,
-        // or a folder that settled as no title, gets the same
-        // retry-only treatment under its card.
-        val wiiuFolderFailedSingle = inputMode == InputMode.WiiuFolder &&
-            state.wiiuInfo == null &&
-            (state.wiiuProbeFailure != null || wiiuFolderError != null)
+        // and below the card it gets only the retry re-probe. One
+        // derivation for the retry row here and the pill label in
+        // JobActionBar (see wiiuFailureKindOf).
+        val wiiuFailure = state.wiiuFailureKind()
         val singleDetecting = singleUnsettled && (previewLoading || archiveScanning)
         // A refused archive scan has no entries to convert, so
         // neither format row applies to it. A completed scan with
@@ -3331,7 +3419,7 @@ fun DecryptScreen(
                     // A failed Wii U probe/folder keeps only its
                     // retry here: its card above already carries the
                     // failure line, so no second unsettled line.
-                    if (!wiiuFailureSingle && !wiiuFolderFailedSingle) {
+                    if (wiiuFailure == null) {
                         Text(
                             stringResource(R.string.nds_format_unsettled),
                             style = MaterialTheme.typography.bodySmall,
@@ -3431,6 +3519,7 @@ fun DecryptScreen(
                 WiiuPreviewCard(
                     info = state.wiiuInfo,
                     failure = state.wiiuProbeFailure,
+                    showUnsupportedMark = state.wiiuShowUnsupportedMark(),
                     icon = state.wiiuIcon,
                     fileName = if (inputMode == InputMode.WiiuFolder) {
                         wiiuFolderName ?: "?"
@@ -4438,12 +4527,7 @@ private fun JobActionBar(
     val tapToStop = stringResource(R.string.tap_to_stop)
     val wiiuBlocked = state.isWiiuSingle() && state.wiiuFormat == WiiuOp.Wua &&
         state.wiiuInfo?.ready != true
-    val wiiuFailureSingle = state.inputMode == InputMode.SingleFile &&
-        state.singleFileName?.isWiiuImageName() == true &&
-        state.wiiuProbeFailure != null && state.wiiuInfo == null
-    val wiiuFolderFailedSingle = state.inputMode == InputMode.WiiuFolder &&
-        state.wiiuInfo == null &&
-        (state.wiiuProbeFailure != null || state.wiiuFolderError != null)
+    val wiiuFailure = state.wiiuFailureKind()
     val pill: ProgressPillState = when {
         // A stopped job whose native call is still returning is
         // still Running in the service: its bar says so, without
@@ -4594,9 +4678,9 @@ private fun JobActionBar(
                 // card's short key line and its ? pop-up, not a
                 // second line under the pill.
                 wiiuBlocked -> stringResource(R.string.wiiu_cant_decrypt)
-                wiiuFolderFailedSingle -> state.wiiuFolderError
+                wiiuFailure == WiiuFailureKind.Folder -> state.wiiuFolderError
                     ?: stringResource(R.string.wiiu_folder_probe_failed)
-                wiiuFailureSingle -> when (state.wiiuProbeFailure) {
+                wiiuFailure == WiiuFailureKind.Disc -> when (state.wiiuProbeFailure) {
                     WiiuProbeFailure.Corrupt ->
                         stringResource(R.string.wiiu_disc_corrupt)
                     WiiuProbeFailure.NotDisc ->
@@ -5040,7 +5124,8 @@ private fun wiiuBlockDetail(info: WiiuInfo): List<String> = when {
 
 // The Wii U twin of the preview cards: the same surface-variant
 // card and 48dp icon slot (the disc icon the probe decoded, a
-// disc icon when it could not, a red X when the input is not a
+// disc icon when it could not, a red X -- showUnsupportedMark,
+// derived once on the state -- when the input is not a
 // Wii U image or folder at all), the title name or product code
 // as its heading, one subtitle line, one fact line, and the
 // short key-status line whose ? explains a missing key. A failed
@@ -5051,19 +5136,13 @@ private fun wiiuBlockDetail(info: WiiuInfo): List<String> = when {
 private fun WiiuPreviewCard(
     info: WiiuInfo?,
     failure: WiiuProbeFailure?,
+    showUnsupportedMark: Boolean,
     icon: Bitmap?,
     fileName: String,
     clear: ClearAction,
     selectedOp: WiiuOp,
     failedMessage: String? = null,
 ) {
-    // The red X is the not-supported mark: an unreadable or
-    // corrupt disc keeps the disc icon, while a folder that is
-    // no title (failedMessage with no probe failure) is
-    // unsupported too.
-    val showUnsupportedMark = info == null &&
-        (failure == WiiuProbeFailure.NotDisc ||
-            (failure == null && failedMessage != null))
     var showKeysHelp by remember { mutableStateOf(false) }
     Card(
         modifier = Modifier.fillMaxWidth(),

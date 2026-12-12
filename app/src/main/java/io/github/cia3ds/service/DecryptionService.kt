@@ -61,6 +61,9 @@ import io.github.cia3ds.util.wiiuChargedDestBytes
 import io.github.cia3ds.util.WiiuFolderKind
 import io.github.cia3ds.util.ArchiveScan
 import io.github.cia3ds.util.buildWiiuFolderTitle
+import io.github.cia3ds.util.buildWiiuFolderTitlePrep
+import io.github.cia3ds.util.WiiuFolderPrep
+import io.github.cia3ds.util.wiiuSpaceDestBytes
 import io.github.cia3ds.util.scanArchive
 import java.io.File
 import java.io.IOException
@@ -1031,36 +1034,61 @@ class DecryptionService : Service() {
                         // files stream through the native folder
                         // access. The output is always WUA. The
                         // space charge is the estimated output
-                        // alone, as for a disc (the estimate rode
-                        // in on the item from the UI's probe).
+                        // alone, as for a disc -- the estimate rode
+                        // in on the item from the UI's probe, and
+                        // the run-time build's own enumerated size
+                        // backs it when the probe measured none
+                        // (an installed folder's probe reads only
+                        // its identity files, so its size is the
+                        // run's enumeration). The build verdict
+                        // keeps its cause: a folder that no longer
+                        // builds as a title fails as no title, one
+                        // the provider would not read as a read
+                        // failure -- the same distinction the probe
+                        // showed at pick time.
                         val folderSource = item.source as? BatchSource.Folder
                         if (folderSource != null) {
-                            val destBytes = wiiuChargedDestBytes(
-                                item.wiiuOutputBytes, item.inputSizeBytes,
-                            )
-                            val space = checkSpace(0L, destBytes)
-                            if (space is SpaceCheckResult.Low) {
-                                return lowSpaceFailure(space.needed, space.available)
-                            }
-                            logSpaceOutcome(space)
                             return try {
                                 val kind = folderSource.kind
                                     ?: return DecryptResult.Failure(
                                         getString(R.string.wiiu_folder_not_title),
                                     )
-                                val title = withContext(Dispatchers.IO) {
-                                    buildWiiuFolderTitle(
+                                val prep = withContext(Dispatchers.IO) {
+                                    buildWiiuFolderTitlePrep(
                                         this@DecryptionService, folderSource.treeUri, kind,
                                     )
-                                } ?: return DecryptResult.Failure(
-                                    getString(R.string.wiiu_folder_not_title),
+                                }
+                                val titlePrep = when (prep) {
+                                    is WiiuFolderPrep.Title -> prep
+                                    WiiuFolderPrep.Failed -> return DecryptResult.Failure(
+                                        getString(R.string.wiiu_folder_probe_failed),
+                                    )
+                                    WiiuFolderPrep.NotTitle,
+                                    WiiuFolderPrep.SeveralTitles ->
+                                        return DecryptResult.Failure(
+                                            getString(R.string.wiiu_folder_not_title),
+                                        )
+                                }
+                                val destBytes = wiiuChargedDestBytes(
+                                    maxOf(
+                                        item.wiiuOutputBytes,
+                                        wiiuSpaceDestBytes(
+                                            WiiuOp.Wua, titlePrep.sizeBytes, 0L,
+                                        ),
+                                    ),
+                                    item.inputSizeBytes,
                                 )
+                                val space = checkSpace(0L, destBytes)
+                                if (space is SpaceCheckResult.Low) {
+                                    return lowSpaceFailure(space.needed, space.available)
+                                }
+                                logSpaceOutcome(space)
                                 val candidates = WiiuKeyStore
                                     .get(this@DecryptionService).candidates()
                                 collectEngineUpdates(
                                     engine.wiiuFoldersToWuaAsFlow(
                                         output = outputUri,
-                                        titles = listOf(title),
+                                        titles = listOf(titlePrep.title),
                                         candidates = candidates.keys,
                                         titleIds = candidates.titleIds,
                                     ),
