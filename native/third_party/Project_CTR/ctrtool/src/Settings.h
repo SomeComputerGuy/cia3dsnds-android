@@ -40,6 +40,10 @@ struct Settings
 	struct Options
 	{
 		bool info;
+		/* cia3ds: true only when -i/--info was passed explicitly (info
+		 * defaults on, so this tells an explicit info request from
+		 * the default). Used by CiaProcess for TWL titles. */
+		bool info_explicit;
 		bool verbose;
 		bool plain;
 		bool raw;
@@ -123,6 +127,7 @@ struct Settings
 		infile.path = tc::Optional<tc::io::Path>();
 
 		opt.info = true;
+		opt.info_explicit = false;
 		opt.verbose = false;
 		opt.plain = false;
 		opt.raw = false;
