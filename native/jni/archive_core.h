@@ -40,6 +40,14 @@ struct ArchiveLimits {
      * null entries), not only regular-file entries. */
     int64_t maxEntries;
     uint64_t maxEntryBytes;
+    /* Aggregate decompressed bytes one scan may read through
+     * (counted entries and kept prefixes, across every entry):
+     * past it the scan refuses ENTRY_TOO_LARGE. The scan-only
+     * twin of maxEntryBytes, so a bomb of many small entries
+     * cannot burn unbounded pick-time CPU one under-cap entry at
+     * a time. Extract reads one entry under maxEntryBytes alone
+     * and ignores this field. */
+    uint64_t maxTotalBytes;
     /* Aggregate bytes of entry prefixes retained across one scan.
      * An entry keeps its prefix only when the full ask fits the
      * remaining budget (no partial prefixes); entries past that

@@ -94,7 +94,8 @@ class ArchiveExtractResult {
 // expected/declared size is then the head asked for, not
 // corruption), while maxBytes < 0 extracts whole. Every limit crossing here is the
 // caller's own cap (util MAX_ARCHIVE_ENTRIES /
-// MAX_ARCHIVE_ENTRY_BYTES / MAX_RETAINED_PREFIX_BYTES /
+// MAX_ARCHIVE_ENTRY_BYTES / MAX_ARCHIVE_TOTAL_BYTES /
+// MAX_RETAINED_PREFIX_BYTES /
 // MAX_RETAINED_NAME_BYTES), passed on
 // each call so the native reader enforces the same caps as the
 // zip reader; the native side keeps no copies of them.
@@ -102,7 +103,7 @@ object ArchiveNative {
     init { System.loadLibrary("cia3ds") }
     @JvmStatic external fun nativeScan(
         fd: Int, callback: ArchiveCallback, maxEntries: Long, maxEntryBytes: Long,
-        maxRetainedPrefixBytes: Long, maxRetainedNameBytes: Long,
+        maxTotalBytes: Long, maxRetainedPrefixBytes: Long, maxRetainedNameBytes: Long,
     ): ArchiveScanResult?
     @JvmStatic external fun nativeExtract(
         fd: Int, entryIndex: Int, expectedSize: Long, outFd: Int, callback: ArchiveCallback,

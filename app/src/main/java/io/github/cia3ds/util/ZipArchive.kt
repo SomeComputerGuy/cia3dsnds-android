@@ -24,13 +24,18 @@ import java.util.zip.ZipInputStream
 // must not fold into an empty or partial index -- an encrypted
 // entry (ArchiveRefusal.Encrypted), an entry whose compression
 // method java.util.zip cannot read (ArchiveRefusal.Unsupported,
-// e.g. Deflate64, LZMA/bzip2/zstd-in-zip, AES), and an entry past
+// e.g. Deflate64, LZMA/bzip2/zstd-in-zip, AES), an entry past
 // the per-entry size cap (ArchiveRefusal.EntryTooLarge, the same
-// MAX_ARCHIVE_ENTRY_BYTES the native core enforces). Those surface
+// MAX_ARCHIVE_ENTRY_BYTES the native core enforces), a scan past
+// the aggregate decompressed budget (EntryTooLarge likewise, see
+// MAX_ARCHIVE_TOTAL_BYTES), and a corrupt entry or stream in the
+// streaming scan (ArchiveRefusal.Damaged: entries past it cannot
+// be known, so the gathered prefix never reads as a complete
+// index). Those surface
 // from the scan entry points as a ZipScanRefusal, which
-// scanZipArchive folds into ArchiveScan.Refused; every other
-// corrupt-entry behaviour (partial index on the streaming
-// fallback, central directory first) is the old one.
+// scanZipArchive folds into ArchiveScan.Refused; the seekable
+// scan is the one place a corrupt entry's data does not refuse
+// the index, whose central directory still lists every entry.
 
 // A zip scan refused for one of the reasons above, carrying the
 // refusal Archives reports. Raised inside the streaming and
@@ -41,11 +46,12 @@ internal class ZipScanRefusal(val refusal: ArchiveRefusal) : Exception(refusal.n
 // Which refusal a zip reader failure is, by the reader's own error
 // text where the failure is not already typed: an encrypted entry
 // or an unreadable compression method, and null for anything else
-// (the old partial-index behaviour on a corrupt entry stands then).
-// The reader is the platform's own, so its messages are the stable
-// signal available; the method check in the scans catches the
-// unsupported-method case before any data is read, and the
-// encrypted case is the one message that survives.
+// (the streaming scan refuses those Damaged, the seekable paths
+// fall back to streaming). The reader is the platform's own, so
+// its messages are the stable signal available; the method check
+// in the scans catches the unsupported-method case before any
+// data is read, and the encrypted case is the one message that
+// survives.
 internal fun zipRefusalForMessage(message: String?): ArchiveRefusal? {
     val text = message?.lowercase() ?: return null
     return when {
@@ -246,7 +252,8 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
 // compression method -- both refused by the ZipFile constructor
 // itself, before any entry is read) to ZipScanRefusal. Any other
 // failure reads null: the caller falls back to the streaming scan,
-// whose partial result on a corrupt entry still stands. This is
+// which refuses a corrupt entry Damaged instead of indexing the
+// entries before it. This is
 // the one ZipFile-open path both the staged and seekable production
 // opens (and the unit tests) go through. Before the constructor
 // materializes the whole central directory, the end record's
@@ -308,32 +315,40 @@ internal suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteAr
 // names go through sanitizeArchiveEntryName (the native reader's
 // policy, fallbackBase its fallback), the index refuses past
 // maxEntries entries seen (directories included, as the native core
-// counts every header) and past maxEntryBytes counted for one entry
+// counts every header), past maxEntryBytes counted for one entry
 // (EntryTooLarge: the drain aborts there instead of inflating a
-// bomb entry to its end just to count it), and retained prefixes
+// bomb entry to its end just to count it), and past maxTotalBytes
+// decompressed across the whole scan -- directory payloads drained
+// included -- the aggregate twin of the per-entry cap, so a bomb of
+// many under-cap entries cannot inflate unbounded at pick time
+// (EntryTooLarge likewise), and retained prefixes
 // stop once the aggregate
 // prefixBudgetBytes is spent (entries kept, prefix null then). A
-// corrupt entry stops the scan and the entries gathered so far are
-// returned, matching the old listing behaviour -- except an encrypted
-// entry or one whose compression method this reader cannot read,
-// which refuse the whole archive (ZipScanRefusal) instead of reading
-// as a short list. This is the fallback for providers whose
+// corrupt entry refuses the whole archive Damaged (or the refusal
+// its error text names) instead of returning the entries gathered
+// so far as a complete index -- entries after a corrupt one would
+// vanish silently -- matching the native reader's whole-archive
+// CORRUPT refusal; an encrypted
+// entry or one whose compression method this reader cannot read
+// likewise refuse the whole archive (ZipScanRefusal). This is the
+// fallback for providers whose
 // descriptor cannot seek; scanZipArchive prefers the central
 // directory. Suspends so a pick-time scan of a pipe-hosted zip stays
 // cancellable between chunks: abandoning the pick must not keep
 // inflating the whole archive to its end. CancellationException
-// propagates (never folded into the partial index a corrupt entry
-// returns).
+// propagates (never folded into a refusal).
 internal suspend fun scanZipEntries(
     input: InputStream,
     fallbackBase: String = "archive",
     maxEntries: Int = MAX_ARCHIVE_ENTRIES,
     prefixBudgetBytes: Int = MAX_RETAINED_PREFIX_BYTES,
     maxEntryBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
+    maxTotalBytes: Long = MAX_ARCHIVE_TOTAL_BYTES,
 ): List<ArchiveEntryInfo> {
     val out = mutableListOf<ArchiveEntryInfo>()
     var retainedPrefixBytes = 0
     var headersSeen = 0
+    var totalDecompressed = 0L
     try {
         ZipInputStream(input).use { zin ->
             val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -365,6 +380,14 @@ internal suspend fun scanZipEntries(
                     if (size > maxEntryBytes) {
                         throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
                     }
+                    // Charge the prefix bytes just inflated to the
+                    // scan total before reading the rest (the
+                    // subtraction form cannot overflow: the total
+                    // never passes the budget, we throw first).
+                    if (size > maxTotalBytes - totalDecompressed) {
+                        throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
+                    }
+                    totalDecompressed += size
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val read = zin.read(scratch)
@@ -373,6 +396,10 @@ internal suspend fun scanZipEntries(
                         if (size > maxEntryBytes) {
                             throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
                         }
+                        if (read.toLong() > maxTotalBytes - totalDecompressed) {
+                            throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
+                        }
+                        totalDecompressed += read
                     }
                     out.add(
                         ArchiveEntryInfo(name, size, out.size, prefix, kind = ArchiveKind.Zip),
@@ -385,7 +412,14 @@ internal suspend fun scanZipEntries(
                     // inflate-skip: a crafted directory entry with a
                     // huge deflated payload must not burn CPU past
                     // Stop or the cap the entry cap exists to hold.
-                    zin.discardCancellable(maxEntryBytes)
+                    // The drain is also charged to the scan total,
+                    // capped by what remains of it, so directory
+                    // payloads cannot inflate past the aggregate
+                    // budget the file entries are held to either.
+                    val drained = zin.discardCancellable(
+                        minOf(maxEntryBytes, maxTotalBytes - totalDecompressed),
+                    )
+                    totalDecompressed += drained
                 }
                 zin.closeEntry()
                 entry = zin.nextEntry
@@ -398,13 +432,19 @@ internal suspend fun scanZipEntries(
     } catch (e: ZipScanRefusal) {
         throw e
     } catch (e: ZipException) {
-        zipRefusalForMessage(e.message)?.let { throw ZipScanRefusal(it) }
-        // Corrupt entry: return what was gathered, as before.
+        // Corrupt entry or stream: refuse the whole archive
+        // instead of returning the gathered prefix as a complete
+        // index (entries past the corruption would vanish
+        // silently). The refusals the error text names stay
+        // themselves; every other corruption is Damaged, as the
+        // native reader's CORRUPT is.
+        throw ZipScanRefusal(zipRefusalForMessage(e.message) ?: ArchiveRefusal.Damaged)
     } catch (e: CancellationException) {
         throw e
-    } catch (_: Throwable) {
-        // Corrupt entry: return what was gathered, as before.
     }
+    // Any other failure (a provider stream dying mid-scan)
+    // propagates as itself: Archives maps it to Unreadable there,
+    // never to a silent partial index here.
     return out
 }
 
@@ -550,10 +590,11 @@ internal suspend fun InputStream.copyToCancellable(
 // with ZipCopyLimitExceeded(EntryTooLarge) before a chunk that
 // would take the total past limitBytes (the per-entry cap by
 // default), so a skipped entry is never inflated unbounded on the
-// strength of an earlier scan's count.
+// strength of an earlier scan's count. Returns the bytes discarded
+// (the scan charges them to its aggregate budget).
 internal suspend fun InputStream.discardCancellable(
     limitBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
-) {
+): Long {
     val buf = ByteArray(DEFAULT_BUFFER_SIZE)
     var discarded = 0L
     while (true) {
@@ -565,6 +606,7 @@ internal suspend fun InputStream.discardCancellable(
         }
         discarded += read
     }
+    return discarded
 }
 
 // The entry index over an open ZipFile's central directory: sizes
@@ -644,7 +686,7 @@ internal suspend fun scanSeekableZipEntries(
 
 // The entry index over an open ZipFile, or null when the scan could
 // not be read that way (the caller falls back to the streaming
-// scan, whose partial result on a corrupt entry still stands). A
+// scan, which refuses a corrupt entry Damaged). A
 // refusal the reader's own error text names (encrypted, unreadable
 // compression method) throws ZipScanRefusal instead, here as in the
 // streaming scan, so neither path reads a refused archive as merely
@@ -674,8 +716,8 @@ internal suspend fun scanSeekableZip(
 // reports it as such instead of telling the user the archive holds
 // nothing. A seekable descriptor is read through its central
 // directory (scanSeekableZipEntries); anything else falls back to
-// the streaming scan, whose partial result on a corrupt entry still
-// stands. Suspends so both paths stay cancellable (per entry on the
+// the streaming scan, which refuses a corrupt entry Damaged rather
+// than indexing the entries before it. Suspends so both paths stay cancellable (per entry on the
 // seekable path, per chunk on the streaming fallback);
 // CancellationException propagates instead of reading as an
 // empty/corrupt archive. A ZipFile open that refuses by its own

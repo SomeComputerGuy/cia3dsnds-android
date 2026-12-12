@@ -658,6 +658,7 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
     uint64_t headersSeen = 0;
     uint64_t retainedPrefixBytes = 0;
     uint64_t retainedNameBytes = 0;
+    uint64_t totalCounted = 0;
     for (;;) {
         struct archive_entry *entry = nullptr;
         int r = archive_read_next_header(opened.a, &entry);
@@ -772,6 +773,15 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                 }
                 counted += (uint64_t)n;
                 if (counted > limits.maxEntryBytes) {
+                    out.status = ArchiveStatus::ENTRY_TOO_LARGE; return out;
+                }
+                /* The aggregate twin of the per-entry cap above:
+                 * every byte this loop reads through (counted
+                 * entries and kept prefixes alike) charges the
+                 * scan total, so many under-cap entries cannot
+                 * inflate unbounded in aggregate. */
+                totalCounted += (uint64_t)n;
+                if (totalCounted > limits.maxTotalBytes) {
                     out.status = ArchiveStatus::ENTRY_TOO_LARGE; return out;
                 }
                 if (info.prefix.size() < wantKept) {

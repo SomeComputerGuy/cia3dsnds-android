@@ -394,12 +394,13 @@ uint64_t limit_or_zero(jlong value) {
 extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_ArchiveNative_nativeScan(
     JNIEnv *env, jclass, jint fd, jobject callback, jlong maxEntries,
-    jlong maxEntryBytes, jlong maxRetainedPrefixBytes,
+    jlong maxEntryBytes, jlong maxTotalBytes, jlong maxRetainedPrefixBytes,
     jlong maxRetainedNameBytes) {
     JniCallbacks cb;
     ArchiveLimits limits;
     limits.maxEntries = (int64_t)limit_or_zero(maxEntries);
     limits.maxEntryBytes = limit_or_zero(maxEntryBytes);
+    limits.maxTotalBytes = limit_or_zero(maxTotalBytes);
     /* Prefixes and names each keep their own aggregate budget,
      * passed separately by the caller (see archive_core.h): two
      * independent counters, not one figure shared between them. */
@@ -451,6 +452,7 @@ Java_io_github_cia3ds_jni_ArchiveNative_nativeExtract(
     ArchiveLimits limits;
     limits.maxEntries = (int64_t)limit_or_zero(maxEntries);
     limits.maxEntryBytes = limit_or_zero(maxEntryBytes);
+    limits.maxTotalBytes = 0;  /* one entry: no aggregate (see archive_core.h) */
     limits.maxRetainedPrefixBytes = 0;
     limits.maxRetainedNameBytes = 0;
     ArchiveExtractOutcome outcome;

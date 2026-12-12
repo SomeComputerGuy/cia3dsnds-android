@@ -66,6 +66,25 @@ const val MAX_ARCHIVE_ENTRIES = 10000
 // bomb entry the same way.
 const val MAX_ARCHIVE_ENTRY_BYTES = 16L * 1024 * 1024 * 1024
 
+// The most decompressed bytes one archive scan may inflate across
+// every entry it reads through, whichever reader serves it: the
+// per-entry cap above bounds one entry, but a small highly
+// compressed archive of 10,000 entries could otherwise burn
+// unbounded pick-time CPU inflating entry after entry just to
+// count sizes (Stop is the only brake on a scan the user already
+// abandoned). The budget matches the per-entry cap -- one scan
+// inflates at most as much as one maximum entry -- and refuses
+// the whole archive EntryTooLarge past it, the same refusal a
+// single over-cap entry gets. Only the reads a scan actually
+// inflates count against it: the streaming zip scan reads every
+// entry through, and the native scan reads through each entry it
+// counts or keeps a prefix of; a seekable zip scan inflates only
+// retained prefixes, whose reads the retained-prefix budget
+// already bounds in aggregate, and extraction is a job-time read
+// under the per-entry cap, not a pick-time scan. The native
+// reader receives this value on every scan (ArchiveNative.nativeScan).
+const val MAX_ARCHIVE_TOTAL_BYTES = 16L * 1024 * 1024 * 1024
+
 // Aggregate budget for the prefix bytes one scan retains across all
 // entries (each entry's own keeping is keepBytesFor's): an entry
 // keeps its prefix only when the full ask fits what remains of the

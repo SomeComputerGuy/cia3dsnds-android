@@ -87,6 +87,7 @@ internal suspend fun scanNativeArchive(
     val callback = NativeScanCallback(job, archiveName)
     fun scanFd(fd: Int): ArchiveScanResult? = ArchiveNative.nativeScan(
         fd, callback, MAX_ARCHIVE_ENTRIES.toLong(), MAX_ARCHIVE_ENTRY_BYTES,
+        MAX_ARCHIVE_TOTAL_BYTES,
         MAX_RETAINED_PREFIX_BYTES.toLong(), MAX_RETAINED_NAME_BYTES.toLong(),
     )
     fun scanUri(scanUri: Uri): ArchiveScanResult? {
