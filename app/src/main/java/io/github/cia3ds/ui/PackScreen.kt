@@ -292,13 +292,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // (and its input lock read) before a delivery lands over it.
     var serviceMirrorSettled by mutableStateOf(false)
 
-    // Archive-pick sessions this state currently owns and has
-    // not yet handed to a landed part (guarded by itself --
-    // slot jobs add/remove on IO while the main thread reads):
-    // the pick-time orphan sweep spares their staged files, as
-    // it spares the landed parts' sessions (liveStagedFiles).
-    private val liveArchiveSessions = mutableSetOf<StagedArchiveSession>()
-
     // Job mirror, written only by PackMirror (and by a launch
     // refusal here): the running job's progress, the finished
     // job's terminal result until the next slot change, and the
@@ -468,29 +461,23 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // bump and continue its batch.
     private fun resetSlot(slot: PackSlotState, exceptJob: Job? = null) {
         slot.generation += 1
+        // A spared job is still resolving this slot's pick (the
+        // resolving job landing a supersede mid-batch): its
+        // loading flag must stay set until its own loop's finally
+        // clears it, or every gate that reads loading (the Unpack
+        // pill, the choose button, the loading tiles) opens while
+        // the next file in the batch is still resolving.
+        var sparedJob = false
         slotJobs.remove(slot.id)?.let { job ->
-            if (job !== exceptJob) job.cancel() else slotJobs[slot.id] = job
+            if (job !== exceptJob) job.cancel() else {
+                slotJobs[slot.id] = job
+                sparedJob = true
+            }
         }
         slot.part?.let { closePartSession(it) }
         slot.part = null
-        slot.loading = false
+        if (!sparedJob) slot.loading = false
         slot.error = null
-    }
-
-    // The staged files of every archive session this state
-    // currently owns -- in-flight picks (liveArchiveSessions)
-    // and landed parts' sessions alike -- for the pick-time
-    // orphan sweep's spare set.
-    private fun liveStagedFiles(): Set<File> {
-        val files = mutableSetOf<File>()
-        synchronized(liveArchiveSessions) {
-            files.addAll(liveArchiveSessions.flatMap { it.stagedFiles() })
-        }
-        for (slot in listOf(baseSlot, updateSlot) + dlcSlots) {
-            (slot.part?.source as? BatchSource.ArchiveEntry)?.session
-                ?.stagedFiles()?.let { files += it }
-        }
-        return files
     }
 
     // The trailing empty DLC selector exists exactly while the
@@ -668,7 +655,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                             slot.error = outcome.message
                             appendPackLogLine(outcome.message)
                         }
-                        is PickOutcome.Part -> installPart(slot, outcome.info)
+                        is PickOutcome.Part ->
+                            installPart(slot, outcome.info, coroutineContext[Job])
                         is PickOutcome.Bundle ->
                             installBundle(outcome.bundle, coroutineContext[Job])
                     }
@@ -687,7 +675,16 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun installPart(slot: PackSlotState, info: PackPartInfo) {
+    // exceptJob is the resolving job landing this part (a
+    // multi-pick batch continues after it): the base-replacement
+    // resets below spare it, or they would cancel the very loop
+    // that is landing this part and silently drop the rest of
+    // the batch -- the twin of installBundle's sparing.
+    private fun installPart(
+        slot: PackSlotState,
+        info: PackPartInfo,
+        exceptJob: Job? = null,
+    ) {
         // A landed pick supersedes any pending start/warning built
         // from the previous selection (resetForNewInput's rule):
         // starting the stale snapshot over this selection is the
@@ -734,12 +731,18 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     // ends with it (its update/DLC resets below
                     // close theirs the same way).
                     baseSlot.part?.let { closePartSession(it) }
-                    resetSlot(updateSlot)
-                    dlcSlots.toList().forEach { resetSlot(it) }
+                    resetSlot(updateSlot, exceptJob)
+                    dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
                     dlcSlots.clear()
                 }
                 bundle = null
                 platform = PackPlatform.ThreeDs
+                // A landed part supersedes a refusal the origin
+                // slot is still showing from earlier in this
+                // batch: without this the valid selection reads
+                // Invalid (hasSlotError) with the reason nowhere
+                // on screen in collect mode.
+                baseSlot.error = null
                 baseSlot.part = info
                 refreshEmptyDlcSlot()
             }
@@ -767,6 +770,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     closePartSession(info)
                     return
                 }
+                updateSlot.error = null
                 updateSlot.part = info
                 refreshEmptyDlcSlot()
             }
@@ -786,6 +790,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     it.part == null && !it.loading
                 } ?: PackSlotState(nextSlotId++, R.string.pack_dlc_label)
                     .also { dlcSlots += it }
+                dlcSlot.error = null
                 dlcSlot.part = info
                 refreshEmptyDlcSlot()
             }
@@ -1026,23 +1031,24 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     private suspend fun resolveArchiveIo(uri: Uri, archiveName: String): PickOutcome {
         val engine = Cia3ds.get(appContext)
         val session = StagedArchiveSession()
-        synchronized(liveArchiveSessions) { liveArchiveSessions += session }
         // Orphaned archive temps from a process death mid-pick
         // (a staged copy and its entry temps nothing else
         // deletes), swept before this scan stages afresh -- the
         // job-start sweep alone would leave them eating cache
-        // across picks that never start a job. Live sessions
-        // are spared: this state's in-flight picks and landed
-        // parts' sessions (liveStagedFiles).
-        sweepArchiveTmpDir(appContext, liveStagedFiles())
+        // across picks that never start a job. Every live
+        // session's staged copies and entry/head temps are
+        // spared by the sweep's own registry (the global
+        // LiveStagedArchiveSessions, which holds this session
+        // from construction until close()): whichever tab or
+        // job owns a live temp, a pick-time sweep here must not
+        // delete it from under its owner.
+        sweepArchiveTmpDir(appContext)
         val scan = try {
             scanArchive(appContext, uri, archiveName, session)
         } catch (t: CancellationException) {
-            synchronized(liveArchiveSessions) { liveArchiveSessions -= session }
             session.close()
             throw t
         } catch (_: Throwable) {
-            synchronized(liveArchiveSessions) { liveArchiveSessions -= session }
             session.close()
             return PickOutcome.Refused(
                 archiveRefusalText(appContext, ArchiveRefusal.Unreadable),
@@ -1117,8 +1123,15 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     // claims decrypted: the service's decrypt attempt
                     // detects AlreadyDecrypted natively and streams
                     // the input instead. (An entry within the head
-                    // made the temp the whole entry; verdict exact.)
-                    val truncated = entry.size > PACK_ARCHIVE_HEAD_BYTES
+                    // made the temp the whole entry; verdict exact.
+                    // A bare NCCH is the exception: single partition,
+                    // its decrypted flag inside the head, so its
+                    // head verdict is complete however long the
+                    // entry is -- downgrading it would send a
+                    // decrypted CXI to the pipeline that refuses
+                    // bare NCCHs instead of the passthrough append.)
+                    val truncated = entry.size > PACK_ARCHIVE_HEAD_BYTES &&
+                        headPreview.container != "ncch"
                     val partOutcome = PickOutcome.Part(
                         packInfoFrom(
                             source = archiveSource(),
@@ -1193,11 +1206,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 runCatching { headTmp.delete() }
             }
         } finally {
-            // The in-flight tracking ends here either way: a
-            // handed-off session is spared by the landed part
-            // that now owns it (liveStagedFiles), a refused or
-            // cancelled one by its close below.
-            synchronized(liveArchiveSessions) { liveArchiveSessions -= session }
+            // A handed-off session stays registered (and
+            // sparing its files) until the landed part that now
+            // owns it is replaced or cleared and closes it; a
+            // refused or cancelled one closes here.
             if (!handedOff) session.close()
         }
     }
@@ -1236,6 +1248,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             ?: return refused(R.string.pack_refuse_bundle_corrupt)
         if (listed.error == BUNDLE_LIST_NOT_REGULAR_ERROR) {
             return refused(R.string.pack_error_bundle_not_regular)
+        }
+        if (listed.error == 36) {
+            // BUNDLE_TOO_MANY: past the lister's retained-entry cap.
+            return refused(R.string.pack_refuse_bundle_too_many)
         }
         if (listed.error != 0) {
             return refused(R.string.pack_refuse_bundle_corrupt)
@@ -2113,6 +2129,10 @@ private fun PackControlsContent(
             onClear = { state.clearSlot(state.baseSlot) },
         )
     }
+    // A slot error suppresses the collect verdict (hasSlotError),
+    // so it renders where it suppresses it -- collect mode has no
+    // other place a slot error is shown.
+    PackSlotError(state.baseSlot)
     Text(
         stringResource(R.string.pack_update_label),
         style = MaterialTheme.typography.labelLarge,
@@ -2133,6 +2153,7 @@ private fun PackControlsContent(
             onClear = { state.clearSlot(state.updateSlot) },
         )
     }
+    PackSlotError(state.updateSlot)
     Text(
         stringResource(R.string.pack_dlc_label),
         style = MaterialTheme.typography.labelLarge,
@@ -2153,6 +2174,7 @@ private fun PackControlsContent(
                 onClear = { state.clearSlot(slot) },
             )
         }
+        PackSlotError(slot)
     }
     val chooseSlot = when (
         chooseOriginSlot(basePart != null, updatePart != null)
@@ -2364,6 +2386,8 @@ private fun refusalMessage(refusal: Refusal): String {
             stringResource(R.string.pack_refuse_duplicate, tid)
         RefusalKind.TooManyEntries ->
             stringResource(R.string.pack_refuse_too_many)
+        RefusalKind.BaseEncryptedNcch ->
+            stringResource(R.string.pack_refuse_encrypted_cxi)
     }
 }
 

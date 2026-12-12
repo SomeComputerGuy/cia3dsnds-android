@@ -70,17 +70,21 @@ class PackMatchTest {
     }
 
     @Test
-    fun encryptedNcchBaseOkBcci() {
-        // An encrypted CXI decrypts through the CCI rebuild, so
-        // the bundle is .bcci (user decision Q2).
+    fun encryptedNcchBaseRefused() {
+        // An encrypted bare CXI cannot be packed: the pack job's
+        // decrypt pipeline takes CIA/NCSD inputs only and refuses
+        // a bare NCCH, so the matcher refuses it up front with
+        // that reason instead of Ok-ing a job that would fail.
         assertEquals(
-            MatchOutcome.Ok("bcci"),
-            matchParts(
-                part(
-                    "00040000000EDF00", TitleKind.Game,
-                    container = "ncch", decrypted = false,
+            RefusalKind.BaseEncryptedNcch,
+            refusedKind(
+                matchParts(
+                    part(
+                        "00040000000EDF00", TitleKind.Game,
+                        container = "ncch", decrypted = false,
+                    ),
+                    null, emptyList(),
                 ),
-                null, emptyList(),
             ),
         )
     }
