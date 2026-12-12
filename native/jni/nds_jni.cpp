@@ -256,14 +256,20 @@ int read_fd_prefix(int fd, size_t cap, const std::function<bool()> &cancelled,
  * offset 0) the TWL test could not settle within the prefix --
  * an oversized cert chain pushes the TMD past it -- is staged too,
  * letting the full sniff of the staged file settle it rather than
- * returning a confident not-NDS for a real DSiWare CIA. */
+ * returning a confident not-NDS for a real DSiWare CIA. A prefix
+ * the TWL test settled invalid (-2: the signature type in hand is
+ * outside the known table, or the header size is wrong) is not
+ * staged: no later bytes can change that verdict, so staging it
+ * whole would only download a multi-gigabyte pipe input to relearn
+ * not-NDS. */
 bool prefix_might_be_nds(const std::vector<uint8_t> &prefix, bool eof) {
     if (nds_looks_like_rom_header(prefix.data(), prefix.size())) return true;
     int twl = sniff_cia_twl_prefix(prefix.data(), prefix.size());
     if (twl == 1) return true;
-    /* Settled: a CIA, but not TWL. Staging it whole could only
-     * confirm not-NDS after a full download. */
-    if (twl == 0) return false;
+    /* Settled: a CIA, but not TWL, or bytes that already rule a CIA
+     * out. Staging either whole could only confirm not-NDS after a
+     * full download. */
+    if (twl == 0 || twl == -2) return false;
     return !eof && prefix.size() >= 4 && prefix[0] == 0x20 &&
            prefix[1] == 0x20 && prefix[2] == 0 && prefix[3] == 0;
 }
@@ -406,9 +412,10 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
      * a cart dump of the same title would: extract the title
      * (ctrtool --contents) and sniff the SRL. The tmp param is
      * only touched on the slow (extraction/staging) paths.
-     * Both slow paths run under g_process_mutex (they share g_cancel,
-     * ctrtool's stdout redirection and the fixed staging dir with the
-     * job entry points) and poll cancelled -- g_cancel, the job flag
+     * The staging/extraction legs of both slow paths run under
+     * g_process_mutex (they share g_cancel, ctrtool's stdout
+     * redirection and the fixed staging dir with the job entry
+     * points) and poll cancelled -- g_cancel, the job flag
      * a service Stop sets, OR this call's own sniff token
      * (jSniffCancel: the sniff's own token polls the caller job's
      * cancellation, never g_cancel) -- through the staging copy and the
@@ -425,7 +432,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
      * starts clear with every call. The pure pread sniff of a
      * regular non-TWL fd touches none of that state and stays
      * lock-free; it polls the same combined flag during its
-     * modcrypt detect pass, the one long pass it runs. */
+     * modcrypt detect pass, the one long pass it runs. The pipe
+     * path's bounded prefix read below is lock-free for the same
+     * reason (this call's fd and token only) and polls between
+     * chunks, so a pick sniff settles its prefix -- and a cancel
+     * lands -- without ever queueing on the mutex; only a
+     * staging-worthy prefix takes the lock, for the staging and
+     * extraction legs. */
     CancelPoller sniff_cancel = cancel_poller(env, jSniffCancel);
     auto cancelled = [&]() -> bool {
         return g_cancel.load(std::memory_order_relaxed) ||
@@ -466,15 +479,21 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
      * Only a matching prefix (a ROM, a DSiWare CIA, or a CIA the
      * prefix could not settle) is staged whole -- prefix, then the
      * rest of the fd -- and run through the same tails above on
-     * the staged file. */
+     * the staged file. The prefix read runs lock-free, before the
+     * mutex is taken: it touches only this call's fd and cancel
+     * token (like the regular-fd sniff above), so a pick sniff
+     * neither queues behind a running job for its whole duration
+     * nor parks in lock acquisition past its token. The mutex is
+     * taken only once the prefix settles as staging-worthy, for
+     * the shared work-dir staging/extraction below. */
+    std::vector<uint8_t> prefix;
+    bool at_eof = false;
+    int prc = read_fd_prefix((int)inFd, 64 * 1024, cancelled, prefix,
+                             at_eof);
+    if (prc != 0) return make_failed_nds_info_result(env);
+    if (!prefix_might_be_nds(prefix, at_eof)) return nullptr;
     {
         std::lock_guard<std::mutex> lock(g_process_mutex);
-        std::vector<uint8_t> prefix;
-        bool at_eof = false;
-        int prc = read_fd_prefix((int)inFd, 64 * 1024, cancelled, prefix,
-                                 at_eof);
-        if (prc != 0) return make_failed_nds_info_result(env);
-        if (!prefix_might_be_nds(prefix, at_eof)) return nullptr;
         std::string tmp_dir;
         if (!jstring_to_string(env, jTmpDir, tmp_dir)) {
             return make_failed_nds_info_result(env);
@@ -517,10 +536,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeIsTwlCia(
     JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
     /* TWL test on a CIA prefix (see sniff_cia_twl_prefix): lets the UI
      * tell a DSiWare entry from a plain 3DS one without extracting the
-     * whole entry first. */
+     * whole entry first. The settled-invalid -2 folds into -1 here:
+     * the Kotlin contract's -1 is "too short / not a CIA", and a
+     * prefix whose readable bytes already rule a CIA out is not a
+     * CIA. Only the pipe-prefix test in this file needs -2 kept
+     * distinct from a merely-too-short -1. */
     ByteArrayGuard prefix(env, jPrefix);
     if (!prefix.ok()) return -1;
-    return sniff_cia_twl_prefix((const uint8_t *)prefix.bytes, (size_t)prefix.len);
+    int twl = sniff_cia_twl_prefix((const uint8_t *)prefix.bytes,
+                                   (size_t)prefix.len);
+    return twl == -2 ? -1 : twl;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -713,18 +738,22 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         /* Re-sniff the extracted SRL on the one open fd, exactly as
          * the info tail does: a known SRL gets no CIA/NCSD probe, so
          * it can never classify as Twl and slip past the reject with
-         * an empty info. A failed open keeps the default IoError
-         * kind, with the open's errno carried to reject. */
+         * an empty info. A failed open of the just-extracted file
+         * is an internal staging failure, not a sniff of the user's
+         * input, so it gets its own line (the staged-input twin
+         * below and the pipe path above do the same) instead of
+         * blaming the title inside the CIA through reject's
+         * IoError arm. */
         FdGuard srl_fd;
         srl_fd.fd = open(staged.c_str(), O_RDONLY);
-        int open_errno = srl_fd.fd < 0 ? errno : 0;
-        SniffedInput in;
-        if (srl_fd.fd >= 0) {
-            in = sniff_extracted_srl_fd(srl_fd.fd, sniff_wants, cancelled,
-                                        sniff_progress);
-        } else {
-            in.io_errno = open_errno;
+        if (srl_fd.fd < 0) {
+            int e = errno;
+            sink.emit("ERR: cannot open the extracted title: " +
+                 std::string(strerror(e)) + " (errno " + std::to_string(e) + ").");
+            return 22;
         }
+        SniffedInput in = sniff_extracted_srl_fd(srl_fd.fd, sniff_wants,
+                                                 cancelled, sniff_progress);
         info = in.info;
         if (int rc = reject_input_kind(sink, in.kind, true, in.io_errno); rc != 0) {
             return rc;
@@ -784,17 +813,21 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
          * staged copy now settling as TWL changed kind under the
          * job -- extraction was already ruled out for this input --
          * so it fails as an IO error rather than running the ROM
-         * transforms on a CIA. */
+         * transforms on a CIA. A failed open of the just-staged
+         * copy is an internal staging failure (the input was
+         * already read successfully twice), so it gets the pipe
+         * path's dedicated line and rc 22 directly instead of
+         * blaming the input through reject's IoError arm. */
         FdGuard staged_fd;
         staged_fd.fd = open(staged.c_str(), O_RDONLY);
-        int open_errno = staged_fd.fd < 0 ? errno : 0;
-        SniffedInput in;
-        if (staged_fd.fd >= 0) {
-            in = sniff_input_fd(staged_fd.fd, sniff_wants, cancelled,
-                                sniff_progress);
-        } else {
-            in.io_errno = open_errno;
+        if (staged_fd.fd < 0) {
+            int e = errno;
+            sink.emit("ERR: cannot open the staged input: " +
+                 std::string(strerror(e)) + " (errno " + std::to_string(e) + ").");
+            return 22;
         }
+        SniffedInput in = sniff_input_fd(staged_fd.fd, sniff_wants, cancelled,
+                                         sniff_progress);
         if (in.kind == InputKind::Twl) {
             sink.emit("ERR: the staged copy does not match the "
                       "sniffed input");
