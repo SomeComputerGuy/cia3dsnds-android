@@ -56,7 +56,33 @@ private fun applyTemplate(template: String, name: String, token: String, extensi
             }
         }
     }
+    // The built stem is handed to SAF createFile verbatim below,
+    // so it is made a safe single file name first, here at the
+    // one place every output name (batch prep, single decrypt,
+    // the settings example) is built: path separators, the FAT
+    // set a destination SD card refuses (`:*?"<>|` -- legal in a
+    // picked ext4/cloud name, so they must not ride to createFile
+    // only to fail there, stranding the item and its cleanup
+    // deleting the completed output under the provider's mangled
+    // name), C0/DEL/C1 controls and the line-separator/bidi
+    // overrides the panel escape also masks are stripped (a picked
+    // display name or a typed template carrying any of them would
+    // otherwise fail every output creation, or land under a
+    // provider-mangled name), a blank or "." / ".." stem falls
+    // back, and the stem is capped so stem + "." + extension fits
+    // the 255 UTF-8 bytes the entry sanitiser in util/FileNames
+    // caps at -- whole characters only, beside the appended
+    // extension. The trailing-extension strip runs AFTER the
+    // filter: a name ending ".cia" plus a stripped control would
+    // otherwise keep its extension through the strip and
+    // double-extend to ".cia.cia".
+    val extBytes = ".$extension".toByteArray(Charsets.UTF_8).size
     var result = body.toString()
+        .filter { c ->
+            c.code >= 0x20 && c.code !in 0x7F..0x9F &&
+                c !in "/\\:*?\"<>|" && c.code != 0x2028 && c.code != 0x2029 &&
+                c.code !in 0x202A..0x202E && c.code !in 0x2066..0x2069
+        }
     val trailingToken = ".$token"
     val trailingExtension = ".$extension"
     when {
@@ -65,20 +91,7 @@ private fun applyTemplate(template: String, name: String, token: String, extensi
         result.endsWith(trailingExtension, ignoreCase = true) ->
             result = result.dropLast(trailingExtension.length)
     }
-    // The built stem is handed to SAF createFile verbatim below,
-    // so it is made a safe single file name first, here at the
-    // one place every output name (batch prep, single decrypt,
-    // the settings example) is built: path separators and control
-    // characters are stripped (a picked display name or a typed
-    // template carrying either would otherwise fail every output
-    // creation, or land under a provider-mangled name), a blank
-    // or "." / ".." stem falls back, and the stem is capped so
-    // stem + "." + extension fits the 255 UTF-8 bytes the entry
-    // sanitiser in util/FileNames caps at -- whole characters
-    // only, beside the appended extension.
-    val extBytes = ".$extension".toByteArray(Charsets.UTF_8).size
     val cleaned = result
-        .filter { it.code >= 0x20 && it.code != 0x7F && it != '/' && it != '\\' }
         .let { stem ->
             val usable = if (stem.isBlank() || stem == "." || stem == "..") {
                 "decrypted"

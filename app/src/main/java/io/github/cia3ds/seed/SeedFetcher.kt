@@ -11,6 +11,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -20,6 +21,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
@@ -172,6 +174,14 @@ class SeedFetcher(private val appCtx: Context) {
                 val url = URL("https://kagiya-ctr.cdn.nintendo.net/title/0x$tidUpper/ext_key?country=$country")
                 Log.d("SeedFetcher", "GET $url")
                 try {
+                    // Bounded DNS first (resolveCdnHost): the
+                    // header watchdog below disconnects the
+                    // connection, which cannot break a lookup
+                    // still in progress -- no socket exists yet
+                    // for it to close -- so the resolution gets
+                    // its own async bound before any blocking
+                    // connect work starts.
+                    resolveCdnHost(isCancelled)
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         connectTimeout = 5_000
                         readTimeout = 5_000
@@ -198,9 +208,12 @@ class SeedFetcher(private val appCtx: Context) {
                         // timeouts above are per connect and per
                         // recv, so a header drip just inside each
                         // recv timeout (or a cancel landing during
-                        // DNS/connect/TLS/headers, where isCancelled
+                        // connect/TLS/headers, where isCancelled
                         // was never polled) could hold the fetch
-                        // indefinitely. The watchdog disconnects the
+                        // indefinitely. (DNS is bounded separately
+                        // before this, in resolveCdnHost: no socket
+                        // exists yet here for the watchdog's
+                        // disconnect to break.) The watchdog disconnects the
                         // connection at the phase deadline or on
                         // cancel, which breaks the blocking
                         // responseCode read with an IOException; the
@@ -348,6 +361,54 @@ class SeedFetcher(private val appCtx: Context) {
             null
         }
 
+    // Resolves the CDN host under an async bound, before the
+    // blocking connect: getAllByName blocks its thread in the
+    // system resolver with no socket for the header watchdog's
+    // disconnect to break, so a slow resolver would hold the
+    // fetch (and a user's Stop, polled per country) past every
+    // budget below. The lookup runs on its own async child and
+    // this polls it -- isCancelled (the caller's Stop, inside the
+    // NonCancellable native callback where it has no other lever)
+    // and the SEED_DNS_BUDGET_NS deadline -- abandoning it at
+    // either: the abandoned thread stays in the resolver until
+    // the system lookup times out on its own, but the fetch stops
+    // waiting now. A timeout throws IOException, which the
+    // caller's catch folds into its connection-failure path like
+    // any other (CDN unreachable note and all); a cancel throws
+    // CancellationException, which that catch rethrows untouched;
+    // a failed lookup (UnknownHostException, an IOException)
+    // propagates from the await the same way. A resolved host is
+    // cached by the platform, so only the first country can pay
+    // this wait -- and a failed one breaks the country loop, so
+    // no country pays it twice in one fetch.
+    private suspend fun resolveCdnHost(isCancelled: () -> Boolean) {
+        val lookup = CoroutineScope(
+            currentCoroutineContext() + Dispatchers.IO,
+        ).async {
+            InetAddress.getAllByName(CDN_HOST)
+        }
+        val deadlineNs = System.nanoTime() + SEED_DNS_BUDGET_NS
+        try {
+            while (!lookup.isCompleted) {
+                if (isCancelled()) {
+                    lookup.cancel()
+                    throw CancellationException("seed fetch cancelled")
+                }
+                if (System.nanoTime() > deadlineNs) {
+                    lookup.cancel()
+                    throw IOException("seed DNS lookup timed out")
+                }
+                delay(50)
+            }
+            if (lookup.await().isEmpty()) {
+                throw IOException("seed DNS lookup returned no address")
+            }
+        } catch (t: CancellationException) {
+            lookup.cancel()
+            throw t
+        }
+    }
+
     // Reads at most limit bytes, stopping at EOF: a short array
     // (possibly empty) when the stream ends first, exactly limit
     // bytes when it does not. The seed reads pass 17 -- one past
@@ -472,11 +533,11 @@ class SeedFetcher(private val appCtx: Context) {
         // INTERNET alone is the test here; no active network or no
         // INTERNET capability still means offline. A dead network
         // that passes this test pays at most the first lookup's
-        // connect attempt (the 5 s timeouts above do not cover
-        // DNS): the catch in fetch() then notes the CDN
-        // unreachable process-wide for a few minutes, so later
-        // lookups answer offline at once instead of each paying
-        // its own failed connect.
+        // bounded DNS resolution and connect attempt (see
+        // resolveCdnHost and the 5 s timeouts above): the catch in
+        // fetch() then notes the CDN unreachable process-wide for
+        // a few minutes, so later lookups answer offline at once
+        // instead of each paying its own failed connect.
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
@@ -539,13 +600,23 @@ class SeedFetcher(private val appCtx: Context) {
         private const val SEED_READ_BUDGET_NS = 10_000_000_000L
 
         // Total budget for one country's connect+headers phase
-        // (DNS, connect, TLS, status line and headers -- everything
-        // responseCode blocks through): the same 10 s the body read
-        // gets, for the same reason. The watchdog in fetch()
-        // disconnects the connection when it expires (or on
-        // cancel), so a header drip inside each 5 s recv timeout
-        // cannot hold the fetch past it.
+        // (connect, TLS, status line and headers -- everything
+        // responseCode blocks through after the DNS resolution in
+        // resolveCdnHost): the same 10 s the body read gets, for
+        // the same reason. The watchdog in fetch() disconnects
+        // the connection when it expires (or on cancel), so a
+        // header drip inside each 5 s recv timeout cannot hold
+        // the fetch past it.
         private const val SEED_HEADER_BUDGET_NS = 10_000_000_000L
+
+        // Total budget for the one DNS resolution (see
+        // resolveCdnHost): the same 10 s, for the same reason --
+        // a real resolver answers in well under a second, and a
+        // lookup still running at 10 s is a dead network the
+        // fetch should note unreachable and stop on, not wait
+        // out. Only the first country can pay it (the platform
+        // caches the answer, and a failure breaks the loop).
+        private const val SEED_DNS_BUDGET_NS = 10_000_000_000L
 
         // How long a 0-byte "no CDN seed" cache entry is trusted
         // (see the cache read in fetch()): long, because a title

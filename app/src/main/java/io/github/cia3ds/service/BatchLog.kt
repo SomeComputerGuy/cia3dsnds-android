@@ -55,7 +55,8 @@ import kotlinx.coroutines.flow.asStateFlow
 // however far the writer overran or evicted, so a read is a
 // slice from the cursor, never a whole-log resync copy (a
 // resync is still returned when the cursor cannot map:
-// negative or past the end).
+// negative, past the end, or strictly inside a body range an
+// eviction has since replaced).
 //
 // Storage is the visible segments themselves: the header (plus any
 // lines logged before the first item), one Section per item, and
@@ -76,9 +77,10 @@ import kotlinx.coroutines.flow.asStateFlow
 // mid-read is in the slice or after the cursor, never skipped
 // nor delivered twice, and the UI thread never holds the lock
 // across a whole-log copy while the IO job blocks in append.
-// Only an out-of-range cursor resyncs (the whole log); positions
-// never shift under a valid cursor. bodyFrom is the same
-// protocol for one item's body (the single-file reader).
+// Only a cursor that cannot map resyncs (the whole log):
+// out of range, or strictly inside an evicted body range.
+// Positions never shift under a valid cursor. bodyFrom is the
+// same protocol for one item's body (the single-file reader).
 //
 // version is bumped once per mutation and collected by the UI:
 // as a StateFlow it conflates, so a burst of engine lines between
@@ -159,6 +161,17 @@ class BatchLog(
             absPosInBody <= evictedCount -> 1.coerceAtMost(bodyList.size)
             else -> (1 + (absPosInBody - evictedCount)).coerceIn(0, bodyList.size)
         }
+        // True when a reader position in absolute body positions
+        // falls strictly inside the range the placeholder
+        // replaced: the reader holds a partial body whose later
+        // lines are gone, so the post-eviction slice cannot append
+        // to its mirror without an invisible gap (the placeholder
+        // itself would never reach it) -- the read must resync
+        // whole instead. Position 0 (the placeholder's own place)
+        // and the range's end (the first post-eviction line's
+        // place) map cleanly and do not count.
+        fun cursorInsideEvicted(absPosInBody: Int): Boolean =
+            evicted && absPosInBody > 0 && absPosInBody < evictedCount
 
         // Appends one body line, or counts it dropped once the body
         // is at its cap. True when the line was stored (it took
@@ -313,21 +326,13 @@ class BatchLog(
     // One synchronized cursor snapshot: the segment ranges at
     // and after [cursor] (absolute positions) and the cursor to
     // continue from, fixed under the lock; the caller copies the
-    // ranges off-lock. An out-of-range cursor (negative, or past
-    // the end: it cannot map to this log) snapshots the whole
-    // log with resynced set instead of a slice.
+    // ranges off-lock. A cursor that cannot map (negative, past
+    // the end, or strictly inside a body range an eviction has
+    // since replaced -- the reader's partial body cannot append
+    // the post-eviction lines without hiding the gap) snapshots
+    // the whole log with resynced set instead of a slice.
     private fun snapshotFrom(cursor: Int): Triple<List<SegmentSnapshot>, Int, Boolean> {
         val total = everLines
-        val resynced = cursor < 0 || cursor > total
-        val fromAbs = if (resynced) 0 else cursor
-        val segments = mutableListOf<SegmentSnapshot>()
-        fun take(lines: List<String>, absStart: Int) {
-            val from = (fromAbs - absStart).coerceIn(0, lines.size)
-            if (from < lines.size) {
-                segments += SegmentSnapshot(lines, from, lines.size)
-            }
-        }
-        take(headLines, 0)
         // Sections stand in cursor order (each titleAbsStart is
         // assigned after every earlier section's lines), so the
         // slice starts at the last section begun at or before
@@ -337,9 +342,28 @@ class BatchLog(
         // the lock to skip segments it copies none of -- the
         // writer's victim cursor made appends amortised O(1), and
         // the reader twin keeps the same shape.
-        var sectionIndex = sections.binarySearchBy(fromAbs) { it.titleAbsStart }
+        var sectionIndex = sections.binarySearchBy(cursor) { it.titleAbsStart }
         if (sectionIndex < 0) sectionIndex = -sectionIndex - 2
         if (sectionIndex < 0) sectionIndex = 0
+        var resynced = cursor < 0 || cursor > total
+        if (!resynced) {
+            val section = sections.getOrNull(sectionIndex)
+            if (section != null &&
+                section.cursorInsideEvicted(cursor - section.bodyAbsStart)
+            ) {
+                resynced = true
+            }
+        }
+        val fromAbs = if (resynced) 0 else cursor
+        if (resynced) sectionIndex = 0
+        val segments = mutableListOf<SegmentSnapshot>()
+        fun take(lines: List<String>, absStart: Int) {
+            val from = (fromAbs - absStart).coerceIn(0, lines.size)
+            if (from < lines.size) {
+                segments += SegmentSnapshot(lines, from, lines.size)
+            }
+        }
+        take(headLines, 0)
         for (i in sectionIndex until sections.size) {
             val section = sections[i]
             take(section.titleLines, section.titleAbsStart)
@@ -379,15 +403,16 @@ class BatchLog(
     // A missing section reads as not found, with no lines. An
     // offset at 0 on an evicted body reads its placeholder (at
     // body position 0) and any post-eviction lines; an offset
-    // inside the replaced range reads the post-eviction lines
-    // only (the evicted lines are gone -- the degraded-read
-    // consequence of eviction), and the returned offset is the
-    // body's ever length either way.
+    // strictly inside the replaced range resyncs whole (the
+    // reader's partial body cannot append the post-eviction
+    // lines without hiding the gap), and the returned offset is
+    // the body's ever length either way.
     fun bodyFrom(itemIndex: Int, offset: Int): BodyRead {
         val snapshot = synchronized(this) {
             val section = sections.getOrNull(itemIndex)
                 ?: return@synchronized null
-            val resynced = offset < 0 || offset > section.bodyEver
+            val resynced = offset < 0 || offset > section.bodyEver ||
+                section.cursorInsideEvicted(offset)
             val fromAbs = if (resynced) 0 else offset
             val from = section.storedIndexFor(fromAbs)
             Triple(
