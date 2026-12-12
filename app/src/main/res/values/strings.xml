@@ -153,8 +153,8 @@
     <string name="settings_decryption_title">Decryption settings</string>
     <string name="wiiu_section_title">Wii U</string>
     <string name="wiiu_keys_label">Keys</string>
-    <string name="wiiu_keys_help_disc">• Only disc keys are needed.</string>
-    <string name="wiiu_keys_help_title">• Title keys are read from the disc itself.</string>
+    <string name="wiiu_keys_help_disc">• A disc key is needed to read a disc.</string>
+    <string name="wiiu_keys_help_title">• A title key comes from the disc\'s ticket, or from stored keys matched by title ID.</string>
     <plurals name="wiiu_keys_stored_count">
         <item quantity="one">%1$d key stored</item>
         <item quantity="other">%1$d keys stored</item>
@@ -226,4 +226,12 @@
     <string name="wiiu_keys_loading">Loading keys…</string>
     <string name="wiiu_keys_empty">No keys stored yet.</string>
     <string name="wiiu_keys_empty_hint">Add keys in Settings.</string>
+    <string name="wiiu_keys_unreadable">Stored keys could not be read.</string>
+    <string name="wiiu_keys_help_description">Keys help</string>
+    <string name="wiiu_import_url_help_description">Import-from-URL help</string>
+    <string name="wiiu_download_invalid_url">Not a valid URL.</string>
+    <string name="wiiu_download_redirect_no_location">Redirect without a location.</string>
+    <string name="wiiu_download_too_many_redirects">Too many redirects.</string>
+    <string name="wiiu_download_too_large">Download too large (over 1 MiB).</string>
+    <string name="wiiu_download_http_failed">Download failed (HTTP %1$d).</string>
 </resources>

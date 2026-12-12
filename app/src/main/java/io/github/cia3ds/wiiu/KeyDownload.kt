@@ -3,10 +3,13 @@ package io.github.cia3ds.wiiu
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.URI
 import java.net.URISyntaxException
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 
 // Optional credentials for a key-file URL. Whatever the user types
@@ -31,19 +34,32 @@ private const val MAX_BODY_BYTES = 1024 * 1024
 private const val TIMEOUT_MS = 15_000
 private const val MAX_REDIRECTS = 5
 
-// A failure whose message is one of the fixed strings below.
-// Anything else a download can hit (DNS, TLS, timeouts) is mapped
-// to a generic fixed message in downloadKeyText, so a failure
-// handed to the UI never carries the URL or a credential.
-private class DownloadException(message: String) : IOException(message)
+// Why a download failed, in a form the UI maps to its own strings:
+// the downloader names the problem, never how to say it, and the
+// kind carries no URL or credential (an HTTP failure carries only
+// its status code). Anything else a download can hit (DNS, TLS,
+// timeouts) is Failed.
+enum class DownloadErrorKind {
+    NotHttps,
+    InvalidUrl,
+    RedirectNoLocation,
+    TooManyRedirects,
+    TooLarge,
+    Http,
+    Failed,
+}
+
+class DownloadException(val kind: DownloadErrorKind, val httpCode: Int = 0) :
+    IOException("download failed")
 
 // Downloads a key file as text. https only: credentials would go
 // over the wire in clear on http, so http (and https redirects to
 // http, or to another host carrying the credentials) are refused.
 // The platform TLS validation does the authentication; there are no
-// trust overrides. The body is capped at 1 MiB. Failure messages
-// are fixed strings naming the problem; they never contain the URL
-// or any credential.
+// trust overrides. The body is capped at 1 MiB. Cancellation
+// disconnects the in-flight connection, which is what stops a
+// blocking read a trickling server would otherwise hold open; the
+// failure handed back is a typed DownloadException, never text.
 suspend fun downloadKeyText(url: String, auth: UrlAuth): Result<String> =
     downloadKeyText(
         url = url,
@@ -56,7 +72,7 @@ suspend fun downloadKeyText(url: String, auth: UrlAuth): Result<String> =
 // android.util.Base64 (which a plain JVM test cannot run), a test
 // hands back a fake connection and its own encoder. Cancellation
 // propagates; every other failure becomes a Result failure with a
-// fixed, credential-free message.
+// typed, credential-free error.
 internal suspend fun downloadKeyText(
     url: String,
     auth: UrlAuth,
@@ -64,24 +80,35 @@ internal suspend fun downloadKeyText(
     encodeBasic: (ByteArray) -> String = { credentials ->
         Base64.encodeToString(credentials, Base64.NO_WRAP)
     },
-): Result<String> =
-    withContext(Dispatchers.IO) {
-        try {
-            Result.success(downloadHttps(url, auth, openConnection, encodeBasic))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: DownloadException) {
-            Result.failure(e)
-        } catch (e: Exception) {
-            Result.failure(DownloadException("download failed"))
+): Result<String> {
+    val active = AtomicReference<HttpsURLConnection?>(null)
+    // Cancelling the caller cannot interrupt a blocking socket
+    // read on its own; disconnecting the connection can.
+    val job: Job? = currentCoroutineContext()[Job]
+    val registration = job?.invokeOnCompletion { active.get()?.disconnect() }
+    return try {
+        withContext(Dispatchers.IO) {
+            try {
+                Result.success(downloadHttps(url, auth, openConnection, encodeBasic, active))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DownloadException) {
+                Result.failure(e)
+            } catch (e: Exception) {
+                Result.failure(DownloadException(DownloadErrorKind.Failed))
+            }
         }
+    } finally {
+        registration?.dispose()
     }
+}
 
 private fun downloadHttps(
     url: String,
     auth: UrlAuth,
     openConnection: (URI) -> HttpsURLConnection,
     encodeBasic: (ByteArray) -> String,
+    active: AtomicReference<HttpsURLConnection?>,
 ): String {
     var current = parseHttps(url)
     var currentAuth = auth
@@ -103,13 +130,14 @@ private fun downloadHttps(
                     setRequestProperty("Authorization", "Bearer ${a.token}")
             }
         }
+        active.set(connection)
         try {
             val code = connection.responseCode
             if (code in 300..399) {
                 val location = connection.getHeaderField("Location")
-                    ?: throw DownloadException("redirect without a location")
+                    ?: throw DownloadException(DownloadErrorKind.RedirectNoLocation)
                 if (++redirects > MAX_REDIRECTS) {
-                    throw DownloadException("too many redirects")
+                    throw DownloadException(DownloadErrorKind.TooManyRedirects)
                 }
                 val next = parseHttpsSafe(current.resolve(location))
                 if (next.host != current.host) currentAuth = UrlAuth.None
@@ -117,15 +145,16 @@ private fun downloadHttps(
                 continue
             }
             if (code !in 200..299) {
-                throw DownloadException("download failed (HTTP $code)")
+                throw DownloadException(DownloadErrorKind.Http, code)
             }
             val body = try {
                 connection.inputStream.use { it.readBytesCapped(MAX_BODY_BYTES) }
             } catch (e: StreamTooLargeException) {
-                throw DownloadException("response is larger than 1 MiB")
+                throw DownloadException(DownloadErrorKind.TooLarge)
             }
             return body.toString(Charsets.UTF_8)
         } finally {
+            active.compareAndSet(connection, null)
             connection.disconnect()
         }
     }
@@ -135,14 +164,14 @@ private fun parseHttps(url: String): URI {
     val uri = try {
         URI(url.trim())
     } catch (e: URISyntaxException) {
-        throw DownloadException("not a valid URL")
+        throw DownloadException(DownloadErrorKind.InvalidUrl)
     }
     return parseHttpsSafe(uri)
 }
 
 private fun parseHttpsSafe(uri: URI): URI {
     if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrEmpty()) {
-        throw DownloadException("only https URLs can be used")
+        throw DownloadException(DownloadErrorKind.NotHttps)
     }
     return uri
 }

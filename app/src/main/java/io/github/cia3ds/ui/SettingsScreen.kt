@@ -67,6 +67,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     val scroll = rememberScrollState()
     val store = remember { WiiuKeyStore.get(ctx) }
     val revision by store.revision.collectAsState()
+    val loadError by store.loadError.collectAsState()
     val busy by keyStoreState.busy.collectAsState()
     val downloading by keyStoreState.downloading.collectAsState()
     val urlError by keyStoreState.urlError.collectAsState()
@@ -86,7 +87,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
-    var showKeysHelp by remember { mutableStateOf(false) }
     var showHttpsHelp by remember { mutableStateOf(false) }
 
     fun showResult(text: String, isError: Boolean = false) {
@@ -217,27 +217,24 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.weight(1f),
                     )
-                    HelpButton(
-                        contentDescription = stringResource(R.string.wiiu_keys_screen_title),
-                        onClick = { showKeysHelp = true },
-                    )
-                }
-                if (showKeysHelp) {
-                    HelpDialog(
-                        title = stringResource(R.string.wiiu_keys_screen_title),
-                        help = listOf(
-                            stringResource(R.string.wiiu_keys_help_disc),
-                            stringResource(R.string.wiiu_keys_help_title),
-                        ),
-                        onDismiss = { showKeysHelp = false },
-                    )
+                    KeysHelpButton()
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    keyCount?.let { count ->
+                    // An unreadable database is not an empty one:
+                    // while the store could not load, say so instead
+                    // of a count.
+                    if (loadError) {
+                        Text(
+                            stringResource(R.string.wiiu_keys_unreadable),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else keyCount?.let { count ->
                         Text(
                             pluralStringResource(R.plurals.wiiu_keys_stored_count, count, count),
                             style = MaterialTheme.typography.bodySmall,
@@ -343,7 +340,12 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     if (showUrl) {
         AlertDialog(
             onDismissRequest = {
-                if (!downloading) {
+                // While downloading, dismissing cancels the
+                // download (the dialog stays, fields intact, so
+                // the user can retry); otherwise it just closes.
+                if (downloading) {
+                    keyStoreState.cancelDownload()
+                } else {
                     showUrl = false
                     clearUrlDialog()
                 }
@@ -391,7 +393,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                             modifier = Modifier.weight(1f),
                         )
                         HelpButton(
-                            contentDescription = stringResource(R.string.wiiu_import_url),
+                            contentDescription = stringResource(R.string.wiiu_import_url_help_description),
                             onClick = { showHttpsHelp = true },
                         )
                     }
@@ -485,11 +487,11 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                         }
                         // One coroutine in the view model: download,
                         // parse and store. The dialog stays open on
-                        // failure (the view model puts the failure
-                        // message in urlError — the downloader's, or
-                        // the store-failure text — and the typed
-                        // fields are untouched); it closes and
-                        // clears only when the keys were stored,
+                        // failure (the view model puts the typed
+                        // download error, mapped to a string, in
+                        // urlError — or the store-failure text — and
+                        // the typed fields are untouched); it closes
+                        // and clears only when the keys were stored,
                         // via the downloadSucceeded effect above.
                         keyStoreState.downloadKeys(trimmed, auth)
                     },
@@ -498,11 +500,16 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                 }
             },
             dismissButton = {
+                // Cancel: while downloading it cancels the download
+                // (and keeps the dialog); otherwise it closes it.
                 TextButton(
-                    enabled = !downloading,
                     onClick = {
-                        showUrl = false
-                        clearUrlDialog()
+                        if (downloading) {
+                            keyStoreState.cancelDownload()
+                        } else {
+                            showUrl = false
+                            clearUrlDialog()
+                        }
                     },
                 ) {
                     Text(stringResource(R.string.wiiu_action_cancel))

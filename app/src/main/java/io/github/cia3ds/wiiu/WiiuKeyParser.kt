@@ -55,9 +55,7 @@ object WiiuKeyParser {
     // key. Content decides first; only a non-text payload of
     // exactly the game.key size gets that meaning.
     fun parseFile(bytes: ByteArray, name: String): ParseResult {
-        if (bytes.isText()) {
-            return parseText(bytes.toString(Charsets.UTF_8))
-        }
+        decodeTextOrNull(bytes)?.let { return parseText(it) }
         if (bytes.size == KEY_SIZE) {
             return ParseResult(listOf(ParsedKey(key = bytes.toHex(), label = name)))
         }
@@ -66,20 +64,27 @@ object WiiuKeyParser {
 
     // Strict UTF-8 with no control characters besides tab and
     // line endings (a leading BOM is fine): what key text looks
-    // like, and what a binary key does not.
-    private fun ByteArray.isText(): Boolean {
+    // like, and what a binary key does not. Null when the bytes
+    // are not that; the one strict decode, whose result the text
+    // path parses directly.
+    private fun decodeTextOrNull(bytes: ByteArray): String? {
         val text = try {
             Charsets.UTF_8.newDecoder()
                 .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
                 .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-                .decode(java.nio.ByteBuffer.wrap(this))
+                .decode(java.nio.ByteBuffer.wrap(bytes))
                 .toString()
         } catch (e: java.nio.charset.CharacterCodingException) {
-            return false
+            return null
         }
-        return text.all { ch ->
-            ch == '\t' || ch == '\n' || ch == '\r' ||
-                (ch.code >= 0x20 && ch.code != 0x7F) || ch == BOM_CHAR
+        return if (text.all { ch ->
+                ch == '\t' || ch == '\n' || ch == '\r' ||
+                    (ch.code >= 0x20 && ch.code != 0x7F) || ch == BOM_CHAR
+            }
+        ) {
+            text
+        } else {
+            null
         }
     }
 
@@ -129,13 +134,12 @@ object WiiuKeyParser {
         // Cemu's rule: with spaces, tabs, '-' and '_' removed, a
         // 32-hex pre-comment part is a key written in spaced groups.
         val compact = body.filterNot { it == ' ' || it == '\t' || it == '-' || it == '_' }
-        if (compact.length == 32 && compact.all { it in HEX }) {
+        if (compact.isHexOfLength(32)) {
             return LineResult.Key(ParsedKey(key = compact.lowercase(), label = comment))
         }
         return LineResult.Ignored
     }
 
-    private const val HEX = "0123456789abcdefABCDEF"
     private val BOM = BOM_CHAR.toString()
     private const val BOM_CHAR = 0xFEFF.toChar()
     private const val KEY_SIZE = 16

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -49,6 +50,7 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
     val ctx = LocalContext.current
     val store = remember { WiiuKeyStore.get(ctx) }
     val revision by store.revision.collectAsState()
+    val loadError by store.loadError.collectAsState()
     val busy by keyStoreState.busy.collectAsState()
 
     // Null until the first load lands: emptyList would render
@@ -58,7 +60,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDelete by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
-    var showKeysHelp by remember { mutableStateOf(false) }
     var storeResult by remember { mutableStateOf<KeyStoreMessage?>(null) }
 
     LaunchedEffect(revision) {
@@ -98,6 +99,16 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
     val filteredKeys = remember(filtered) { filtered.mapTo(HashSet()) { it.key } }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        // The keys help, reachable in every state (empty, filtered
+        // or populated): one ? at the row's right end, like
+        // Settings' Keys row.
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Spacer(Modifier.weight(1f))
+            KeysHelpButton()
+        }
         if (loadedKeys.isNotEmpty()) {
             OutlinedTextField(
                 value = query,
@@ -187,20 +198,22 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                 modifier = Modifier.fillMaxSize().padding(top = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(stringResource(R.string.wiiu_keys_empty), style = MaterialTheme.typography.bodyLarge)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                // An unreadable database is not an empty one: while
+                // the store could not load, say so instead of
+                // claiming no keys are stored (and do not send the
+                // user to add keys over it).
+                if (loadError) {
+                    Text(
+                        stringResource(R.string.wiiu_keys_unreadable),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else {
+                    Text(stringResource(R.string.wiiu_keys_empty), style = MaterialTheme.typography.bodyLarge)
                     Text(
                         stringResource(R.string.wiiu_keys_empty_hint),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    HelpButton(
-                        contentDescription = stringResource(R.string.wiiu_keys_screen_title),
-                        onClick = { showKeysHelp = true },
                     )
                 }
             }
@@ -277,17 +290,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
         }
     }
 
-    if (showKeysHelp) {
-        HelpDialog(
-            title = stringResource(R.string.wiiu_keys_screen_title),
-            help = listOf(
-                stringResource(R.string.wiiu_keys_help_disc),
-                stringResource(R.string.wiiu_keys_help_title),
-            ),
-            onDismiss = { showKeysHelp = false },
-        )
-    }
-
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
@@ -326,6 +328,29 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                     Text(stringResource(R.string.wiiu_action_cancel))
                 }
             },
+        )
+    }
+}
+
+// The keys help: one ? button opening the bulleted pop-up, in the
+// one place both key screens share (button, state and dialog
+// together, like FormatHeader). Settings' Keys row and this
+// screen's header row both use it, in every state.
+@Composable
+internal fun KeysHelpButton() {
+    var showHelp by remember { mutableStateOf(false) }
+    HelpButton(
+        contentDescription = stringResource(R.string.wiiu_keys_help_description),
+        onClick = { showHelp = true },
+    )
+    if (showHelp) {
+        HelpDialog(
+            title = stringResource(R.string.wiiu_keys_screen_title),
+            help = listOf(
+                stringResource(R.string.wiiu_keys_help_disc),
+                stringResource(R.string.wiiu_keys_help_title),
+            ),
+            onDismiss = { showHelp = false },
         )
     }
 }
