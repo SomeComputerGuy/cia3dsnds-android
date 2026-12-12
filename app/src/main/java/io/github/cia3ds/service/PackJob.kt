@@ -6,6 +6,7 @@ import android.content.Context
 import android.net.Uri
 import android.system.Os
 import android.os.ParcelFileDescriptor
+import android.os.StatFs
 import android.system.OsConstants
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.OutputFormat
@@ -124,19 +125,23 @@ sealed interface PackState {
 // and the pack job's percent weights in DecryptionService: a
 // forged or archive-declared size can at most read as an enormous
 // charge, never wrap into a small one that passes the space gate
-// (or a negative percent).
+// (or a negative percent). Overflow saturates toward the sign of
+// the true result: the percent weights feed these helpers signed
+// deltas (a part resolving far below a forged estimate), and
+// latching a negative overflow to +MAX would flip the job's total
+// weight to enormous-positive and pin its percent near 0.
 internal fun saturatingAdd(a: Long, b: Long): Long =
     try {
         Math.addExact(a, b)
     } catch (_: ArithmeticException) {
-        Long.MAX_VALUE
+        if (a < 0L) Long.MIN_VALUE else Long.MAX_VALUE
     }
 
 internal fun saturatingMul(a: Long, b: Long): Long =
     try {
         Math.multiplyExact(a, b)
     } catch (_: ArithmeticException) {
-        Long.MAX_VALUE
+        if ((a < 0L) != (b < 0L)) Long.MIN_VALUE else Long.MAX_VALUE
     }
 
 // Exact archive size, the Kotlin twin of the native writer's
@@ -338,6 +343,31 @@ fun packRemainingSpaceCharges(
 fun unpackSpaceCharges(selectedBytes: Long): Pair<Long, Long> =
     0L to selectedBytes.coerceAtLeast(0L)
 
+// Pick-time pack temps still in use (a pipe-backed pick's staged
+// preview head in cia3ds-pack-tmp), registered from before the
+// staging copy starts until its owner has deleted it: the job
+// start sweep of that directory (DecryptionService) spares every
+// registered file, whichever tab or job owns it, so a pick
+// resolving on one tab is never swept from under its owner by a
+// job starting on the other -- the archive sessions' registry
+// rule (LiveStagedArchiveSessions in util/Archives), for the one
+// pack temp no session owns. Registration is by absolute path
+// (the sweep compares paths), and untracking is the owner's on
+// every exit, deleted or not.
+internal object LivePackPickTemps {
+    private val files = mutableSetOf<File>()
+
+    fun register(file: File) {
+        synchronized(files) { files.add(file.absoluteFile) }
+    }
+
+    fun unregister(file: File) {
+        synchronized(files) { files.remove(file.absoluteFile) }
+    }
+
+    fun liveFiles(): Set<File> = synchronized(files) { files.toSet() }
+}
+
 // Stages one part's bytes into dest (a fresh cache temp the caller
 // owns and deletes): the chunked, cancellable copy a pipe-backed
 // direct part with no reported size needs before the writer can
@@ -346,29 +376,47 @@ fun unpackSpaceCharges(selectedBytes: Long): Pair<Long, Long> =
 // provider stream dying mid-copy) throws IOException for the
 // caller to settle cleanly -- isNoSpaceError tells an ENOSPC
 // failure from any other -- and a cancellation propagates and the
-// caller deletes the partial temp. A read of 0 or less is EOF,
-// like every other copy loop here (the InputStream contract):
-// retrying a 0-byte read would spin at full CPU on a provider
-// stream that ended without signalling -1. onCopied, when given,
-// hears the running byte count for the job's percent.
+// caller deletes the partial temp. The bytes land on the cache
+// volume, whose free space measured at the copy's start caps it:
+// an unknown-size part is exactly the one no preflight charge
+// priced, so without the cap an oversized provider stream fills
+// the volume (and every other write sharing it) before the
+// service's post-staging recheck ever runs. A chunk that would
+// cross the cap stops the copy unwritten with the ENOSPC wording
+// isNoSpaceError reads, and an unmeasurable free space refuses
+// the copy outright rather than staging uncapped. A read of 0 or
+// less is EOF, like every other copy loop here (the InputStream
+// contract): retrying a 0-byte read would spin at full CPU on a
+// provider stream that ended without signalling -1. onCopied,
+// when given, hears the running byte count for the job's percent.
 suspend fun stageUriToTemp(
     ctx: Context,
     uri: Uri,
     dest: File,
     onCopied: (Long) -> Unit = {},
 ): Long {
-    val input = ctx.contentResolver.openInputStream(uri) ?: return -1L
     dest.parentFile?.mkdirs()
+    val capBytes = runCatching {
+        StatFs((dest.parentFile ?: ctx.cacheDir).path).availableBytes
+    }.getOrNull()
+        ?: throw IOException("pack staging: could not measure cache free space")
+    val input = ctx.contentResolver.openInputStream(uri) ?: return -1L
     var copied = 0L
     // Close the tracked input on cancellation: ensureActive()
     // below only runs between reads, so a stalled SAF pipe wedges
     // this read forever and Stop never lands (the pack job never
-    // clears). Closing from the job's completion handler breaks
-    // the blocked read; the IOException it throws is re-checked
-    // with ensureActive() so a cancel surfaces as
-    // CancellationException, never as a copy failure.
-    val cancelClose = currentCoroutineContext()[Job]
-        ?.invokeOnCompletion { runCatching { input.close() } }
+    // clears). The close hangs off a bare child job of this
+    // coroutine's job, never the job itself: a completion handler
+    // on the job itself fires only once that job completes --
+    // after the blocked read it is meant to break -- while the
+    // child is cancelled (and completes) the moment its parent
+    // is, which is what breaks the read. The IOException the
+    // close throws is re-checked with ensureActive() so a cancel
+    // surfaces as CancellationException, never as a copy failure.
+    val cancelJob = currentCoroutineContext()[Job]?.let { Job(it) }
+    val cancelClose = cancelJob?.invokeOnCompletion {
+        runCatching { input.close() }
+    }
     try {
         input.use { ins ->
             dest.outputStream().use { out ->
@@ -377,6 +425,11 @@ suspend fun stageUriToTemp(
                     currentCoroutineContext().ensureActive()
                     val read = ins.read(buf)
                     if (read <= 0) break
+                    if (read > capBytes - copied) {
+                        throw IOException(
+                            "pack staging exceeds cache free space (ENOSPC)",
+                        )
+                    }
                     out.write(buf, 0, read)
                     copied += read
                     onCopied(copied)
@@ -388,6 +441,7 @@ suspend fun stageUriToTemp(
         throw e
     } finally {
         cancelClose?.dispose()
+        cancelJob?.cancel()
     }
     return copied
 }

@@ -8,6 +8,7 @@
 
 #include <cerrno>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -327,7 +328,47 @@ inline bool jstring_to_string(JNIEnv *env, jstring value, std::string &out) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         return false;
     }
-    out = c;
+    /* GetStringUTFChars returns modified UTF-8 (CESU-8): U+0000 as
+     * C0 80 and supplementary characters as two 3-byte surrogate
+     * halves, 6 bytes where standard UTF-8 takes 4. Every caller
+     * here wants standard UTF-8 bytes -- bundle entry names (whose
+     * 99-byte limit and tar bytes are measured in standard UTF-8),
+     * filesystem paths and display names -- so decode both back:
+     * a high+low surrogate pair becomes its 4-byte sequence and
+     * C0 80 becomes a NUL byte. Lone surrogates and every other
+     * byte pass through unchanged. */
+    const unsigned char *p = (const unsigned char *)c;
+    const size_t len = strlen(c);
+    out.clear();
+    out.reserve(len);
+    auto unit_at = [&](size_t i, uint32_t &unit) -> bool {
+        if (i + 2 >= len || (p[i] & 0xF0) != 0xE0
+            || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80) {
+            return false;
+        }
+        unit = ((p[i] & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6)
+            | (p[i + 2] & 0x3F);
+        return true;
+    };
+    for (size_t i = 0; i < len;) {
+        uint32_t hi = 0;
+        uint32_t lo = 0;
+        if (p[i] == 0xC0 && i + 1 < len && p[i + 1] == 0x80) {
+            out.push_back('\0');
+            i += 2;
+        } else if (unit_at(i, hi) && hi >= 0xD800 && hi <= 0xDBFF
+                   && unit_at(i + 3, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+            uint32_t cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+            out.push_back((char)(0xF0 | (cp >> 18)));
+            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+            i += 6;
+        } else {
+            out.push_back((char)p[i]);
+            ++i;
+        }
+    }
     env->ReleaseStringUTFChars(value, c);
     return true;
 }

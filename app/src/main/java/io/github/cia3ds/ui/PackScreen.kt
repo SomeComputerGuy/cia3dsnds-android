@@ -75,6 +75,7 @@ import io.github.cia3ds.service.BatchStart
 import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.CancelReason
 import io.github.cia3ds.service.DecryptionService
+import io.github.cia3ds.service.LivePackPickTemps
 import io.github.cia3ds.service.PackJobMode
 import io.github.cia3ds.service.PackJobRequest
 import io.github.cia3ds.service.PackPartRequest
@@ -82,6 +83,7 @@ import io.github.cia3ds.service.PackPlatform
 import io.github.cia3ds.service.PackState
 import io.github.cia3ds.service.UnpackEntryRequest
 import io.github.cia3ds.service.packSpaceCharges
+import io.github.cia3ds.service.saturatingAdd
 import io.github.cia3ds.service.unpackSpaceCharges
 import io.github.cia3ds.util.BundleVerdict
 import io.github.cia3ds.util.ChooseKind
@@ -112,6 +114,7 @@ import io.github.cia3ds.util.isDsiWareTitleId
 import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isNoSpaceError
 import io.github.cia3ds.util.isPackRomName
+import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.matchParts
 import io.github.cia3ds.util.panelLine
 import io.github.cia3ds.util.resolveSpaceVolumes
@@ -127,9 +130,11 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -288,6 +293,17 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
 
     private val slotJobs = mutableMapOf<Int, Job>()
 
+    // The never-cancelled scope the take-back cleanups run on
+    // (deleteOutputAsync, closePartSession): both owe a picker-
+    // created output / a staged session back even when this
+    // ViewModel is cleared in the queued window, which cancels
+    // viewModelScope -- a cleanup launched there is born
+    // cancelled and its NonCancellable body never starts. Nothing
+    // cancels this scope; each cleanup runs to completion and the
+    // scope is dropped with the ViewModel (MainActivity's
+    // cleanupScope rule).
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     // True once PackMirror has replayed a bound service's pack
     // state at least once (the Decrypt twin's settled rule): the
     // incoming-delivery effect waits for it before consuming
@@ -437,14 +453,19 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // job). There is no separate status line over the panel: this
     // log is the one place such a message shows, and a job
     // outcome additionally stays in the bottom bar as before.
-    // A repeat of the line already last is not appended twice.
+    // Every line also reaches the saved log
+    // (LogStream.appendUiLine), so Save/Copy contain what the
+    // panel showed even when no job ever started -- and a repeat
+    // of the last line appends again (a second identical refusal
+    // is a real second line), exactly like the Decrypt twin's
+    // appendLogLine: never dedupe by text.
     fun appendPackLogLine(line: String) {
         // Escaped at this choke point, like the Decrypt twin's
         // appendLogLine: a name carrying CR/LF must not forge extra
         // visual panel lines (see the shared util.panelLine).
         val safeLine = panelLine(line)
-        if (packLogLines.lastOrNull() == safeLine) return
         packLogLines += safeLine
+        LogStream.appendUiLine(appContext, safeLine)
     }
 
     // The picker already created this output; a superseded or
@@ -457,7 +478,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // already inside a coroutine (the space check's finally)
     // run it inline, because launching into viewModelScope from
     // a coroutine that ViewModel clearing just cancelled would
-    // be born cancelled and never enter the NonCancellable.
+    // be born cancelled and never enter the NonCancellable. The
+    // launched form below runs on cleanupScope instead, for the
+    // same born-cancelled reason: a ViewModel cleared before the
+    // launch runs strands the empty output.
     private suspend fun deleteOutput(uri: Uri) {
         val result = withContext(NonCancellable + Dispatchers.IO) {
             runCatching { DocumentFile.fromSingleUri(appContext, uri)?.delete() }
@@ -471,7 +495,19 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     private fun deleteOutputAsync(uri: Uri) {
-        viewModelScope.launch { deleteOutput(uri) }
+        cleanupScope.launch { deleteOutput(uri) }
+    }
+
+    // A pick temp's checked delete (deleteOutput's rule for cache
+    // files): a refused delete strands up to a whole staged copy
+    // of cache silently otherwise, so the outcome is logged. A
+    // file that never came to exist (its staging refused before
+    // creating it) is neither deleted nor logged.
+    private fun deleteTempChecked(file: File) {
+        val deleted = runCatching { file.delete() }.getOrDefault(false)
+        if (!deleted && file.exists()) {
+            Log.e(TAG, "could not delete pack pick temp ${file.name}")
+        }
     }
 
     private fun dropPendingStart() {
@@ -502,10 +538,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // closes held ZipFiles, so it runs on IO like the Decrypt
     // twin's reset close; the session stays registered (sparing
     // its temps from a pick-time sweep) until the IO close runs.
+    // On cleanupScope, not viewModelScope: a ViewModel cleared
+    // before the launch runs would strand the staged session
+    // (deleteOutputAsync's born-cancelled rule above).
     private fun closePartSession(part: PackPartInfo) {
         val session = (part.source as? BatchSource.ArchiveEntry)?.session
             ?: return
-        viewModelScope.launch {
+        cleanupScope.launch {
             withContext(NonCancellable + Dispatchers.IO) { session.close() }
         }
     }
@@ -695,7 +734,15 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         (outcome as? PickOutcome.Part)?.let {
                             closePartSession(it.info)
                         }
-                        slot.loading = false
+                        // Guarded by job identity, as the finally
+                        // below: a supersede that spared this job
+                        // (it landed a base/bundle) and a newer
+                        // pick that then set loading own the flag
+                        // now -- clearing it here would open the
+                        // anyLoading gates mid-resolve.
+                        if (slotJobs[slotId] === coroutineContext[Job]) {
+                            slot.loading = false
+                        }
                         return@launch
                     }
                     when (outcome) {
@@ -983,6 +1030,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 appContext.cacheDir.resolve("cia3ds-pack-tmp"),
                 "pack-${UUID.randomUUID()}.bin",
             )
+            // Registered before the staging copy starts and spared
+            // by the job-start sweep of cia3ds-pack-tmp
+            // (LivePackPickTemps): a pack job starting on the other
+            // tab while this pick resolves must not sweep the live
+            // head from under it.
+            LivePackPickTemps.register(staged)
             try {
                 val headResult = runCatchingCancellable {
                     stageHeadToTemp(uri, staged, PACK_ARCHIVE_HEAD_BYTES)
@@ -1021,7 +1074,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 }
                 return refused(R.string.pack_refuse_unsupported)
             } finally {
-                runCatching { staged.delete() }
+                deleteTempChecked(staged)
+                LivePackPickTemps.unregister(staged)
             }
         }
         return PickOutcome.Part(
@@ -1057,13 +1111,19 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // stageUriToTemp does: ensureActive() below only runs
         // between reads, so a stalled SAF pipe wedges this read
         // forever and clearing the slot never lands (the caller's
-        // finally deleting the staged temp never runs). Closing
-        // from the job's completion handler breaks the blocked
-        // read; the IOException it throws is re-checked with
-        // ensureActive() so a cancel surfaces as
-        // CancellationException, never as a copy failure.
-        val cancelClose = currentCoroutineContext()[Job]
-            ?.invokeOnCompletion { runCatching { input.close() } }
+        // finally deleting the staged temp never runs). The close
+        // hangs off a bare child job of this coroutine's job,
+        // never the job itself: a completion handler on the job
+        // itself fires only once that job completes -- after the
+        // blocked read it is meant to break -- while the child is
+        // cancelled (and completes) the moment its parent is,
+        // which is what breaks the read. The IOException it throws
+        // is re-checked with ensureActive() so a cancel surfaces
+        // as CancellationException, never as a copy failure.
+        val cancelJob = currentCoroutineContext()[Job]?.let { Job(it) }
+        val cancelClose = cancelJob?.invokeOnCompletion {
+            runCatching { input.close() }
+        }
         try {
             input.use { ins ->
                 dest.outputStream().use { out ->
@@ -1086,6 +1146,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             throw e
         } finally {
             cancelClose?.dispose()
+            cancelJob?.cancel()
         }
         return copied
     }
@@ -1295,10 +1356,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     handedOff = true
                     return partOutcome
                 } finally {
-                    runCatching { tmp.delete() }
+                    deleteTempChecked(tmp)
                 }
             } finally {
-                runCatching { headTmp.delete() }
+                deleteTempChecked(headTmp)
             }
         } finally {
             // A handed-off session stays registered (and
@@ -1555,7 +1616,15 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         checkingSpace = true
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
-                val selectedBytes = request.unpackEntries.sumOf { it.size }
+                // Saturating sum of the coerced entry sizes, like
+                // the service's own unpack charge: a crafted
+                // bundle's u64 sizes past Long.MAX_VALUE wrap a
+                // plain sumOf small or negative and sail through
+                // the preflight; saturated, they read as an
+                // enormous charge and refuse Low here.
+                val selectedBytes = request.unpackEntries.fold(0L) { acc, entry ->
+                    saturatingAdd(acc, entry.size.coerceAtLeast(0L))
+                }
                 val (cacheBytes, destBytes) = unpackSpaceCharges(
                     selectedBytes = selectedBytes,
                 )
@@ -1847,11 +1916,16 @@ fun PackScreen(
             runCatchingCancellable { isIncomingBundle(ctx, uri) }.getOrDefault(false)
         }
         // The probe suspended: a job (either tab's) may have
-        // started meanwhile. Re-read the mirror live and leave
+        // started meanwhile, or a start on either tab may be
+        // pre-launch (its space check running, its pending start
+        // unconsumed). Re-read the live flags -- both tabs'
+        // preStartBusy included, like the gate above -- and leave
         // the delivery pending -- this effect re-runs when the
-        // job ends -- instead of resolving the pick over it.
+        // job ends or the pending start clears -- instead of
+        // resolving the pick over it.
         if (!state.serviceMirrorSettled || state.packRunning
-            || state.decryptRunning) {
+            || state.decryptRunning || state.preStartBusy
+            || decryptPreStartBusy) {
             return@LaunchedEffect
         }
         if (!bundle) {
