@@ -493,17 +493,103 @@ fun wiiuArchiveTitle(entryNames: List<String>): WiiuArchiveTitle {
 // The path of one archive entry relative to its title's prefix,
 // for staging the title folder: null when the entry is not under
 // that prefix (compared case-insensitively, in the one place, so
-// a mixed-case folder name can never falsely read as missing).
-// The prefix's own directory entry reads "".
+// a mixed-case folder name can never falsely read as missing), or
+// when the relative path carries a "." or ".." segment -- such an
+// entry stages nowhere, in the pick's probe staging and the job's
+// whole staging alike (the one rule both share). The prefix's own
+// directory entry reads "".
 fun wiiuArchiveRelPath(entryName: String, prefix: String): String? {
-    if (prefix.isEmpty()) return entryName
-    if (entryName.equals(prefix, ignoreCase = true)) return ""
-    val head = "$prefix/"
-    if (entryName.length > head.length &&
-        entryName.regionMatches(0, head, 0, head.length, ignoreCase = true)
-    ) {
-        return entryName.substring(head.length)
+    val rel = when {
+        prefix.isEmpty() -> entryName
+        entryName.equals(prefix, ignoreCase = true) -> ""
+        else -> {
+            val head = "$prefix/"
+            if (entryName.length > head.length &&
+                entryName.regionMatches(0, head, 0, head.length, ignoreCase = true)
+            ) {
+                entryName.substring(head.length)
+            } else {
+                return null
+            }
+        }
     }
-    return null
+    if (rel.split('/').any { it == "." || it == ".." }) return null
+    return rel
 }
+
+// The TMD contents by index (content index -> content ID), or
+// null when these bytes are no TMD for this read. Selection
+// only: it picks which .app files the pick stages for its probe,
+// never the title's identity -- wiiuProbeFolder settles that over
+// the staged title, so a wrong guess here can only stage the
+// probe incomplete, never mislabel the title. Bounds mirror the
+// native TMD parser (wiiuParseTmd: count at +0x1DE, 0x30-byte
+// entries from +0xB04, index at +0x04, content ID at +0x00) with
+// no cap of its own. A duplicate index keeps the first entry
+// (the native probe refuses the title as corrupt either way).
+fun wiiuTmdContentIds(tmd: ByteArray): Map<Int, Int>? {
+    if (tmd.size < 0x204 + 64 * 36) return null
+    fun be16(at: Int): Int =
+        ((tmd[at].toInt() and 0xFF) shl 8) or (tmd[at + 1].toInt() and 0xFF)
+    fun be32(at: Int): Int =
+        ((tmd[at].toInt() and 0xFF) shl 24) or
+            ((tmd[at + 1].toInt() and 0xFF) shl 16) or
+            ((tmd[at + 2].toInt() and 0xFF) shl 8) or
+            (tmd[at + 3].toInt() and 0xFF)
+    val count = be16(0x1DE)
+    if (count == 0) return null
+    if (0xB04 + count * 0x30 > tmd.size) return null
+    val byIndex = mutableMapOf<Int, Int>()
+    for (i in 0 until count) {
+        val at = 0xB04 + i * 0x30
+        val index = be16(at + 0x04)
+        if (index !in byIndex) byIndex[index] = be32(at)
+    }
+    return byIndex
+}
+
+// Whether one staged-relative entry path is one of the files the
+// engine probe reads: the TMD, the ticket, and the contents in
+// `contentIds` (.app/.h3 each). The probe opens content 0 for the
+// FST and key proof, then extracts meta/meta.xml and
+// meta/iconTex.tga from the FST -- files that live in the first
+// file cluster (content index 1) in the layouts dumps carry, so
+// the pick stages contents 0 and 1; a title whose meta cluster
+// sits later probes corrupt on this staging and the pick retries
+// over the whole staged title (the engine's verdict on the
+// complete title, as for folder picks). Root files only: a
+// nested namesake never satisfies the probe. An empty set stages
+// the TMD and ticket alone (before the staged TMD settles which
+// contents index 0 and 1 are).
+fun wiiuArchiveProbeRel(rel: String, contentIds: Set<Int>): Boolean {
+    if (rel.contains('/')) return false
+    val lower = rel.lowercase(Locale.ROOT)
+    if (lower == "title.tmd" || lower == "title.tik" || lower == "cetk") {
+        return true
+    }
+    return contentIds.any { id ->
+        val stem = "%08x".format(Locale.ROOT, id)
+        lower == "$stem.app" || lower == "$stem.h3"
+    }
+}
+
+// Whether staging `neededBytes` fits the cache's free space (null
+// free = the StatFs failed, so the staging itself settles it).
+// The one preflight both the pick's probe staging and the job's
+// whole staging apply before extracting a byte.
+fun wiiuStageFits(neededBytes: Long, freeBytes: Long?): Boolean =
+    freeBytes == null || neededBytes.coerceAtLeast(0L) <= freeBytes
+
+// How a failed archived-title staging reports at the pick: no
+// space is its own refusal (the stage_no_space wording), every
+// other failure the corrupt-title refusal. The archive refusals
+// themselves stay the scan/extract taxonomy's.
+enum class WiiuArchiveStageFailure { NoSpace, Failed }
+
+fun wiiuArchiveStageFailure(reason: ArchiveRefusal): WiiuArchiveStageFailure =
+    if (reason == ArchiveRefusal.NotEnoughSpace) {
+        WiiuArchiveStageFailure.NoSpace
+    } else {
+        WiiuArchiveStageFailure.Failed
+    }
 

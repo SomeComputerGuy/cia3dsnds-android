@@ -282,6 +282,21 @@ int wiiuListWua(int fd, std::vector<WiiuWuaTitleInfo> &out,
             info.shortName = wiiuMetaField(meta, "shortname_en");
             if (info.name.empty()) info.name = info.shortName;
         }
+        /* app.xml identity, as prepare reads it: the title ID and
+         * version Cemu mounts by, surfaced so the caller can refuse
+         * a root folder that names a different title. */
+        std::vector<uint8_t> appData;
+        bool appFound = false;
+        rc = readWuaWhole(reader, root + "/code/app.xml", kMetaMaxBytes,
+                          env, appData, appFound);
+        if (rc != 0) return rc;
+        if (appFound) {
+            WiiuAppXmlIdentity appIds = wiiuParseAppXml(appData);
+            info.hasAppTitleId = appIds.hasTitleId;
+            info.appTitleId = appIds.titleId;
+            info.hasAppVersion = appIds.hasVersion;
+            info.appVersion = appIds.version;
+        }
         out.push_back(std::move(info));
     }
     return 0;

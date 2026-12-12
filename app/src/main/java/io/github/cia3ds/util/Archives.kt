@@ -17,8 +17,10 @@ import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -765,6 +767,93 @@ suspend fun extractArchiveEntryToTemp(
     // sweep on another tab spares it even while the extraction
     // is still running, not only once it has landed.
     return extracted
+}
+
+// Stages one archived NUS title -- the entries under its prefix
+// that `include` admits, beside their relative paths inside
+// destDir (a fresh cache dir the caller owns and deletes) -- the
+// one staging the Pack pick's probe and the bundle job's whole
+// staging share, over the caller's one StagedArchiveSession (the
+// pick's staged archive copy serves both). Entry selection is
+// wiiuArchiveRelPath's (case-insensitive prefix, "."/".." segments
+// skipped) plus the caller's include, and every destination is
+// canonical-checked inside destDir, so no entry name can write
+// outside the staged dir. The selected entries' scanned sizes are
+// preflighted against the cache's free space before a byte is
+// extracted (wiiuStageFits): a shortfall refuses NotEnoughSpace
+// here, never mid-copy. Returns Extracted(destDir) on success or
+// the one Refused that stopped it (no partial entry left beside
+// its path); only the caller's own cancellation throws.
+suspend fun stageWiiuArchiveTitle(
+    ctx: Context,
+    archiveUri: Uri,
+    archiveName: String?,
+    session: StagedArchiveSession,
+    entries: List<ArchiveEntryInfo>,
+    prefix: String,
+    destDir: File,
+    include: (rel: String) -> Boolean,
+): ArchiveExtract {
+    val selected = mutableListOf<Pair<ArchiveEntryInfo, String>>()
+    for (entry in entries) {
+        val rel = wiiuArchiveRelPath(entry.name, prefix) ?: continue
+        if (rel.isBlank() || rel.endsWith("/")) continue
+        if (include(rel)) selected += entry to rel
+    }
+    val needed = selected.sumOf { it.first.size.coerceAtLeast(0L) }
+    val free = runCatching { StatFs(ctx.cacheDir.path).availableBytes }
+        .getOrNull()
+    if (!wiiuStageFits(needed, free)) {
+        return ArchiveExtract.Refused(ArchiveRefusal.NotEnoughSpace)
+    }
+    destDir.mkdirs()
+    val rootCanon = destDir.canonicalPath
+    for ((entry, rel) in selected) {
+        currentCoroutineContext().ensureActive()
+        val dest = File(destDir, rel)
+        // Containment, on top of the segment skip: the resolved
+        // destination must stay inside the staged dir.
+        val destCanon = dest.canonicalPath
+        if (destCanon != rootCanon &&
+            !destCanon.startsWith(rootCanon + File.separator)
+        ) {
+            continue
+        }
+        var tmp: File? = null
+        try {
+            dest.parentFile?.mkdirs()
+            val extracted = extractArchiveEntryToTemp(
+                ctx, archiveUri, archiveName, entry.index, entry.name,
+                entrySize = entry.size, kind = entry.kind,
+                session = session,
+            )
+            val file = when (extracted) {
+                is ArchiveExtract.Extracted -> extracted.file
+                is ArchiveExtract.Refused -> return extracted
+            }
+            tmp = file
+            withContext(Dispatchers.IO) {
+                if (!file.renameTo(dest)) {
+                    file.copyTo(dest, overwrite = true)
+                    file.delete()
+                }
+            }
+            tmp = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            tmp?.let { runCatching { it.delete() } }
+            return ArchiveExtract.Refused(
+                if (isNoSpaceError(t)) {
+                    ArchiveRefusal.NotEnoughSpace
+                } else {
+                    ArchiveRefusal.Damaged
+                },
+                neededBytes = needed,
+            )
+        }
+    }
+    return ArchiveExtract.Extracted(destDir)
 }
 
 // The name/prefix classification for one archive entry: a plain-ROM

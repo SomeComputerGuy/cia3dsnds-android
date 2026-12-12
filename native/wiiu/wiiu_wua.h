@@ -18,6 +18,13 @@ struct WiiuWuaTitleInfo {
     std::string root;
     uint64_t titleId = 0;
     uint32_t version = 0;
+    /* code/app.xml identity when the file carries it (the ID the
+     * engine packs this title under, which may disagree with the
+     * root folder's -- the caller refuses that mismatch). */
+    bool hasAppTitleId = false;
+    uint64_t appTitleId = 0;
+    bool hasAppVersion = false;
+    uint32_t appVersion = 0;
     /* meta/meta.xml long/short names (empty when absent). */
     std::string name;
     std::string shortName;
