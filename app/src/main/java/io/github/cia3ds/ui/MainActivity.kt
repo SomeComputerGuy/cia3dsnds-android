@@ -151,6 +151,14 @@ class MainActivity : ComponentActivity() {
 
     private var incomingUriState: MutableState<IncomingFile?>? = null
     private var queuedIncomingState: QueuedIncomingState? = null
+    // Restored deliveries the revalidation probe has not published
+    // yet (see revalidateRestoredDeliveries): held outside the
+    // slot so no tab can consume an unchecked grant, and saved by
+    // onSaveInstanceState until the probe publishes them, so a
+    // recreation inside the probe window hands them to the next
+    // instance's probe instead of dropping them.
+    private var heldRestored: IncomingFile? = null
+    private var heldRestoredQueued: IncomingFile? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -186,11 +194,20 @@ class MainActivity : ComponentActivity() {
         // left onNewIntent with nowhere to put a VIEW uri that
         // arrived before the first composition ran, and the uri
         // was silently dropped.
+        // Restored deliveries stay held outside the slot until
+        // the revalidation probe below publishes the live ones:
+        // publishing them at construction would let a tab consume
+        // a restored grant before the probe has checked it (the
+        // probe runs async and the consuming effects do not wait
+        // for it), which is the deep generic failure the probe
+        // exists to replace with a drop-and-say-so here.
+        val hasRestored = restored != null || restoredQueued != null
         val incoming = QueuedIncomingState(
-            restored ?: restoredQueued ?: initial?.let { IncomingFile(it) }
+            if (hasRestored) null else initial?.let { IncomingFile(it) }
         )
-        if (restored != null) {
-            incoming.queued = restoredQueued
+        if (hasRestored) {
+            heldRestored = restored
+            heldRestoredQueued = restoredQueued
         }
         incomingUriState = incoming
         queuedIncomingState = incoming
@@ -203,7 +220,7 @@ class MainActivity : ComponentActivity() {
         initial?.let { takePersistableIfOffered(it) }
         restored?.uri?.let { takePersistableIfOffered(it) }
         restoredQueued?.uri?.let { takePersistableIfOffered(it) }
-        if (restored != null || restoredQueued != null) {
+        if (hasRestored) {
             revalidateRestoredDeliveries(restored, restoredQueued)
         }
         setContent {
@@ -218,7 +235,12 @@ class MainActivity : ComponentActivity() {
         // of dropping the open. A consumed delivery reads null
         // here and saves nothing -- the fresh-create rule above
         // then keeps the re-delivered intent from replaying it.
-        incomingUriState?.value?.let { pending ->
+        // A delivery the probe still holds saves from the held
+        // fields the same way, so a recreation inside the probe
+        // window re-probes it in the next instance instead of
+        // dropping it.
+        val pendingToSave = incomingUriState?.value ?: heldRestored
+        pendingToSave?.let { pending ->
             outState.putString(KEY_PENDING_INCOMING_URI, pending.uri.toString())
             pending.isBundle?.let { isBundle ->
                 outState.putBoolean(KEY_PENDING_INCOMING_IS_BUNDLE, isBundle)
@@ -227,7 +249,8 @@ class MainActivity : ComponentActivity() {
         // The delivery queued behind the pending one saves the
         // same way, so a recreation while both await their tabs
         // hands both back (the queued one behind the pending).
-        queuedIncomingState?.queued?.let { queued ->
+        val queuedToSave = queuedIncomingState?.queued ?: heldRestoredQueued
+        queuedToSave?.let { queued ->
             outState.putString(KEY_QUEUED_INCOMING_URI, queued.uri.toString())
             queued.isBundle?.let { isBundle ->
                 outState.putBoolean(KEY_QUEUED_INCOMING_IS_BUNDLE, isBundle)
@@ -271,9 +294,14 @@ class MainActivity : ComponentActivity() {
     // grant was never persistable (or was released) no longer
     // opens, and consuming it would fail deep in a pick lane
     // with a generic unreadable error. Probe each restored uri
-    // on IO; drop the dead ones from the slot (queued first, so
-    // clearing a dead pending cannot promote a dead queued into
-    // the slot) and say so once, so the user re-opens the file.
+    // on IO and publish only the live ones: until the probe
+    // settles the deliveries stay held outside the slot (see
+    // onCreate), so no tab can consume a dead grant first, and
+    // the dead ones are dropped with one toast saying so, so
+    // the user re-opens the file. A delivery that arrived
+    // through onNewIntent during the probe took the free slot
+    // ahead of them and keeps it; survivors queue into whatever
+    // slot is still free behind it.
     private fun revalidateRestoredDeliveries(
         restored: IncomingFile?,
         restoredQueued: IncomingFile?,
@@ -288,17 +316,24 @@ class MainActivity : ComponentActivity() {
                     }.isFailure
                 }
             }
+            // Publish the survivors in restored order (pending
+            // first, then the queued one) into the slots still
+            // free; a survivor that finds both slots taken is
+            // dropped behind the newer opens.
+            heldRestored = null
+            heldRestoredQueued = null
+            queuedIncomingState?.let { state ->
+                for (survivor in listOfNotNull(restored, restoredQueued)) {
+                    if (survivor.uri in dead) continue
+                    when {
+                        state.value == null -> state.value = survivor
+                        state.queued == null -> state.queued = survivor
+                    }
+                }
+            }
             if (dead.isEmpty()) return@launch
             dead.forEach { uri ->
                 Log.w(TAG, "restored incoming uri no longer readable: $uri")
-            }
-            queuedIncomingState?.let { state ->
-                if (state.queued?.uri in dead) {
-                    state.queued = null
-                }
-                if (state.value?.uri in dead) {
-                    state.value = null
-                }
             }
             Toast.makeText(
                 this@MainActivity, R.string.incoming_open_failed, Toast.LENGTH_LONG,
@@ -737,7 +772,16 @@ internal fun MainTabTopBar(
                             }
                             tmp
                         } catch (t: Throwable) {
-                            runCatching { tmp.delete() }
+                            // Checked, like the success path's
+                            // snapshot delete below: a refused
+                            // delete leaks the cache temp silently
+                            // otherwise.
+                            if (runCatching { tmp.delete() }.getOrDefault(false) != true) {
+                                android.util.Log.e(
+                                    "MainActivity",
+                                    "could not delete log-save snapshot ${tmp.name}",
+                                )
+                            }
                             throw t
                         }
                     }

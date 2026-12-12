@@ -95,7 +95,7 @@ class SeedFetcher(private val appCtx: Context) {
                         // and re-fetch like any corrupt entry.
                         if (cachedBytes.all { it == 0.toByte() }) {
                             log("seed: zero cache for $tid, re-fetching")
-                            cached.delete()
+                            deleteCacheEntryChecked(cached, log)
                         } else {
                             log("seed: cache hit for $tid")
                             return@withContext cachedBytes
@@ -116,11 +116,11 @@ class SeedFetcher(private val appCtx: Context) {
                             return@withContext null
                         }
                         log("seed: expired no-seed cache for $tid, re-fetching")
-                        cached.delete()
+                        deleteCacheEntryChecked(cached, log)
                     }
                     else -> {
                         log("seed: corrupt cache for $tid (${cachedBytes?.size ?: cachedLength} bytes), re-fetching")
-                        cached.delete()
+                        deleteCacheEntryChecked(cached, log)
                     }
                 }
             }
@@ -393,6 +393,25 @@ class SeedFetcher(private val appCtx: Context) {
         return if (off == limit) buf else buf.copyOf(off)
     }
 
+    // Deletes one cache entry through a checked delete: a
+    // delete() that refuses (returns false without throwing)
+    // leaves the corrupt, zero or expired entry in place -- for
+    // the expired negative cache its old mtime then survives the
+    // all-404 createNewFile below, and every later lookup re-pays
+    // the CDN fetch the negative cache exists to avoid -- so log
+    // the failure instead of discarding it silently.
+    private fun deleteCacheEntryChecked(
+        cached: File,
+        log: (String) -> Unit,
+    ) {
+        val deleted = runCatching { cached.delete() }.getOrNull() == true ||
+            !cached.exists()
+        if (!deleted) {
+            log("seed: could not delete cache for ${cached.name}")
+            Log.w("SeedFetcher", "could not delete cache ${cached.name}")
+        }
+    }
+
     // Writes one cached seed by writing a temp file in the seeds
     // dir, fsyncing it, and renaming it over the cache file, the
     // way ensureSeedDb writes seeddb.bin: a concurrent reader only
@@ -433,7 +452,11 @@ class SeedFetcher(private val appCtx: Context) {
             } catch (_: Throwable) {
             }
         } catch (t: Throwable) {
-            runCatching { tmp.delete() }
+            // Checked: a refused drop strands the temp in the
+            // seeds dir silently otherwise.
+            if (runCatching { tmp.delete() }.getOrDefault(false) != true) {
+                Log.w("SeedFetcher", "could not delete temp seed cache ${tmp.name}")
+            }
             throw t
         }
     }

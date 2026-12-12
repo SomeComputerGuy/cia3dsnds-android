@@ -351,7 +351,14 @@ suspend fun buildBatchItemsForArchive(
                     // tree document is the writable one.
                     DocumentFile.fromTreeUri(ctx, childUri)
                 }
-                ?.takeIf { it.isDirectory }
+                // No re-ask of isDirectory on the rebuilt document:
+                // the listing already proved this child a directory
+                // (its MIME column, in findGroupedFolderChild), and
+                // a fresh query that transiently returns nothing
+                // would discard the proven folder and fall through
+                // to createDirectory for a name that exists --
+                // splitting this run's outputs into a uniquified
+                // sibling folder.
             val foundDir = existingDir
                 ?: if (children == null) {
                     // The same case-insensitive match on the fallback
@@ -371,7 +378,7 @@ suspend fun buildBatchItemsForArchive(
                             treeUri, DocumentsContract.getDocumentId(folder.uri),
                         )
                         DocumentFile.fromTreeUri(ctx, childUri)
-                    }?.takeIf { it.isDirectory }
+                    }
                 } else {
                     null
                 }
