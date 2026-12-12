@@ -15,7 +15,6 @@ import android.provider.DocumentsContract
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -68,9 +67,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
@@ -3858,44 +3854,33 @@ private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifi
 }
 
 // The placeholder cartridge for a tile whose game bytes were not
-// read: the blue (#0F78B4, the file-icon set's colour) card with its
-// dark contacts and a white 3DS/NDS label, drawn here so the shape
-// is one composable to swap. Sized to the slot like
-// ArchiveFormatIcon (the icon's own 72:96 shape centred in the box).
+// read: the converted placeholder artwork (a dark DS card, a light
+// 3DS card with its side tab, each with the blue label panel) with
+// its DS/3DS label drawn here in the panel, white and bold like the
+// artwork's. Sized to the slot like ArchiveFormatIcon (the icon's
+// own square shape centred in the box); the card colours are the
+// artwork's own, in either theme.
 @Composable
 private fun PlaceholderGameIcon(threeDs: Boolean, modifier: Modifier = Modifier) {
     Box(modifier, contentAlignment = Alignment.Center) {
-        BoxWithConstraints(Modifier.aspectRatio(72f / 96f).fillMaxHeight()) {
-            Canvas(Modifier.fillMaxSize()) {
-                val w = size.width
-                val h = size.height
-                drawRoundRect(
-                    color = Color(0xFF0F78B4),
-                    cornerRadius = CornerRadius(w * 0.10f, h * 0.075f),
-                )
-                val slotColor = Color(0xFF3A4046)
-                val slotW = w * 0.10f
-                val slotH = h * 0.17f
-                val slotTop = h * 0.16f
-                for (i in 0..2) {
-                    val slotX = w * (0.24f + i * 0.21f) - slotW / 2f
-                    drawRoundRect(
-                        color = slotColor,
-                        topLeft = Offset(slotX, slotTop),
-                        size = Size(slotW, slotH),
-                        cornerRadius = CornerRadius(slotW / 2f, slotW / 2f),
-                    )
-                }
-            }
+        BoxWithConstraints(Modifier.aspectRatio(1f).fillMaxHeight()) {
+            Image(
+                painter = painterResource(
+                    if (threeDs) R.drawable.placeholder_3ds else R.drawable.placeholder_ds,
+                ),
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                modifier = Modifier.fillMaxSize(),
+            )
             Text(
-                text = if (threeDs) "3DS" else "NDS",
+                text = if (threeDs) "3DS" else "DS",
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
-                fontSize = with(LocalDensity.current) { (maxHeight * 0.15f).toSp() },
+                fontSize = with(LocalDensity.current) { (maxHeight * 0.22f).toSp() },
                 maxLines = 1,
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = maxHeight * 0.14f),
+                    .align(Alignment.Center)
+                    .padding(top = maxHeight * 0.18f),
             )
         }
     }
