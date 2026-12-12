@@ -92,13 +92,54 @@ val LocalOutputTemplate = compositionLocalOf<MutableState<String>> {
 
 // Saved-state keys for a VIEW delivery still awaiting its tab
 // (see onSaveInstanceState): the uri, and the bundle verdict a
-// tab's probe settled (absent while unprobed).
+// tab's probe settled (absent while unprobed). The queued keys
+// twin them for the one delivery queued behind the pending one
+// (see QueuedIncomingState below).
 private const val KEY_PENDING_INCOMING_URI = "pendingIncomingUri"
 private const val KEY_PENDING_INCOMING_IS_BUNDLE = "pendingIncomingIsBundle"
+private const val KEY_QUEUED_INCOMING_URI = "queuedIncomingUri"
+private const val KEY_QUEUED_INCOMING_IS_BUNDLE = "queuedIncomingIsBundle"
+
+// The pending-delivery slot with a one-deep queue behind it: a
+// second VIEW open while one delivery still awaits its tab (a
+// job running, a sub-screen shown) is queued rather than dropped
+// or replacing the pending delivery unseen, and consuming the
+// pending one -- the tabs clear the slot by setting it null --
+// hands the queued delivery into the slot in its place, so its
+// tab's effect re-runs and consumes it next. The queue holds one
+// delivery: a third open while one is already queued replaces
+// the queued one (newest open wins that slot). All writes stay
+// on the main thread (onNewIntent and the consuming effects), as
+// with the plain state this replaces.
+private class QueuedIncomingState(initial: IncomingFile?) :
+    MutableState<IncomingFile?> {
+
+    private val pending = mutableStateOf(initial)
+
+    var queued: IncomingFile? = null
+
+    override var value: IncomingFile?
+        get() = pending.value
+        set(newValue) {
+            pending.value = if (newValue == null) {
+                val next = queued
+                queued = null
+                next
+            } else {
+                newValue
+            }
+        }
+
+    override operator fun component1(): IncomingFile? = value
+
+    override operator fun component2(): (IncomingFile?) -> Unit =
+        { newValue -> value = newValue }
+}
 
 class MainActivity : ComponentActivity() {
 
     private var incomingUriState: MutableState<IncomingFile?>? = null
+    private var queuedIncomingState: QueuedIncomingState? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -114,16 +155,18 @@ class MainActivity : ComponentActivity() {
         // whatever the user has since picked. Later opens arrive
         // through onNewIntent.
         val restored = savedInstanceState?.let { state ->
-            state.getString(KEY_PENDING_INCOMING_URI)?.let { pendingUri ->
-                IncomingFile(
-                    Uri.parse(pendingUri),
-                    if (state.containsKey(KEY_PENDING_INCOMING_IS_BUNDLE)) {
-                        state.getBoolean(KEY_PENDING_INCOMING_IS_BUNDLE)
-                    } else {
-                        null
-                    },
-                )
-            }
+            restoredPending(
+                state,
+                KEY_PENDING_INCOMING_URI,
+                KEY_PENDING_INCOMING_IS_BUNDLE,
+            )
+        }
+        val restoredQueued = savedInstanceState?.let { state ->
+            restoredPending(
+                state,
+                KEY_QUEUED_INCOMING_URI,
+                KEY_QUEUED_INCOMING_IS_BUNDLE,
+            )
         }
         val initial = restored?.uri
             ?: if (savedInstanceState == null) extractUri(intent) else null
@@ -132,8 +175,14 @@ class MainActivity : ComponentActivity() {
         // left onNewIntent with nowhere to put a VIEW uri that
         // arrived before the first composition ran, and the uri
         // was silently dropped.
-        val incoming = mutableStateOf(restored ?: initial?.let { IncomingFile(it) })
+        val incoming = QueuedIncomingState(
+            restored ?: restoredQueued ?: initial?.let { IncomingFile(it) }
+        )
+        if (restored != null) {
+            incoming.queued = restoredQueued
+        }
         incomingUriState = incoming
+        queuedIncomingState = incoming
         setContent {
             Cia3dsApp(incoming)
         }
@@ -152,18 +201,50 @@ class MainActivity : ComponentActivity() {
                 outState.putBoolean(KEY_PENDING_INCOMING_IS_BUNDLE, isBundle)
             }
         }
+        // The delivery queued behind the pending one saves the
+        // same way, so a recreation while both await their tabs
+        // hands both back (the queued one behind the pending).
+        queuedIncomingState?.queued?.let { queued ->
+            outState.putString(KEY_QUEUED_INCOMING_URI, queued.uri.toString())
+            queued.isBundle?.let { isBundle ->
+                outState.putBoolean(KEY_QUEUED_INCOMING_IS_BUNDLE, isBundle)
+            }
+        }
     }
+
+    private fun restoredPending(
+        state: Bundle,
+        uriKey: String,
+        bundleKey: String,
+    ): IncomingFile? =
+        state.getString(uriKey)?.let { pendingUri ->
+            IncomingFile(
+                Uri.parse(pendingUri),
+                if (state.containsKey(bundleKey)) {
+                    state.getBoolean(bundleKey)
+                } else {
+                    null
+                },
+            )
+        }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         extractUri(intent)?.let { uri ->
-            // Never overwrite a delivery still awaiting its tab:
+            // A delivery still awaiting its tab keeps the slot:
             // the tabs clear the state only when they consume it,
-            // so a second open while one is pending waits for the
-            // first to land rather than replacing it unseen.
-            if (incomingUriState?.value == null) {
-                incomingUriState?.value = IncomingFile(uri)
+            // and that clear hands a queued delivery into the
+            // slot (see QueuedIncomingState), so this open queues
+            // behind it instead of replacing it unseen or being
+            // dropped. With nothing pending it takes the slot
+            // directly.
+            val state = queuedIncomingState ?: return@let
+            val delivery = IncomingFile(uri)
+            if (state.value == null) {
+                state.value = delivery
+            } else {
+                state.queued = delivery
             }
         }
     }
