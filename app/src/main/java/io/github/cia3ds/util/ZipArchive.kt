@@ -179,6 +179,15 @@ private fun sessionSeekableZip(
     return session.cacheSeekableZip(uri, fresh)
 }
 
+// The most central-directory bytes one zip may carry into
+// ZipFile's constructor, which allocates the whole directory
+// (byte[cenlen] plus the retained entries) before any entry cap
+// in the scans can refuse: 10,000 entries at the 10000-entry cap
+// with 64 KiB names would otherwise pass the count at ~640 MiB.
+// 16 MiB bounds that allocation while holding far more than a
+// capped directory of ordinary names/extras needs.
+internal const val MAX_ZIP_CENTRAL_DIRECTORY_BYTES = 16L * 1024 * 1024
+
 // The entry count file's central directory physically holds, or
 // the total-entries field of its end-of-central-directory record
 // (PK\x05\x06, uint16 at +10; the ZIP64 locator/record pair when
@@ -334,6 +343,66 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
                         false
                     }
                 }
+                // The padded-record check under ZIP64 geometry:
+                // with any plain field at its sentinel the plain
+                // positions above go negative, so the directory
+                // end is the ZIP64 record the locator (right
+                // before this end record) names, and its
+                // size/offset (adopted only on the double-check
+                // the ZIP64 walk below applies) name the CEN/LOC
+                // positions to verify -- mirroring ZipFile's
+                // findEND, or a padded ZIP64 zip counts null and
+                // ZipFile opens its directory unchecked.
+                fun paddedZip64(candidateAbs: Long, at: Int): Boolean {
+                    val total = u16(tail, at + 10)
+                    val size32 = u32(tail, at + 12)
+                    val offset32 = u32(tail, at + 16)
+                    if (total != 0xFFFF && size32 != 0xFFFFFFFFL &&
+                        offset32 != 0xFFFFFFFFL
+                    ) {
+                        return false
+                    }
+                    val locatorAbs = candidateAbs - 20
+                    if (locatorAbs < 0) return false
+                    val recordOffset = try {
+                        raf.seek(locatorAbs)
+                        val locator = ByteArray(20)
+                        raf.readFully(locator)
+                        if (!signatureAt(locator, 0, 0x06, 0x07)) return false
+                        u64(locator, 8)
+                    } catch (_: Throwable) {
+                        return false
+                    }
+                    if (recordOffset > Long.MAX_VALUE.toULong()) return false
+                    val record = try {
+                        raf.seek(recordOffset.toLong())
+                        ByteArray(56).also { raf.readFully(it) }
+                    } catch (_: Throwable) {
+                        return false
+                    }
+                    if (!signatureAt(record, 0, 0x06, 0x06)) return false
+                    val zip64Total = u64(record, 32)
+                    val size64 = u64(record, 40)
+                    val offset64 = u64(record, 48)
+                    val matches =
+                        (size64 == size32.toULong() ||
+                            size32 == 0xFFFFFFFFL) &&
+                            (offset64 == offset32.toULong() ||
+                                offset32 == 0xFFFFFFFFL) &&
+                            (zip64Total == total.toULong() ||
+                                total == 0xFFFF)
+                    if (!matches ||
+                        size64 > Long.MAX_VALUE.toULong() ||
+                        offset64 > Long.MAX_VALUE.toULong()
+                    ) {
+                        return false
+                    }
+                    val cenPos = recordOffset.toLong() - size64.toLong()
+                    val locPos = cenPos - offset64.toLong()
+                    return cenPos >= 0 && locPos >= 0 &&
+                        signatureAtAbs(cenPos, 0x01, 0x02) &&
+                        signatureAtAbs(locPos, 0x03, 0x04)
+                }
                 var eocd = -1
                 var at = tail.size - 22
                 while (at >= 0) {
@@ -350,13 +419,15 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
                         // one-junk-byte padded zip counts null and
                         // ZipFile materializes the directory this
                         // count exists to refuse first.
-                        val padded = !exact && run {
+                        val paddedPlain = !exact && run {
                             val cenPos = candidateAbs - u32(tail, at + 12)
                             val locPos = cenPos - u32(tail, at + 16)
                             cenPos >= 0 && locPos >= 0 &&
                                 signatureAtAbs(cenPos, 0x01, 0x02) &&
                                 signatureAtAbs(locPos, 0x03, 0x04)
                         }
+                        val padded = paddedPlain ||
+                            (!exact && paddedZip64(candidateAbs, at))
                         if (exact || padded) {
                             eocd = at
                             break
@@ -530,6 +601,14 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
                     ) {
                         declaredTotal
                     } else {
+                        // The directory's byte size bounds the
+                        // allocation ZipFile's constructor is about
+                        // to make, whatever the entry count says:
+                        // past the cap the archive refuses Damaged
+                        // here, before ZipFile opens.
+                        if (cdSize > MAX_ZIP_CENTRAL_DIRECTORY_BYTES) {
+                            throw ZipScanRefusal(ArchiveRefusal.Damaged)
+                        }
                         val starts = listOf(cdEnd - cdSize, cdOffset).distinct()
                             .filter { it >= 0 && it <= length - cdSize }
                         var physical: Long? = null
@@ -895,8 +974,10 @@ internal suspend fun scanZipEntries(
 // extractZipEntryToTemp) and copying at most maxBytes of them when
 // the caller only needs a bounded head (the default copies the
 // whole entry). Entries skipped on the way to the target are
-// discarded under maxEntryBytes (the per-entry cap by default):
-// a skipped entry past it stops the same way, EntryTooLarge, even
+// discarded under maxEntryBytes (the per-entry cap by default)
+// and charged in aggregate under maxTotalBytes (the scan's total
+// by default): a skipped entry past either stops the same way,
+// EntryTooLarge, even
 // when the archive changed since the capped scan counted it smaller.
 // Every header -- directories included, as the scans count them --
 // counts against maxEntries the same way, and cancellation is
@@ -922,10 +1003,17 @@ internal suspend fun extractZipEntry(
     expectedName: String? = null,
     fallbackBase: String = "archive",
     maxEntries: Int = MAX_ARCHIVE_ENTRIES,
+    maxTotalBytes: Long = MAX_ARCHIVE_TOTAL_BYTES,
 ): Long {
     ZipInputStream(input).use { zin ->
         var index = 0
         var headersSeen = 0
+        // Aggregate decompressed bytes discarded on the run up to
+        // the target, charged like the scan charges them
+        // (MAX_ARCHIVE_TOTAL_BYTES): the per-entry cap alone would
+        // let ~10000 under-cap skipped entries inflate unbounded
+        // before the target byte is reached.
+        var skippedTotal = 0L
         var entry = zin.nextEntry
         while (entry != null) {
             currentCoroutineContext().ensureActive()
@@ -953,8 +1041,20 @@ internal suspend fun extractZipEntry(
             // loop for the target entry itself. (nextEntry closes
             // the current entry itself.) Directories take the same
             // capped drain: their payload inflates on nextEntry
-            // just the same, uncapped, without it.
-            zin.discardCancellable(maxEntryBytes)
+            // just the same, uncapped, without it. The drain is
+            // bounded by what remains of the aggregate skipped
+            // budget as well as the per-entry cap, and charged to
+            // it, so skipped entries cannot inflate past the
+            // total the scan held the archive to.
+            val remainingSkipped =
+                if (skippedTotal >= maxTotalBytes) {
+                    throw ZipCopyLimitExceeded(ArchiveRefusal.EntryTooLarge)
+                } else {
+                    maxTotalBytes - skippedTotal
+                }
+            skippedTotal += zin.discardCancellable(
+                minOf(maxEntryBytes, remainingSkipped),
+            )
             entry = zin.nextEntry
         }
     }
@@ -1253,10 +1353,39 @@ internal suspend fun scanZipArchive(
     // of the pick-time settle re-reading the stream from its
     // start per entry. The seekable scan reads heads by random
     // access, so its per-entry settle stays cheap and unasked.
+    // A settled head's tile is built here, while the head bytes
+    // are in hand, and carried on the entry below: the head is
+    // transient (no prefix retained), so a tile rebuilt later
+    // from entry.prefix would read Placeholder forever.
+    val headTiles = mutableMapOf<Int, ArchiveEntryTile>()
     val streamingHead: (String, ByteArray, Long, Int) -> NdsVerdict =
         { name, head, size, index ->
-            classifyArchiveEntryHead(ctx, name, head, size, ArchiveKind.Zip, index)
+            val verdict = classifyArchiveEntryHead(
+                ctx, name, head, size, ArchiveKind.Zip, index,
+            )
+            if (verdict != NdsVerdict.Unknown) {
+                val tileEntry = ArchiveEntryInfo(
+                    name, size, index, prefix = head, kind = ArchiveKind.Zip,
+                )
+                headTiles[index] = buildArchiveEntryTile(ctx, tileEntry, verdict)
+            }
+            verdict
         }
+    fun withHeadTiles(entries: List<ArchiveEntryInfo>): List<ArchiveEntryInfo> {
+        if (headTiles.isEmpty()) return entries
+        return entries.map { entry ->
+            val tile = headTiles[entry.index] ?: entry.tile
+            if (tile === entry.tile) {
+                entry
+            } else {
+                ArchiveEntryInfo(
+                    entry.name, entry.size, entry.index, entry.prefix,
+                    entry.banner, tile, entry.verdict, entry.kind,
+                    entry.settleTried, entry.settleRefused, entry.headTried,
+                )
+            }
+        }
+    }
     val stagedFile = session.stagedFileFor(uri)
     if (stagedFile != null) {
         val seekable = sessionSeekableZip(session, uri) {
@@ -1274,9 +1403,11 @@ internal suspend fun scanZipArchive(
         }
         return try {
             ArchiveScan.Entries(
-                stagedFile.inputStream().use {
-                    scanZipEntries(it, fallbackBase, onStreamingHead = streamingHead)
-                },
+                withHeadTiles(
+                    stagedFile.inputStream().use {
+                        scanZipEntries(it, fallbackBase, onStreamingHead = streamingHead)
+                    },
+                ),
             )
         } catch (e: ZipScanRefusal) {
             ArchiveScan.Refused(e.refusal)
@@ -1295,7 +1426,11 @@ internal suspend fun scanZipArchive(
         ?: throw IOException("could not open zip: $uri")
     return try {
         ArchiveScan.Entries(
-            input.use { scanZipEntries(it, fallbackBase, onStreamingHead = streamingHead) },
+            withHeadTiles(
+                input.use {
+                    scanZipEntries(it, fallbackBase, onStreamingHead = streamingHead)
+                },
+            ),
         )
     } catch (e: ZipScanRefusal) {
         ArchiveScan.Refused(e.refusal)
@@ -1495,6 +1630,17 @@ internal suspend fun extractZipEntryToTemp(
     } catch (e: ZipScanRefusal) {
         runCatching { tmp.delete() }
         return ArchiveExtract.Refused(e.refusal)
+    } catch (t: CancellationException) {
+        runCatching { tmp.delete() }
+        throw t
+    } catch (t: Throwable) {
+        // Opening/enumerating the seekable reader failed past
+        // openZipFileOrRefuse's own mapping (seekableZipOf's
+        // directory enumeration): an unclassified raw failure
+        // here would escape past the temp delete and the
+        // refusal mapping every other extract failure takes.
+        runCatching { tmp.delete() }
+        return ArchiveExtract.Refused(zipExtractRefusal(t))
     }
     if (seekable != null) {
         found = try {
