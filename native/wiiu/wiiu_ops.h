@@ -13,7 +13,8 @@
  * missing or wrong, 32 no title key for a GM title (neither a
  * TID-matched title key nor the bundled common key unwrapping its
  * ticket), 33 read/write failure, 34 corrupt data, 35 output not
- * seekable (WUX writing). */
+ * seekable (WUX writing), 37 code/app.xml title_id differs from
+ * the TMD/ticket title ID (mislabelled title). */
 constexpr int kWiiuOk = 0;
 constexpr int kWiiuCancelled = 13;
 constexpr int kWiiuNotWiiu = 30;
@@ -22,6 +23,7 @@ constexpr int kWiiuNoTitleKey = 32;
 constexpr int kWiiuIo = 33;
 constexpr int kWiiuCorrupt = 34;
 constexpr int kWiiuNotSeekable = 35;
+constexpr int kWiiuAppXmlMismatch = 37;
 
 /* One key-database row as the trial sees it: the key bytes plus the
  * title ID the row is labelled with (0 when the row carries none).

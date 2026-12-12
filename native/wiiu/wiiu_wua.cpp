@@ -285,7 +285,7 @@ int wiiuListWua(int fd, std::vector<WiiuWuaTitleInfo> &out,
          * a root folder that names a different title. */
         std::vector<uint8_t> appData;
         bool appFound = false;
-        rc = readWuaWhole(reader, root + "/code/app.xml", kMetaMaxBytes,
+        rc = readWuaWhole(reader, root + "/code/app.xml", kWiiuMetaMaxBytes,
                           env, appData, appFound);
         if (rc != 0) return rc;
         if (appFound) {

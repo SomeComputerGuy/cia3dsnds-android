@@ -967,7 +967,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
     }
 
     // The one rc -> result mapping for every Wii U native entry
-    // point (0 ok, 13 cancelled, 30-35 the process codes of
+    // point (0 ok, 13 cancelled, 30-35 and 37 the process codes of
     // RESEARCH.md 6.1); the disc and folder paths share it so their
     // user-visible errors cannot drift apart.
     private fun wiiuResultFor(rc: Int): DecryptResult = when (rc) {
@@ -979,6 +979,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         33 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
         34 -> DecryptResult.Failure("Disc data is corrupt (hash or structure check failed)")
         35 -> DecryptResult.Failure("Output file does not support seeking, which WUX writing needs")
+        37 -> DecryptResult.Failure("code/app.xml names a different title than this title's title.tmd/ticket")
         else -> DecryptResult.Failure("Engine error code $rc")
     }
 

@@ -262,8 +262,8 @@
     <string name="pack_wiiu_refuse_second_dlc">Already has DLC (%1$s) — a Wii U bundle carries one DLC title.</string>
     <string name="pack_wiiu_refuse_second_dlc_not_added">Already has DLC (%1$s) — not added. A Wii U bundle carries one DLC title.</string>
     <string name="pack_wiiu_refuse_archive_multi">This archive holds more than one Wii U title — pick one title folder.</string>
-    <string name="pack_choose_wiiu_folder">Choose Wii U folder or archive…</string>
-    <string name="pack_accepted_formats_wiiu">• Wii U: a .wud/.wux disc or a .wua as the base; updates and DLC as a NUS folder (title.tmd + title.tik + .app files), an installed folder (code/content/meta), a one-title .wua, or an archive holding one such folder. Loose .app/.tmd/.tik files need their folder — pick the folder. Nothing is downloaded.</string>
+    <string name="pack_choose_wiiu_folder">Choose Wii U folder…</string>
+    <string name="pack_accepted_formats_wiiu">• Wii U: a .wud/.wux disc or a .wua as the base; updates and DLC as a NUS folder (title.tmd + title.tik + .app files), an installed folder (code/content/meta), a one-title .wua, or an archive holding one NUS folder. Loose .app/.tmd/.tik files need their folder — pick the folder. Nothing is downloaded.</string>
     <string name="pack_wiiu_unpack_label">Titles in this .wua</string>
     <plurals name="pack_wiiu_titles_count">
         <item quantity="one">%1$d title</item>

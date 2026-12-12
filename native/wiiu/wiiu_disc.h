@@ -346,8 +346,11 @@ WiiuAppXmlIdentity wiiuParseAppXml(const std::vector<uint8_t> &appXml);
  * found) keeps the caller's identity; any other extract result --
  * cancelled, I/O, or corrupt (oversize, H0 mismatch) -- propagates
  * as-is, so a corrupt app.xml refuses at prepare, before the writer
- * streams the same block mid-export. The one resolution policy the
- * disc and NUS prepare paths share. */
+ * streams the same block mid-export. An app.xml title_id that
+ * differs from the caller's folderId (the TMD/ticket identity)
+ * refuses kWiiuAppXmlMismatch instead of overriding it: the
+ * title would pack under the wrong slot's identity. The one
+ * resolution policy the disc and NUS prepare paths share. */
 int wiiuResolveAppXmlIdentity(const WiiuClusterSource &source,
                               const WiiuFst &fst, const WiiuEnv &env,
                               uint64_t &folderId, uint32_t &folderVersion);

@@ -1420,6 +1420,33 @@ class ArchivesTest {
         }
     }
 
+    @Test
+    fun stageMissingBytesCountsOnlyWhatIsNotStaged() {
+        // Already staged at the scanned size: 0 (the pass skips
+        // it, and the preflight must not charge it again --
+        // its bytes are already out of the free total).
+        assertEquals(
+            0L,
+            wiiuStageMissingBytes(listOf(100L to 100L, 50L to 50L)),
+        )
+        // A missing destination and a wrong-size one charge
+        // their scanned sizes; the staged one charges 0.
+        assertEquals(
+            150L,
+            wiiuStageMissingBytes(
+                listOf(100L to 100L, 50L to null, 100L to 99L),
+            ),
+        )
+        // An unknown scanned size is never already-staged (a
+        // destination length cannot confirm it complete) and
+        // charges 0, the sentinel rule.
+        assertEquals(
+            0L,
+            wiiuStageMissingBytes(listOf(-1L to 10L, -1L to null)),
+        )
+        assertEquals(0L, wiiuStageMissingBytes(emptyList()))
+    }
+
     private fun patchZipEncryptionFlag(bytes: ByteArray) {
         fun u16(offset: Int, value: Int) {
             bytes[offset] = value.toByte()

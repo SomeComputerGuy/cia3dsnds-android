@@ -426,6 +426,43 @@ class PackJobTest {
     }
 
     @Test
+    fun continueLowSpaceCarriesOnTheRequest() {
+        // The low-space Continue's flag rides the request the
+        // dialog charged (continueLowSpace copies it set), so
+        // the service skips its Low refusals for that job; a
+        // check that cleared never sets it.
+        val request = PackJobRequest(
+            mode = PackJobMode.Pack,
+            displayName = "game.wua",
+        )
+        assertEquals(false, request.ignoreLowSpace)
+        val continued = request.copy(ignoreLowSpace = true)
+        assertEquals(true, continued.ignoreLowSpace)
+        // The refusal gate the service branches apply: Low stands
+        // only without the Continue (Ok/Unknown never refuse).
+        val low = io.github.cia3ds.util.SpaceCheckResult.Low(
+            available = 10L, needed = 100L,
+        )
+        assertEquals(
+            low,
+            io.github.cia3ds.util.wiiuSpaceRefusal(
+                request.ignoreLowSpace, low,
+            ),
+        )
+        assertNull(
+            io.github.cia3ds.util.wiiuSpaceRefusal(
+                continued.ignoreLowSpace, low,
+            ),
+        )
+        assertNull(
+            io.github.cia3ds.util.wiiuSpaceRefusal(
+                continued.ignoreLowSpace,
+                io.github.cia3ds.util.SpaceCheckResult.Ok(100L, 10L),
+            ),
+        )
+    }
+
+    @Test
     fun refreshedSessionIsFreshAndNullStaysNull() {
         // The job closed the pick session at job end; the landed
         // part must carry a fresh one into its next run, never
