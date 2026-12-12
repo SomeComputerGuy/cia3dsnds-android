@@ -1496,15 +1496,19 @@ jobject preview_impl(
     /* Never clear or poll g_cancel here: clearing would steal a stop
      * pressed for a job queued on g_process_mutex behind this
      * preview, and polling it would let a stale flag from a finished
-     * job skip this preview's icon run (and a preview cancellation
-     * never reaches the global flag at all). The preview polls its
-     * own per-call token instead (the sniff-cancel callback, the
-     * ndsInfo pattern) only to skip its ctrtool icon run when the
-     * caller job has already cancelled -- the sniff fields are then
-     * returned without a name/icon, exactly like a failed --exefs
-     * run -- and Kotlin re-checks its job after this call and
-     * propagates the cancellation. Jobs clear the global flag in
-     * Kotlin before entering native (see nativeClearCancel). */
+     * job skip this preview (and a preview cancellation never
+     * reaches the global flag at all). The preview polls its own
+     * per-call token instead (the sniff-cancel callback, the
+     * ndsInfo pattern): to bound the sniff walk below and to skip
+     * its ctrtool icon run when the caller job has already
+     * cancelled -- the sniff fields are then returned without a
+     * name/icon, exactly like a failed --exefs run -- and Kotlin
+     * re-checks its job after this call and propagates the
+     * cancellation. Passing the per-call token keeps that true for
+     * the walk too: the token polls the caller job, never g_cancel,
+     * so a cancelled sniff cannot poison a job queued behind this
+     * preview. Jobs clear the global flag in Kotlin before entering
+     * native (see nativeClearCancel). */
     CancelPoller sniff_cancel = cancel_poller(env, sniffCancelCallback);
 
     /* Sniff inFd directly (pread, as nativeCiaProfile does). A pipe
@@ -1518,8 +1522,20 @@ jobject preview_impl(
      * so when try_fd_path gives none that run is skipped
      * (parsed=false, like the TWL branch) and the sniff fields are
      * still returned. */
+    /* The sniff polls this preview's own token once per CIA
+     * content (the decrypt job's shape at its fd sniff, the bundle
+     * lister's at its enrichment sniff): a crafted all-clear CIA
+     * would otherwise pread up to 65535 content headers under
+     * g_process_mutex while the caller waits to stop. A fired poll
+     * settles nothing (the sniff answers false), so the preview
+     * answers null at once below and Kotlin's re-check after this
+     * call propagates the cancellation. */
+    std::function<bool()> sniff_cancelled = [&]() -> bool {
+        return sniff_cancel.cancelled();
+    };
     SniffedMetadata sniffed;
-    if (!sniff_metadata_from_fd(inFd, sniffed) || !sniffed.valid) {
+    if (!sniff_metadata_from_fd(inFd, sniffed, true, &sniff_cancelled)
+        || !sniffed.valid) {
         return nullptr;
     }
     CiaKind kind = classify_kind(sniffed.title_id);
@@ -1656,8 +1672,7 @@ jobject preview_impl(
  * here too, as in nativeCiaProfile: it is an NDS-family input whose
  * tile comes from the NDS side. Takes no lock and polls nothing:
  * a pure buffer parse like nativeCiaProfile's sniff. */
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeCiaTileInfo(
+jobject cia_tile_info_impl(
     JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
     ByteArrayGuard prefix(env, jPrefix);
     if (!prefix.ok()) return nullptr;
@@ -1708,16 +1723,29 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeCiaTileInfo(
  * building its own result object, so it touches none of the
  * shared job state (g_cancel, StdoutCapture, the staging dirs)
  * the mutex exists for -- per-item profile calls must not queue
- * behind a running job (cancel_flag.h). */
+ * behind a running job (cancel_flag.h). The sniff polls only the
+ * caller job's own per-call token (the sniff-cancel callback, as
+ * nativePreview takes): a crafted all-clear CIA's walk, which no
+ * settlement break can stop while every content reads plain
+ * NoCrypto, answers null at the first poll after the caller stops
+ * instead of pread-ing up to 65535 content headers on the
+ * batch-prep path. */
 jobject cia_profile_impl(
-    JNIEnv *env, jobject /*thiz*/, jint inFd) {
+    JNIEnv *env, jobject /*thiz*/, jint inFd,
+    jobject sniffCancelCallback) {
 
+    CancelPoller sniff_cancel = cancel_poller(env, sniffCancelCallback);
+    std::function<bool()> sniff_cancelled = [&]() -> bool {
+        return sniff_cancel.cancelled();
+    };
     SniffedMetadata sniffed;
     /* Profile sniff (want_needs_seed=false): fill_sniff_fields
      * carries no seed need, so no content pays the title-key
      * derivation and header decrypt a seed verdict costs, and the
-     * CIA walk stops once already_decrypted is settled. */
-    if (!sniff_metadata_from_fd(inFd, sniffed, false) || !sniffed.valid
+     * CIA walk stops once already_decrypted is settled -- or at
+     * the token poll per content when it never settles. */
+    if (!sniff_metadata_from_fd(inFd, sniffed, false, &sniff_cancelled)
+        || !sniffed.valid
         || sniffed.is_twl_cia
         || (sniffed.container != "cia" && sniffed.container != "ncsd")) {
         return nullptr;
@@ -1742,8 +1770,8 @@ jobject cia_profile_impl(
  * archive_jni.cpp shape). nativeDecryptCia answers 3, which is in
  * no rc table -- Kotlin renders it as a generic engine failure --
  * rather than a coded failure (workdir, staging, ctrtool) that
- * never happened. The preview waiters answer null, which Kotlin
- * already reads as "could not settle". nativeCancel and
+ * never happened. The preview waiters and the tile entry answer
+ * null, which Kotlin already reads as "could not settle". nativeCancel and
  * nativeClearCancel below stay unwrapped: a single atomic store
  * cannot throw. */
 extern "C" JNIEXPORT jint JNICALL
@@ -1783,10 +1811,23 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
 }
 
 extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeCiaProfile(
-    JNIEnv *env, jobject thiz, jint inFd) {
+Java_io_github_cia3ds_jni_Cia3ds_nativeCiaTileInfo(
+    JNIEnv *env, jobject thiz, jbyteArray jPrefix) {
     try {
-        return cia_profile_impl(env, thiz, inFd);
+        return cia_tile_info_impl(env, thiz, jPrefix);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        LOGE("nativeCiaTileInfo: exception escaped the engine");
+        return nullptr;
+    }
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeCiaProfile(
+    JNIEnv *env, jobject thiz, jint inFd,
+    jobject sniffCancelCallback) {
+    try {
+        return cia_profile_impl(env, thiz, inFd, sniffCancelCallback);
     } catch (...) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         LOGE("nativeCiaProfile: exception escaped the engine");

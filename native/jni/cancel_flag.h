@@ -25,11 +25,13 @@
  * not lost to an entry-point clear after the lock. No native entry
  * point clears it itself; nativePreview neither clears nor polls it
  * -- it polls its own per-call token (the caller job's cancellation,
- * passed like nativeNdsInfo's sniff token) only to skip its ctrtool
- * icon run when the caller job has already cancelled, so a stale
- * flag can never poison a preview and a cancelled preview never
- * sets the flag a queued job polls. Defined
- * in cia3ds_jni.cpp. */
+ * passed like nativeNdsInfo's sniff token) to bound its sniff walk
+ * and to skip its ctrtool icon run when the caller job has already
+ * cancelled, so a stale flag can never poison a preview and a
+ * cancelled preview never sets the flag a queued job polls.
+ * nativeCiaProfile likewise polls only its caller job's per-call
+ * token (never this flag), so a cancelled profile walk cannot
+ * poison a queued job either. Defined in cia3ds_jni.cpp. */
 extern std::atomic<bool> g_cancel;
 
 /* Serializes every entry point that runs a job or extracts/previews
@@ -44,8 +46,9 @@ extern std::atomic<bool> g_cancel;
  * stdout redirection or the staging dirs. nativeCancel never takes
  * it (it only stores to the atomic, so it can interrupt a running
  * job). Everything else stays lock-free because it touches none of
- * that state: the pure pread sniffs (nativeCiaProfile, and
- * nativeNdsInfo's regular-fd path) and the prefix tests
+ * that state: the pure pread sniffs (nativeCiaProfile, polling its
+ * caller job's per-call token per content, and nativeNdsInfo's
+ * regular-fd path) and the prefix tests
  * (nativeIsTwlCia/nativeIsNdsRomPrefix/nativeIsBundlePrefix).
  * Defined in cia3ds_jni.cpp. */
 extern std::mutex g_process_mutex;
