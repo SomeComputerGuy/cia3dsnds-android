@@ -37,6 +37,7 @@
     <string name="action_back">Back</string>
     <string name="single_pick_hint">Pick a game, several games, or an archive.</string>
     <string name="single_pick_rejected_other">That isn\'t a supported game or archive.</string>
+    <string name="incoming_open_failed">Could not open the file from the earlier open. Open it again to continue.</string>
     <string name="single_save_as">Decrypt and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
     <string name="single_done">Done. Decrypted file ready.</string>
