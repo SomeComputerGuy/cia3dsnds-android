@@ -288,7 +288,14 @@ class WiiuVaultTest {
 
     @Test
     fun sniffDecidesByContent() {
-        assertEquals(VaultKind.GzipTar, WiiuVaultParser.sniff(byteArrayOf(0x1f, 0x8b.toByte(), 0)))
+        // A valid gzip member is at least 20 bytes, so a shorter
+        // payload behind the magic (e.g. a 16-byte binary key whose
+        // bytes start 1f 8b) is not claimed as gzip.
+        assertNull(WiiuVaultParser.sniff(byteArrayOf(0x1f, 0x8b.toByte(), 0)))
+        assertEquals(
+            VaultKind.GzipTar,
+            WiiuVaultParser.sniff(byteArrayOf(0x1f, 0x8b.toByte()) + ByteArray(18)),
+        )
         assertEquals(VaultKind.Tar, WiiuVaultParser.sniff(tarHeader("host/json", 3)))
         assertEquals(
             VaultKind.Json,

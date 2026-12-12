@@ -52,6 +52,21 @@ class WiiuKeyStoreTest {
     }
 
     @Test
+    fun labelsAreSanitisedAndCappedOnStore() = runBlocking {
+        val dir = tmp.newFolder()
+        val dirty = "Ga\u0001me\n" + "x".repeat(500) + "‮evil"
+        store(dir).add(listOf(parsed(keyA, label = dirty)), source = "fi\u0007le.txt")
+        val stored = store(dir).keys().single()
+        assertEquals(200, stored.label.length)
+        assertFalse(stored.label.any { it.isISOControl() })
+        assertFalse(stored.label.contains('‮'))
+        assertTrue(stored.label.startsWith("Ga me x"))
+        assertEquals("fi le.txt", stored.source)
+        // A fresh instance reads the capped form back.
+        assertEquals(200, store(dir).keys().single().label.length)
+    }
+
+    @Test
     fun corruptKeysFileIsKeptAsideNotOverwritten() = runBlocking {
         val dir = tmp.newFolder()
         File(dir, "keys.json").writeText("this is not json")
@@ -178,11 +193,15 @@ class WiiuKeyStoreTest {
     }
 
     @Test
-    fun staleConsoleFilesAreDeletedOnConstruction() = runBlocking {
+    fun staleConsoleFilesAreDeletedOnFirstUse() = runBlocking {
         val dir = tmp.newFolder()
         File(dir, "otp.bin").writeBytes(ByteArray(1024))
         File(dir, "seeprom.bin").writeBytes(ByteArray(512))
-        store(dir)
+        val store = store(dir)
+        // Construction does no file IO; the cleanup runs with the
+        // first store operation instead.
+        assertTrue(File(dir, "otp.bin").exists())
+        store.keys()
         assertFalse(File(dir, "otp.bin").exists())
         assertFalse(File(dir, "seeprom.bin").exists())
     }

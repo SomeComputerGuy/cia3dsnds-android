@@ -1,6 +1,8 @@
 package io.github.cia3ds.wiiu
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONException
 import java.io.IOException
@@ -62,6 +64,10 @@ object WiiuVaultParser {
     // wrote on purpose; the import stops as too large.
     private const val MAX_LINK_BYTES = 64 * 1024
     private const val HEADER_BYTES = 512
+    // A valid gzip member is at least this long (10 header bytes,
+    // a deflate stream and the 8-byte trailer), so a shorter
+    // payload starting with the magic is not one.
+    private const val MIN_GZIP_BYTES = 20
 
     // Ticket layout (Cemu ncrypto.cpp ETicket): the
     // header through accountId is 0x220 bytes, with the encrypted
@@ -80,7 +86,7 @@ object WiiuVaultParser {
     // else returns null and belongs to the text key parser.
     fun sniff(firstBytes: ByteArray, count: Int = firstBytes.size): VaultKind? {
         val n = count.coerceIn(0, firstBytes.size)
-        if (n >= 2 && firstBytes[0] == 0x1f.toByte() && firstBytes[1] == 0x8b.toByte()) {
+        if (n >= MIN_GZIP_BYTES && firstBytes[0] == 0x1f.toByte() && firstBytes[1] == 0x8b.toByte()) {
             return VaultKind.GzipTar
         }
         // A ticket needs a full peek too: its header is at least
@@ -156,6 +162,7 @@ object WiiuVaultParser {
         var pendingName: String? = null
         var sawEndOfArchive = false
         while (true) {
+            currentCoroutineContext().ensureActive()
             val read = counted.readUpTo(header)
             if (read == 0) break
             if (read < HEADER_BYTES) throw VaultImportException(VaultImportError.Corrupt)
@@ -465,9 +472,10 @@ object WiiuVaultParser {
         // Reads until `buffer` is full or the stream ends; returns
         // how many bytes arrived. A short read is the caller's
         // truncated-archive signal at header and entry boundaries.
-        fun readUpTo(buffer: ByteArray): Int {
+        suspend fun readUpTo(buffer: ByteArray): Int {
             var read = 0
             while (read < buffer.size) {
+                currentCoroutineContext().ensureActive()
                 val n = read(buffer, read, buffer.size - read)
                 if (n < 0) break
                 read += n
@@ -475,10 +483,11 @@ object WiiuVaultParser {
             return read
         }
 
-        fun readEntryBytes(size: Int): ByteArray {
+        suspend fun readEntryBytes(size: Int): ByteArray {
             val out = ByteArray(size)
             var read = 0
             while (read < size) {
+                currentCoroutineContext().ensureActive()
                 val n = read(out, read, size - read)
                 if (n < 0) throw VaultImportException(VaultImportError.Corrupt)
                 read += n
@@ -488,7 +497,7 @@ object WiiuVaultParser {
 
         // A GNU long-name record: the next entry's path, NUL
         // terminated, past every cap a header name fits in.
-        fun readLongName(size: Int): String {
+        suspend fun readLongName(size: Int): String {
             if (size > MAX_LINK_BYTES) {
                 throw VaultImportException(VaultImportError.TooLarge)
             }
@@ -499,7 +508,7 @@ object WiiuVaultParser {
         // A pax extended header: records of the form
         // "<length> <key>=<value>\n". Only the path record matters
         // here; null when the header carries none.
-        fun readPaxPath(size: Int): String? {
+        suspend fun readPaxPath(size: Int): String? {
             if (size > MAX_LINK_BYTES) {
                 throw VaultImportException(VaultImportError.TooLarge)
             }
@@ -521,9 +530,10 @@ object WiiuVaultParser {
             return found
         }
 
-        fun skipExactly(count: Long) {
+        suspend fun skipExactly(count: Long) {
             var remaining = count
             while (remaining > 0) {
+                currentCoroutineContext().ensureActive()
                 val want = minOf(remaining, scratch.size.toLong()).toInt()
                 val n = read(scratch, 0, want)
                 if (n < 0) throw VaultImportException(VaultImportError.Corrupt)

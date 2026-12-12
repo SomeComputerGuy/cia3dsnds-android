@@ -77,6 +77,38 @@ class KeyCandidates(
     fun titleIdAt(index: Int): Long = titleIds.getOrElse(index) { 0L }
 }
 
+// A display string parsed from a user-supplied file, normalised for
+// storage: control and bidi-format characters are dropped (as
+// spaces, so words do not fuse), whitespace collapses to single
+// spaces, and the result is capped. The one normalisation every
+// stored label, source and matched name passes through.
+internal fun sanitizeStoredText(text: String): String {
+    val out = StringBuilder()
+    var pendingSpace = false
+    for (ch in text) {
+        val drop = ch.isISOControl() || ch.code in BIDI_FORMAT_CHARS
+        if (drop || ch.isWhitespace()) {
+            if (out.isNotEmpty()) pendingSpace = true
+            continue
+        }
+        if (pendingSpace) {
+            out.append(' ')
+            pendingSpace = false
+        }
+        out.append(ch)
+        if (out.length >= MAX_STORED_TEXT_CHARS) break
+    }
+    return out.toString()
+}
+
+private const val MAX_STORED_TEXT_CHARS = 200
+
+private val BIDI_FORMAT_CHARS = intArrayOf(
+    0x200E, 0x200F, 0xFEFF,
+    0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+    0x2066, 0x2067, 0x2068, 0x2069,
+)
+
 // The user's Wii U keys, in filesDir/wiiu/: the key database as a
 // JSON array written through AtomicFile (a interrupted write leaves
 // the previous file intact). One instance per process; every
@@ -101,21 +133,20 @@ class KeyCandidates(
 // itself is cached like a successful load (no file re-read per
 // probe) and retried only by the next explicit store action
 // (add, delete, recordMatches). Console files from earlier builds
-// (otp.bin, seeprom.bin) are deleted on first construction: the
-// bundled common key replaced them, and the copies are dead weight
-// holding console-unique secrets.
+// (otp.bin, seeprom.bin) are deleted on first use under the mutex
+// (see keysLocked): the bundled common key replaced them, and the
+// copies are dead weight holding console-unique secrets. Display
+// strings (labels, sources, matched names) are untrusted input —
+// they come from user-supplied files — so they are stored through
+// sanitizeStoredText, the one place stored rows are built.
 class WiiuKeyStore internal constructor(
     private val dir: File,
 ) {
 
-    init {
-        // Earlier builds stored otp.bin/seeprom.bin here; nothing
-        // reads them any more (the common key is bundled), so the
-        // stale copies go away on upgrade.
-        for (name in listOf("otp.bin", "seeprom.bin")) {
-            runCatching { File(dir, name).delete() }
-        }
-    }
+    // Construction stays pure (get() can run on the main thread in
+    // composition); the stale-file cleanup runs inside the first
+    // keysLocked(), under the mutex on Dispatchers.IO.
+    private var staleCleanupDone = false
 
     private val keysFile = File(dir, KEYS_FILE)
     private val mutex = Mutex()
@@ -205,7 +236,9 @@ class WiiuKeyStore internal constructor(
                         val existing = rows[index]
                         var updated = existing
                         if (updated.label.isEmpty()) {
-                            val fill = candidate.label.ifEmpty { candidate.productCode.orEmpty() }
+                            val fill = sanitizeStoredText(
+                                candidate.label.ifEmpty { candidate.productCode.orEmpty() },
+                            )
                             if (fill.isNotEmpty()) {
                                 updated = updated.copy(label = fill)
                             }
@@ -224,8 +257,10 @@ class WiiuKeyStore internal constructor(
                         indexByKey[hex] = rows.size
                         rows += WiiuKey(
                             key = hex,
-                            label = candidate.label.ifEmpty { candidate.productCode.orEmpty() },
-                            source = item.source,
+                            label = sanitizeStoredText(
+                                candidate.label.ifEmpty { candidate.productCode.orEmpty() },
+                            ),
+                            source = sanitizeStoredText(item.source),
                             addedAt = System.currentTimeMillis(),
                             titleId = candidate.titleId?.lowercase(),
                             productCode = candidate.productCode,
@@ -277,8 +312,10 @@ class WiiuKeyStore internal constructor(
                 for (match in matches) {
                     val index = indexByKey[match.key.lowercase()] ?: continue
                     val existing = rows[index]
-                    val product = match.product ?: existing.matchedProduct
-                    val name = match.name ?: existing.matchedName
+                    val product = match.product?.let { sanitizeStoredText(it).ifEmpty { null } }
+                        ?: existing.matchedProduct
+                    val name = match.name?.let { sanitizeStoredText(it).ifEmpty { null } }
+                        ?: existing.matchedName
                     val unchanged = existing.role == match.role &&
                         existing.matchedProduct == product &&
                         existing.matchedName == name &&
@@ -335,6 +372,16 @@ class WiiuKeyStore internal constructor(
     // as a cached empty snapshot with loadError still set, until
     // the next successful persist replaces it.
     private fun keysLocked(): List<WiiuKey> {
+        if (!staleCleanupDone) {
+            staleCleanupDone = true
+            // Earlier builds stored otp.bin/seeprom.bin here; nothing
+            // reads them any more (the common key is bundled), so the
+            // stale copies go away on upgrade. Here, not in the
+            // constructor: this runs under the mutex on IO.
+            for (name in listOf("otp.bin", "seeprom.bin")) {
+                runCatching { File(dir, name).delete() }
+            }
+        }
         cachedKeys?.let {
             retryLoad = false
             return it
@@ -438,8 +485,8 @@ class WiiuKeyStore internal constructor(
             val productCode = obj.optString("productCode").ifEmpty { null }
             rows += WiiuKey(
                 key = hex,
-                label = obj.optString("label"),
-                source = obj.optString("source"),
+                label = sanitizeStoredText(obj.optString("label")),
+                source = sanitizeStoredText(obj.optString("source")),
                 addedAt = obj.optLong("addedAt"),
                 titleId = if (titleId.isHexOfLength(16)) titleId else null,
                 productCode = productCode,
@@ -449,7 +496,7 @@ class WiiuKeyStore internal constructor(
                     else -> null
                 },
                 matchedProduct = obj.optString("matchedProduct").ifEmpty { null },
-                matchedName = obj.optString("matchedName").ifEmpty { null },
+                matchedName = sanitizeStoredText(obj.optString("matchedName")).ifEmpty { null },
                 matchedAt = if (obj.has("matchedAt") && !obj.isNull("matchedAt")) {
                     obj.optLong("matchedAt")
                 } else {
