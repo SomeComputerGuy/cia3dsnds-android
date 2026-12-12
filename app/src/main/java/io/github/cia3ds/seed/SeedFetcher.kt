@@ -113,6 +113,27 @@ class SeedFetcher(private val appCtx: Context) {
                     log("seed: cancelled")
                     throw CancellationException("seed fetch cancelled")
                 }
+                // Fail closed on the pin: without the pinned
+                // factory the connection below would silently use
+                // the platform trust manager instead, and any
+                // trusted certificate could then serve a wrong
+                // seed that gets cached per title. No pinned
+                // factory (the asset or the trust store could not
+                // be built -- cdnSocketFactory logs why) means no
+                // lookup this time: no connection is opened, no
+                // negative cache is written and the CDN
+                // unreachable note is left alone, so the next
+                // lookup retries the pin from scratch. Checked
+                // here, after the cancellation test above, so a
+                // cancelled fetch still throws rather than
+                // answering null; once built the factory is
+                // cached, so later countries re-read it for free.
+                val pinnedSocketFactory = cdnSocketFactory(log)
+                if (pinnedSocketFactory == null) {
+                    log("seed: CDN certificate pin unavailable; no seed fetched")
+                    Log.w("SeedFetcher", "CDN certificate pin unavailable; no seed fetched")
+                    return@withContext null
+                }
                 val tidUpper = tid.uppercase(Locale.US)
                 val url = URL("https://kagiya-ctr.cdn.nintendo.net/title/0x$tidUpper/ext_key?country=$country")
                 Log.d("SeedFetcher", "GET $url")
@@ -124,7 +145,7 @@ class SeedFetcher(private val appCtx: Context) {
                         setRequestProperty("User-Agent", "cia3dsnds-android")
                         requestMethod = "GET"
                         if (this is HttpsURLConnection) {
-                            cdnSocketFactory()?.let { sslSocketFactory = it }
+                            sslSocketFactory = pinnedSocketFactory
                             hostnameVerifier = cdnHostnameVerifier
                         }
                     }
@@ -277,10 +298,17 @@ class SeedFetcher(private val appCtx: Context) {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
-    private fun cdnSocketFactory(): SSLSocketFactory? {
+    // The pinned single-certificate factory, built once and
+    // cached process-wide. A build failure is swallowed for
+    // control flow (null here is the fail-closed signal fetch()
+    // acts on, and the next lookup retries the build since
+    // nothing is cached) but no longer silently: the reason is
+    // handed to the caller's log so a broken pin asset is
+    // visible instead of masquerading as a CDN outage.
+    private fun cdnSocketFactory(log: (String) -> Unit): SSLSocketFactory? {
         cachedFactory?.let { return it }
         return synchronized(SeedFetcher) {
-            cachedFactory ?: runCatching {
+            cachedFactory ?: try {
                 val cert = appCtx.assets.open(CDN_CERT_ASSET).use { input ->
                     CertificateFactory.getInstance("X.509")
                         .generateCertificate(input) as X509Certificate
@@ -297,7 +325,10 @@ class SeedFetcher(private val appCtx: Context) {
                     init(null, tms.toTypedArray(), null)
                 }
                 ctx.socketFactory
-            }.getOrNull().also { cachedFactory = it }
+            } catch (t: Throwable) {
+                log("seed: could not build pinned CDN trust store: ${t.message ?: t.javaClass.simpleName}")
+                null
+            }.also { cachedFactory = it }
         }
     }
 
@@ -319,10 +350,48 @@ class SeedFetcher(private val appCtx: Context) {
             if (hostname != CDN_HOST) return@HostnameVerifier false
             val peer = session.peerCertificates.firstOrNull() as? X509Certificate
                 ?: return@HostnameVerifier false
+            // SAN dNSNames, when the certificate carries any
+            // SANs, are authoritative: accept an exact match for
+            // the CDN host or a wildcard SAN matching it (today's
+            // pinned certificate has no SANs at all, but a rotated
+            // one may carry them, and a CN the SANs contradict
+            // must not be trusted). Type 7 is a dNSName; other SAN
+            // types say nothing about this hostname. An
+            // unparseable SAN extension fails closed rather than
+            // falling back to the CN.
+            val sans = try {
+                peer.subjectAlternativeNames
+            } catch (_: Throwable) {
+                return@HostnameVerifier false
+            }
+            if (!sans.isNullOrEmpty()) {
+                val dnsNames = sans.mapNotNull { san ->
+                    if (san.size >= 2 && san[0] == 7) san[1] as? String else null
+                }
+                return@HostnameVerifier dnsNames.any { san ->
+                    san.equals(hostname, ignoreCase = true) ||
+                        wildcardDnsMatch(san, hostname)
+                }
+            }
+            // No SANs: fall back to the legacy CN check.
             val cn = peer.subjectX500Principal.name
                 .split(',').map { it.trim() }
                 .firstOrNull { it.startsWith("CN=") }?.removePrefix("CN=")
             cn == "*.cdn.nintendo.net"
+        }
+
+        // True when a "*.suffix" dNSName matches hostname with
+        // exactly one label in place of the '*':
+        // "*.cdn.nintendo.net" matches "kagiya-ctr.cdn.nintendo.net"
+        // but neither "cdn.nintendo.net" nor "a.b.cdn.nintendo.net".
+        private fun wildcardDnsMatch(pattern: String, hostname: String): Boolean {
+            val wild = pattern.lowercase(Locale.US)
+            if (!wild.startsWith("*.")) return false
+            val suffix = wild.substring(1)
+            val host = hostname.lowercase(Locale.US)
+            if (!host.endsWith(suffix)) return false
+            val prefix = host.dropLast(suffix.length)
+            return prefix.isNotEmpty() && '.' !in prefix
         }
 
         private val COUNTRIES = listOf("US", "JP", "GB", "DE", "FR", "ES", "IT", "NL", "AU")
