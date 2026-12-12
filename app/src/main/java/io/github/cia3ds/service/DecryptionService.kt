@@ -51,6 +51,7 @@ import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.sanitiseUnpackFileName
 import io.github.cia3ds.util.spaceChargeBytes
 import io.github.cia3ds.util.spaceFlagsForVerdict
+import io.github.cia3ds.util.takeUtf8Bytes
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -127,6 +128,16 @@ class DecryptionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL) {
             cancel()
+            // A cancel tap this start carries with no job running
+            // (enqueued while the last job settled, processed here
+            // after its finally cleared the field) must not leave
+            // this start's service started forever: stop it for
+            // this startId, as the placeholder below does. With a
+            // job running, cancel() above stops that job and its
+            // own completion path stops the service.
+            if (batchJob == null && packJob == null) {
+                stopSelf(startId)
+            }
             return START_NOT_STICKY
         }
         // startForegroundService imposes a ~5 s deadline: enter the
@@ -153,7 +164,13 @@ class DecryptionService : Service() {
             } catch (e: Exception) {
                 // Entering the foreground failed here; the binder
                 // call behind it surfaces that as a failed job.
+                // This start still owes the foreground it could
+                // not enter, and nobody else will enter it: stop
+                // for this startId only, mirroring the cleanup
+                // above, instead of leaving the service started
+                // with no job and no foreground.
                 android.util.Log.e(TAG, "startForeground on start failed", e)
+                stopSelf(startId)
             }
         }
         return START_NOT_STICKY
@@ -1221,7 +1238,16 @@ class DecryptionService : Service() {
                                     this@DecryptionService, renamed,
                                 )?.name
                             }.getOrNull()
-                            if (actualName == partName) {
+                            // renameDocument returning the renamed
+                            // uri above is the authoritative success
+                            // signal; a null actualName here only
+                            // means the name query returned nothing
+                            // (or threw), which must not fail -- and
+                            // delete -- a correctly renamed output.
+                            // Only a non-null different name (the
+                            // uniquify case this check guards) fails
+                            // the item.
+                            if (actualName == null || actualName == partName) {
                                 partOutputNames.remove(index)
                             } else {
                                 val err =
@@ -1574,7 +1600,8 @@ class DecryptionService : Service() {
                             }
                         } finally {
                             backstopSessions.forEach { it.close() }
-                            _packState.value = PackState.Cancelled(request.mode)
+                            _packState.value =
+                                PackState.Cancelled(request.mode, cancelReason)
                             stopForegroundCompat()
                             stopSelf()
                             if (packJob === job) packJob = null
@@ -1828,6 +1855,15 @@ class DecryptionService : Service() {
             if (request.mode == PackJobMode.Unpack) {
                 logKeptFiles()
             }
+            // Same foreground-limit line the batch cancel path
+            // writes (see the batch CancellationException catch):
+            // a ward job killed by the time limit must not read
+            // as a plain user cancel in either log.
+            if (cancelReason == CancelReason.ForegroundTimeLimit) {
+                val limitLine = getString(R.string.error_fg_limit)
+                batchLog.append(limitLine)
+                LogStream.append(limitLine)
+            }
             val line = if (request.mode == PackJobMode.Pack) {
                 "== bundle cancelled =="
             } else {
@@ -1835,8 +1871,15 @@ class DecryptionService : Service() {
             }
             batchLog.append(line)
             LogStream.append(line)
+            // Sweep the job temps while the log writer is still
+            // open, so a refused temp delete reaches the saved
+            // log file in panel order like every other line; the
+            // job finally's sweep then retries only what is left.
+            // (deleteTempChecked reports through LogStream.append,
+            // a no-op once stop() below has closed the writer.)
+            temps.forEach { deleteTempChecked(it) }
             LogStream.stop()
-            _packState.value = PackState.Cancelled(request.mode)
+            _packState.value = PackState.Cancelled(request.mode, cancelReason)
             stopForegroundCompat()
         }
 
@@ -1888,6 +1931,12 @@ class DecryptionService : Service() {
                 cancelledWord = ::cancelledWord,
             )
             summary.forEach { LogStream.append(it) }
+            // Sweep the job temps before stopping the log writer,
+            // as publishCancelled does: a refused delete is
+            // reported through LogStream.append, which is a no-op
+            // after stop(), so the finally's sweep alone sent
+            // that failure to the panel but never the saved log.
+            temps.forEach { deleteTempChecked(it) }
             LogStream.stop()
             _packState.value = PackState.Done(
                 result, request.mode, request.displayName,
@@ -1916,6 +1965,10 @@ class DecryptionService : Service() {
                 cancelledWord = ::cancelledWord,
             )
             summary.forEach { LogStream.append(it) }
+            // The settleFailure twin above: sweep the job temps
+            // before stopping the log writer, so a refused temp
+            // delete reaches the saved log, not only the panel.
+            temps.forEach { deleteTempChecked(it) }
             LogStream.stop()
             _packState.value = PackState.Done(
                 DecryptResult.Success, request.mode, outputLabel,
@@ -2186,7 +2239,9 @@ class DecryptionService : Service() {
                 }.getOrNull()
                 if (outPfd == null) {
                     settleFailure(
-                        DecryptResult.Failure("Cannot open output")
+                        DecryptResult.Failure(
+                            getString(R.string.pack_error_open_output)
+                        )
                     )
                     return
                 }
@@ -2842,7 +2897,11 @@ class DecryptionService : Service() {
                 contentResolver.openFileDescriptor(bundleUri, "r")
             }.getOrNull()
             if (bundlePfd == null) {
-                settleFailure(DecryptResult.Failure("Cannot open input"))
+                settleFailure(
+                    DecryptResult.Failure(
+                        getString(R.string.pack_error_open_input)
+                    )
+                )
                 return
             }
             try {
@@ -3610,8 +3669,20 @@ private fun spacePreflightLogLine(verdict: String, inputBytes: Long, neededBytes
 // is what keeps a file stranded by a process death from looking
 // like a finished decrypt. Internal (not private) beside
 // shouldDeleteBatchOutput in BatchPrep, so the naming rule is
-// unit-testable with the other batch policies.
-internal fun batchOutputPartName(finalName: String): String = "$finalName.part"
+// unit-testable with the other batch policies. The stem is
+// re-capped so stem + extension + ".part" fits the 255-byte name
+// cap the final name alone was capped to: a full-length final
+// name would otherwise make the ".part" create fail on
+// FAT/ext4 before the item ever ran.
+internal fun batchOutputPartName(finalName: String): String {
+    val stem = finalName.substringBeforeLast('.', finalName)
+    val ext = finalName.substringAfterLast('.', "")
+    val suffix = if (ext.isEmpty()) ".part" else ".$ext.part"
+    val cappedStem = stem.takeUtf8Bytes(
+        (255 - suffix.toByteArray(Charsets.UTF_8).size).coerceAtLeast(0),
+    )
+    return cappedStem + suffix
+}
 
 // Bounds a leaked wake lock; job completion releases it long
 // before this in every realistic batch.

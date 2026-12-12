@@ -681,17 +681,30 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 var read = 0
                 val ins = appCtx.contentResolver.openInputStream(input)
                     ?: return@withContext false
-                ins.use { ins ->
-                    while (read < prefix.size) {
-                        val n = ins.read(prefix, read, prefix.size - read)
-                        if (n <= 0) break
-                        read += n
+                // Close the tracked stream on cancellation: the
+                // read loop below has no poll of its own, so a
+                // stalled SAF pipe would wedge it past Stop. The
+                // IOException the close breaks the read with is
+                // re-checked in the catch below, so a cancel
+                // still surfaces as CancellationException.
+                val cancelClose = currentCoroutineContext()[Job]
+                    ?.invokeOnCompletion { runCatching { ins.close() } }
+                try {
+                    ins.use { ins ->
+                        while (read < prefix.size) {
+                            val n = ins.read(prefix, read, prefix.size - read)
+                            if (n <= 0) break
+                            read += n
+                        }
                     }
+                } finally {
+                    cancelClose?.dispose()
                 }
                 read == prefix.size && nativeIsBundlePrefix(prefix)
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
+                currentCoroutineContext().ensureActive()
                 false
             }
         }

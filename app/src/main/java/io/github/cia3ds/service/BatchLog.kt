@@ -56,7 +56,14 @@ private fun panelLine(line: String): String {
 // "... N lines evicted" line, so a crafted batch of many verbose
 // items cannot exhaust the heap mid-job; the open (last) section
 // is never evicted under the writer, and its own per-item cap
-// bounds it. Lines written after the sections end are
+// bounds it. The bound is over multi-line bodies: a section with
+// at most one stored body line is never a victim (evicting it
+// nets zero stored lines), so a batch of many one-line items can
+// stand past maxTotalBodyLines by its item count -- one stored
+// line (plus its never-dropped title) per item legitimately
+// remains, and the victim cursor below keeps the eviction scan
+// amortised O(1) instead of rescanning those sections per append.
+// Lines written after the sections end are
 // job-level lines (a cancel reason, an error, a late refusal):
 // they go to the uncapped tail after every section, never into
 // a closed section, so the panel order matches the saved log
@@ -263,6 +270,15 @@ class BatchLog(
     // Stored body lines right now (the eviction budget): the
     // placeholder an evicted body keeps counts as its one line.
     private var storedBodyLines = 0
+    // Monotonic victim cursor into sections: every section below
+    // it is evicted already or can never become a victim (a
+    // closed body of at most one stored line, whose eviction
+    // would net zero), and closed bodies never grow again -- only
+    // the last section appends, and it is the protected open one.
+    // Advancing past each considered section once keeps the
+    // eviction scan amortised O(1) per append instead of
+    // rescanning the evicted head on every append past the cap.
+    private var victimIndex = 0
 
     private val _version = MutableStateFlow(0)
     val version: StateFlow<Int> = _version.asStateFlow()
@@ -281,13 +297,28 @@ class BatchLog(
     // stand past the total cap (see the class comment). The one
     // open section (the last, while the sections have not ended)
     // is never a victim: the writer may still append to it, and
-    // its per-item cap bounds it. Caller holds the lock.
+    // its per-item cap bounds it. The victim cursor walks
+    // sections monotonically (see victimIndex): a closed section
+    // of at most one stored line is passed for good -- evicting
+    // it nets zero stored lines but a placeholder would still
+    // replace its line -- so past the cap every append does not
+    // rescan the already-evicted head, and the loop breaks when
+    // the cursor reaches the open section or the end. Caller
+    // holds the lock.
     private fun evictIfNeededLocked() {
         while (storedBodyLines > maxTotalBodyLines) {
             val open = if (sectionsEnded) null else sections.lastOrNull()
-            val victim = sections.firstOrNull {
-                it !== open && !it.evicted && it.storedSize > 1
-            } ?: break
+            var victim: Section? = null
+            while (victimIndex < sections.size) {
+                val section = sections[victimIndex]
+                if (section === open) break
+                victimIndex++
+                if (!section.evicted && section.storedSize > 1) {
+                    victim = section
+                    break
+                }
+            }
+            victim ?: break
             storedBodyLines -= victim.evictBody()
         }
     }

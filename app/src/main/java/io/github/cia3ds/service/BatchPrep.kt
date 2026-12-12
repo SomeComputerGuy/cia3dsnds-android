@@ -24,6 +24,7 @@ import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.archiveGroupedBaseName
 import io.github.cia3ds.util.settleArchiveEntryVerdictDetailed
+import io.github.cia3ds.util.takeUtf8Bytes
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -52,7 +53,9 @@ data class MultiPickEntryInfo(
 // check is what refuses an output that would be a picked input
 // sitting in that folder (a multi-picked source, with a template
 // like "{name}") or a previous run's good output: the name is
-// skipped, never deleted. The chosen name is recorded in
+// skipped, never deleted. A uniquified name re-caps its stem so
+// stem + " (n)" + extension still fits the 255 UTF-8 byte name
+// cap. The chosen name is recorded in
 // usedOutNames. Reserving a name creates nothing: the service
 // creates the file at the item's start, so no assigned name exists
 // in the folder while prep runs. Pure, so the clash rules are
@@ -70,7 +73,19 @@ internal fun resolveBatchOutputName(
         val ext = outName.substringAfterLast('.', "")
         var n = 2
         while (true) {
-            val next = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
+            // Re-cap the stem beside the "(n)" suffix and the
+            // extension: the candidate from applyTemplate already
+            // fits the 255-byte name cap, but the appended suffix
+            // would push a full-length candidate past it and
+            // createFile would fail on FAT/ext4. The suffix
+            // (its digits included) and the extension keep their
+            // bytes; the stem gives way, whole characters only.
+            val suffix = if (ext.isEmpty()) " ($n)" else " ($n).$ext"
+            val cappedStem = stem.takeUtf8Bytes(
+                (255 - suffix.toByteArray(Charsets.UTF_8).size)
+                    .coerceAtLeast(0),
+            )
+            val next = cappedStem + suffix
             val lowered = next.lowercase(Locale.ROOT)
             if (lowered !in usedOutNames && lowered !in existingOutNames) {
                 outName = next
@@ -252,6 +267,16 @@ suspend fun buildBatchItemsForArchive(
     archiveGrouped: Boolean,
     template: String,
     session: StagedArchiveSession,
+    // The staged-copy charge the pick-time scan recorded for this
+    // archive (ArchiveScan.Entries.stagedArchiveBytes, retained by
+    // the caller across runs of the same pick): stamped on the
+    // items alongside the live session's own record below. On a
+    // re-run of the same pick the session handed in is fresh and
+    // empty (the last job took the scan's session), so its record
+    // alone reads 0 while the service will stage the whole pipe
+    // archive again at extract time -- the scan's snapshot is the
+    // charge that survives the re-run.
+    stagedArchiveBytes: Long = 0L,
     // Called (on the prep thread) with each entry this prep's
     // retry settled from Unknown, and its settled verdict, so the
     // caller can refresh the entry's display tile from the sniff
@@ -298,7 +323,13 @@ suspend fun buildBatchItemsForArchive(
         isCia = entry.name.isCiaName(),
         inputName = entry.name,
         prepFailure = prepFailure,
-        stagedArchiveBytes = session.stagedBytesFor(archiveUri),
+        // The larger of the scan-time snapshot handed in and the
+        // live session's own record: on the first run they agree,
+        // on a re-run only the snapshot still carries the stage
+        // the service is about to pay again.
+        stagedArchiveBytes = maxOf(
+            stagedArchiveBytes, session.stagedBytesFor(archiveUri),
+        ),
     )
     try {
         val targetDir: DocumentFile = if (archiveGrouped) {
@@ -634,33 +665,49 @@ private fun deleteCreatedGroupedFolder(ctx: Context, dir: DocumentFile) {
     val result = runCatching { dir.delete() }
     if (result.getOrNull() != true) {
         val failure = result.exceptionOrNull()
+        // The name query rides the same dead provider that refused
+        // the delete: resolve it guarded (uri fallback) so the
+        // logging itself cannot throw and mask the prep failure
+        // (or a CancellationException rethrown by the caller).
+        val name = runCatching { dir.name }.getOrNull()
+            ?: dir.uri.toString()
         Log.e(
             "cia3ds-batch",
-            "could not delete empty grouped folder for ${dir.name}: " +
+            "could not delete empty grouped folder for $name: " +
                 (failure?.message ?: "delete refused"),
             failure,
         )
         LogStream.appendUiLine(
             ctx,
-            "ERR: could not delete empty grouped folder for ${dir.name}",
+            "ERR: could not delete empty grouped folder for $name",
         )
     }
 }
 
 // Deletes the pre-created outputs of items that will not be
 // dispatched (prep superseded by a newer input, or the foreground
-// service refusing to start), and the grouped folder prep
-// created for them (BatchItem.createdDirUri) when it is still
-// empty here -- an abandoned prep reserved names in it but no
-// job ever wrote into it, so leaving it strands an empty folder
-// in the user's output folder. A deferred batch item created
-// nothing yet -- prep reserves names only, and the service
-// creates each output at its item's start -- so for batch items
-// this takes no file back; a single-file item's picker-created
-// output is the file still taken back here. Runs on the caller;
-// DocumentFile deletes are binder calls, so callers dispatch it
-// on IO.
-fun deleteBatchOutputs(ctx: Context, items: List<BatchItem>) {
+// service refusing to start), and -- unless deleteGroupedFolders
+// is false -- the grouped folder prep created for them
+// (BatchItem.createdDirUri) when it is still empty here -- an
+// abandoned prep reserved names in it but no job ever wrote into
+// it, so leaving it strands an empty folder in the user's output
+// folder. Callers that run unordered against the next prep (the
+// fire-and-forget async supersede cleanup) pass false: the next
+// prep finds and reuses that still-empty folder and reserves
+// names live items point into, so deleting it by uri under them
+// fails every item; the ordered, generation-checked inline
+// cleanup keeps the folder take-back. A deferred batch item
+// created nothing yet -- prep reserves names only, and the
+// service creates each output at its item's start -- so for
+// batch items this takes no file back; a single-file item's
+// picker-created output is the file still taken back here. Runs
+// on the caller; DocumentFile deletes are binder calls, so
+// callers dispatch it on IO.
+fun deleteBatchOutputs(
+    ctx: Context,
+    items: List<BatchItem>,
+    deleteGroupedFolders: Boolean = true,
+) {
     items.forEach { item ->
         // A decided no-op item has no output to take back.
         item.output?.let { out ->
@@ -692,7 +739,11 @@ fun deleteBatchOutputs(ctx: Context, items: List<BatchItem>) {
     // deletes above (deleteCreatedGroupedFolder's twin): a
     // refused delete leaks the empty folder just as a throwing
     // one does. Only undispatched items reach this cleanup, so
-    // the folder holds nothing a job wrote.
+    // the folder holds nothing a job wrote. Skipped entirely
+    // when deleteGroupedFolders is false (see the function
+    // comment): an empty folder here is not proof no newer prep
+    // has adopted it, since adoption reserves names, not files.
+    if (!deleteGroupedFolders) return
     items.mapNotNull { it.createdDirUri }.distinct().forEach { dirUri ->
         val dir = runCatching { DocumentFile.fromTreeUri(ctx, dirUri) }
             .getOrNull()
