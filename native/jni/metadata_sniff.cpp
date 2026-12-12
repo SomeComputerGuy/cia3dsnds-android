@@ -96,11 +96,22 @@ struct CiaTmdLayout {
     uint8_t content_bitarray[0x2000];
 };
 
+/* How a CIA TMD layout read settled: Ok (the walk completed),
+ * Invalid (bytes already in hand rule a CIA layout out -- a wrong
+ * header size or an unknown TMD signature type; no later bytes can
+ * change that), or Short (a read ran past the available bytes, so
+ * more bytes could still settle it). The prefix reader needs the
+ * distinction: a settled-invalid prefix must not be staged whole
+ * just to relearn the verdict. The fd readers treat Invalid and
+ * Short alike, both as a failed layout. */
+enum class CiaTmdLayoutStatus { Ok, Invalid, Short };
+
 template <typename ReadAt>
-bool read_cia_tmd_layout(const ReadAt &read_at, CiaTmdLayout &out) {
+CiaTmdLayoutStatus read_cia_tmd_layout(const ReadAt &read_at,
+                                       CiaTmdLayout &out) {
     uint8_t hdr[0x2020];
-    if (!read_at(hdr, sizeof(hdr), 0)) return false;
-    if (rd_u32_le(hdr + 0x00) != 0x2020) return false;
+    if (!read_at(hdr, sizeof(hdr), 0)) return CiaTmdLayoutStatus::Short;
+    if (rd_u32_le(hdr + 0x00) != 0x2020) return CiaTmdLayoutStatus::Invalid;
     uint32_t cert_size  = rd_u32_le(hdr + 0x08);
     uint32_t ticket_size = rd_u32_le(hdr + 0x0C);
     uint32_t tmd_size    = rd_u32_le(hdr + 0x10);
@@ -109,14 +120,16 @@ bool read_cia_tmd_layout(const ReadAt &read_at, CiaTmdLayout &out) {
     uint64_t tmd_off = cia_tmd_offset(cert_size, ticket_size);
 
     uint8_t sig_type_buf[4];
-    if (!read_at(sig_type_buf, 4, tmd_off)) return false;
+    if (!read_at(sig_type_buf, 4, tmd_off)) return CiaTmdLayoutStatus::Short;
     uint64_t sig_sz = sig_section_size(rd_u32_be(sig_type_buf));
-    if (sig_sz == 0) return false;
+    if (sig_sz == 0) return CiaTmdLayoutStatus::Invalid;
 
     /* The 100-byte ESTitleMetaHeader: title id at +0x0C, version at
      * +0x5C, content count at +0x5E. */
     uint8_t tmd_hdr[100];
-    if (!read_at(tmd_hdr, sizeof(tmd_hdr), tmd_off + sig_sz)) return false;
+    if (!read_at(tmd_hdr, sizeof(tmd_hdr), tmd_off + sig_sz)) {
+        return CiaTmdLayoutStatus::Short;
+    }
 
     out.ticket_off = align_up(0x2020, kAlign) + align_up(cert_size, kAlign);
     out.tmd_body_off = tmd_off + sig_sz;
@@ -131,7 +144,7 @@ bool read_cia_tmd_layout(const ReadAt &read_at, CiaTmdLayout &out) {
     out.title_version = rd_u16_be(tmd_hdr + 0x5C);
     out.num_contents = rd_u16_be(tmd_hdr + 0x5E);
     memcpy(out.content_bitarray, hdr + 0x20, sizeof(out.content_bitarray));
-    return true;
+    return CiaTmdLayoutStatus::Ok;
 }
 
 /* Content 0's TMD hash, selected by its index field (not assumed to
@@ -258,7 +271,9 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
         return pread_bounded(fd, dst, n, base, length, off);
     };
     CiaTmdLayout tmd;
-    if (!read_cia_tmd_layout(fd_read, tmd)) return false;
+    if (read_cia_tmd_layout(fd_read, tmd) != CiaTmdLayoutStatus::Ok) {
+        return false;
+    }
 
     uint16_t num_contents = tmd.num_contents;
 
@@ -646,7 +661,9 @@ bool sniff_cia_twl_fd(int fd, SniffedMetadata &out) {
         return pread_full(fd, dst, n, off);
     };
     CiaTmdLayout tmd;
-    if (!read_cia_tmd_layout(fd_read, tmd)) return false;
+    if (read_cia_tmd_layout(fd_read, tmd) != CiaTmdLayoutStatus::Ok) {
+        return false;
+    }
 
     fill_title_fields(tmd, out);
     out.valid = true;
@@ -671,7 +688,14 @@ int sniff_cia_twl_prefix(const uint8_t *data, size_t len) {
         return true;
     };
     CiaTmdLayout tmd;
-    if (!read_cia_tmd_layout(buf_read, tmd)) return -1;
+    switch (read_cia_tmd_layout(buf_read, tmd)) {
+        case CiaTmdLayoutStatus::Invalid:
+            return -2;
+        case CiaTmdLayoutStatus::Short:
+            return -1;
+        case CiaTmdLayoutStatus::Ok:
+            break;
+    }
     // Same test as sniff_cia: TWL titles carry bit 47 of the title id.
     return is_twl_title_id(tmd.title_id) ? 1 : 0;
 }

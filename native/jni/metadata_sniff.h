@@ -130,7 +130,12 @@ bool sniff_cia_twl_fd(int fd, SniffedMetadata &out);
 
 /* TWL test on the leading bytes of a CIA (header, cert chain, ticket,
  * TMD): 1 = DSiWare (TWL) CIA, 0 = CIA but not TWL, -1 = the bytes do
- * not settle it (too short, or not a CIA). Only the header sizes and
- * the TMD title id (bit 47, as in sniff_cia) are read, so `len` may be
- * far smaller than the whole CIA. */
+ * not settle it yet (too short), -2 = the bytes already in hand rule
+ * a CIA out (a wrong header size, or a TMD signature type outside
+ * sig_section_size's table -- no later bytes can change either).
+ * Only the header sizes and the TMD title id (bit 47, as in
+ * sniff_cia) are read, so `len` may be far smaller than the whole
+ * CIA. The JNI wrapper folds -2 into its -1 ("not a CIA") for the
+ * Kotlin contract; the distinction exists for the pipe-prefix test,
+ * which stages whole only a -1. */
 int sniff_cia_twl_prefix(const uint8_t *data, size_t len);
