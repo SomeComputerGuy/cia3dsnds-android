@@ -13,6 +13,12 @@ import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.SafChild
 import io.github.cia3ds.util.listSafChildren
 import io.github.cia3ds.util.inputExtensionOf
+import io.github.cia3ds.util.TreeFileRead
+import io.github.cia3ds.util.WIIU_INSTALLED_ICON_CAP
+import io.github.cia3ds.util.WIIU_INSTALLED_META_CAP
+import io.github.cia3ds.util.WiiuInstalledProbe
+import io.github.cia3ds.util.readTreeFileCapped
+import io.github.cia3ds.util.wiiuInstalledProbeFromReads
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -1043,6 +1049,24 @@ class Cia3ds private constructor(private val appCtx: Context) {
         titleIds: LongArray,
     ): WiiuProbe =
         withContext(Dispatchers.IO) {
+            // An installed folder is probed by the one Kotlin
+            // shallow probe over its access (three identity files,
+            // no whole-tree walk, no native probe); only a NUS
+            // folder goes to native. Pack takes its charges from
+            // its own build enumeration, as the shallow probe
+            // reports none.
+            if (!title.isNus) {
+                val probe = when (val access = title.access) {
+                    is WiiuTreeFolderAccess -> access.probeInstalledShallow()
+                    is WiiuFileFolderAccess -> access.probeInstalledShallow()
+                    else -> WiiuInstalledProbe.Failed
+                }
+                return@withContext when (probe) {
+                    is WiiuInstalledProbe.Settled -> WiiuProbe.Parsed(probe.info)
+                    WiiuInstalledProbe.Failed ->
+                        WiiuProbe.Failed("native Wii U folder probe failed")
+                }
+            }
             try {
                 clearStaleCancel()
                 val result = withFlattenedKeys(candidates) { flat ->
@@ -2193,7 +2217,6 @@ data class WiiuTitle(
     val keyIndex: Int = -1,
     val name: String = "",
     val shortName: String = "",
-    val publisher: String = "",
     val dataBytes: Long = 0,
     val fileCount: Int = 0,
 )
@@ -2202,12 +2225,10 @@ data class WiiuInfo(
     val container: WiiuContainer = WiiuContainer.Unknown,
     val fileSize: Long = 0,
     val imageSize: Long = 0,
-    val sectorSize: Int = 0,
     val productCode: String = "",
     val regionHint: String = "",
     val state: WiiuProbeState = WiiuProbeState.Unknown,
     val discKeyIndex: Int = -1,
-    val partitions: List<String> = emptyList(),
     val titles: List<WiiuTitle> = emptyList(),
     val dataBytes: Long = 0,
     // Raw bytes of the first GM title's meta/iconTex.tga (tier 2
@@ -2239,7 +2260,6 @@ data class WiiuInfo(
                     keyIndex = kv["title.$i.keyIndex"]?.toIntOrNull() ?: -1,
                     name = kv["title.$i.name"] ?: "",
                     shortName = kv["title.$i.shortName"] ?: "",
-                    publisher = kv["title.$i.publisher"] ?: "",
                     dataBytes = kv["title.$i.dataBytes"]?.toLongOrNull() ?: 0,
                     fileCount = kv["title.$i.fileCount"]?.toIntOrNull() ?: 0,
                 )
@@ -2249,13 +2269,10 @@ data class WiiuInfo(
                 container = WiiuContainer.fromNative(kv["container"]),
                 fileSize = kv["fileSize"]?.toLongOrNull() ?: 0,
                 imageSize = kv["imageSize"]?.toLongOrNull() ?: 0,
-                sectorSize = kv["sectorSize"]?.toIntOrNull() ?: 0,
                 productCode = kv["productCode"] ?: "",
                 regionHint = kv["regionHint"] ?: "",
                 state = WiiuProbeState.fromNative(state),
                 discKeyIndex = kv["discKeyIndex"]?.toIntOrNull() ?: -1,
-                partitions = kv["partitions"]
-                    ?.split(',')?.filter { it.isNotEmpty() } ?: emptyList(),
                 titles = titles,
                 dataBytes = kv["dataBytes"]?.toLongOrNull() ?: 0,
                 iconBytes = iconBytes,
@@ -2269,10 +2286,10 @@ data class WiiuInfo(
         if (other !is WiiuInfo) return false
         return container == other.container &&
             fileSize == other.fileSize &&
-            imageSize == other.imageSize && sectorSize == other.sectorSize &&
+            imageSize == other.imageSize &&
             productCode == other.productCode && regionHint == other.regionHint &&
             state == other.state && discKeyIndex == other.discKeyIndex &&
-            partitions == other.partitions && titles == other.titles &&
+            titles == other.titles &&
             dataBytes == other.dataBytes &&
             (iconBytes?.contentEquals(other.iconBytes) ?: (other.iconBytes == null))
     }
@@ -2281,12 +2298,10 @@ data class WiiuInfo(
         var r = container.hashCode()
         r = 31 * r + fileSize.hashCode()
         r = 31 * r + imageSize.hashCode()
-        r = 31 * r + sectorSize
         r = 31 * r + productCode.hashCode()
         r = 31 * r + regionHint.hashCode()
         r = 31 * r + state.hashCode()
         r = 31 * r + discKeyIndex
-        r = 31 * r + partitions.hashCode()
         r = 31 * r + titles.hashCode()
         r = 31 * r + dataBytes.hashCode()
         r = 31 * r + (iconBytes?.contentHashCode() ?: 0)
@@ -2475,6 +2490,49 @@ class WiiuTreeFolderAccess(
         val docId = map["%08x.h3".format(Locale.ROOT, contentId)]
             ?: return -1
         return openDocument(docId)
+    }
+
+    /* The one installed-folder probe (RESEARCH.md 10.4): list
+     * code/ and meta/ beside the root and read the three identity
+     * files under the engine caps -- never the whole-tree walk
+     * the run streams. Assembly (caps, identity, corrupt vs
+     * failed) is wiiuInstalledProbeFromReads, shared with the
+     * staged-file access. Call on an IO thread. */
+    internal fun probeInstalledShallow(): WiiuInstalledProbe {
+        val roots = seededRootChildren
+            ?: rootId()?.let { listSafChildren(appCtx, treeUri, it) }
+            ?: return WiiuInstalledProbe.Failed
+
+        fun dirLower(name: String): SafChild? =
+            roots.firstOrNull { it.isDir && it.name.equals(name, ignoreCase = true) }
+
+        val codeDir = dirLower("code")
+        val codeChildren = if (codeDir != null) {
+            listSafChildren(appCtx, treeUri, codeDir.id)
+                ?: return WiiuInstalledProbe.Failed
+        } else {
+            emptyList()
+        }
+        val metaDir = dirLower("meta") ?: return WiiuInstalledProbe.Failed
+        val metaChildren = listSafChildren(appCtx, treeUri, metaDir.id)
+            ?: return WiiuInstalledProbe.Failed
+
+        fun readListed(
+            children: List<SafChild>,
+            name: String,
+            capBytes: Int,
+        ): TreeFileRead? {
+            val child = children.firstOrNull {
+                !it.isDir && it.name.equals(name, ignoreCase = true)
+            } ?: return null
+            return readTreeFileCapped(appCtx, treeUri, child.id, capBytes)
+        }
+
+        return wiiuInstalledProbeFromReads(
+            readListed(codeChildren, "app.xml", WIIU_INSTALLED_META_CAP),
+            readListed(metaChildren, "meta.xml", WIIU_INSTALLED_META_CAP),
+            readListed(metaChildren, "iconTex.tga", WIIU_INSTALLED_ICON_CAP),
+        )
     }
 
     private fun ensurePlain() {
@@ -2683,6 +2741,66 @@ class WiiuFileFolderAccess(private val root: java.io.File) : WiiuFolderAccess {
 
     override fun openH3(contentId: Int): Int =
         openNamed("%08x.h3".format(Locale.ROOT, contentId))
+
+    /* The one installed-folder probe (RESEARCH.md 10.4), over
+     * staged files: list code/ and meta/ in the staged root and
+     * read the three identity files under the engine caps --
+     * never the whole-tree walk the run streams. Assembly is
+     * wiiuInstalledProbeFromReads, shared with the tree access.
+     * Call on an IO thread. */
+    internal fun probeInstalledShallow(): WiiuInstalledProbe {
+        if (!root.isDirectory) return WiiuInstalledProbe.Failed
+
+        val rootChildren = root.listFiles()
+            ?: return WiiuInstalledProbe.Failed
+
+        fun dirLower(name: String): java.io.File? =
+            rootChildren.firstOrNull {
+                it.isDirectory && it.name.equals(name, ignoreCase = true)
+            }
+
+        val metaDir = dirLower("meta") ?: return WiiuInstalledProbe.Failed
+        val codeDir = dirLower("code")
+
+        fun readListed(
+            dir: java.io.File?,
+            name: String,
+            capBytes: Int,
+        ): TreeFileRead? {
+            if (dir == null) return null
+            val children = dir.listFiles() ?: return null
+            val file = children.firstOrNull {
+                it.isFile && it.name.equals(name, ignoreCase = true)
+            } ?: return null
+            return readFileCapped(file, capBytes)
+        }
+
+        return wiiuInstalledProbeFromReads(
+            readListed(codeDir, "app.xml", WIIU_INSTALLED_META_CAP),
+            readListed(metaDir, "meta.xml", WIIU_INSTALLED_META_CAP),
+            readListed(metaDir, "iconTex.tga", WIIU_INSTALLED_ICON_CAP),
+        )
+    }
+
+    private fun readFileCapped(
+        file: java.io.File,
+        capBytes: Int,
+    ): TreeFileRead = try {
+        file.inputStream().use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (out.size() + n > capBytes) return TreeFileRead.TooLarge
+                out.write(buf, 0, n)
+            }
+            TreeFileRead.Ok(out.toByteArray())
+        }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        TreeFileRead.Unreadable
+    }
 
     private fun ensurePlain() {
         if (plainEntries != null) return

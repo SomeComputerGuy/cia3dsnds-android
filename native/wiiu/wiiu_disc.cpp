@@ -349,7 +349,7 @@ int wiiuLoadFst(WudImage &image, const WiiuPartitionHeader &header,
     size_t fstPadded = (size_t)(((uint64_t)header.fstSize + 15) & ~15ull);
     /* A real FST is a few MiB at most; refuse absurd sizes rather
      * than allocating whatever a corrupt header claims. */
-    if (fstPadded > 64u * 1024 * 1024) return 34;
+    if (fstPadded > kWiiuFstMaxBytes) return 34;
 
     std::vector<uint8_t> data(fstPadded);
     int rc = mapRead(image.readAt(fstAt, data.data(), data.size()));
@@ -488,8 +488,8 @@ bool wiiuParseTicket(const uint8_t *data, size_t len, WiiuTicket &out) {
     if (!data || len < 0x1E8) return false;
     out = WiiuTicket{};
     std::memcpy(out.encryptedTitleKey, data + 0x1BF, 16);
-    out.deviceId = be32(data + 0x1D8);
-    out.personalized = out.deviceId != 0;
+    uint32_t deviceId = be32(data + 0x1D8);
+    out.personalized = deviceId != 0;
     out.titleId = be64(data + 0x1DC);
     out.version = be16(data + 0x1E6);
     return true;
@@ -803,4 +803,20 @@ WiiuAppXmlIdentity wiiuParseAppXml(const std::vector<uint8_t> &appXml) {
         out.version = (uint32_t)(parsed & 0xFFFF);
     }
     return out;
+}
+
+int wiiuResolveAppXmlIdentity(const WiiuClusterSource &source,
+                              const WiiuFst &fst, const WiiuEnv &env,
+                              uint64_t &folderId, uint32_t &folderVersion) {
+    std::vector<uint8_t> appData;
+    bool found = false;
+    int rc = wiiuExtractFile(source, fst, "code/app.xml", kWiiuMetaMaxBytes,
+                             env, appData, found);
+    if (rc != 0) return rc;
+    if (found) {
+        WiiuAppXmlIdentity appIds = wiiuParseAppXml(appData);
+        if (appIds.hasTitleId) folderId = appIds.titleId;
+        if (appIds.hasVersion) folderVersion = appIds.version;
+    }
+    return 0;
 }

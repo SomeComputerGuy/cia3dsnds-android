@@ -17,7 +17,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
-#include <cstdarg>
 #include <cstring>
 #include <unistd.h>
 #include <unordered_map>
@@ -34,28 +33,6 @@ namespace {
 
 constexpr uint64_t kCacheWindow = 64ull * 1024 * 1024;
 constexpr uint32_t kWuxSectorSize = 0x8000;
-
-/* CopyOptions whose cancelled hook polls the Wii U env's cancel
- * flag, so a stalled pipe-backed SAF destination cannot park a
- * write past Stop (copy_file.h's wait_ready). The env must outlive
- * the options; every caller keeps it in scope for the whole op. */
-CopyOptions envCopyOptions(const WiiuEnv &env) {
-    CopyOptions opts;
-    if (env.cancelled) {
-        opts.cancelled = [&env]() { return env.isCancelled(); };
-    }
-    return opts;
-}
-
-void logf(const WiiuEnv &env, const char *fmt, ...) {
-    if (!env.log) return;
-    char buf[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-    env.log->emit(buf);
-}
 
 std::string sanitizeValue(const std::string &value) {
     std::string out = value;
@@ -152,18 +129,19 @@ int loadProvenDisc(OpenDisc &disc, const WiiuKey &discKey,
         rc = wiiuReadPartitionHeader(image, part, gm.header);
         if (rc != 0) return rc;
 
-        std::vector<uint8_t> ticketData;
+        /* Ticket bytes (incl. the encrypted title key) wipe on
+         * scope exit, whichever way this iteration leaves. */
+        WiiuWipedBuffer ticketData;
         bool found = false;
         rc = wiiuExtractFile(siSource, disc.siFst, siPath((int)i, "title.tik"),
-                             1024 * 1024, env, ticketData, found);
+                             1024 * 1024, env, ticketData.bytes, found);
         if (rc != 0) return rc;
-        if (!found || !wiiuParseTicket(ticketData.data(), ticketData.size(),
-                                       gm.ticket)) {
+        if (!found || !wiiuParseTicket(ticketData.bytes.data(),
+                                       ticketData.bytes.size(), gm.ticket)) {
             return kWiiuCorrupt;
         }
-        wiiuZeroize(ticketData.data(), ticketData.size());
         if (gm.ticket.personalized) {
-            logf(env, "wiiu: ticket for partition %s is personalized to a console; not supported",
+            if (env.log) env.log->emitf("wiiu: ticket for partition %s is personalized to a console; not supported",
                  part.name.c_str());
             return kWiiuCorrupt;
         }
@@ -482,7 +460,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
         std::vector<uint8_t> metaData;
         bool found = false;
         int erc = wiiuExtractFile(source, gm.fst, "meta/meta.xml",
-                                  256 * 1024, env, metaData, found);
+                                  kWiiuMetaMaxBytes, env, metaData, found);
         if (erc == kWiiuCancelled) {
             out.probeFailed = true;
             return kWiiuCancelled;
@@ -509,7 +487,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
             std::vector<uint8_t> iconData;
             bool iconFound = false;
             int irc = wiiuExtractFile(source, gm.fst, "meta/iconTex.tga",
-                                      4 * 1024 * 1024, env, iconData,
+                                      kWiiuIconMaxBytes, env, iconData,
                                       iconFound);
             if (irc == kWiiuCancelled) {
                 out.probeFailed = true;
@@ -634,7 +612,7 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
     storeU32Le(header + 8, sectorSize);
     storeU64Le(header + 16, imageSize);
     CopyOutcome ioOut;
-    CopyOptions opts = envCopyOptions(env);
+    CopyOptions opts = wiiuEnvCopyOptions(env);
     if (!copy_file_detail::pwrite_all(outFd, (const char *)header,
                                       sizeof(header), 0, ioOut)) {
         return (ioOut.error == ESPIPE) ? kWiiuNotSeekable : kWiiuIo;
@@ -740,7 +718,7 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
     }
     if (!copy_flush_fd(outFd, ioOut)) return kWiiuIo;
     env.post(imageSize, imageSize, "Done");
-    logf(env, "wiiu: WUX written (%llu unique sectors of %llu)",
+    if (env.log) env.log->emitf("wiiu: WUX written (%llu unique sectors of %llu)",
          (unsigned long long)appended, (unsigned long long)count);
     return 0;
 }
@@ -761,7 +739,7 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
     const uint64_t imageSize = image.imageSize();
     std::vector<uint8_t> buf(1024 * 1024);
     CopyOutcome ioOut;
-    CopyOptions opts = envCopyOptions(env);
+    CopyOptions opts = wiiuEnvCopyOptions(env);
     uint64_t written = 0;
     uint64_t outWindowStart = 0;
     uint64_t outWindowLen = 0;
@@ -792,7 +770,7 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
     }
     if (!copy_flush_fd(outFd, ioOut)) return kWiiuIo;
     env.post(imageSize, imageSize, "Done");
-    logf(env, "wiiu: WUD written (%llu bytes)", (unsigned long long)imageSize);
+    if (env.log) env.log->emitf("wiiu: WUD written (%llu bytes)", (unsigned long long)imageSize);
     return 0;
 }
 
@@ -847,16 +825,10 @@ int wiiuPrepareDisc(int inFd,
         title.dataBytes = wiiuFstDataBytes(gm.fst, nullptr);
         WiiuClusterSource source =
             wiiuDiscClusterSource(disc.image, gm.fst);
-        std::vector<uint8_t> appData;
-        bool found = false;
-        int erc = wiiuExtractFile(source, gm.fst, "code/app.xml",
-                                  256 * 1024, env, appData, found);
-        if (erc == kWiiuCancelled) return kWiiuCancelled;
-        if (erc == 0 && found) {
-            WiiuAppXmlIdentity appIds = wiiuParseAppXml(appData);
-            if (appIds.hasTitleId) title.folderId = appIds.titleId;
-            if (appIds.hasVersion) title.folderVersion = appIds.version;
-        }
+        int erc = wiiuResolveAppXmlIdentity(source, gm.fst, env,
+                                            title.folderId,
+                                            title.folderVersion);
+        if (erc != 0) return erc;
 
         /* Each file's stream binds its FST entry here, where the
          * entry is in hand; the writer never searches by path. */
@@ -903,7 +875,7 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
                           (unsigned long long)t.folderId, t.folderVersion);
             for (const auto &seen : roots) {
                 if (seen == buf) {
-                    logf(env, "wiiu: two titles share WUA root %s", buf);
+                    if (env.log) env.log->emitf("wiiu: two titles share WUA root %s", buf);
                     return kWiiuCorrupt;
                 }
             }
@@ -913,7 +885,7 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
 
     WuaCtx ctx;
     ctx.fd = outFd;
-    ctx.opts = envCopyOptions(env);
+    ctx.opts = wiiuEnvCopyOptions(env);
     ZArchiveWriter writer(wuaNewFile, wuaWrite, &ctx);
 
     uint64_t doneBytes = 0;
@@ -983,7 +955,7 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
         if (!copy_flush_fd(outFd, flushOut)) return kWiiuIo;
     }
     env.post(totalData, totalData, "Done");
-    logf(env, "wiiu: WUA archive written (%llu bytes)",
+    if (env.log) env.log->emitf("wiiu: WUA archive written (%llu bytes)",
          (unsigned long long)totalData);
     return 0;
 }

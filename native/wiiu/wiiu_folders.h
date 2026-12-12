@@ -55,12 +55,15 @@ struct WiiuPlainTitle {
 
 using WiiuFolderTitle = std::variant<WiiuNusTitle, WiiuPlainTitle>;
 
-/* Probe one title folder with the same key=value contract (and the
- * same candidate/common-key matching) as a disc:
- * container=nus|folder, state=notwiiu|notitlekey|ready|corrupt for
- * NUS (a folder whose TMD/ticket do not parse is corrupt) and
- * notwiiu|ready|corrupt for installed folders. Returns 0 with
- * `out` filled, or 13/33 when the probe could not settle. */
+/* Probe one NUS title folder with the same key=value contract (and
+ * the same candidate/common-key matching) as a disc:
+ * container=nus, state=notwiiu|notitlekey|ready|corrupt (a folder
+ * whose TMD/ticket do not parse is corrupt). Installed (plain)
+ * folders are probed in Kotlin only -- a shallow read of their
+ * three identity files, no whole-tree walk (RESEARCH.md 10.4, one
+ * path) -- so a plain title settles here as notwiiu and is never
+ * probed natively. Returns 0 with `out` filled, or 13/33 when the
+ * probe could not settle. */
 int wiiuProbeFolder(const WiiuFolderTitle &title,
                     const std::vector<WiiuCandidate> &candidates,
                     const WiiuKey &commonKey, const WiiuEnv &env,

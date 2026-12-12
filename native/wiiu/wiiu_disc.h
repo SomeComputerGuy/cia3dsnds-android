@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "../jni/copy_file.h"
 #include "../jni/log.h"
 #include "wud_image.h"
 
@@ -32,6 +33,26 @@ inline void wiiuZeroize(void *p, size_t n) {
 }
 inline void wiiuZeroize(WiiuKey &k) { wiiuZeroize(k.data(), k.size()); }
 
+/* Shared size caps for the small documents and tables every input
+ * kind reads whole (disc, NUS, installed folder, .wua): one place to
+ * retune, instead of a restated literal per file. */
+constexpr size_t kWiiuMetaMaxBytes = 256 * 1024;
+constexpr size_t kWiiuIconMaxBytes = 4 * 1024 * 1024;
+constexpr uint64_t kWiiuFstMaxBytes = 64ull * 1024 * 1024;
+
+/* A byte buffer holding key material (staged candidate keys, ticket
+ * bytes) that wipes itself on destruction, so no exit path -- a
+ * failure return or an escaping exception -- frees it unwiped. */
+struct WiiuWipedBuffer {
+    WiiuWipedBuffer() = default;
+    std::vector<uint8_t> bytes;
+    ~WiiuWipedBuffer() {
+        if (!bytes.empty()) wiiuZeroize(bytes.data(), bytes.size());
+    }
+    WiiuWipedBuffer(const WiiuWipedBuffer &) = delete;
+    WiiuWipedBuffer &operator=(const WiiuWipedBuffer &) = delete;
+};
+
 /* Internal-only result: the FST header magic did not decrypt to
  * "FST\0" under the key that was tried. */
 constexpr int kWiiuBadFstMagic = 36;
@@ -48,6 +69,18 @@ struct WiiuEnv {
     }
 };
 
+/* CopyOptions whose cancelled hook polls the env's cancel flag, so a
+ * stalled pipe-backed SAF stream cannot park a read or write past
+ * Stop (copy_file.h's wait_ready). The env must outlive the options;
+ * every caller keeps it in scope for the whole operation. */
+inline CopyOptions wiiuEnvCopyOptions(const WiiuEnv &env) {
+    CopyOptions opts;
+    if (env.cancelled) {
+        opts.cancelled = [&env]() { return env.isCancelled(); };
+    }
+    return opts;
+}
+
 struct WiiuPartition {
     std::string name; /* up to first NUL in the 31-byte field */
     uint32_t sector = 0; /* start in 0x8000 sectors from image start */
@@ -63,7 +96,6 @@ struct WiiuPartitionHeader {
 struct WiiuTicket {
     uint64_t titleId = 0;
     uint16_t version = 0;
-    uint32_t deviceId = 0;
     bool personalized = false;
     uint8_t encryptedTitleKey[16] = {};
 };
@@ -306,3 +338,16 @@ struct WiiuAppXmlIdentity {
     uint32_t version = 0;
 };
 WiiuAppXmlIdentity wiiuParseAppXml(const std::vector<uint8_t> &appXml);
+
+/* Resolve one FST volume's WUA folder identity from its
+ * code/app.xml: extract the file (bounded by kWiiuMetaMaxBytes) and,
+ * when it is present and carries a field, override the caller's
+ * folderId/folderVersion with it. An absent app.xml (rc 0, not
+ * found) keeps the caller's identity; any other extract result --
+ * cancelled, I/O, or corrupt (oversize, H0 mismatch) -- propagates
+ * as-is, so a corrupt app.xml refuses at prepare, before the writer
+ * streams the same block mid-export. The one resolution policy the
+ * disc and NUS prepare paths share. */
+int wiiuResolveAppXmlIdentity(const WiiuClusterSource &source,
+                              const WiiuFst &fst, const WiiuEnv &env,
+                              uint64_t &folderId, uint32_t &folderVersion);

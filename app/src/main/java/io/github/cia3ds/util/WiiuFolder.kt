@@ -98,13 +98,13 @@ sealed interface WiiuFolderPrep {
 // one (a provider failure): the installed-folder probe below
 // settles those two differently, exactly as the native probe
 // does (rc 34 past the bound, an IO failure past neither).
-private sealed interface TreeFileRead {
+internal sealed interface TreeFileRead {
     data class Ok(val bytes: ByteArray) : TreeFileRead
     data object TooLarge : TreeFileRead
     data object Unreadable : TreeFileRead
 }
 
-private fun readTreeFileCapped(
+internal fun readTreeFileCapped(
     ctx: Context,
     treeUri: Uri,
     docId: String,
@@ -306,29 +306,28 @@ fun buildWiiuFolderTitlePrep(
 fun buildWiiuFolderTitle(ctx: Context, treeUri: Uri, kind: WiiuFolderKind): WiiuFolderTitle? =
     (buildWiiuFolderTitlePrep(ctx, treeUri, kind) as? WiiuFolderPrep.Title)?.title
 
-// ---- The installed-folder probe, in Kotlin ----
+// ---- The installed-folder probe, in Kotlin (the one path) ----
 //
 // An installed (decrypted) folder's probe reads only its
 // identity files -- code/app.xml, meta/meta.xml and
 // meta/iconTex.tga -- so it stays headers-and-metadata like
-// every other probe here (RESEARCH.md 10.4 sanctions this path):
+// every other probe here (RESEARCH.md 10.4, one path only):
 // a handful of queries along the code/ and meta/ paths from the
 // root listing, never the whole-tree enumeration the run
-// streams. The rules below mirror the native plain probe
-// (native/wiiu/wiiu_folders.cpp probePlain/resolvePlainIds and
-// wiiu_disc.cpp's tag/hex helpers) field for field, so the
-// settled info matches the one native used to return; what the
-// shallow look cannot see (a corrupt path or duplicate deep in
-// the tree) the run still validates before writing. The total
-// data size and file count stay unknown (0) here: only the
-// run's full enumeration measures them, and the service charges
-// the run's own size then.
+// streams. Decrypt and Pack both probe this way (the folder
+// accesses in Cia3ds.kt list and read the three files, the
+// assembly below settles the info); the native engine never
+// probes an installed folder. What the shallow look cannot see
+// (a corrupt path or duplicate deep in the tree) the run still
+// validates before writing. The total data size and file count
+// stay unknown (0) here: only the run's full enumeration
+// measures them, and the service charges the run's own size then.
 
-// The engine's caps for the same files (kMetaMaxBytes /
-// kIconMaxBytes in wiiu_folders.cpp): past the cap is corrupt
+// The engine's caps for the same files (kWiiuMetaMaxBytes /
+// kWiiuIconMaxBytes in wiiu_disc.h): past the cap is corrupt
 // data, not a read failure.
-private const val WIIU_INSTALLED_META_CAP = 256 * 1024
-private const val WIIU_INSTALLED_ICON_CAP = 4 * 1024 * 1024
+internal const val WIIU_INSTALLED_META_CAP = 256 * 1024
+internal const val WIIU_INSTALLED_ICON_CAP = 4 * 1024 * 1024
 
 // One XML tag's text, unescaped: the open tag is "<tag" followed
 // by '>' or whitespace up to the closing '>' (real tags carry
@@ -482,71 +481,44 @@ internal sealed interface WiiuInstalledProbe {
 
 private fun wiiuInstalledCorruptInfo(): WiiuInfo = WiiuInfo(
     container = WiiuContainer.Folder,
-    sectorSize = 0x8000,
     state = WiiuProbeState.Corrupt,
 )
 
-// Probe an installed folder from its root listing: list code/
-// (when present) and meta/ beside the root, read the identity
-// files under the engine's caps, and settle the same info the
-// native plain probe settles. Oversized identity files and a
-// missing title ID are corrupt settles; a listing or read the
-// provider refuses is a failure. Call on an IO thread.
-private fun probeWiiuInstalledFolder(
-    ctx: Context,
-    treeUri: Uri,
-    root: List<SafChild>,
+// Settle the installed-folder probe from its three identity
+// files' capped reads (null = the file is absent from its
+// directory listing): oversized is corrupt, unreadable has
+// settled nothing, a missing identity is corrupt. The one
+// assembly both folder accesses (SAF tree, staged files) feed,
+// so their probes cannot drift apart.
+internal fun wiiuInstalledProbeFromReads(
+    appXmlRead: TreeFileRead?,
+    metaXmlRead: TreeFileRead?,
+    iconRead: TreeFileRead?,
 ): WiiuInstalledProbe {
-    val appCtx = ctx.applicationContext
-    fun dirLower(name: String): SafChild? =
-        root.firstOrNull { it.isDir && it.name.equals(name, ignoreCase = true) }
-
-    val codeDir = dirLower("code")
-    val codeChildren = if (codeDir != null) {
-        listSafChildren(appCtx, treeUri, codeDir.id) ?: return WiiuInstalledProbe.Failed
-    } else {
-        emptyList()
-    }
-    val metaDir = dirLower("meta") ?: return WiiuInstalledProbe.Failed
-    val metaChildren =
-        listSafChildren(appCtx, treeUri, metaDir.id) ?: return WiiuInstalledProbe.Failed
-
-    fun fileLower(children: List<SafChild>, name: String): SafChild? =
-        children.firstOrNull { !it.isDir && it.name.equals(name, ignoreCase = true) }
-
-    // One identity file by its listing entry, or null when the
-    // listing has no such file (a plain missing file). A present
-    // file's capped read keeps its two failure kinds apart for
-    // the caller: oversized settles corrupt, unreadable fails.
-    fun readListed(children: List<SafChild>, name: String, capBytes: Int): TreeFileRead? {
-        val child = fileLower(children, name) ?: return null
-        return readTreeFileCapped(appCtx, treeUri, child.id, capBytes)
-    }
-
-    val appXml = when (val read = readListed(codeChildren, "app.xml", WIIU_INSTALLED_META_CAP)) {
+    val appXml = when (appXmlRead) {
         null -> null
         TreeFileRead.TooLarge ->
             return WiiuInstalledProbe.Settled(wiiuInstalledCorruptInfo())
         TreeFileRead.Unreadable -> return WiiuInstalledProbe.Failed
-        is TreeFileRead.Ok -> read.bytes.toString(Charsets.UTF_8)
+        is TreeFileRead.Ok -> appXmlRead.bytes.toString(Charsets.UTF_8)
     }
-    val metaXml = when (val read = readListed(metaChildren, "meta.xml", WIIU_INSTALLED_META_CAP)) {
+    val metaXml = when (metaXmlRead) {
         null -> null
         TreeFileRead.TooLarge ->
             return WiiuInstalledProbe.Settled(wiiuInstalledCorruptInfo())
         TreeFileRead.Unreadable -> return WiiuInstalledProbe.Failed
-        is TreeFileRead.Ok -> read.bytes.toString(Charsets.UTF_8)
+        is TreeFileRead.Ok -> metaXmlRead.bytes.toString(Charsets.UTF_8)
     }
 
     val identity = wiiuInstalledIdentity(appXml, metaXml)
         ?: return WiiuInstalledProbe.Settled(wiiuInstalledCorruptInfo())
 
-    val icon = when (val read = readListed(metaChildren, "iconTex.tga", WIIU_INSTALLED_ICON_CAP)) {
+    val icon = when (iconRead) {
         null -> null
         TreeFileRead.TooLarge ->
             return WiiuInstalledProbe.Settled(wiiuInstalledCorruptInfo())
         TreeFileRead.Unreadable -> return WiiuInstalledProbe.Failed
-        is TreeFileRead.Ok -> read.bytes
+        is TreeFileRead.Ok -> iconRead.bytes
     }
 
     val shortName = wiiuMetaFieldValue(metaXml, "shortname_en")
@@ -555,7 +527,6 @@ private fun probeWiiuInstalledFolder(
     return WiiuInstalledProbe.Settled(
         WiiuInfo(
             container = WiiuContainer.Folder,
-            sectorSize = 0x8000,
             state = WiiuProbeState.Ready,
             titles = listOf(
                 WiiuTitle(
@@ -563,7 +534,6 @@ private fun probeWiiuInstalledFolder(
                     version = version,
                     name = name,
                     shortName = shortName,
-                    publisher = wiiuMetaFieldValue(metaXml, "publisher_en"),
                 ),
             ),
             iconBytes = icon,
@@ -573,10 +543,11 @@ private fun probeWiiuInstalledFolder(
 
 // What preparing a picked folder for the Decrypt probe settles:
 // a built NUS title (probed natively, its build reads only the
-// root files), a settled installed-folder info (probed in
-// Kotlin above, no tree walk), or the reason the folder is no
-// title at all. The Decrypt probe is the only caller: Pack
-// keeps prepareWiiuFolder's native probe over the built title.
+// root files), a settled installed-folder info (the one Kotlin
+// shallow probe, no tree walk), or the reason the folder is no
+// title at all. Pack probes through the same shallow probe via
+// Cia3ds.wiiuProbeFolder and takes its charges from
+// prepareWiiuFolder's enumeration.
 internal sealed interface WiiuFolderProbePrep {
     data class Nus(val title: WiiuFolderTitle, val sizeBytes: Long) : WiiuFolderProbePrep
     data class Installed(val info: WiiuInfo) : WiiuFolderProbePrep
@@ -607,7 +578,9 @@ internal fun prepareWiiuFolderForProbe(
                 else -> WiiuFolderProbePrep.Failed
             }
             WiiuFolderKind.Installed -> when (
-                val probe = probeWiiuInstalledFolder(appCtx, treeUri, detect.root)
+                val probe = WiiuTreeFolderAccess(
+                    appCtx, treeUri, detect.root,
+                ).probeInstalledShallow()
             ) {
                 is WiiuInstalledProbe.Settled -> WiiuFolderProbePrep.Installed(probe.info)
                 WiiuInstalledProbe.Failed -> WiiuFolderProbePrep.Failed

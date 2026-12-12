@@ -72,12 +72,15 @@ std::vector<WiiuCandidate> readCandidates(JNIEnv *env,
             tidCount = 0;
         }
     }
-    std::vector<uint8_t> blob((size_t)flatLen);
+    /* The flat blob is a copy of every candidate key: it wipes
+     * itself on every exit from here, failure or success. */
+    WiiuWipedBuffer blob;
+    blob.bytes.assign((size_t)flatLen, 0);
     if (flatLen > 0) {
-        env->GetByteArrayRegion(flatKeys, 0, flatLen, (jbyte *)blob.data());
+        env->GetByteArrayRegion(flatKeys, 0, flatLen,
+                                (jbyte *)blob.bytes.data());
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
-            wiiuZeroize(blob.data(), blob.size());
             return candidates;
         }
     }
@@ -93,20 +96,28 @@ std::vector<WiiuCandidate> readCandidates(JNIEnv *env,
     candidates.reserve((size_t)n);
     for (jsize i = 0; i < n; i++) {
         WiiuCandidate candidate;
-        std::memcpy(candidate.key.data(), blob.data() + (size_t)i * 16, 16);
+        std::memcpy(candidate.key.data(),
+                    blob.bytes.data() + (size_t)i * 16, 16);
         if (i < (jsize)tids.size()) {
             candidate.titleId = (uint64_t)tids[(size_t)i];
         }
         candidates.push_back(candidate);
     }
-    wiiuZeroize(blob.data(), blob.size());
     return candidates;
 }
 
-void wipeCandidates(std::vector<WiiuCandidate> &candidates) {
-    for (auto &c : candidates) wiiuZeroize(c.key);
-    candidates.clear();
-}
+/* Staged candidate keys wipe on destruction, so an exception
+ * escaping an entry's impl (settled by its catch(...) wrapper)
+ * still leaves no key copy unwiped in freed memory. */
+struct CandidateGuard {
+    std::vector<WiiuCandidate> candidates;
+    ~CandidateGuard() {
+        for (auto &c : candidates) wiiuZeroize(c.key);
+    }
+    CandidateGuard(const CandidateGuard &) = delete;
+    CandidateGuard &operator=(const CandidateGuard &) = delete;
+    CandidateGuard() = default;
+};
 
 jobject makeWiiuResult(JNIEnv *env, const std::string &text,
                        const std::vector<uint8_t> &icon, bool failed) {
@@ -431,9 +442,29 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
 
 } // namespace
 
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbe(
-    JNIEnv *env, jobject /*thiz*/, jint inFd, jbyteArray candidateKeys,
+/* The failed WiiuProbeResult a probe/list escape settles as,
+ * built under its own catch(...): null only if even this fails
+ * (Kotlin reads null as the same failure). */
+jobject probe_failed_result(JNIEnv *env) {
+    try {
+        return makeWiiuResult(env, "", {}, true);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+}
+
+/* The entry bodies above, factored out of their JNI entries so
+ * each entry can run under catch(...): an exception escaping
+ * across JNI (a bad_alloc from a header-sized copy buffer, the
+ * ZArchive reader's name-table resizes) aborts the process, so
+ * the thin entries settle any escape as their ordinary failure
+ * result instead (33 for process entries, a failed probe result
+ * for probes/list, null for unwrap) -- the shape cia3ds_jni.cpp
+ * and archive_jni.cpp already use. CandidateGuard above wipes
+ * staged keys on the escape path. */
+static jobject wiiu_probe_impl(
+    JNIEnv *env, jobject thiz, jint inFd, jbyteArray candidateKeys,
     jlongArray candidateTitleIds) {
     /* Pure pread probing (headers, SI files, FSTs, two meta files):
      * touches none of the shared job state, so it stays lock-free
@@ -441,8 +472,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbe(
      * cancel flag under nativeJobMutex before calling, the one
      * cancel rule every entry point follows; this probe polls it
      * between key trials and returns a failed result when aborted. */
-    std::vector<WiiuCandidate> candidates =
-        readCandidates(env, candidateKeys, candidateTitleIds);
+    CandidateGuard guard;
+    guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
     WiiuEnv wenv;
     wenv.cancelled = []() -> bool {
@@ -450,9 +481,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbe(
     };
 
     WiiuProbeInfo info;
-    int rc = wiiuProbe((int)inFd, candidates, wiiuBundledCommonKey(), wenv,
+    int rc = wiiuProbe((int)inFd, guard.candidates, wiiuBundledCommonKey(), wenv,
                        info);
-    wipeCandidates(candidates);
 
     if (rc == kWiiuCancelled || info.probeFailed) {
         return makeWiiuResult(env, "", {}, true);
@@ -460,9 +490,21 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbe(
     return makeWiiuResult(env, wiiuProbeText(info), info.icon, false);
 }
 
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProcess(
-    JNIEnv *env, jobject /*thiz*/, jint inFd, jint outFd, jint op,
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbe(
+    JNIEnv *env, jobject thiz, jint inFd, jbyteArray candidateKeys,
+    jlongArray candidateTitleIds) {
+    try {
+        return wiiu_probe_impl(env, thiz, inFd, candidateKeys, candidateTitleIds);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return probe_failed_result(env);
+    }
+}
+
+
+static jint wiiu_process_impl(
+    JNIEnv *env, jobject thiz, jint inFd, jint outFd, jint op,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
     jobject progressCallback, jobject logCallback) {
     std::lock_guard<std::mutex> lock(g_process_mutex);
@@ -471,8 +513,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProcess(
     LogSink sink = log_sink(env, logCallback);
     sink.emitf("== cia3ds: process Wii U (op=%d) ==", (int)op);
 
-    std::vector<WiiuCandidate> candidates =
-        readCandidates(env, candidateKeys, candidateTitleIds);
+    CandidateGuard guard;
+    guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
     WiiuEnv wenv;
     wenv.log = &sink;
@@ -484,12 +526,25 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProcess(
     /* The entry point never clears g_cancel itself: Kotlin clears
      * it in runNative under nativeJobMutex immediately before this
      * call, so a stop pressed while queued on the lock survives. */
-    int rc = wiiuProcess((int)inFd, (int)outFd, (int)op, candidates,
+    int rc = wiiuProcess((int)inFd, (int)outFd, (int)op, guard.candidates,
                          wiiuBundledCommonKey(), wenv);
 
-    wipeCandidates(candidates);
     return rc;
 }
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProcess(
+    JNIEnv *env, jobject thiz, jint inFd, jint outFd, jint op,
+    jbyteArray candidateKeys, jlongArray candidateTitleIds,
+    jobject progressCallback, jobject logCallback) {
+    try {
+        return wiiu_process_impl(env, thiz, inFd, outFd, op, candidateKeys, candidateTitleIds, progressCallback, logCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return 33;
+    }
+}
+
 
 /* Unwrap one ticket's title key under the bundled common key (the
  * vault importer's per-ticket step, the same AES-128-CBC unwrap the
@@ -497,9 +552,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProcess(
  * title key (16 bytes) and title ID (8 bytes, big-endian), and gets
  * the decrypted title key back. Null on any malformed input. The
  * bundled key itself never leaves native. */
-extern "C" JNIEXPORT jbyteArray JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnwrapTicketKey(
-    JNIEnv *env, jobject /*thiz*/, jbyteArray encryptedKey,
+static jbyteArray wiiu_unwrap_ticket_key_impl(
+    JNIEnv *env, jobject thiz, jbyteArray encryptedKey,
     jbyteArray titleId) {
     WiiuTicket ticket{};
     WiiuKey enc{};
@@ -530,25 +584,36 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnwrapTicketKey(
     return out;
 }
 
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnwrapTicketKey(
+    JNIEnv *env, jobject thiz, jbyteArray encryptedKey,
+    jbyteArray titleId) {
+    try {
+        return wiiu_unwrap_ticket_key_impl(env, thiz, encryptedKey, titleId);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+}
+
+
 /* Probe one title folder (NUS or installed) through its
  * WiiuFolderAccess callback. Lock-free like the disc probe: pure
  * reads through the callback, Kotlin clears the cancel flag under
  * nativeJobMutex before calling, and this probe polls it between
  * key trials. */
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbeFolder(
-    JNIEnv *env, jobject /*thiz*/, jobject title, jbyteArray candidateKeys,
+static jobject wiiu_probe_folder_impl(
+    JNIEnv *env, jobject thiz, jobject title, jbyteArray candidateKeys,
     jlongArray candidateTitleIds) {
-    std::vector<WiiuCandidate> candidates =
-        readCandidates(env, candidateKeys, candidateTitleIds);
+    CandidateGuard guard;
+    guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
     std::deque<FolderAccessAdapter> adapters;
     adapters.emplace_back();
     WiiuFolderTitle folderTitle;
     bool ok = readFolderTitle(env, title, adapters.front(), folderTitle);
     if (!ok) {
-        wipeCandidates(candidates);
-        return makeWiiuResult(env, "", {}, true);
+            return makeWiiuResult(env, "", {}, true);
     }
 
     WiiuEnv wenv;
@@ -557,9 +622,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbeFolder(
     };
 
     WiiuProbeInfo info;
-    int rc = wiiuProbeFolder(folderTitle, candidates,
+    int rc = wiiuProbeFolder(folderTitle, guard.candidates,
                              wiiuBundledCommonKey(), wenv, info);
-    wipeCandidates(candidates);
 
     if (rc == kWiiuCancelled || info.probeFailed) {
         return makeWiiuResult(env, "", {}, true);
@@ -567,13 +631,25 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbeFolder(
     return makeWiiuResult(env, wiiuProbeText(info), info.icon, false);
 }
 
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbeFolder(
+    JNIEnv *env, jobject thiz, jobject title, jbyteArray candidateKeys,
+    jlongArray candidateTitleIds) {
+    try {
+        return wiiu_probe_folder_impl(env, thiz, title, candidateKeys, candidateTitleIds);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return probe_failed_result(env);
+    }
+}
+
+
 /* Write one WUA holding every title folder in `titles` (one or
  * many; the multi-title shape is Pack mode's entry point). Same
  * staging, progress, cancel and key-wiping rules as the disc
  * process entry point. */
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
-    JNIEnv *env, jobject /*thiz*/, jint outFd, jobjectArray titles,
+static jint wiiu_folders_to_wua_impl(
+    JNIEnv *env, jobject thiz, jint outFd, jobjectArray titles,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
     jobject progressCallback, jobject logCallback) {
     std::lock_guard<std::mutex> lock(g_process_mutex);
@@ -582,8 +658,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
     LogSink sink = log_sink(env, logCallback);
     sink.emitf("== cia3ds: process Wii U title folders ==");
 
-    std::vector<WiiuCandidate> candidates =
-        readCandidates(env, candidateKeys, candidateTitleIds);
+    CandidateGuard guard;
+    guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
     WiiuEnv wenv;
     wenv.log = &sink;
@@ -617,7 +693,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
         }
     }
     if (ok) {
-        rc = wiiuFoldersToWua((int)outFd, folderTitles, candidates,
+        rc = wiiuFoldersToWua((int)outFd, folderTitles, guard.candidates,
                               wiiuBundledCommonKey(), wenv);
     } else {
         /* A callback that threw while staging (provider failure)
@@ -630,18 +706,30 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
         }
     }
 
-    wipeCandidates(candidates);
     return rc;
 }
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
+    JNIEnv *env, jobject thiz, jint outFd, jobjectArray titles,
+    jbyteArray candidateKeys, jlongArray candidateTitleIds,
+    jobject progressCallback, jobject logCallback) {
+    try {
+        return wiiu_folders_to_wua_impl(env, thiz, outFd, titles, candidateKeys, candidateTitleIds, progressCallback, logCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return 33;
+    }
+}
+
 
 /* List one .wua's titles (Bundle unpack rows) in the probe's
  * key=value text shape. Lock-free like the probes: pure reads
  * over the input fd, Kotlin clears the cancel flag under
  * nativeJobMutex before calling. A file that is no ZArchive is
  * a settled empty list, never a failure. */
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuListWua(JNIEnv *env,
-                                                   jobject /*thiz*/,
+static jobject wiiu_list_wua_impl(JNIEnv *env,
+                                                   jobject thiz,
                                                    jint inFd) {
     WiiuEnv wenv;
     wenv.cancelled = []() -> bool {
@@ -695,14 +783,26 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuListWua(JNIEnv *env,
     return makeWiiuResult(env, text, {}, false);
 }
 
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuListWua(JNIEnv *env,
+                                                   jobject thiz,
+                                                   jint inFd) {
+    try {
+        return wiiu_list_wua_impl(env, thiz, inFd);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return probe_failed_result(env);
+    }
+}
+
+
 /* Write one .wua holding every source in `sources` (disc, folder
  * and single-title .wua sources mixed, in list order): the
  * Bundle job's one engine call. Same staging/progress/cancel and
  * key-wiping rules as the folders entry point; source fds stay
  * the caller's (native never closes them). */
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuBundleToWua(
-    JNIEnv *env, jobject /*thiz*/, jint outFd, jobjectArray sources,
+static jint wiiu_bundle_to_wua_impl(
+    JNIEnv *env, jobject thiz, jint outFd, jobjectArray sources,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
     jobject progressCallback, jobject logCallback) {
     std::lock_guard<std::mutex> lock(g_process_mutex);
@@ -711,8 +811,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuBundleToWua(
     LogSink sink = log_sink(env, logCallback);
     sink.emitf("== cia3ds: process Wii U bundle ==");
 
-    std::vector<WiiuCandidate> candidates =
-        readCandidates(env, candidateKeys, candidateTitleIds);
+    CandidateGuard guard;
+    guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
     WiiuEnv wenv;
     wenv.log = &sink;
@@ -787,7 +887,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuBundleToWua(
         }
     }
     if (ok) {
-        rc = wiiuBundleToWua((int)outFd, titleSources, candidates,
+        rc = wiiuBundleToWua((int)outFd, titleSources, guard.candidates,
                              wiiuBundledCommonKey(), wenv);
     } else {
         for (const auto &adapter : adapters) {
@@ -798,15 +898,27 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuBundleToWua(
         }
     }
 
-    wipeCandidates(candidates);
     return rc;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuBundleToWua(
+    JNIEnv *env, jobject thiz, jint outFd, jobjectArray sources,
+    jbyteArray candidateKeys, jlongArray candidateTitleIds,
+    jobject progressCallback, jobject logCallback) {
+    try {
+        return wiiu_bundle_to_wua_impl(env, thiz, outFd, sources, candidateKeys, candidateTitleIds, progressCallback, logCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return 33;
+    }
+}
+
+
 /* Unpack one .wua title into its own single-title .wua. Same
  * staging rules as the disc process entry point. */
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnpackWua(
-    JNIEnv *env, jobject /*thiz*/, jint inFd, jint outFd, jstring root,
+static jint wiiu_unpack_wua_impl(
+    JNIEnv *env, jobject thiz, jint inFd, jint outFd, jstring root,
     jobject progressCallback, jobject logCallback) {
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
@@ -834,3 +946,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnpackWua(
     int rc = wiiuUnpackWuaTitle((int)inFd, (int)outFd, rootText, wenv);
     return rc;
 }
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnpackWua(
+    JNIEnv *env, jobject thiz, jint inFd, jint outFd, jstring root,
+    jobject progressCallback, jobject logCallback) {
+    try {
+        return wiiu_unpack_wua_impl(env, thiz, inFd, outFd, root, progressCallback, logCallback);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return 33;
+    }
+}
+
