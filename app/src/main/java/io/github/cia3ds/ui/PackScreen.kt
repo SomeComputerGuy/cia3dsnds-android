@@ -113,6 +113,7 @@ import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isNoSpaceError
 import io.github.cia3ds.util.isPackRomName
 import io.github.cia3ds.util.matchParts
+import io.github.cia3ds.util.panelLine
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.scanArchive
 import io.github.cia3ds.util.suggestedBundleFileName
@@ -440,7 +441,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     fun appendPackLogLine(line: String) {
         // Escaped at this choke point, like the Decrypt twin's
         // appendLogLine: a name carrying CR/LF must not forge extra
-        // visual panel lines (see panelLine in DecryptScreen.kt).
+        // visual panel lines (see the shared util.panelLine).
         val safeLine = panelLine(line)
         if (packLogLines.lastOrNull() == safeLine) return
         packLogLines += safeLine
