@@ -25,10 +25,11 @@ int GetCiaSettings(cia_settings *ciaset, user_settings *usrset);
 int GetSettingsFromUsrset(cia_settings *ciaset, user_settings *usrset);
 int GetSettingsFromNcch0(cia_settings *ciaset, u32 ncch0_offset);
 int GetSettingsFromNcch0File(cia_settings *ciaset, const char *path);
-int GetTmdDataFromNcch(cia_settings *ciaset, u8 *ncch, ncch_info *ncch_ctx, u8 *key);
-int GetMetaRegion(cia_settings *ciaset, u8 *ncch, ncch_info *ncch_ctx, u8 *key);
+int GetTmdDataFromNcch(cia_settings *ciaset, u8 *ncch, u64 ncch_len, ncch_info *ncch_ctx, u8 *key);
+int GetMetaRegion(cia_settings *ciaset, u8 *ncch, u64 ncch_len, ncch_info *ncch_ctx, u8 *key);
 int ProcessContentFiles(cia_settings *ciaset, user_settings *usrset);
 int ImportNcchContent(cia_settings *ciaset, user_settings *usrset);
+int ImportNcchContentFileBacked(cia_settings *ciaset);
 int GetSettingsFromSrl(cia_settings *ciaset);
 int GetSettingsFromCci(cia_settings *ciaset);
 
@@ -62,6 +63,19 @@ int build_CIA(user_settings *usrset)
 	}
 
 	// Create Output File
+	/* cia3ds: in file-backed mode the output is created (truncated)
+	 * before the content files are streamed into it, so refuse an
+	 * output path that aliases a content input instead of destroying
+	 * it and then failing mid-stream. */
+	if(ciaset->content.fileBacked){
+		for(int i = 0; i < ciaset->content.count; i++){
+			if(SameFile(usrset->common.outFileName, ciaset->content.filePath[i])){
+				fprintf(stderr,"[CIA ERROR] Output file is also content %d: %s\n",i,usrset->common.outFileName);
+				result = FAILED_TO_CREATE_OUTFILE;
+				goto finish;
+			}
+		}
+	}
 	ciaset->out = fopen(usrset->common.outFileName,"wb");
 	if(!ciaset->out){
 		fprintf(stderr,"[CIA ERROR] Failed to create \"%s\"\n",usrset->common.outFileName);
@@ -122,6 +136,8 @@ void FreeCiaSettings(cia_settings *set)
 	free(set->ciaSections.tmd.buffer);
 	free(set->ciaSections.meta.buffer);
 	free(set->ciaSections.content.buffer);
+	free(set->content.header);
+	free(set->content.headerModified);
 
 	memset(set,0,sizeof(cia_settings));
 
@@ -144,8 +160,14 @@ int GetCiaSettings(cia_settings *ciaset, user_settings *usrset)
 			return result;
 		if((result = ProcessContentFiles(ciaset,usrset)) != 0) 
 			return result;
-		if(!ciaset->content.fileBacked
-			&& (result = ImportNcchContent(ciaset,usrset)) != 0)
+		/* cia3ds: streaming counterpart of ImportNcchContent (see
+		 * ImportNcchContentFileBacked): ID check/rewrite and the DLC
+		 * flag happen there instead of being skipped. */
+		if(ciaset->content.fileBacked)
+			result = ImportNcchContentFileBacked(ciaset);
+		else
+			result = ImportNcchContent(ciaset,usrset);
+		if(result != 0)
 			return result;
 	}
 
@@ -178,8 +200,12 @@ int GetSettingsFromUsrset(cia_settings *ciaset, user_settings *usrset)
 	usrset->common.workingFile.buffer = NULL;
 	usrset->common.workingFile.size = 0;
 	ciaset->content.includeUpdateNcch = usrset->cia.includeUpdateNcch;
+	/* cia3ds: test the buffer transferred into ciaset above, not the
+	 * usrset field just NULLed (that test was always true and engaged
+	 * file-backed mode whenever contentPath[0] was set, leaking the
+	 * transferred buffer). */
 	ciaset->content.fileBacked = usrset->common.workingFileType == infile_ncch
-		&& usrset->common.workingFile.buffer == NULL
+		&& ciaset->ciaSections.content.buffer == NULL
 		&& usrset->common.contentPath[0] != NULL;
 	if(ciaset->content.fileBacked)
 		ciaset->content.filePath[0] = usrset->common.contentPath[0];
@@ -247,7 +273,14 @@ int GetSettingsFromNcch0File(cia_settings *ciaset, const char *path)
 	}
 
 	ncch_hdr hdr;
-	ReadNcchHdr(&hdr, fp);
+	/* cia3ds: zero-init and check the read; ReadNcchHdr ignores short
+	 * reads, which left stack garbage for the checks below. */
+	memset(&hdr, 0, sizeof(hdr));
+	if(fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr)){
+		fprintf(stderr,"[CIA ERROR] Content 0 is corrupt\n");
+		fclose(fp);
+		return CIA_INVALID_NCCH0;
+	}
 	u64 file_size = GetFileSize64(path);
 	if(!IsNcch(NULL,(u8*)&hdr) || GetNcchSize(&hdr) != file_size){
 		fprintf(stderr,"[CIA ERROR] Content 0 is corrupt\n");
@@ -258,11 +291,45 @@ int GetSettingsFromNcch0File(cia_settings *ciaset, const char *path)
 	ncch_info info;
 	memset(&info, 0, sizeof(info));
 	GetNcchInfo(&info, &hdr);
+	/* cia3ds: the prefix only has to cover what the NCCH0 readers copy
+	 * out of it: VerifyNcch's exheader/access descriptor, the ExeFS
+	 * header, and the icon GetMetaRegion puts in the meta region.
+	 * For a plaintext NCCH (the app's decrypted partitions) size it
+	 * to those, reading the icon extent from the real ExeFS header,
+	 * instead of the whole claimed ExeFS span, so a crafted exefsSize
+	 * cannot force a partition-sized allocation. An encrypted NCCH's
+	 * ExeFS header cannot be parsed on disk, so it keeps the whole
+	 * claimed span (still bounded by the file size below). */
 	u64 prefix_size = sizeof(ncch_hdr);
 	u64 exhdr_end = info.acexOffset + info.acexSize;
-	u64 exefs_end = info.exefsOffset + info.exefsSize;
 	if(exhdr_end > prefix_size) prefix_size = exhdr_end;
-	if(exefs_end > prefix_size) prefix_size = exefs_end;
+	if(IsNcchEncrypted(&hdr)){
+		u64 exefs_end = info.exefsOffset + info.exefsSize;
+		if(exefs_end > prefix_size) prefix_size = exefs_end;
+	}
+	else if(info.exefsSize >= sizeof(exefs_hdr)
+		&& info.exefsOffset <= file_size
+		&& sizeof(exefs_hdr) <= file_size - info.exefsOffset){
+		exefs_hdr exefsHdr;
+		memset(&exefsHdr, 0, sizeof(exefsHdr));
+		if(fseek_64(fp, info.exefsOffset) == 0
+			&& fread(&exefsHdr, 1, sizeof(exefsHdr), fp) == sizeof(exefsHdr)){
+			u64 exefs_hdr_end = info.exefsOffset + sizeof(exefs_hdr);
+			if(exefs_hdr_end > prefix_size) prefix_size = exefs_hdr_end;
+			if(DoesExeFsSectionExist("icon",(u8*)&exefsHdr)){
+				u64 icon_offset = GetExeFsSectionOffset("icon",(u8*)&exefsHdr);
+				u64 icon_size = GetExeFsSectionSize("icon",(u8*)&exefsHdr);
+				if(icon_offset > info.exefsSize || icon_size > info.exefsSize - icon_offset
+					|| icon_offset + icon_size > file_size - info.exefsOffset){
+					fprintf(stderr,"[CIA ERROR] Content 0 has invalid section bounds\n");
+					fclose(fp);
+					return CIA_INVALID_NCCH0;
+				}
+				u64 icon_end = info.exefsOffset + icon_offset + icon_size;
+				if(icon_end > prefix_size) prefix_size = icon_end;
+			}
+		}
+	}
 	if(prefix_size > file_size || prefix_size > (u64)SIZE_MAX){
 		fprintf(stderr,"[CIA ERROR] Content 0 has invalid section bounds\n");
 		fclose(fp);
@@ -275,7 +342,13 @@ int GetSettingsFromNcch0File(cia_settings *ciaset, const char *path)
 		fclose(fp);
 		return MEM_ERROR;
 	}
-	ReadFile64(prefix, prefix_size, 0, fp);
+	/* cia3ds: check the read instead of trusting ReadFile64 (void). */
+	if(fseek_64(fp, 0) != 0 || fread(prefix, 1, (size_t)prefix_size, fp) != prefix_size){
+		fprintf(stderr,"[CIA ERROR] Failed to read Content 0 metadata: %s\n",path);
+		free(prefix);
+		fclose(fp);
+		return FAILED_TO_OPEN_FILE;
+	}
 	fclose(fp);
 
 	ciaset->ciaSections.content.buffer = prefix;
@@ -294,6 +367,10 @@ int GetSettingsFromNcch0(cia_settings *ciaset, u32 ncch0_offset)
 		return CIA_NO_NCCH0;
 
 	u8 *ncch0 = (u8*)(ciaset->ciaSections.content.buffer+ncch0_offset);
+	/* cia3ds: bytes actually available from ncch0 on (the file-backed
+	 * prefix can be far shorter than the claimed sections). */
+	u64 ncch_len = ncch0_offset < ciaset->ciaSections.content.size
+		? ciaset->ciaSections.content.size - ncch0_offset : 0;
 
 	if(!IsNcch(NULL,ncch0)){
 		fprintf(stderr,"[CIA ERROR] Content0 is not NCCH\n");
@@ -349,10 +426,10 @@ int GetSettingsFromNcch0(cia_settings *ciaset, u32 ncch0_offset)
 	}
 
 	/* Get TMD Data from NCCH */
-	result = GetTmdDataFromNcch(ciaset,ncch0,info,ncchkey);
+	result = GetTmdDataFromNcch(ciaset,ncch0,ncch_len,info,ncchkey);
 	if(result) goto finish;
 	/* Get Meta Region from NCCH */
-	result = GetMetaRegion(ciaset,ncch0,info,ncchkey);
+	result = GetMetaRegion(ciaset,ncch0,ncch_len,info,ncchkey);
 	/* Finish */
 finish:
 	/* Return */
@@ -360,13 +437,23 @@ finish:
 	return result;	
 }
 
-int GetTmdDataFromNcch(cia_settings *ciaset, u8 *ncch, ncch_info *ncch_ctx, u8 *key)
+int GetTmdDataFromNcch(cia_settings *ciaset, u8 *ncch, u64 ncch_len, ncch_info *ncch_ctx, u8 *key)
 {
 	int result = 0;
 	extended_hdr *exhdr = NULL;
 
 	if(!ciaset->content.IsCfa && ciaset->content.keyFound){
+		/* cia3ds: the buffer may be the truncated file-backed prefix;
+		 * refuse to copy the exheader past its end. */
+		if(ncch_ctx->exhdrOffset > ncch_len || sizeof(extended_hdr) > ncch_len - ncch_ctx->exhdrOffset){
+			fprintf(stderr,"[CIA ERROR] Content 0 exheader is outside the available data\n");
+			return CIA_INVALID_NCCH0;
+		}
 		exhdr = malloc(sizeof(extended_hdr));
+		if(!exhdr){
+			fprintf(stderr,"[CIA ERROR] Not enough memory\n");
+			return MEM_ERROR;
+		}
 		memcpy(exhdr,ncch+ncch_ctx->exhdrOffset,sizeof(extended_hdr));
 		if(key != NULL)
 			CryptNcchRegion((u8*)exhdr,sizeof(extended_hdr),0,ncch_ctx->titleId,key,ncch_exhdr);
@@ -402,25 +489,46 @@ int GetTmdDataFromNcch(cia_settings *ciaset, u8 *ncch, ncch_info *ncch_ctx, u8 *
 	return result;
 }
 
-int GetMetaRegion(cia_settings *ciaset, u8 *ncch, ncch_info *info, u8 *key)
+int GetMetaRegion(cia_settings *ciaset, u8 *ncch, u64 ncch_len, ncch_info *info, u8 *key)
 {
 	extended_hdr *exhdr;
 	exefs_hdr *exefsHdr;
 	cia_metadata *hdr;
 	u32 icon_size, icon_offset;
-	
+	int result = 0;
+
 	// Do not proceed if this is a CFA or can't be decrypted
-	if(ciaset->content.IsCfa || !ciaset->content.keyFound) 
+	if(ciaset->content.IsCfa || !ciaset->content.keyFound)
 		return 0;
+
+	/* cia3ds: bound every copy by the bytes actually available (the
+	 * file-backed prefix can end long before the claimed ExeFS) and
+	 * by the claimed section sizes below; fail the build on overflow
+	 * instead of reading heap past the buffer and copying it into
+	 * the output meta region. */
+	if(info->exhdrOffset > ncch_len || sizeof(extended_hdr) > ncch_len - info->exhdrOffset
+		|| info->exefsOffset > ncch_len || sizeof(exefs_hdr) > ncch_len - info->exefsOffset){
+		fprintf(stderr,"[CIA ERROR] Content 0 metadata is outside the available data\n");
+		return CIA_INVALID_NCCH0;
+	}
 
 	// Obtain (&decrypt) exheader
 	exhdr = malloc(sizeof(extended_hdr));
+	if(!exhdr){
+		fprintf(stderr,"[CIA ERROR] Not enough memory\n");
+		return MEM_ERROR;
+	}
 	memcpy(exhdr,ncch+info->exhdrOffset,sizeof(extended_hdr));
 	if(key != NULL)
 		CryptNcchRegion((u8*)exhdr,sizeof(extended_hdr),0,info->titleId,key,ncch_exhdr);
 
 	// Obtain (&decrypt) exefs header
 	exefsHdr = malloc(sizeof(exefs_hdr));
+	if(!exefsHdr){
+		fprintf(stderr,"[CIA ERROR] Not enough memory\n");
+		free(exhdr);
+		return MEM_ERROR;
+	}
 	memcpy(exefsHdr,ncch+info->exefsOffset,sizeof(exefs_hdr));
 	if(key != NULL)
 		CryptNcchRegion((u8*)exefsHdr,sizeof(exefs_hdr),0,info->titleId,key,ncch_exefs);
@@ -431,13 +539,24 @@ int GetMetaRegion(cia_settings *ciaset, u8 *ncch, ncch_info *info, u8 *key)
 		
 	icon_size = GetExeFsSectionSize("icon",(u8*)exefsHdr);
 	icon_offset = GetExeFsSectionOffset("icon",(u8*)exefsHdr);
-	
+
+	/* cia3ds: the icon must lie within both the claimed ExeFS and
+	 * the available buffer (see the bound check above). */
+	if(icon_offset > info->exefsSize || icon_size > info->exefsSize - icon_offset
+		|| icon_offset > ncch_len - info->exefsOffset
+		|| icon_size > ncch_len - info->exefsOffset - icon_offset){
+		fprintf(stderr,"[CIA ERROR] Content 0 icon is outside the available data\n");
+		result = CIA_INVALID_NCCH0;
+		goto cleanup;
+	}
+
 	// Allocating memory for Meta region
 	ciaset->ciaSections.meta.size = sizeof(cia_metadata) + icon_size;
 	ciaset->ciaSections.meta.buffer = calloc(1,ciaset->ciaSections.meta.size);
 	if(!ciaset->ciaSections.meta.buffer){
 		fprintf(stderr,"[CIA ERROR] Not enough memory\n");
-		return MEM_ERROR; 
+		result = MEM_ERROR;
+		goto cleanup;
 	}
 
 	// Writing Dependency List & Core Version to Meta region
@@ -454,16 +573,18 @@ int GetMetaRegion(cia_settings *ciaset, u8 *ncch, ncch_info *info, u8 *key)
 cleanup:
 	free(exefsHdr);
 	free(exhdr);
-	return 0;
+	return result;
 }
 
 int ProcessContentFiles(cia_settings *ciaset, user_settings *usrset)
 {
 	FILE* tmpFilePtr = NULL;
 
-	// process content files 
+	// process content files
 	int j = 1;
-	ncch_hdr *hdr = malloc(sizeof(ncch_hdr));
+	/* cia3ds: zeroed so a short header read cannot feed uninitialized
+	 * heap to GetNcchSize below. */
+	ncch_hdr *hdr = calloc(1,sizeof(ncch_hdr));
 	for(int i = 1; i < CIA_MAX_CONTENT; i++){
 		if(usrset->common.contentPath[i]){
 			if(!AssertFile(usrset->common.contentPath[i])){ 
@@ -561,6 +682,84 @@ int ImportNcchContent(cia_settings *ciaset, user_settings *usrset)
 	}
 
 	ciaset->ciaSections.content.size = ciaset->content.totalSize;
+	return 0;
+}
+
+int ImportNcchContentFileBacked(cia_settings *ciaset)
+{
+	/* cia3ds: streaming counterpart of ImportNcchContent. Secondary
+	 * contents stay on disk; only their headers are read. A header
+	 * whose programId differs from NCCH0's is rewritten in memory
+	 * (CFA only, as upstream) into ciaset->content.header[i] and
+	 * later hashed and streamed from that copy; non-CFA mismatches
+	 * fail here instead of silently building a CIA with stale IDs.
+	 * DLC contents get the Optional flag, as upstream. Input files
+	 * are never modified. */
+	ncch_hdr ncch0hdr;
+	u8 programId[8];
+
+	if(ciaset->content.count < 2)
+		return 0;
+
+	FILE *fp = fopen(ciaset->content.filePath[0], "rb");
+	if(!fp){
+		fprintf(stderr,"[CIA ERROR] Failed to open Content 0: %s\n",ciaset->content.filePath[0]);
+		return FAILED_TO_OPEN_FILE;
+	}
+	memset(&ncch0hdr, 0, sizeof(ncch0hdr));
+	if(fread(&ncch0hdr, 1, sizeof(ncch0hdr), fp) != sizeof(ncch0hdr)){
+		fclose(fp);
+		return CIA_INVALID_NCCH0;
+	}
+	fclose(fp);
+	memcpy(programId, ncch0hdr.programId, 8);
+
+	ciaset->content.header = calloc(ciaset->content.count, sizeof(ncch_hdr));
+	ciaset->content.headerModified = calloc(ciaset->content.count, sizeof(bool));
+	if(!ciaset->content.header || !ciaset->content.headerModified){
+		fprintf(stderr,"[CIA ERROR] Not enough memory\n");
+		return MEM_ERROR;
+	}
+
+	for(int i = 1; i < ciaset->content.count; i++){
+		ncch_hdr *hdr = (ncch_hdr*)(ciaset->content.header + (size_t)i * sizeof(ncch_hdr));
+		FILE *in = fopen(ciaset->content.filePath[i], "rb");
+		if(!in){
+			fprintf(stderr,"[CIA ERROR] Failed to open \"%s\"\n",ciaset->content.filePath[i]);
+			return FAILED_TO_OPEN_FILE;
+		}
+		if(fread(hdr, 1, sizeof(ncch_hdr), in) != sizeof(ncch_hdr)){
+			fclose(in);
+			fprintf(stderr,"[CIA ERROR] \"%s\" is corrupt\n",ciaset->content.filePath[i]);
+			return CIA_INVALID_NCCH0;
+		}
+		fclose(in);
+
+		if(!IsNcch(NULL,(u8*)hdr))
+			return -1;
+
+		if(memcmp(hdr->programId, programId, 8) != 0){
+			if(!IsCfa(hdr)){
+				fprintf(stderr,"[NCCH ERROR] CXI's ID cannot be modified without the ability to resign the AccessDesc\n");
+				return -1;
+			}
+			/* cia3ds: an encrypted CFA would need its RomFS
+			 * re-encrypted through this header-only buffer (see
+			 * ModifyNcchIds); refuse instead of overrunning it.
+			 * The app marks partitions decrypted before makerom,
+			 * so its CFAs take the header-only path safely. */
+			if(IsNcchEncrypted(hdr)){
+				fprintf(stderr,"[CIA ERROR] Cannot rewrite the programId of encrypted content %d in streaming mode\n",i);
+				return FAILED_TO_IMPORT_FILE;
+			}
+			if(ModifyNcchIds((u8*)hdr, NULL, programId, ciaset->keys) != 0)
+				return -1;
+			ciaset->content.headerModified[i] = true;
+		}
+
+		if(ciaset->content.IsDlc)
+			ciaset->content.flags[i] |= content_Optional;
+	}
 	return 0;
 }
 
@@ -667,7 +866,7 @@ u16 SetupVersion(u16 major, u16 minor, u16 micro)
 	return (((major << 10) & 0xFC00) | ((minor << 4) & 0x3F0) | (micro & 0xf));
 }
 
-static int HashContentFile(const char *path, u64 size, u8 hash[0x20])
+static int HashContentFile(const char *path, u64 size, const u8 *header, u8 hash[0x20])
 {
 	FILE *fp = fopen(path, "rb");
 	if(!fp) return FAILED_TO_OPEN_FILE;
@@ -680,6 +879,17 @@ static int HashContentFile(const char *path, u64 size, u8 hash[0x20])
 	mbedtls_sha256_init(&ctx);
 	int result = mbedtls_sha256_starts_ret(&ctx, 0);
 	u64 remaining = size;
+	/* cia3ds: when a rewritten header is supplied, hash it in place
+	 * of the on-disk header and stream the rest of the file past it,
+	 * so the TMD hash matches the bytes WriteCiaToFile emits. */
+	if(result == 0 && header != NULL){
+		result = mbedtls_sha256_update_ret(&ctx, header, sizeof(ncch_hdr));
+		if(result == 0){
+			if(fseek_64(fp, sizeof(ncch_hdr)) != 0)
+				result = FAILED_TO_IMPORT_FILE;
+			remaining -= sizeof(ncch_hdr);
+		}
+	}
 	while(result == 0 && remaining > 0){
 		size_t chunk = remaining > MB ? MB : (size_t)remaining;
 		if(fread(buffer, 1, chunk, fp) != chunk){
@@ -703,8 +913,14 @@ int GetContentHashes(cia_settings *ciaset)
 		if (ciaset->verbose)
 			printf("[CIA] Hashing content %d... ", i);
 		int result;
-		if(ciaset->content.fileBacked)
-			result = HashContentFile(ciaset->content.filePath[i], ciaset->content.size[i], ciaset->content.hash[i]);
+		if(ciaset->content.fileBacked){
+			/* cia3ds: hash a rewritten secondary header from memory
+			 * instead of the on-disk bytes (see
+			 * ImportNcchContentFileBacked). */
+			const u8 *header = (ciaset->content.headerModified && ciaset->content.headerModified[i])
+				? ciaset->content.header + (size_t)i * sizeof(ncch_hdr) : NULL;
+			result = HashContentFile(ciaset->content.filePath[i], ciaset->content.size[i], header, ciaset->content.hash[i]);
+		}
 		else{
 			ShaCalc(ciaset->ciaSections.content.buffer + ciaset->content.offset[i], ciaset->content.size[i], ciaset->content.hash[i], CTR_SHA_256);
 			result = 0;
@@ -807,11 +1023,24 @@ int WriteCiaToFile(cia_settings *ciaset)
 			FILE *input = fopen(ciaset->content.filePath[i], "rb");
 			if(!input){ free(buffer); return FAILED_TO_OPEN_FILE; }
 			fseek_64(ciaset->out, ciaset->ciaSections.contentOffset + ciaset->content.offset[i]);
-			u64 remaining = ciaset->content.size[i];
+			u64 skip = 0;
+			/* cia3ds: stream a rewritten secondary header from memory,
+			 * then the rest of the file past it (see
+			 * ImportNcchContentFileBacked). */
+			if(ciaset->content.headerModified && ciaset->content.headerModified[i]){
+				if(fwrite(ciaset->content.header + (size_t)i * sizeof(ncch_hdr), sizeof(ncch_hdr), 1, ciaset->out) != 1
+					|| fseek_64(input, sizeof(ncch_hdr)) != 0){
+					fclose(input);
+					free(buffer);
+					return FAILED_TO_IMPORT_FILE;
+				}
+				skip = sizeof(ncch_hdr);
+			}
+			u64 remaining = ciaset->content.size[i] - skip;
 			/* Page-cache hygiene: every 64MB, write back and drop the
 			 * cache behind the streamed ranges (see DropCacheBehind). */
-			u64 outAnchor = ciaset->ciaSections.contentOffset + ciaset->content.offset[i];
-			u64 inAnchor = 0;
+			u64 outAnchor = ciaset->ciaSections.contentOffset + ciaset->content.offset[i] + skip;
+			u64 inAnchor = skip;
 			u64 sinceDrop = 0;
 			while(remaining > 0){
 				size_t chunk = remaining > MB ? MB : (size_t)remaining;
