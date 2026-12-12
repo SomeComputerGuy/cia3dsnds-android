@@ -55,8 +55,11 @@ struct ArchiveLimits {
      * advance; any other unfiltered seekable skip charges
      * nothing. The scan-only twin of maxEntryBytes, so a bomb of
      * many small entries cannot burn unbounded pick-time CPU one
-     * under-cap entry at a time. Extract reads one entry under
-     * maxEntryBytes alone and ignores this field. */
+     * under-cap entry at a time. An extract charges the same
+     * aggregate over its run-up (the skipped entries before the
+     * target, on the same predicate) and reads its one entry
+     * under maxEntryBytes alone; an extract whose
+     * maxTotalBytes is 0 charges no run-up aggregate. */
     uint64_t maxTotalBytes;
     /* Aggregate bytes of entry prefixes retained across one scan.
      * An entry keeps its prefix only when the full ask fits the
@@ -162,7 +165,9 @@ struct ArchiveExtractOutcome {
 };
 
 /* The decoder memory limit the app runs under: RAM/4, capped at
- * 512 MiB on 32-bit. archive_jni.cpp answers
+ * 512 MiB on every ABI, split between the archive operations
+ * live at once so the process-wide budget stays at the cap.
+ * archive_jni.cpp answers
  * cia3ds_archive_memlimit_bytes() with this; the core reads the
  * same symbol for its DICT_TOO_LARGE limitBytes. */
 uint64_t archive_default_mem_limit();

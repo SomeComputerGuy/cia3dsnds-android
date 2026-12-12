@@ -165,8 +165,12 @@ fun archiveGroupedBaseName(archiveName: String): String {
         .trimEnd('.')
         .trim()
     if (cleaned.isBlank() || cleaned == "." || cleaned == "..") return "archive"
+    // The dot check runs again after the truncation and its trims:
+    // they can expose it (a stem padded past 255 bytes with spaces
+    // ending in ".."), and a "." / ".." folder name would reach
+    // createDirectory as-is.
     return cleaned.takeUtf8Bytes(255).trim().trimEnd('.').trim()
-        .ifBlank { "archive" }
+        .takeUnless { it.isBlank() || it == "." || it == ".." } ?: "archive"
 }
 
 // The name of the raw single entry behind a compression filter:

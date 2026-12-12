@@ -67,6 +67,11 @@ private class NativeScanCallback(
     // the settle skips re-reading the identical head bytes for
     // the Unknown ones (see Archives.kt's ArchiveEntryInfo).
     private val triedHeads: MutableSet<Int>,
+    // Tiles built from transient heads that settled their entry,
+    // by counted entry index: the head bytes are not retained, so
+    // a tile rebuilt later from the entry's (null) prefix would
+    // read Placeholder forever.
+    private val settledHeadTiles: MutableMap<Int, ArchiveEntryTile>,
 ) : ArchiveCallback {
     // The previous window ask's time: the elapsed since it (this
     // entry's window read-ahead inside the native scan, plus the
@@ -82,11 +87,20 @@ private class NativeScanCallback(
         name: ByteArray, head: ByteArray, entryIndex: Int, entrySize: Long,
     ): Boolean {
         triedHeads.add(entryIndex)
+        val entryName = sanitizedNativeEntryName(name, archiveName)
         val verdict = classifyArchiveEntryHead(
-            ctx, sanitizedNativeEntryName(name, archiveName), head, entrySize,
+            ctx, entryName, head, entrySize,
             ArchiveKind.Native, entryIndex,
         )
-        if (verdict != NdsVerdict.Unknown) settledHeads[entryIndex] = verdict
+        if (verdict != NdsVerdict.Unknown) {
+            settledHeads[entryIndex] = verdict
+            val tileEntry = ArchiveEntryInfo(
+                entryName, entrySize, entryIndex, prefix = head,
+                kind = ArchiveKind.Native,
+            )
+            settledHeadTiles[entryIndex] =
+                buildArchiveEntryTile(ctx, tileEntry, verdict)
+        }
         return verdict != NdsVerdict.Unknown
     }
 
@@ -134,6 +148,7 @@ internal suspend fun scanNativeArchive(
     // with every head-tried index beside them.
     val settledHeads = mutableMapOf<Int, NdsVerdict>()
     val triedHeads = mutableSetOf<Int>()
+    val settledHeadTiles = mutableMapOf<Int, ArchiveEntryTile>()
     // One tile budget per scan pass: a proxy fd takes the time
     // budget, a staged local copy never does (its reads are the
     // cache's own).
@@ -142,7 +157,7 @@ internal suspend fun scanNativeArchive(
             fd,
             NativeScanCallback(
                 ctx, job, archiveName, TileCaptureBudget(proxy = proxy),
-                settledHeads, triedHeads,
+                settledHeads, triedHeads, settledHeadTiles,
             ),
             MAX_ARCHIVE_ENTRIES.toLong(), MAX_ARCHIVE_ENTRY_BYTES,
             MAX_ARCHIVE_TOTAL_BYTES,
@@ -191,6 +206,7 @@ internal suspend fun scanNativeArchive(
             index = index,
             prefix = result.prefixes.getOrNull(index),
             banner = result.windows.getOrNull(index),
+            tile = settledHeadTiles[index],
             kind = ArchiveKind.Native,
             verdict = headVerdict ?: NdsVerdict.Unknown,
             settleTried = headVerdict != null,
@@ -245,6 +261,10 @@ internal suspend fun extractNativeEntryToTemp(
         ArchiveNative.nativeExtract(
             fd, entryIndex, expectedSize, outFd, callback,
             MAX_ARCHIVE_ENTRIES.toLong(), MAX_ARCHIVE_ENTRY_BYTES,
+            // The run-up aggregate the native extract charges its
+            // skipped remainders against, as its scan charges:
+            // the same total the zip extract charges skips to.
+            MAX_ARCHIVE_TOTAL_BYTES,
             // The native cap crosses signed: the unbounded default
             // (Long.MAX_VALUE on this side) reads whole there.
             if (maxBytes == Long.MAX_VALUE) -1L else maxBytes,
