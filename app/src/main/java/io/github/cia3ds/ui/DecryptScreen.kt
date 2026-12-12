@@ -34,7 +34,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -61,7 +63,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -91,6 +92,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
@@ -127,6 +129,7 @@ import io.github.cia3ds.service.buildBatchItemsForDirect
 import io.github.cia3ds.service.buildBatchItemsForArchive
 import io.github.cia3ds.service.deleteBatchOutputs
 import io.github.cia3ds.util.LogStream
+import io.github.cia3ds.util.panelLine
 import io.github.cia3ds.util.PickFileKind
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
@@ -523,8 +526,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     val controlsScrollState = ScrollState(0)
     // The portrait controls card's measured heights: the scroll
     // content's full height (recorded as it lays out inside its
-    // verticalScroll column, where it is measured whole whatever
-    // the viewport shows) and the pinned per-pick messages' height
+    // verticalScroll column, where every non-tile row is measured
+    // whole whatever the viewport shows and each tile group
+    // contributes its lazy viewport's estimated-or-capped height,
+    // see TileGroupList) and the pinned per-pick messages' height
     // below it. The portrait split sizes the card from them --
     // the height its content needs, capped -- instead of a fixed
     // share that can leave the last row half-cut at the fold.
@@ -671,9 +676,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun appendLogLine(line: String, scrollToEnd: Boolean = false) {
         // Escaped at this choke point: a picked or entry name carrying
         // CR/LF would otherwise forge extra visual panel lines (and
-        // lines in the saved log), exactly as BatchLog.panelLine
-        // guards the service-fed lines. The escaped text is also
-        // what reaches the saved log, so panel and file agree.
+        // lines in the saved log), exactly as the shared
+        // util.panelLine guards the service-fed lines at their
+        // BatchLog store. The escaped text is also what reaches
+        // the saved log, so panel and file agree.
         val safeLine = panelLine(line)
         val inBatchView = (batchJob || runningBatch?.isBatch == true) &&
             batchLogLines.isNotEmpty()
@@ -1681,6 +1687,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 var peakCacheBytes = 0L
                 var peakDestBytes = 0L
                 for (cand in spaceCandidates) {
+                    // Blocking provider probes with no suspension
+                    // point of their own: bail between candidates
+                    // once this check is cancelled (the ViewModel
+                    // cleared, or the input changed under it),
+                    // instead of probing every remaining fd before
+                    // the generation guard below can drop the
+                    // result.
+                    currentCoroutineContext().ensureActive()
                     // A candidate the settled verdict (and, for a
                     // multi-pick direct file, its cached tile
                     // preview) already decides is an
@@ -2204,8 +2218,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             // once prep returns (their placeholder tiles rebuild
             // from the verdict prep's sniff carried).
             val prepSettled = mutableListOf<Pair<ArchiveEntryInfo, NdsVerdict>>()
+            // Prep's items, hoisted so the catches below can take
+            // back whatever prep created when this coroutine is
+            // cancelled or fails after prep returns (the tile
+            // rebuild is an IO round of its own) instead of
+            // stranding the created outputs unpublished.
+            var items: List<BatchItem> = emptyList()
             try {
-                val prep = withContext(Dispatchers.IO) {
+                items = withContext(Dispatchers.IO) {
                     val outDir = DocumentFile.fromTreeUri(appContext, treeUri) ?: return@withContext null
                     if (archiveSnapshot != null) {
                         buildBatchItemsForArchive(
@@ -2240,20 +2260,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 } ?: emptyList()
-                val items = prep
                 // Prep created the (empty) outputs; if it returns into
                 // an already-cancelled job, or the input has since
                 // changed, nothing will dispatch these items, so take
                 // the files back instead of leaving them in the folder.
-                try {
-                    currentCoroutineContext().ensureActive()
-                    if (inputGeneration != prepareGeneration) {
-                        withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
-                        return@launch
-                    }
-                } catch (t: CancellationException) {
+                // A cancellation throws into the outer catch below,
+                // which takes them back the same way.
+                currentCoroutineContext().ensureActive()
+                if (inputGeneration != prepareGeneration) {
                     withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
-                    throw t
+                    return@launch
                 }
                 // Refresh the tiles prep's retry settled: rebuild
                 // each from its settled verdict (a full-sniff NDS
@@ -2281,6 +2297,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             )
                         } ?: current
                     }
+                }
+                // The rebuild above is another IO round prep's
+                // outputs sat through unpublished: re-check before
+                // publishing, exactly as after prep itself. A
+                // cancellation thrown here (or during the rebuild)
+                // lands in the outer catch below, which takes the
+                // prepared outputs back.
+                currentCoroutineContext().ensureActive()
+                if (inputGeneration != prepareGeneration) {
+                    withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
+                    return@launch
                 }
                 // Entries prep could not prepare ride along as
                 // prep-failure items: the service records each
@@ -2312,11 +2339,25 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     items, capturedFormat, capturedNdsFormat, ignoreLowSpace,
                 )
             } catch (t: CancellationException) {
+                // Prep's outputs were created but never published (a
+                // cancel landing in prep's return or the tile
+                // rebuild above): take this run's own files back
+                // under NonCancellable, or the grouped folder prep
+                // created is stranded in the user's output folder.
+                if (items.isNotEmpty()) {
+                    withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
+                }
                 if (inputGeneration == prepareGeneration) {
                     appendLogLine(appContext.getString(R.string.single_cancelled), scrollToEnd = true)
                 }
                 throw t
             } catch (t: Throwable) {
+                // The same take-back for a failure after prep
+                // returned (the tile rebuild): nothing will
+                // dispatch these items once this catch has run.
+                if (items.isNotEmpty()) {
+                    withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
+                }
                 if (inputGeneration == prepareGeneration) {
                     val err = "ERR: batch preparation failed: ${t.message}"
                     Log.e(TAG, err, t)
@@ -2994,8 +3035,14 @@ fun DecryptScreen(
                     } + archiveEntries.filter {
                         it.verdict == NdsVerdict.Unknown
                     }
-                    tileEntries.forEach { entry ->
-                        key(entry.index) {
+                    if (tileEntries.isNotEmpty()) {
+                        TileGroupList(
+                            entries = tileEntries,
+                            key = { it.index },
+                            viewportHeight = tileGroupHeight(
+                                tileEntries.size, windowHeight * 0.6f,
+                            ),
+                        ) { entry ->
                             ArchiveEntryTileCard(entry, pickedArchiveName, archiveKind)
                         }
                     }
@@ -3030,8 +3077,14 @@ fun DecryptScreen(
                 val unknownEntries = multiPickEntries.filter {
                     it.verdict == NdsVerdict.Unknown
                 }
-                threeDsEntries.forEach { entry ->
-                    key(entry.uri) {
+                if (threeDsEntries.isNotEmpty()) {
+                    TileGroupList(
+                        entries = threeDsEntries,
+                        key = { it.uri },
+                        viewportHeight = tileGroupHeight(
+                            threeDsEntries.size, windowHeight * 0.6f,
+                        ),
+                    ) { entry ->
                         MultiPickGameTile(state, entry, tileClearEnabled)
                     }
                 }
@@ -3053,8 +3106,14 @@ fun DecryptScreen(
                         )
                     }
                 }
-                ndsEntries.forEach { entry ->
-                    key(entry.uri) {
+                if (ndsEntries.isNotEmpty()) {
+                    TileGroupList(
+                        entries = ndsEntries,
+                        key = { it.uri },
+                        viewportHeight = tileGroupHeight(
+                            ndsEntries.size, windowHeight * 0.6f,
+                        ),
+                    ) { entry ->
                         val onClear = remember(entry.uri) {
                             { state.removeMultiPickEntry(entry) }
                         }
@@ -3084,8 +3143,14 @@ fun DecryptScreen(
                         onShowHelpChange = { showNdsFormatHelp = it },
                     )
                 }
-                unknownEntries.forEach { entry ->
-                    key(entry.uri) {
+                if (unknownEntries.isNotEmpty()) {
+                    TileGroupList(
+                        entries = unknownEntries,
+                        key = { it.uri },
+                        viewportHeight = tileGroupHeight(
+                            unknownEntries.size, windowHeight * 0.6f,
+                        ),
+                    ) { entry ->
                         val onClear = remember(entry.uri) {
                             { state.removeMultiPickEntry(entry) }
                         }
@@ -3101,8 +3166,14 @@ fun DecryptScreen(
                         )
                     }
                 }
-                multiPickSkipped.forEach { skipped ->
-                    key(skipped.uri) {
+                if (multiPickSkipped.isNotEmpty()) {
+                    TileGroupList(
+                        entries = multiPickSkipped,
+                        key = { it.uri },
+                        viewportHeight = tileGroupHeight(
+                            multiPickSkipped.size, windowHeight * 0.6f,
+                        ),
+                    ) { skipped ->
                         val onClear = remember(skipped) {
                             { state.removeMultiPickSkipped(skipped) }
                         }
@@ -4384,6 +4455,47 @@ private fun PlaceholderGameIcon(threeDs: Boolean, modifier: Modifier = Modifier)
     }
 }
 
+// One tile group's viewport in the controls card's plain
+// verticalScroll column: a bounded LazyColumn, so only the tiles
+// in its viewport compose and measure however many the group
+// holds (an archive can carry 10,000 entries; the column
+// composed and measured every one on every layout pass). The
+// viewport's height is the group's estimated full height below
+// the cap (tileGroupHeight), so the measured-box height the
+// portrait split sizes the card from keeps its meaning: exact
+// enough while the content fits under the cap, and past it the
+// group scrolls inside its capped viewport while the column
+// scrolls around it.
+@Composable
+private fun <T> TileGroupList(
+    entries: List<T>,
+    key: (T) -> Any,
+    viewportHeight: Dp,
+    itemContent: @Composable (T) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxWidth().height(viewportHeight),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        items(entries.size, key = { key(entries[it]) }) { index ->
+            itemContent(entries[index])
+        }
+    }
+}
+
+// A tile group's viewport height: its tiles at their estimated
+// height -- PreviewCard's 48dp icon slot plus its 8dp vertical
+// padding is 64dp of every tile, and a two-line title over a
+// subtitle and badge reaches past it, so 68dp a tile, plus the
+// 4dp spacing between them -- capped at the share the portrait
+// card itself is capped at, past which the group scrolls inside
+// the viewport instead of growing the measured content.
+private fun tileGroupHeight(count: Int, cap: Dp): Dp {
+    if (count <= 0) return 0.dp
+    val estimated = 68.dp * count + 4.dp * (count - 1)
+    return if (estimated.value < cap.value) estimated else cap
+}
+
 // One game inside a picked archive, under its archive card: the
 // same cards plain files get (the banner card for a captured
 // banner, with the archive's badge), a header-only or 3DS-prefix
@@ -4586,43 +4698,6 @@ private fun DecryptMetadata.subtitleText(alreadyDecryptedLabel: String): String 
         ndsFamily?.let { add(it.display) }
         addAll(titleSubtitleParts(kind, version, titleId))
     }.joinToString("  ·  ")
-
-// The UI panel lines' escape, applied at the two append choke
-// points (DecryptUiState.appendLogLine here, PackUiState's
-// appendPackLogLine in PackScreen.kt -- the same package): every
-// line those store is made safe to print as one panel line. A
-// display name carrying CR/LF (a provider or archive-entry name)
-// would otherwise forge extra visual panel lines, and other
-// control characters (ESC among them) would ride along verbatim.
-// CR and LF are escaped (backslash-r / backslash-n, two
-// characters) so the name still reads as written, on this one
-// line; every other control character -- the C0 set, DEL, the C1
-// set, the U+2028/U+2029 line and paragraph separators, and the
-// bidi embedding/override controls that reorder a displayed
-// line -- becomes '?'. Tab stays: it cannot forge a line, and
-// columnar engine output uses it. The service-fed lines flowing
-// through the mirrors were already escaped at their BatchLog
-// store (BatchLog.panelLine, its twin for that store), so panel
-// and saved log agree line for line.
-internal fun panelLine(line: String): String {
-    if (line.none { isPanelControl(it) }) return line
-    return buildString(line.length) {
-        for (c in line) {
-            when {
-                c == '\r' -> append("\\r")
-                c == '\n' -> append("\\n")
-                c == '\t' -> append(c)
-                isPanelControl(c) -> append('?')
-                else -> append(c)
-            }
-        }
-    }
-}
-
-private fun isPanelControl(c: Char): Boolean =
-    c.code < 0x20 || c.code == 0x7F || c.code in 0x80..0x9F ||
-        c.code == 0x2028 || c.code == 0x2029 ||
-        c.code in 0x202A..0x202E || c.code in 0x2066..0x2069
 
 // runCatching for async callers: a CancellationException from the block
 // propagates instead of being swallowed, so a superseded launch/effect
