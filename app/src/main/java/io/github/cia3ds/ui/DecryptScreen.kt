@@ -2182,6 +2182,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DecryptScreen(state: DecryptUiState, onBundleIncoming: () -> Unit = {}) {
     val ctx = LocalContext.current
@@ -2919,7 +2920,10 @@ fun DecryptScreen(state: DecryptUiState, onBundleIncoming: () -> Unit = {}) {
 
                 if (isBatch && inputMode == InputMode.Archive) {
                     Text(stringResource(R.string.batch_archive_output_label))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         FilterChip(
                             selected = !archiveGrouped,
                             onClick = { archiveGrouped = false },
@@ -3601,6 +3605,20 @@ private fun JobActionBar(
             fill = 0f,
             fillColor = scheme.primary,
             label = stringResource(R.string.batch_preparing),
+            trailingHint = tapToStop,
+            onClick = onStopTap,
+            onClickLabel = stopLabel,
+        )
+        // A Bundle job running on the other tab locks every
+        // control here (inputLocked): say so instead of a stale
+        // finished pill over the locked input, ahead of the
+        // finished and start pills below. Tap-to-stop goes
+        // through the same dialog, whose confirm cancels the
+        // service job -- bundle job included.
+        state.packRunning -> ProgressPillState(
+            fill = 0f,
+            fillColor = scheme.primary,
+            label = stringResource(R.string.pack_running),
             trailingHint = tapToStop,
             onClick = onStopTap,
             onClickLabel = stopLabel,
@@ -4430,7 +4448,11 @@ private fun FormatSection(
 
 // The one 3DS output selector. Shared by the single-file and
 // multi-pick layouts so the row reads and behaves identically in
-// both (see FormatSection for the inline/stacked choice).
+// both (see FormatSection for the inline/stacked choice). A flow
+// row, not a plain row: just over the wide breakpoint the
+// controls card is narrow, and three chips that do not fit must
+// wrap instead of clipping the last one off the card's edge.
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ThreeDsFormatRow(
     stackedLabel: String,
@@ -4452,7 +4474,10 @@ private fun ThreeDsFormatRow(
         showHelp = showHelp,
         onShowHelpChange = onShowHelpChange,
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             OutputFormat.entries.forEach { f ->
                 FilterChip(
                     selected = format == f,
@@ -4467,7 +4492,10 @@ private fun ThreeDsFormatRow(
 
 // The one NDS output selector, the NDS twin of ThreeDsFormatRow:
 // the .nds/.dsi chips pick the extension, the Trim checkbox picks
-// whether the output is cut down to the used size.
+// whether the output is cut down to the used size. A flow row
+// like its twin: on a narrow controls card the Trim toggle wraps
+// below the chips instead of clipping off the card's edge.
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NdsFormatRow(
     stackedLabel: String,
@@ -4488,8 +4516,9 @@ private fun NdsFormatRow(
         showHelp = showHelp,
         onShowHelpChange = onShowHelpChange,
     ) {
-        Row(
+        FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             NdsOutputFormat.entries.filter { !it.trimmed }.forEach { f ->

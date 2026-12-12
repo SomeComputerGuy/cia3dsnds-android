@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -61,9 +62,15 @@ fun ProgressPill(state: ProgressPillState, modifier: Modifier = Modifier) {
         state.isButton -> scheme.onSurface.copy(alpha = 0.38f)
         else -> scheme.onSurface
     }
+    // minimumInteractiveComponentSize outermost: the pill visual
+    // stays 40dp (the height below, centred in the reserved
+    // area) while the layout -- and with it the touch target,
+    // the pill being the bottom bar's only start/stop affordance
+    // -- reserves the 48dp minimum.
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .minimumInteractiveComponentSize()
             .height(40.dp)
             .clip(RoundedCornerShape(percent = 50))
             .background(track)

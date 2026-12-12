@@ -2,7 +2,8 @@ package io.github.cia3ds.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -29,6 +30,7 @@ import io.github.cia3ds.prefs.DEFAULT_OUTPUT_TEMPLATE
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.prefs.saveOutputTemplate
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen() {
     val ctx = LocalContext.current
@@ -59,7 +61,14 @@ fun SettingsScreen() {
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // A flow row, not a plain row: at a narrow window
+                // (or a large font scale) the three chips do not
+                // fit the card's inner width on one line, and a
+                // dropped chip would be clipped off unreachable.
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     val options = listOf(
                         ThemePref.System to R.string.settings_appearance_system,
                         ThemePref.Light to R.string.settings_appearance_light,
