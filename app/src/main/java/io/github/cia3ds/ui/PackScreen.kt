@@ -945,8 +945,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 return refused(R.string.pack_refuse_unsupported)
             }
             // Preview-null has two causes, told apart by the
-            // fd kind (inputNeedsStaging: the same regular +
-            // seekable test the native side stages by), never by
+            // fd kind (inputNeedsStaging: the same test the
+            // native side stages by), never by
             // assumption: a regular seekable fd already had its
             // fair preview and NDS sniff above, so its null is
             // settled unsupported -- staging a whole regular

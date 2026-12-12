@@ -347,17 +347,22 @@ private fun volumeFromFd(pfd: ParcelFileDescriptor): SpaceVolume? {
 
 // Whether the native side will stage a whole copy of this input
 // into the cache work dir instead of reading it by fd: the same
-// first checks its try_fd_path makes (native/jni/jni_util.h) --
-// the fd must be a regular file and seekable -- so a pipe or
-// other streaming-provider fd needs staging and a regular file
-// does not. The native /proc/self/fd open probe is not repeated:
-// an fd this process just opened opens by path. An input that
-// cannot be opened or stat'ed here is charged as staging (the
-// safe side: the job fails to open it anyway, and an uncharged
-// pipe copy is the ENOSPC-mid-job failure this charge exists to
-// prevent). Callers run this on IO: opening the input is a
-// provider round-trip, and once per item (its result goes into
-// the space charge), never per check.
+// checks its try_fd_path makes (native/jni/jni_util.h) -- the fd
+// must be a regular file, seekable, and its /proc/self/fd path
+// must reopen (dup, then open the dup's path) -- so a pipe, a
+// streaming-provider fd, or a regular fd served over an unlinked
+// temp ("... (deleted)", whose fd path will not reopen) is
+// staged, while an ordinary regular file is read by fd without
+// a copy. Mirroring the probe exactly matters: the space charges
+// fed by this verdict must fire precisely when the engine
+// stages, or a staged copy lands uncharged and the job settles
+// mid-copy on ENOSPC instead of the clean preflight refusal. An
+// input that cannot be opened or stat'ed here is charged as
+// staging (the safe side: the job fails to open it anyway, and
+// an uncharged staged copy is the ENOSPC-mid-job failure this
+// charge exists to prevent). Callers run this on IO: opening the
+// input is a provider round-trip, and once per item (its result
+// goes into the space charge), never per check.
 fun inputNeedsStaging(ctx: Context, uri: Uri): Boolean {
     val pfd = runCatching { ctx.contentResolver.openFileDescriptor(uri, "r") }
         .getOrNull() ?: return true
@@ -367,6 +372,18 @@ fun inputNeedsStaging(ctx: Context, uri: Uri): Boolean {
         if (!OsConstants.S_ISREG(stat.st_mode)) return true
         runCatching { Os.lseek(pfd.fileDescriptor, 0, OsConstants.SEEK_CUR) }
             .getOrElse { return true }
+        // try_fd_path's reopen probe: dup the fd and open
+        // /proc/self/fd/<dup> by path. A failed dup or open is
+        // staging, exactly as the engine reads it.
+        val dupPfd = runCatching { pfd.dup() }.getOrNull() ?: return true
+        try {
+            val probe = runCatching {
+                Os.open("/proc/self/fd/${dupPfd.fd}", OsConstants.O_RDONLY, 0)
+            }.getOrNull() ?: return true
+            runCatching { Os.close(probe) }
+        } finally {
+            runCatching { dupPfd.close() }
+        }
         return false
     }
 }
