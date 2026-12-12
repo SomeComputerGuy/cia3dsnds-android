@@ -186,6 +186,22 @@ int modcrypt_progress(void *ctx, int percent) {
     return 0;
 }
 
+/* The sniff detect pass's progress adapter: the same contract as
+ * modcrypt_progress (nonzero return aborts), but the percentage is
+ * the detect pass's own 0..100, unmapped -- the sniff's caller owns
+ * the bar the percentage lands on, or passes no progress at all. */
+struct SniffProgress {
+    const std::function<bool()> *cancelled;
+    const std::function<void(int)> *progress;
+};
+
+int sniff_progress(void *ctx, int percent) {
+    auto *m = (SniffProgress *)ctx;
+    if (m->cancelled && *m->cancelled && (*m->cancelled)()) return 1;
+    if (m->progress && *m->progress) (*m->progress)(percent);
+    return 0;
+}
+
 /* Recomputes the stored header CRC (0x15E) over hdr when it does not
  * check out and writes it at 0x15E through fd; a no-op when it
  * already matches. hdr is the caller's snapshot of the file header
@@ -216,7 +232,9 @@ bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len) {
  * not read a field (a process entry: no banner consumer, and no
  * modcrypt consumer without the modcrypt op) skips its read and the
  * field stays at its default (empty banner, UNCHECKED modcrypt). */
-int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
+int nds_sniff_fd(int fd, NdsInfo &out, int wants,
+                 const std::function<bool()> &cancelled,
+                 const std::function<void(int)> &progress) {
     out = NdsInfo{};
     if (fd < 0) return 22;
     struct stat st;
@@ -327,11 +345,15 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
              * binaries say which state the areas are in; digests matching
              * neither form (homebrew) report unknown. A failed read or
              * HMAC is an IO error (22), not an unknown verdict: the state
-             * could not be checked at all. */
+             * could not be checked at all. A cancelled detect is 13
+             * with modcrypt still UNCHECKED: no state was checked. */
+            if (cancelled && cancelled()) return 13;
             enum NdsModcryptState state = NDS_MODCRYPT_STATE_UNKNOWN;
+            SniffProgress sp{&cancelled, &progress};
             errno = 0;
-            int modcrypt_rc = nds_modcrypt_detect_state(fd, hdr, areas, out.file_size,
-                                          &state);
+            int modcrypt_rc = nds_modcrypt_detect_state(
+                fd, hdr, areas, out.file_size, &state, sniff_progress, &sp);
+            if (modcrypt_rc == ECANCELED) return 13;
             if (modcrypt_rc != 0) {
                 /* The detect's own rc is always EIO; report the failed
                  * read's errno instead (0 when none is available: a
@@ -574,11 +596,21 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
     /* The modcrypt areas are sanity-checked once, here, against the
      * pair parsed from the header snapshot and the staged file's own
      * size. A ROM with no areas already returned 21 above (modcrypt
-     * NONE), so only sanity remains; descriptors that cannot be
-     * applied to this ROM are 21 (op not applicable), not an IO
-     * error. */
+     * NONE), so only sanity remains besides the count check against
+     * the sniffed state; descriptors that cannot be applied to this
+     * ROM are 21 (op not applicable), not an IO error. */
     if (ops & NDS_OP_MODCRYPT_DECRYPT) {
-        nds_modcrypt_areas(hdr, modcrypt_areas);
+        int area_count = nds_modcrypt_areas(hdr, modcrypt_areas);
+        if (area_count == 0 &&
+            (info.modcrypt == NDS_MODCRYPT_STATE_DECRYPTED ||
+             info.modcrypt == NDS_MODCRYPT_STATE_ENCRYPTED)) {
+            /* A checked state implies areas in the sniffed header;
+             * the staged header describing none is not the file the
+             * sniff judged. */
+            emit("ERR: staged modcrypt areas do not match the "
+                 "sniffed input");
+            return 22;
+        }
         if (!nds_modcrypt_areas_sane(modcrypt_areas, file_size,
                                      info.arm9_rom_offset >= 0x4000)) {
             emit("ERR: a modcrypt area overlaps the header or the "
@@ -604,7 +636,7 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
                         info.secure != NDS_SECURE_DECRYPTED;
     auto restore_dsi_ext = [&]() -> bool {
         if (!save_dsi_ext) return true;
-        return pwrite_full(fd, hdr + 0x200, 0xE00, 0x200);
+        return pwrite_full(fd, hdr + 0x200, 0x3E00, 0x200);
     };
     if (ops & NDS_OP_SECURE_DECRYPT) {
         if (info.secure == NDS_SECURE_DECRYPTED) {

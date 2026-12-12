@@ -35,11 +35,12 @@ struct NdsInfo {
     bool has_banner_icon = false;
     enum NdsSecureState secure = NDS_SECURE_NONE;
     /* Modcrypt state, or UNCHECKED when the sniff did not run the
-     * detect pass (not wanted, or a truncated/IO-error stop came
-     * first): no finding, unlike NONE (checked: modcrypt disabled or
-     * no areas). UNKNOWN is checked too (header HMAC digests match
-     * neither the stored nor the decrypted ARM9i/ARM7i bytes), so
-     * the states are told apart by this field alone. */
+     * detect pass (not wanted, a cancelled detect, or a
+     * truncated/IO-error stop came first): no finding, unlike NONE
+     * (checked: modcrypt disabled or no areas). UNKNOWN is checked
+     * too (header HMAC digests match neither the stored nor the
+     * decrypted ARM9i/ARM7i bytes), so the states are told apart by
+     * this field alone. */
     enum NdsModcryptState modcrypt = NDS_MODCRYPT_STATE_UNCHECKED;
     uint64_t used_size = 0;    // header used size (0x210 or 0x80 rule;
                                // file_size only when the header used
@@ -98,7 +99,8 @@ enum NdsSniffWants {
 
 /* Sniffs an open fd (read from offset 0 via pread; the fd position is
  * left alone). Returns 0 and fills out when the fd is an NDS/DSi ROM,
- * 20 when it is not (logo CRC / unitcode sanity fails), 22 on IO error
+ * 13 when cancelled during the modcrypt detect pass, 20 when it is
+ * not (logo CRC / unitcode sanity fails), 22 on IO error
  * or a truncated ROM with a valid header. A truncated-22 out holds
  * the fields readable from the first 0x160 bytes plus the banner
  * fields when the banner was wanted and lies inside the file
@@ -114,8 +116,15 @@ enum NdsSniffWants {
  * wants; a process entry passes NDS_SNIFF_WANT_MODCRYPT only with
  * the modcrypt ops bit, so a job that will not toggle the areas pays
  * no AES+SHA1 pass (and no banner read) and out.modcrypt stays
- * UNCHECKED (not a finding). */
-int nds_sniff_fd(int fd, NdsInfo &out, int wants);
+ * UNCHECKED (not a finding). cancelled, when given, is polled
+ * during that detect pass (per chunk, as in the apply pass) and
+ * progress, when given, is reported 0..100 across it; a cancelled
+ * detect returns 13 with out.modcrypt at its UNCHECKED default --
+ * no state was checked. Both default to none, for callers with no
+ * job behind the sniff. */
+int nds_sniff_fd(int fd, NdsInfo &out, int wants,
+                 const std::function<bool()> &cancelled = nullptr,
+                 const std::function<void(int)> &progress = nullptr);
 
 /* The header-only half of the sniff's ROM test, for callers holding
  * just a file prefix (the UI's save-as naming check): true when the
@@ -158,9 +167,12 @@ const char *nds_modcrypt_state_name(enum NdsModcryptState state);
  * its secure/modcrypt/trim fields and reads only the 0x4000-byte
  * header snapshot from the staged file, so a modcrypt job detects
  * the state once, in that sniff. The caller rejects a truncated
- * info first (23); the core refuses one too, and refuses a staged
+ * info first (23); the core refuses one too, refuses a staged
  * file whose size differs from info.file_size (22) -- one fstat, so
- * a short staging copy can never be trusted against the sniff. */
+ * a short staging copy can never be trusted against the sniff --
+ * and, for a modcrypt job whose info carries a checked
+ * DECRYPTED/ENCRYPTED state, refuses a staged header describing no
+ * modcrypt areas (22) against that state. */
 int nds_process_staged(const char *path, int ops, const NdsInfo &info,
                        const std::function<void(const std::string &)> &log,
                        const std::function<void(int)> &progress,
