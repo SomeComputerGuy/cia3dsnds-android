@@ -344,6 +344,18 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     val packListState = LazyListState()
     val packLogFollowing = mutableStateOf(true)
 
+    // The matcher refusal wording the collect verdict last
+    // logged (null when no refusal stands): the verdict is
+    // derived state recomputed on every composition, and this
+    // tab's composition is disposed on every tab switch while
+    // this ViewModel survives, so the verdict effect's key alone
+    // re-logs the same refusal on every return. Holding the last
+    // logged wording here (the Decrypt mirror's
+    // singleOutcomeLoggedFor rule) logs it once per continuous
+    // refusal instead, until the verdict reads null or a
+    // different refusal.
+    var loggedRefusalText: String? = null
+
     var showStopDialog by mutableStateOf(false)
     var pendingLowSpace by mutableStateOf<PackPendingSpace?>(null)
     // True while an output-picked space preflight
@@ -467,6 +479,20 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         val safeLine = panelLine(line)
         packLogLines += safeLine
         LogStream.appendUiLine(appContext, safeLine)
+    }
+
+    // Log the collect verdict's matcher refusal once per
+    // continuous refusal (see loggedRefusalText): a null or
+    // different wording ends the episode, so the same refusal
+    // arising again after an intervening valid or empty state
+    // logs again, while composition re-entry (a tab switch or a
+    // rotation) with the refusal still standing does not. The
+    // occurrence-site refusals above keep appendPackLogLine's
+    // never-dedupe rule; only this derived verdict is guarded.
+    fun logRefusalOnce(refusalText: String?) {
+        if (refusalText == loggedRefusalText) return
+        loggedRefusalText = refusalText
+        if (refusalText != null) appendPackLogLine(refusalText)
     }
 
     // The picker already created this output; a superseded or
@@ -2121,37 +2147,45 @@ private fun PackSlotError(slot: PackSlotState) {
 // between -- no part picked, a base-only pick, or parts that
 // agree but no base has landed yet (the bottom bar already
 // says that one). The detailed refusal reason is not this
-// spot's text: it goes to the log once, when it happens (the
-// pick-time reasons at their assignment in resolvePicks /
-// installPart, the matcher refusal here the moment the verdict
-// first reads Invalid with it), never as a loose line here.
-// The empty state (no part in any slot, nothing loading) keeps
-// its own error + help rendering, and bundle mode renders its
-// base-slot error in the entry list, so neither shows here.
+// spot's text: it goes to the log once per continuous refusal,
+// when it happens (the pick-time reasons at their assignment
+// in resolvePicks / installPart, the matcher refusal here the
+// moment the verdict first reads Invalid with it), never as a
+// loose line here. The empty state (no part in any slot,
+// nothing loading) keeps its own error + help rendering, and
+// bundle mode renders its base-slot error in the entry list,
+// so neither shows here.
 @Composable
 private fun PackCollectVerdict(state: PackUiState) {
-    if (state.bundle != null) return
     val anyPart = state.baseSlot.part != null ||
         state.updateSlot.part != null ||
         state.dlcSlots.any { it.part != null }
     val anyLoading = state.baseSlot.loading || state.updateSlot.loading ||
         state.dlcSlots.any { it.loading }
-    if (!anyPart && !anyLoading) return
     val match = state.matchOutcome()
     val refusal = (match as? MatchOutcome.Refused)?.refusal
+    // The refusal's one-line reason, logged the moment this
+    // refusal first reads. The effect stays registered ahead of
+    // the early returns below so a refusal ending (the slots
+    // cleared, a bundle picked) is observed while this
+    // composition lives and ends the logged episode in the
+    // surviving state; logRefusalOnce then suppresses the
+    // re-log a tab switch or a rotation would cause when this
+    // composition is recreated with the same refusal standing.
+    // Recompositions and unrelated state ticks do not repeat it
+    // either: the effect key is the wording.
+    val refusalText =
+        if (state.bundle != null) null else refusal?.let { refusalMessage(it) }
+    LaunchedEffect(refusalText) {
+        state.logRefusalOnce(refusalText)
+    }
+    if (state.bundle != null) return
+    if (!anyPart && !anyLoading) return
     val hasOptional = state.updateSlot.part != null ||
         state.dlcSlots.any { it.part != null }
     val hasSlotError = state.baseSlot.error != null ||
         state.updateSlot.error != null ||
         state.dlcSlots.any { it.error != null }
-    // The refusal's one-line reason, logged the moment this
-    // refusal first reads (the effect's key is the wording, so
-    // recompositions and unrelated state ticks do not repeat
-    // it; appendPackLogLine drops a repeat of the last line).
-    val refusalText = refusal?.let { refusalMessage(it) }
-    LaunchedEffect(refusalText) {
-        if (refusalText != null) state.appendPackLogLine(refusalText)
-    }
     when (
         bundleVerdict(match, hasOptional, hasSlotError, anyPart, anyLoading)
     ) {
