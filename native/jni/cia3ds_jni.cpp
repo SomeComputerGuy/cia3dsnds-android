@@ -13,12 +13,17 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
+#include <iostream>
 #include <memory>
+#include <signal.h>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -58,7 +63,12 @@ struct CiaInfo {
     std::string title_id;
     std::string title_version;
     bool already_decrypted = false;
-    bool is_3ds = false;
+    /* The sniffed container is an NCSD (CCI/3DS) -- never a bare
+     * NCCH: the Decrypt pipeline takes CIA and NCSD inputs only
+     * (nativeDecryptCia refuses container "ncch" at both sniff
+     * points), so this field's NCSD meaning is the only one its
+     * readers (produced_is_ncsd, the carve branch) may assume. */
+    bool is_ncsd = false;
     /* The sniff's NCCH seed-crypto need (SniffedMetadata::needs_seed:
      * 1/0/-1), carried out of the sniff that filled this struct so
      * the seed gate need not sniff the same input again. */
@@ -160,10 +170,65 @@ std::string fetch_cdn_seed_hex(const SeedFetcher &fetcher, const Log *sink,
  * shared by the rebuild choices and the already-decrypted no-op
  * check, so the produced container cannot disagree with the
  * container that check compares the input against. */
-bool produced_is_ncsd(bool wantCci, bool is_3ds_input, CiaKind kind) {
+bool produced_is_ncsd(bool wantCci, bool is_ncsd_input, CiaKind kind) {
     if (!wantCci) return false;
-    if (is_3ds_input) return true;
+    if (is_ncsd_input) return true;
     return kind == CiaKind::Game;
+}
+
+/* Run one vendored tool (ctrtool_main / makerom_main) in a forked
+ * child the caller can cancel. The tools run to completion without
+ * ever polling g_cancel, so called in-process a Stop pressed
+ * during a multi-minute extract/decrypt/rebuild waits for the
+ * tool to return while g_process_mutex stays held and every job
+ * queued on it stalls behind a job the user already stopped. In
+ * the child, this thread polls was_cancelled every 100 ms and
+ * SIGKILLs the child when it fires, then reaps it before
+ * returning false, so no tool output, work-dir write or stdout
+ * redirection outlives the cancel. The child ends by flushing the
+ * C streams and std::cout/std::cerr explicitly, then _exit: its
+ * captured output reaches the caller's StdoutCapture file as a
+ * return from the tool's main would leave it, without running the
+ * parent process's atexit handlers or static destructors in the
+ * fork copy. A fork failure falls back to running the
+ * tool inline (the old behaviour) and reports its exit code.
+ * Returns true when the tool ran to completion (exit_code its
+ * status, 1 when it died by signal or could not be waited for),
+ * false when cancelled (exit_code untouched beyond its preset). */
+bool run_tool_in_child(const std::function<int()> &tool,
+                       const std::function<bool()> &was_cancelled,
+                       int &exit_code) {
+    exit_code = 1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int rc = tool();
+        fflush(nullptr);
+        std::cout.flush();
+        std::cerr.flush();
+        _exit(rc);
+    }
+    if (pid < 0) {
+        exit_code = tool();
+        return true;
+    }
+    int status = 0;
+    for (;;) {
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) break;
+        if (done < 0 && errno != EINTR) break;
+        if (was_cancelled()) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            return false;
+        }
+        if (done == 0) {
+            struct timespec pause {0, 100000000L};
+            nanosleep(&pause, nullptr);
+        }
+    }
+    if (WIFEXITED(status)) exit_code = WEXITSTATUS(status);
+    return true;
 }
 
 struct Partition {
@@ -211,14 +276,29 @@ bool carve_ncsd_partitions(const std::string &input_path,
         close(fd);
         return false;
     }
+    /* Every partition extent is bound against the input size
+     * before anything is copied (below): a header claiming a
+     * partition past the end of the file -- or one whose
+     * offset/size overflowed u64 in the multiply
+     * (ncsd_partition_extent) -- is malformed, never a short or
+     * empty copy reported as success. */
+    struct stat input_st;
+    if (fstat(fd, &input_st) != 0 || input_st.st_size < 0) {
+        close(fd);
+        return false;
+    }
+    const uint64_t input_size = (uint64_t)input_st.st_size;
     bool any = false;
     bool failed = false;
     for (int i = 0; i < 8; ++i) {
-        uint32_t blk_off  = ncsd.partitions[i].offset_blocks;
-        uint32_t blk_size = ncsd.partitions[i].size_blocks;
-        if (blk_size == 0) continue;
-        uint64_t off = (uint64_t)blk_off * ncsd.block_size;
-        uint64_t len = (uint64_t)blk_size * ncsd.block_size;
+        if (ncsd.partitions[i].size_blocks == 0) continue;
+        uint64_t off = 0;
+        uint64_t len = 0;
+        if (!ncsd_partition_extent(ncsd, ncsd.partitions[i], off, len)
+            || off > input_size || len > input_size - off) {
+            failed = true;
+            break;
+        }
         /* The partition's NCCH header, read once here: the
          * update-CFA test below consumes it, and it is stored on
          * the Partition for read_ncch_regions. A failed read leaves
@@ -283,8 +363,9 @@ bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
     struct stat src_st{};
     /* Only the total size comes from the source here: each
      * partition's offset and size were stored at carve time (the
-     * carve already validated them against the same NCSD header),
-     * so the header is not parsed a second time. */
+     * carve already validated them against the same NCSD header
+     * and this file's size), so the header is not parsed a second
+     * time. */
     if (fstat(src_fd, &src_st) != 0 || src_st.st_size < 0x200) {
         out.error = EIO;
         out.phase = CopyPhase::Read;
@@ -419,6 +500,7 @@ bool read_ncch_regions(const Partition &part, NcchRegions &out) {
         return rd_u32_le(hdr + off);
     };
     uint32_t exhdr_size_field = rd_u32(0x180);
+    uint16_t format_version   = rd_u16_le(hdr + 0x112);
     uint32_t exefs_blk_off    = rd_u32(0x1A0);
     uint32_t exefs_blk_size   = rd_u32(0x1A4);
     uint32_t romfs_blk_off    = rd_u32(0x1B0);
@@ -426,10 +508,20 @@ bool read_ncch_regions(const Partition &part, NcchRegions &out) {
     out.exhdr_off  = 0x200;
     /* The splice extent ctrtool extracts is the NCCH field plus the
      * 0x400-byte AccessDescriptor that follows the ExtendedHeader
-     * (ctrtool NcchProcess::determineRegionLayout: size =
-     * exhdr_size + sizeof(AccessDescriptor)); a zero field means no
-     * exheader region at all. */
+     * (ctrtool NcchProcess::determineRegionLayout, NcchProcess.cpp:
+     * 175-181: size = exhdr_size + sizeof(AccessDescriptor)); a zero
+     * field means no exheader region at all. That function's next
+     * branch (:182-188) mirrors here exactly: for format version 1
+     * (CXI prototype, u16 at NCCH+0x12) with a nonzero first
+     * exhdr_hash byte (NCCH+0x60, hdr+0x160) the region size is
+     * reset to ExtendedHeader + AccessDescriptor (0x400 + 0x400)
+     * whatever the field says -- SDK 0.10 CXIs carry the full 0x800
+     * there, which field+0x400 would overstate as 0xC00 and phantom-
+     * overlap the ExeFS that follows the exheader. */
     out.exhdr_size = exhdr_size_field ? (uint64_t)exhdr_size_field + 0x400ULL : 0;
+    if (format_version == 1 && hdr[0x160] != 0) {
+        out.exhdr_size = 0x800;
+    }
     out.exefs_off  = (uint64_t)exefs_blk_off * 0x200ULL;
     out.exefs_size = (uint64_t)exefs_blk_size * 0x200ULL;
     out.romfs_off  = (uint64_t)romfs_blk_off * 0x200ULL;
@@ -536,7 +628,13 @@ void fill_sniff_fields(JNIEnv *env, jclass cls, jobject result,
         jfieldID fa = env->GetFieldID(cls, "alreadyDecrypted", "Z");
         if (fa) env->SetBooleanField(result, fa, JNI_TRUE);
     }
-    if (sniffed.is_3ds) {
+    /* isNcsd is the NCSD container only: a bare NCCH (container
+     * "ncch") is a 3DS title but not an NCSD image, and the Kotlin
+     * already-decrypted no-op compares this field against the
+     * produced container -- reporting true for an NCCH would skip
+     * the job (or misname the container) for a file this pipeline
+     * cannot take at all. */
+    if (sniffed.container == "ncsd") {
         jfieldID fn = env->GetFieldID(cls, "isNcsd", "Z");
         if (fn) env->SetBooleanField(result, fn, JNI_TRUE);
     }
@@ -768,10 +866,24 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         info.title_id = sniffed.title_id;
         info.title_version = sniffed.title_version;
         info.already_decrypted = sniffed.already_decrypted;
-        info.is_3ds = sniffed.is_3ds;
+        info.is_ncsd = (sniffed.container == "ncsd");
         info.needs_seed = sniffed.needs_seed;
         info.kind = classify_kind(info.title_id);
         emit_metadata(sink, info);
+    }
+
+    /* This pipeline takes CIA and NCSD inputs only. A bare NCCH
+     * (container "ncch": a CXI/APP, however it was named) is
+     * refused here, before the already-decrypted exit and staging
+     * below could treat it as an NCSD -- the preview and bundle
+     * paths still sniff NCCHs through nativePreview and the bundle
+     * lister; only the Decrypt pipeline refuses them. The
+     * staged-file sniff below asks the same question for pipe
+     * inputs. */
+    if (sniffed_ok && sniffed.container != "cia"
+        && sniffed.container != "ncsd") {
+        emit_not_identified();
+        return 12;
     }
 
     /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions: it is
@@ -805,7 +917,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         if (!info.already_decrypted || converted_already_decrypted) {
             return false;
         }
-        if (produced_is_ncsd(wantCci, info.is_3ds, info.kind) == info.is_3ds) {
+        if (produced_is_ncsd(wantCci, info.is_ncsd, info.kind) == info.is_ncsd) {
             sink.emit("Already decrypted, nothing to do.");
             progress.post(100, "Already decrypted, nothing to do.");
             return true;
@@ -826,8 +938,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
             /* A seekable regular file the fd sniff already rejected:
              * sniffing the same bytes again cannot identify them as
              * a CIA/NCSD, so refuse here rather than staging a copy
-             * (a bare NCCH included -- this pipeline takes only CIA
-             * and NCSD inputs). */
+             * (a bare NCCH never reaches this branch -- the
+             * container gate above refused it). */
             close(dup_fd);
             emit_not_identified();
             return 12;
@@ -884,10 +996,17 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
             emit_not_identified();
             return 12;
         }
+        /* The staged counterpart of the fd-sniff container gate
+         * above: a pipe-delivered bare NCCH is refused the same
+         * way, before its fields can reach the pipeline. */
+        if (staged.container != "cia" && staged.container != "ncsd") {
+            emit_not_identified();
+            return 12;
+        }
         info.title_id = staged.title_id;
         info.title_version = staged.title_version;
         info.already_decrypted = staged.already_decrypted;
-        info.is_3ds = staged.is_3ds;
+        info.is_ncsd = (staged.container == "ncsd");
         info.needs_seed = staged.needs_seed;
         info.kind = classify_kind(info.title_id);
         emit_metadata(sink, info);
@@ -908,6 +1027,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
      * when the first ask already ran. */
     if (already_decrypted_exit()) return 10;
 
+    /* Poll before the seed fetch too: it can spend seconds in the
+     * Kotlin callback (bounded there by connect/read timeouts, but
+     * still under g_process_mutex), and a stop pressed during the
+     * staging above should not start it. The check after the fetch
+     * below covers a stop pressed while it runs. */
+    if (bail_if_cancelled()) return 13;
+
     /* Seed gating reads needs_seed off the sniff that filled info
      * (the fd sniff above, or the staged-file sniff): -1 when no
      * sniff settled it, which takes the same seeddb-first,
@@ -921,13 +1047,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     if (bail_if_cancelled()) return 13;
     progress.post(20, "Extracting partitions");
     std::vector<Partition> partitions;
-    if (info.is_3ds) {
+    if (info.is_ncsd) {
         sink.emit("input is NCSD (.3ds/.cci); carving partitions directly");
         CopyOptions carve_opts;
         carve_opts.cancelled = cancelled;
         /* A CIA output drops system-update partitions at carve time
          * (see carve_ncsd_partitions); an NCSD rebuild keeps them. */
-        bool skip_update_cfa = !produced_is_ncsd(wantCci, info.is_3ds, info.kind);
+        bool skip_update_cfa = !produced_is_ncsd(wantCci, info.is_ncsd, info.kind);
         if (!carve_ncsd_partitions(input_path_for_tools, contents_dir, partitions,
                                    skip_update_cfa, &sink, carve_opts)) {
             if (cancelled()) {
@@ -955,9 +1081,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         if (!cdn_seed_hex.empty()) argv.push("--seed=" + cdn_seed_hex);
         argv.push(input_path_for_tools);
         char *empty_envp[] = {nullptr};
-        int rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
+        int rc = 1;
+        bool tool_done = run_tool_in_child(
+            [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp); },
+            cancelled, rc);
         std::string out = cap.read();
         sink.emitBlock(out);
+        if (!tool_done) {
+            sink.emit("Cancelled by user.");
+            return 13;
+        }
         sink.emitf("[ctrtool extract exit=%d]", rc);
         if (rc != 0) {
             sink.emit("ERR: ctrtool failed while extracting partitions from this file.");
@@ -997,7 +1130,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         }
     }
     sink.emitf("extracted %zu partition(s)%s", partitions.size(),
-               info.is_3ds ? "" : " (TMD enabled count above)");
+               info.is_ncsd ? "" : " (TMD enabled count above)");
     for (auto &p : partitions) {
         struct stat pst;
         long long psize = (stat(p.path.c_str(), &pst) == 0) ? (long long)pst.st_size : -1;
@@ -1071,9 +1204,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         if (!cdn_seed_hex.empty()) argv.push("--seed=" + cdn_seed_hex);
         argv.push(p.path);
         char *empty_envp2[] = {nullptr};
-        int rc = ctrtool_main(argv.size(), argv.data(), empty_envp2);
+        int rc = 1;
+        bool tool_done = run_tool_in_child(
+            [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp2); },
+            cancelled, rc);
         std::string out = cap.read();
         sink.emitBlock(out);
+        if (!tool_done) {
+            sink.emit("Cancelled by user.");
+            return 13;
+        }
         sink.emitf("[ctrtool decrypt-regions exit=%d]", rc);
         if (rc != 0) {
             sink.emit("ERR: ctrtool failed while decrypting NCCH regions for this partition.");
@@ -1173,7 +1313,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         }
     }
 
-    if (info.is_3ds && produced_is_ncsd(wantCci, info.is_3ds, info.kind)) {
+    if (info.is_ncsd && produced_is_ncsd(wantCci, info.is_ncsd, info.kind)) {
         if (bail_if_cancelled()) return 13;
         progress.post(80, "Rebuilding 3DS");
         sink.emit("rebuild: streaming decrypted partitions into the original NCSD layout");
@@ -1204,7 +1344,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     }
 
     if (bail_if_cancelled()) return 13;
-    bool build_ncsd = produced_is_ncsd(wantCci, info.is_3ds, info.kind);
+    bool build_ncsd = produced_is_ncsd(wantCci, info.is_ncsd, info.kind);
     progress.post(75, build_ncsd ? "Rebuilding 3DS" : "Rebuilding CIA");
     {
         Argv argv({
@@ -1232,7 +1372,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
          * would set makerom's useFullTitleVer, suppressing its
          * default of taking the major version from the CXI
          * exheader remaster version. */
-        if (!build_ncsd && !info.is_3ds && !info.title_version.empty()) {
+        if (!build_ncsd && !info.is_ncsd && !info.title_version.empty()) {
             argv.push("-ver");
             argv.push(info.title_version);
         }
@@ -1240,9 +1380,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         for (int j = 0; j < argv.size(); ++j) cmd += " " + std::string(argv.data()[j]);
         sink.emit(cmd);
         StdoutCapture cap(log_path);
-        int rc = makerom_main(argv.size(), argv.data());
+        int rc = 1;
+        bool tool_done = run_tool_in_child(
+            [&]() { return makerom_main(argv.size(), argv.data()); },
+            cancelled, rc);
         std::string out = cap.read();
         sink.emitBlock(out);
+        if (!tool_done) {
+            sink.emit("Cancelled by user.");
+            return 13;
+        }
         sink.emitf("[makerom streaming %s rebuild exit=%d]",
                    build_ncsd ? "NCSD" : "CIA", rc);
         if (rc != 0) {
@@ -1313,9 +1460,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
 
     SeedFetcher seedFetcher = seed_fetcher(env, seedFetcherCallback);
 
-    /* Never clear g_cancel here: preview does not poll it (ctrtool
-     * does not poll), so clearing would only steal a stop pressed
-     * for a job queued on g_process_mutex behind this preview.
+    /* Never clear g_cancel here: clearing would steal a stop
+     * pressed for a job queued on g_process_mutex behind this
+     * preview. The flag is still polled below, to kill the ctrtool
+     * icon child early (the sniff fields are then returned without
+     * a name/icon, exactly like a failed --exefs run): a stop for
+     * the queued job should not wait out the icon extract either.
      * Jobs clear the flag in Kotlin before entering native (see
      * nativeClearCancel). */
 
@@ -1394,7 +1544,10 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
             if (!cdn_seed_hex.empty()) argv.push("--seed=" + cdn_seed_hex);
             argv.push(input_for_tools);
             char *empty_envp[] = {nullptr};
-            int rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
+            int rc = 1;
+            run_tool_in_child(
+                [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp); },
+                [&]() { return g_cancel.load(std::memory_order_relaxed); }, rc);
             cap.read();
             /* A failed --exefs run (a seed missing offline, a
              * corrupt ExeFS span) loses only the name/icon: fall
@@ -1452,9 +1605,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
  * alone -- kind, decrypted state, NCSD-or-CIA -- with no
  * staging copy, ctrtool run or seed fetch, so deciding a skip
  * never pays for the pipeline it skips. Null when the sniff
- * cannot settle (a pipe fd cannot be pread, or the file is not
- * a CIA/NCSD): the caller falls through to the decrypt entry,
- * whose own sniff settles the same fields. A DSiWare CIA is
+ * cannot settle (a pipe fd cannot be pread, the file is not
+ * a CIA/NCSD -- a bare NCCH included, its container is neither,
+ * however NoCrypto it reads -- or the native call failed): the
+ * caller falls through to the decrypt entry, whose own sniff
+ * settles the same fields (and refuses the NCCH there). A DSiWare CIA is
  * null here too: it is an NDS-family input and the NDS sniff
  * decides for it. Takes no g_process_mutex and never clears or
  * polls g_cancel: the whole call is a pure pread sniff plus
@@ -1468,7 +1623,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeCiaProfile(
 
     SniffedMetadata sniffed;
     if (!sniff_metadata_from_fd(inFd, sniffed) || !sniffed.valid
-        || sniffed.is_twl_cia) {
+        || sniffed.is_twl_cia
+        || (sniffed.container != "cia" && sniffed.container != "ncsd")) {
         return nullptr;
     }
     CiaKind kind = classify_kind(sniffed.title_id);
