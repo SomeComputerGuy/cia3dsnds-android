@@ -48,6 +48,14 @@ data class PackPartRequest(
     val decryptFormat: OutputFormat?,
     val entryName: String,
     val producedExtension: String,
+    // A pipe-backed Direct input (measured at pick time, on IO):
+    // the job's Kotlin staging is skipped for a known-size part,
+    // so the native engine stages the pipe input itself beside
+    // its decrypt work dir -- a standing 1.0x copy the space
+    // charges must carry for such a part (see packPartCachePeak).
+    // False for archive parts (their extract temp is the charged
+    // source temp) and for regular-file Direct parts.
+    val inputNeedsStaging: Boolean = false,
 )
 
 data class UnpackEntryRequest(
@@ -152,7 +160,12 @@ fun bundleArchiveSize(sizes: List<Long>, metadataSize: Int): Long {
 // size resolves, by the caller passing sourceTemp for the
 // in-flight part only before its temp exists -- in practice the
 // service rechecks after staging, when the temp is already out
-// of the free total, and passes false there). A part that needs
+// of the free total, and passes false there). A known-size
+// pipe-backed Direct part passes sourceTemp too, for the copy
+// the native engine stages itself beside the decrypt work dir
+// (the job's own staging is skipped at a known size): its temp
+// does not exist at either charge, in-flight or not, so the
+// in-flight exception below never drops it. A part that needs
 // no decrypt and no source temp charges nothing.
 private fun packPartCachePeak(
     size: Long,
@@ -194,7 +207,8 @@ fun packSpaceCharges(
             packPartCachePeak(
                 size,
                 part.needsDecrypt,
-                part.source is BatchSource.ArchiveEntry,
+                part.source is BatchSource.ArchiveEntry
+                    || (part.inputNeedsStaging && part.sizeBytes >= 0L),
             ),
         )
     }
@@ -235,8 +249,11 @@ fun packSpaceCharges(
 // the real size instead of its -1 estimate, before the decrypt
 // starts; its source temp, if any (archive extract or staged
 // copy), is already written and so already out of the free
-// total, and charges nothing. A negative inFlightSize (the
-// default) prices it by estimate as before.
+// total, and charges nothing -- except a known-size pipe-backed
+// Direct part, whose copy the native engine has yet to stage
+// and which therefore charges its standing 1.0x here too. A
+// negative inFlightSize (the default) prices it by estimate as
+// before.
 fun packRemainingSpaceCharges(
     parts: List<PackPartRequest>,
     resolvedSizes: List<Long>,
@@ -262,7 +279,8 @@ fun packRemainingSpaceCharges(
             packPartCachePeak(
                 size,
                 part.needsDecrypt,
-                !inFlight && part.source is BatchSource.ArchiveEntry,
+                (!inFlight && part.source is BatchSource.ArchiveEntry)
+                    || (part.inputNeedsStaging && part.sizeBytes >= 0L),
             ),
         )
     }

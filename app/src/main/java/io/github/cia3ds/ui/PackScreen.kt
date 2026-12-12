@@ -81,7 +81,6 @@ import io.github.cia3ds.service.PackPlatform
 import io.github.cia3ds.service.PackState
 import io.github.cia3ds.service.UnpackEntryRequest
 import io.github.cia3ds.service.packSpaceCharges
-import io.github.cia3ds.service.stageUriToTemp
 import io.github.cia3ds.service.unpackSpaceCharges
 import io.github.cia3ds.util.BundleVerdict
 import io.github.cia3ds.util.ChooseKind
@@ -105,15 +104,18 @@ import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.classifyPartSlot
 import io.github.cia3ds.util.extractArchiveEntryToTemp
 import io.github.cia3ds.util.formatBytes
+import io.github.cia3ds.util.inputNeedsStaging
 import io.github.cia3ds.util.isArchiveName
 import io.github.cia3ds.util.isBundleName
 import io.github.cia3ds.util.isDsiWareTitleId
 import io.github.cia3ds.util.isNdsRomName
+import io.github.cia3ds.util.isNoSpaceError
 import io.github.cia3ds.util.isPackRomName
 import io.github.cia3ds.util.matchParts
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.scanArchive
 import io.github.cia3ds.util.suggestedBundleFileName
+import io.github.cia3ds.util.sweepArchiveTmpDir
 import io.github.cia3ds.util.upperTitleId
 import java.io.File
 import java.text.SimpleDateFormat
@@ -124,6 +126,9 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -155,6 +160,11 @@ data class PackPartInfo(
     val contentSize: Long,
     val gameName: String?,
     val icon: Bitmap?,
+    // A pipe-backed Direct input (measured at pick time): the
+    // pack request carries it so the space charges price the
+    // copy the native engine stages. False for archive parts
+    // and regular-file parts.
+    val inputNeedsStaging: Boolean = false,
 ) {
     fun toMatchPart(): MatchPart = MatchPart(
         titleId = titleId,
@@ -176,6 +186,13 @@ class PackSlotState(val id: Int, val labelRes: Int) {
     var part by mutableStateOf<PackPartInfo?>(null)
     var loading by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
+    // This slot's own pick generation (the Decrypt
+    // inputGeneration pattern, per slot): bumped when this
+    // slot's pick is superseded (resetSlot, the one path every
+    // clear funnels through), and snapshot by resolvePicks so a
+    // stale result for this slot drops without touching a
+    // parallel pick resolving for another slot.
+    var generation = 0
 }
 
 // A picked bundle (unpack mode): the listed entries (Azahar's
@@ -253,30 +270,34 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // Non-null in unpack mode (a bundle pick replaces collect).
     var bundle by mutableStateOf<BundlePickState?>(null)
 
-    // The pick generation: bumped whenever a pick is superseded
-    // (a slot or bundle clear, a base replacing an existing base
-    // or a bundle landing); async pick resolutions snapshot it
-    // and drop stale results (the Decrypt inputGeneration
-    // pattern). A landed update/DLC part -- and the first base
-    // landing ahead of which update/DLC may already be picked --
-    // deliberately does not bump it, so a parallel pick still
-    // resolving for another slot keeps its snapshot.
-    var generation by mutableStateOf(0)
-        private set
-
     // The selection generation: bumped on every change to what
     // a start would pack or unpack (a part landing in any slot,
     // a slot or bundle clearing, a bundle entry unticked). The
     // output-picked space checks snapshot it and drop their
     // result when it moves, so an in-flight check cannot start
-    // the previous selection. Kept separate from `generation`
-    // whose parallel-pick semantics the update/DLC (and first
-    // base) landing must preserve.
+    // the previous selection. Kept separate from each slot's own
+    // pick generation (PackSlotState.generation), whose
+    // parallel-pick semantics the update/DLC (and first base)
+    // landing must preserve.
     var selectionGeneration by mutableStateOf(0)
         private set
     var pendingPickSlotId by mutableStateOf<Int?>(null)
 
     private val slotJobs = mutableMapOf<Int, Job>()
+
+    // True once PackMirror has replayed a bound service's pack
+    // state at least once (the Decrypt twin's settled rule): the
+    // incoming-delivery effect waits for it before consuming
+    // against this state, so a still-running job is mirrored
+    // (and its input lock read) before a delivery lands over it.
+    var serviceMirrorSettled by mutableStateOf(false)
+
+    // Archive-pick sessions this state currently owns and has
+    // not yet handed to a landed part (guarded by itself --
+    // slot jobs add/remove on IO while the main thread reads):
+    // the pick-time orphan sweep spares their staged files, as
+    // it spares the landed parts' sessions (liveStagedFiles).
+    private val liveArchiveSessions = mutableSetOf<StagedArchiveSession>()
 
     // Job mirror, written only by PackMirror (and by a launch
     // refusal here): the running job's progress, the finished
@@ -328,10 +349,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
 
     private fun slotById(id: Int): PackSlotState? =
         listOf(baseSlot, updateSlot).plus(dlcSlots).firstOrNull { it.id == id }
-
-    private fun bumpGeneration() {
-        generation += 1
-    }
 
     private fun bumpSelectionGeneration() {
         selectionGeneration += 1
@@ -396,11 +413,21 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
 
     // The picker already created this output; a superseded or
     // refused start takes it back on IO (a provider delete is a
-    // binder call, never main-thread work in a picker callback).
+    // binder call, never main-thread work in a picker callback),
+    // under NonCancellable so clearing this ViewModel in the
+    // queued window cannot strand it, with the outcome logged
+    // rather than discarded (a refused delete strands the empty
+    // output the same way a thrown one does).
     private fun deleteOutputAsync(uri: Uri) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            val result = withContext(NonCancellable + Dispatchers.IO) {
                 runCatching { DocumentFile.fromSingleUri(appContext, uri)?.delete() }
+            }
+            result.exceptionOrNull()?.let {
+                Log.e(TAG, "pack output delete failed", it)
+            }
+            if (result.getOrNull() == false) {
+                Log.e(TAG, "pack output delete refused")
             }
         }
     }
@@ -432,12 +459,38 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         (part.source as? BatchSource.ArchiveEntry)?.session?.close()
     }
 
-    private fun resetSlot(slot: PackSlotState) {
-        slotJobs.remove(slot.id)?.cancel()
+    // Every supersede of a slot funnels through here, so this is
+    // where the slot's pick generation bumps: a still-resolving
+    // pick for this slot then drops its result, and no other
+    // slot's parallel pick is touched. exceptJob is the
+    // resolving job itself when it lands the supersede
+    // (installBundle): its own loop must survive to adopt the
+    // bump and continue its batch.
+    private fun resetSlot(slot: PackSlotState, exceptJob: Job? = null) {
+        slot.generation += 1
+        slotJobs.remove(slot.id)?.let { job ->
+            if (job !== exceptJob) job.cancel() else slotJobs[slot.id] = job
+        }
         slot.part?.let { closePartSession(it) }
         slot.part = null
         slot.loading = false
         slot.error = null
+    }
+
+    // The staged files of every archive session this state
+    // currently owns -- in-flight picks (liveArchiveSessions)
+    // and landed parts' sessions alike -- for the pick-time
+    // orphan sweep's spare set.
+    private fun liveStagedFiles(): Set<File> {
+        val files = mutableSetOf<File>()
+        synchronized(liveArchiveSessions) {
+            files.addAll(liveArchiveSessions.flatMap { it.stagedFiles() })
+        }
+        for (slot in listOf(baseSlot, updateSlot) + dlcSlots) {
+            (slot.part?.source as? BatchSource.ArchiveEntry)?.session
+                ?.stagedFiles()?.let { files += it }
+        }
+        return files
     }
 
     // The trailing empty DLC selector exists exactly while the
@@ -451,7 +504,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearAllSlots() {
-        bumpGeneration()
         bumpSelectionGeneration()
         slotJobs.values.forEach { it.cancel() }
         slotJobs.clear()
@@ -472,8 +524,16 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             clearAllSlots()
             return
         }
-        bumpGeneration()
+        // No pick-generation bump of any wider scope: resetSlot
+        // bumps this slot's own generation and cancels only this
+        // slot's job, so a parallel pick resolving for another
+        // slot keeps its snapshot and still lands. The landed
+        // pendings go too, as clearAllSlots drops them: a start
+        // checked against the pre-clear selection must not fire
+        // over the cleared slot when the binding lands.
         bumpSelectionGeneration()
+        dropPendingStart()
+        dropPendingLowSpace()
         resetSlot(slot)
         if (slot !== updateSlot) {
             // A cleared DLC leaves no gap: later DLCs keep their
@@ -487,7 +547,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearBundle() {
-        bumpGeneration()
         bumpSelectionGeneration()
         slotJobs.values.forEach { it.cancel() }
         slotJobs.clear()
@@ -512,7 +571,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         bundle?.setSelected(index, checked)
         // The unpack-mode slot change for starts too: an
         // in-flight space check built its request from the
-        // previous tick set, so it must not land.
+        // previous tick set, so it must not land -- and a start
+        // the check already landed pending (service unbound)
+        // is built from that same tick set, so it goes too,
+        // with its low-space warning, exactly as every other
+        // selection change drops both.
+        dropPendingStart()
+        dropPendingLowSpace()
         bumpSelectionGeneration()
         // Changing the selection is the unpack-mode slot change:
         // clear the finished job's terminal mirror (as every
@@ -542,66 +607,83 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // one origin slot's job, so the landings cannot race.
     fun resolvePicks(uris: List<Uri>, slotId: Int, knownBundle: Boolean = false) {
         val slot = slotById(slotId) ?: return
-        var pickGeneration = generation
+        var pickGeneration = slot.generation
         slot.error = null
         slot.loading = true
         clearTerminalMirror()
+        // A fresh pick disowns the finished job's terminal pill
+        // for good: PackMirror re-applies a held Done/Cancelled
+        // only while packLaunched, and a refused pick after a
+        // finished job must not resurrect it over this one.
+        packLaunched = false
         slotJobs[slotId]?.cancel()
         slotJobs[slotId] = viewModelScope.launch {
-            for (uri in uris) {
-                val outcome = try {
-                    withContext(Dispatchers.IO) {
-                        resolvePickIo(uri, slot, knownBundle)
+            // The finally always clears this slot's loading flag
+            // for its own job (the Decrypt archive-scan rule): a
+            // CancellationException rethrown out of the loop --
+            // this job cancelled, or a native error 13 from
+            // another job's stop surfacing through listBundle as
+            // a cancellation (listBundle converts it without
+            // asking whose stop it was) -- must not strand the
+            // spinner and the anyLoading gate forever. Guarded
+            // by job identity: a newer job for this slot owns
+            // the flag now and keeps it.
+            try {
+                for (uri in uris) {
+                    val outcome = try {
+                        withContext(Dispatchers.IO) {
+                            resolvePickIo(uri, slot, knownBundle)
+                        }
+                    } catch (t: CancellationException) {
+                        throw t
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "pack pick resolution failed", t)
+                        null
                     }
-                } catch (t: CancellationException) {
-                    throw t
-                } catch (t: Throwable) {
-                    Log.e(TAG, "pack pick resolution failed", t)
-                    null
+                    if (slot.generation != pickGeneration) {
+                        // Superseded while resolving (this slot
+                        // was reset): drop the result and stop
+                        // the batch. The dropped part's
+                        // staged-copy session was handed to this
+                        // state by resolveArchiveIo and is never
+                        // installed, so it ends here.
+                        (outcome as? PickOutcome.Part)?.let {
+                            closePartSession(it.info)
+                        }
+                        slot.loading = false
+                        return@launch
+                    }
+                    when (outcome) {
+                        // A refused pick's reason goes to the log
+                        // once, here where it happens; the slot error
+                        // keeps the state the verdict reads.
+                        null -> {
+                            val msg = appContext.getString(
+                                R.string.pack_refuse_unsupported,
+                            )
+                            slot.error = msg
+                            appendPackLogLine(msg)
+                        }
+                        is PickOutcome.Refused -> {
+                            slot.error = outcome.message
+                            appendPackLogLine(outcome.message)
+                        }
+                        is PickOutcome.Part -> installPart(slot, outcome.info)
+                        is PickOutcome.Bundle ->
+                            installBundle(outcome.bundle, coroutineContext[Job])
+                    }
+                    // Adopt this job's own landing bumps (a fresh
+                    // base or bundle superseding): the next file in
+                    // the batch is still this pick, not a stale one.
+                    // An outside change during the resolve above was
+                    // already dropped by the check before installPart.
+                    pickGeneration = slot.generation
                 }
-                if (generation != pickGeneration) {
-                    // Superseded by a change to another slot (the
-                    // generation bump in clearSlot leaves this
-                    // slot's loading flag untouched): clear it
-                    // here or the spinner and the anyLoading gate
-                    // stick forever. Safe: a newer job for this
-                    // slot would have cancelled this one, and a
-                    // cancelled job never reaches this line. The
-                    // dropped part's staged-copy session was
-                    // handed to this state by resolveArchiveIo
-                    // and is never installed, so it ends here.
-                    (outcome as? PickOutcome.Part)?.let {
-                        closePartSession(it.info)
-                    }
+            } finally {
+                if (slotJobs[slotId] === coroutineContext[Job]) {
                     slot.loading = false
-                    return@launch
                 }
-                when (outcome) {
-                    // A refused pick's reason goes to the log
-                    // once, here where it happens; the slot error
-                    // keeps the state the verdict reads.
-                    null -> {
-                        val msg = appContext.getString(
-                            R.string.pack_refuse_unsupported,
-                        )
-                        slot.error = msg
-                        appendPackLogLine(msg)
-                    }
-                    is PickOutcome.Refused -> {
-                        slot.error = outcome.message
-                        appendPackLogLine(outcome.message)
-                    }
-                    is PickOutcome.Part -> installPart(slot, outcome.info)
-                    is PickOutcome.Bundle -> installBundle(outcome.bundle)
-                }
-                // Adopt this job's own landing bumps (a fresh
-                // base or bundle superseding): the next file in
-                // the batch is still this pick, not a stale one.
-                // An outside change during the resolve above was
-                // already dropped by the check before installPart.
-                pickGeneration = generation
             }
-            slot.loading = false
         }
     }
 
@@ -615,7 +697,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // neither pending yet, so the drops above are no-ops for
         // it): every branch bumps, the update/DLC ones included,
         // because a landed part changes what a start would pack
-        // even though it must not bump the pick generation.
+        // even though an update/DLC landing must not bump any
+        // slot's pick generation.
         dropPendingStart()
         dropPendingLowSpace()
         bumpSelectionGeneration()
@@ -638,11 +721,15 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // The first base landing is different: update/DLC
                 // picked ahead of it belong to it by title ID and
                 // stay, which is what makes picking in any order
-                // work -- and it does not bump the pick
+                // work -- and it does not bump any pick
                 // generation, so a parallel pick still resolving
-                // for another slot keeps its snapshot.
+                // for another slot keeps its snapshot. The
+                // replacing branch below bumps the base slot's
+                // own generation (and resets update/DLC, bumping
+                // theirs): a parallel pick for a superseded slot
+                // then drops its now-stale result.
                 if (baseSlot.part != null || bundle != null) {
-                    bumpGeneration()
+                    baseSlot.generation += 1
                     // The displaced base's staged-copy session
                     // ends with it (its update/DLC resets below
                     // close theirs the same way).
@@ -707,16 +794,26 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         packLaunched = false
     }
 
-    private fun installBundle(picked: BundlePickState) {
+    // exceptJob is the resolving job landing this bundle (a
+    // multi-pick batch continues after it): the cancel sweep
+    // and the slot resets spare it, or its loop would land on
+    // the cancelled job at the next file and silently drop the
+    // rest of the batch. Its slot entry survives for the same
+    // reason (resolvePicks' loading finally keys on it).
+    private fun installBundle(picked: BundlePickState, exceptJob: Job? = null) {
         dropPendingStart()
         dropPendingLowSpace()
-        bumpGeneration()
         bumpSelectionGeneration()
-        slotJobs.values.forEach { it.cancel() }
+        val selfSlotId = slotJobs.entries
+            .firstOrNull { it.value === exceptJob }?.key
+        slotJobs.values.forEach { if (it !== exceptJob) it.cancel() }
         slotJobs.clear()
-        resetSlot(baseSlot)
-        resetSlot(updateSlot)
-        dlcSlots.toList().forEach { resetSlot(it) }
+        if (selfSlotId != null && exceptJob != null) {
+            slotJobs[selfSlotId] = exceptJob
+        }
+        resetSlot(baseSlot, exceptJob)
+        resetSlot(updateSlot, exceptJob)
+        dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
         dlcSlots.clear()
         platform = PackPlatform.ThreeDs
         bundle = picked
@@ -741,28 +838,30 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             doc?.length()?.takeIf { it > 0 } ?: -1L
         }.getOrDefault(-1L)
 
-        if (name.isArchiveName()) return resolveArchiveIo(uri, name)
-
         // A bundle opens the unpack list whatever chooser picked
         // it: every chooser accepts every part type (installPart
         // sorts parts into their slots; a bundle has no slot).
         if (name.isBundleName() || knownBundle) {
             return resolveBundleIo(uri, name, size)
         }
-        // A renamed bundle (tar content, any extension -- an
-        // .nds name included, as the VIEW-intent door already
-        // accepted by content) is accepted from any chooser by
-        // content, settled by the bounded 512-byte prefix probe
-        // (never stages) before any preview or name refusal: a
-        // probed bundle pays one probe + its one list, not a
-        // preview, an NDS sniff and a list over the same file. A
-        // false verdict here has already settled bundle-ness, so
-        // nothing below lists again, and a real NDS ROM probes
-        // false and gets the name refusal just below.
+        // A renamed bundle (tar content under any name -- an
+        // archive name included, an .nds name included, as the
+        // VIEW-intent door already accepts by content) is
+        // accepted from any chooser by content, settled by the
+        // bounded 512-byte prefix probe (never stages) before
+        // the archive-name route, any preview or any name
+        // refusal: a probed bundle pays one probe + its one
+        // list, not a scan by the suffix's reader over tar
+        // bytes. A false verdict here has already settled
+        // bundle-ness, so nothing below lists again, and a real
+        // NDS ROM probes false and gets the name refusal just
+        // below. (Archive picks pay the same 512-byte read ROM
+        // picks already paid.)
         val prefix = runCatchingCancellable {
             engine.isBundlePrefix(uri)
         }.getOrDefault(false)
         if (prefix) return resolveBundleIo(uri, name, size)
+        if (name.isArchiveName()) return resolveArchiveIo(uri, name)
         if (name.isNdsRomName()) return refused(R.string.pack_refuse_nds)
 
         // One preview sniff settles the part: its native side runs
@@ -773,15 +872,29 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         if (preview == null) {
             val nds = runCatchingCancellable { engine.ndsInfo(uri) }.getOrNull()
             if (nds is NdsSniffResult.Nds) return refused(R.string.pack_refuse_nds)
-            // A ROM-named pick whose preview settles nothing is a
-            // pipe-backed provider fd (nativePreview returns null
-            // for pipes, which cannot be pread at all; the NDS
-            // sniff is null for the same reason): stage the
-            // stream once -- the job stages pipe-backed parts
-            // itself -- preview the staged temp, and land the
-            // part on the original uri with the staged length as
-            // its size. The temp is this pick's and dies here.
             if (!name.isPackRomName()) {
+                return refused(R.string.pack_refuse_unsupported)
+            }
+            // Preview-null has two causes, told apart by the
+            // fd kind (inputNeedsStaging: the same regular +
+            // seekable test the native side stages by), never by
+            // assumption: a regular seekable fd already had its
+            // fair preview and NDS sniff above, so its null is
+            // settled unsupported -- staging a whole regular
+            // copy to re-ask the same question would pay an
+            // uncharged multi-gigabyte cache copy at pick time
+            // (and fold its ENOSPC into "unsupported"). A
+            // pipe-backed fd could not be pread at all
+            // (nativePreview and the NDS sniff both return null
+            // for pipes), so only a bounded head of it is staged
+            // here -- the same 8 MiB head an archive pick
+            // previews -- and the part lands on the original uri
+            // with its known size (or -1): the job's own staging
+            // then owns the one whole copy, charged.
+            val needsStaging = runCatchingCancellable {
+                inputNeedsStaging(appContext, uri)
+            }.getOrDefault(true)
+            if (!needsStaging) {
                 return refused(R.string.pack_refuse_unsupported)
             }
             val staged = File(
@@ -789,33 +902,42 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 "pack-${UUID.randomUUID()}.bin",
             )
             try {
-                val stagedSize = runCatchingCancellable {
-                    stageUriToTemp(appContext, uri, staged)
-                }.getOrNull()
-                if (stagedSize == null || stagedSize < 0L) {
+                val headResult = runCatchingCancellable {
+                    stageHeadToTemp(uri, staged, PACK_ARCHIVE_HEAD_BYTES)
+                }
+                val headSize = headResult.getOrNull()
+                if (headSize == null || headSize < 0L) {
+                    val failure = headResult.exceptionOrNull()
+                    if (failure != null && isNoSpaceError(failure)) {
+                        return refused(
+                            R.string.pack_error_stage_no_space,
+                            name,
+                        )
+                    }
                     return refused(R.string.pack_refuse_unsupported)
                 }
                 val stagedUri = Uri.fromFile(staged)
                 val stagedPreview = runCatchingCancellable {
                     engine.preview(stagedUri)
                 }.getOrNull()
-                if (stagedPreview == null) {
-                    val stagedNds = runCatchingCancellable {
-                        engine.ndsInfo(stagedUri)
-                    }.getOrNull()
-                    if (stagedNds is NdsSniffResult.Nds) {
-                        return refused(R.string.pack_refuse_nds)
-                    }
-                    return refused(R.string.pack_refuse_unsupported)
-                }
-                return PickOutcome.Part(
-                    packInfoFrom(
-                        source = BatchSource.Direct(uri),
-                        displayName = name,
-                        sizeBytes = stagedSize,
-                        preview = stagedPreview,
+                if (stagedPreview != null) {
+                    return PickOutcome.Part(
+                        packInfoFrom(
+                            source = BatchSource.Direct(uri),
+                            displayName = name,
+                            sizeBytes = size,
+                            preview = stagedPreview,
+                            inputNeedsStaging = true,
+                        )
                     )
-                )
+                }
+                val stagedNds = runCatchingCancellable {
+                    engine.ndsInfo(stagedUri)
+                }.getOrNull()
+                if (stagedNds is NdsSniffResult.Nds) {
+                    return refused(R.string.pack_refuse_nds)
+                }
+                return refused(R.string.pack_refuse_unsupported)
             } finally {
                 runCatching { staged.delete() }
             }
@@ -826,8 +948,46 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 displayName = name,
                 sizeBytes = size,
                 preview = preview,
+                inputNeedsStaging = runCatchingCancellable {
+                    inputNeedsStaging(appContext, uri)
+                }.getOrDefault(false),
             )
         )
+    }
+
+    // Stages at most maxBytes of uri into dest (a fresh cache
+    // temp the caller owns and deletes): the bounded twin of
+    // stageUriToTemp for a pick-time preview head, with the same
+    // contract (returns the bytes copied, or -1 when the input
+    // cannot be opened; a copy failure throws for the caller to
+    // settle -- isNoSpaceError tells ENOSPC apart -- and a
+    // cancellation propagates). A read of 0 or less is EOF, like
+    // every other copy loop here.
+    private suspend fun stageHeadToTemp(
+        uri: Uri,
+        dest: File,
+        maxBytes: Long,
+    ): Long {
+        val input = appContext.contentResolver.openInputStream(uri) ?: return -1L
+        dest.parentFile?.mkdirs()
+        var copied = 0L
+        input.use { ins ->
+            dest.outputStream().use { out ->
+                val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (copied < maxBytes) {
+                    currentCoroutineContext().ensureActive()
+                    val wanted = minOf(
+                        buf.size.toLong(),
+                        maxBytes - copied,
+                    ).toInt()
+                    val read = ins.read(buf, 0, wanted)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    copied += read
+                }
+            }
+        }
+        return copied
     }
 
     private fun packInfoFrom(
@@ -836,6 +996,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         sizeBytes: Long,
         preview: GamePreview,
         alreadyDecrypted: Boolean = preview.alreadyDecrypted,
+        inputNeedsStaging: Boolean = false,
     ): PackPartInfo = PackPartInfo(
         source = source,
         displayName = displayName,
@@ -849,6 +1010,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         contentSize = preview.contentSize,
         gameName = preview.name?.takeIf { it.isNotBlank() },
         icon = preview.icon,
+        inputNeedsStaging = inputNeedsStaging,
     )
 
     // One pick's staged-archive session: owned here from the scan
@@ -864,12 +1026,23 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     private suspend fun resolveArchiveIo(uri: Uri, archiveName: String): PickOutcome {
         val engine = Cia3ds.get(appContext)
         val session = StagedArchiveSession()
+        synchronized(liveArchiveSessions) { liveArchiveSessions += session }
+        // Orphaned archive temps from a process death mid-pick
+        // (a staged copy and its entry temps nothing else
+        // deletes), swept before this scan stages afresh -- the
+        // job-start sweep alone would leave them eating cache
+        // across picks that never start a job. Live sessions
+        // are spared: this state's in-flight picks and landed
+        // parts' sessions (liveStagedFiles).
+        sweepArchiveTmpDir(appContext, liveStagedFiles())
         val scan = try {
             scanArchive(appContext, uri, archiveName, session)
         } catch (t: CancellationException) {
+            synchronized(liveArchiveSessions) { liveArchiveSessions -= session }
             session.close()
             throw t
         } catch (_: Throwable) {
+            synchronized(liveArchiveSessions) { liveArchiveSessions -= session }
             session.close()
             return PickOutcome.Refused(
                 archiveRefusalText(appContext, ArchiveRefusal.Unreadable),
@@ -959,6 +1132,27 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     handedOff = true
                     return partOutcome
                 }
+                // The head preview settled nothing, and the head
+                // temp in hand may already settle the pick: an
+                // NDS entry renamed .cia/.cci in-archive (the
+                // only way NDS reaches this branch) is refused
+                // from the head's own sniff, and a head temp
+                // short of the cap IS the whole entry, whose
+                // preview verdict (null, just taken) already
+                // reads unsupported. Re-extracting either whole
+                // would only repeat both answers at full size.
+                // Only a truncated head settling neither falls
+                // through to the whole-entry extract below.
+                val headUri = Uri.fromFile(headTmp)
+                val headNds = runCatchingCancellable {
+                    engine.ndsInfo(headUri)
+                }.getOrNull()
+                if (headNds is NdsSniffResult.Nds) {
+                    return refused(R.string.pack_refuse_nds)
+                }
+                if (headTmp.length() < PACK_ARCHIVE_HEAD_BYTES) {
+                    return refused(R.string.pack_refuse_unsupported)
+                }
                 val tmp = when (
                     val whole = runCatchingCancellable {
                         extractArchiveEntryToTemp(
@@ -999,6 +1193,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 runCatching { headTmp.delete() }
             }
         } finally {
+            // The in-flight tracking ends here either way: a
+            // handed-off session is spared by the landed part
+            // that now owns it (liveStagedFiles), a refused or
+            // cancelled one by its close below.
+            synchronized(liveArchiveSessions) { liveArchiveSessions -= session }
             if (!handedOff) session.close()
         }
     }
@@ -1101,6 +1300,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     info.titleId, info.gameName, producedExt, taken,
                 ),
                 producedExtension = producedExt,
+                inputNeedsStaging = info.inputNeedsStaging,
             )
         }
         val mainEntryName = parts.firstOrNull()?.entryName ?: return null
@@ -1330,10 +1530,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val TAG = "cia3ds-pack"
 
-        // Leading entry bytes an archive pick extracts to preview
-        // (see resolveArchiveIo): headers plus the ExeFS icon live
+        // Leading bytes a pick stages to preview (an archive
+        // entry's bounded head extract; a pipe-backed direct
+        // pick's head stage): headers plus the ExeFS icon live
         // early in every container; anything unsettled falls
-        // back to the whole-entry extract.
+        // back to the whole-entry extract (archive) or the
+        // unsupported refusal (direct).
         private const val PACK_ARCHIVE_HEAD_BYTES: Long = 8L * 1024 * 1024
     }
 }
@@ -1443,9 +1645,19 @@ fun PackScreen(
     // never re-opens the file for the same answer. While a job
     // runs the delivery waits pending, re-running when the job
     // ends, exactly like the Decrypt tab's gate.
-    LaunchedEffect(incomingUriState.value, inputSwitchDisabled) {
+    LaunchedEffect(
+        incomingUriState.value, service, state.serviceMirrorSettled, inputSwitchDisabled,
+    ) {
         val incoming = incomingUriState.value ?: return@LaunchedEffect
         val uri = incoming.uri
+        // Do not consume against a fresh state before the bound
+        // service's first pack state has been mirrored (the
+        // Decrypt twin's gate): packRunning reads false in a
+        // fresh ViewModel until PackMirror adopts a still-running
+        // job, and consuming first would resolve this pick over
+        // that job. The effect re-runs when the service binds
+        // and the mirror settles (the keys above).
+        if (service == null || !state.serviceMirrorSettled) return@LaunchedEffect
         if (inputSwitchDisabled) return@LaunchedEffect
         when (incoming.isBundle) {
             true -> {
@@ -1461,6 +1673,14 @@ fun PackScreen(
         }
         val bundle = withContext(Dispatchers.IO) {
             runCatchingCancellable { isIncomingBundle(ctx, uri) }.getOrDefault(false)
+        }
+        // The probe suspended: a job (either tab's) may have
+        // started meanwhile. Re-read the mirror live and leave
+        // the delivery pending -- this effect re-runs when the
+        // job ends -- instead of resolving the pick over it.
+        if (!state.serviceMirrorSettled || state.packRunning
+            || state.decryptRunning) {
+            return@LaunchedEffect
         }
         if (!bundle) {
             incomingUriState.value = incoming.copy(isBundle = false)
@@ -2324,6 +2544,11 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
         state.decryptRunning = bs is BatchState.Running
     }
     LaunchedEffect(ps, jobLog, logVersion) {
+        // Settled = this pass replayed a bound service's pack
+        // state (ps non-null): the incoming-delivery effect
+        // waits for it before consuming against this state (see
+        // PackScreen), exactly as the Decrypt mirror settles.
+        state.serviceMirrorSettled = ps != null
         if (mayCatchUpPackLog(ps, jobLog, state.mirroredPackLog)) {
             state.catchUpPackLog(jobLog!!)
         }
