@@ -1087,6 +1087,20 @@ class Cia3ds private constructor(private val appCtx: Context) {
     private fun seedDbFile(): File =
         appCtx.noBackupFilesDir.resolve("seeddb.bin")
 
+    // Take back the pre-move home: seeddb.bin used to live in
+    // filesDir, where cloud backup / device transfer would carry
+    // this vendored data appliance-to-appliance for as long as the
+    // stale copy sat there. The copy in noBackupFilesDir above is
+    // the one native reads. Run on every path that verifies or
+    // installs the current copy, never only the install path: a
+    // process death between the install rename and this delete
+    // leaves the stale copy for the next process's verified-match
+    // return, which used to skip this cleanup and strand it in
+    // filesDir (backed up/transferred) forever.
+    private fun deleteLegacySeedDb() {
+        runCatching { appCtx.filesDir.resolve(SEEDDB_ASSET).delete() }
+    }
+
     // One-time seed-db setup, safe under the overlapping IO jobs
     // that call it (sniff, preview and engine entry points race on
     // a freshly picked file): the lock serialises writers, the
@@ -1110,6 +1124,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
             val asset = appCtx.assets.open(SEEDDB_ASSET).use { it.readBytes() }
             if (target.exists() && runCatching { target.readBytes().contentEquals(asset) }.getOrDefault(false)) {
                 seedDbEnsured = true
+                // The verified copy stands; the pre-move home is
+                // still taken back here, as on the install path
+                // below (see deleteLegacySeedDb).
+                deleteLegacySeedDb()
                 return
             }
             val tmp = File(target.parentFile, SEEDDB_TMP_NAME)
@@ -1134,12 +1152,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 throw t
             }
             seedDbEnsured = true
-            // Take back the pre-move home: seeddb.bin used to live
-            // in filesDir, where cloud backup / device transfer
-            // would carry this vendored data appliance-to-appliance
-            // for as long as the stale copy sat there. The copy in
-            // noBackupFilesDir above is the one native reads.
-            runCatching { appCtx.filesDir.resolve(SEEDDB_ASSET).delete() }
+            deleteLegacySeedDb()
         }
     }
 
@@ -1608,6 +1621,11 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
     // input never qualifies: its extension is the container's, not
     // the ROM's.
     fun isNoOp(info: NdsInfo, inputExtension: String): Boolean {
+        // A DSiWare CIA never qualifies, whatever name it arrived
+        // under: renamed to the ROM's own extension (game.nds) the
+        // extension test below would pass, and the already-decrypted
+        // SRL inside still has to be extracted from its container.
+        if (info.isTwlCia) return false
         if (!info.alreadyDecrypted || extension != inputExtension.lowercase(Locale.ROOT)) {
             return false
         }
