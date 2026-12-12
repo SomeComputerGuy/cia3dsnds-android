@@ -734,16 +734,24 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val cancelledScanJob = archiveScanJob
         archiveScanJob?.cancel()
         archiveScanJob = null
+        // The batch prep (runningJob) captured this same session
+        // in startBatch and may still be extracting from it:
+        // resetRuntime below cancels it, and the close below must
+        // settle it too. Joining only the scan closed the session
+        // under the unwinding prep, which then failed on the
+        // deleted stage instead of settling as a clean cancel.
+        val cancelledPrepJob = runningJob
         // The pick's staged copy ends with the pick: a replaced
         // archive's stage is deleted here, not left for the next
         // scan's sweep. A session a job took was already dropped
         // at hand-off (that job closes it at its end), so this
         // closes only a session this pick still owned (its scan
         // or prep made it, but no job started); close is
-        // idempotent. The close settles the cancelled scan first
-        // and runs on IO: close() deletes staged files and closes
-        // held ZipFiles under the session the scan (or its retry,
-        // held in the same archiveScanJob field) is still reading,
+        // idempotent. The close settles the cancelled scan and
+        // batch prep first and runs on IO: close() deletes staged
+        // files and closes held ZipFiles under the session the
+        // scan (or its retry, held in the same archiveScanJob
+        // field) or the prep is still reading,
         // and file deletes must never sit on this calling thread.
         // The session reference drops synchronously below, so the
         // next pick creates a fresh one while this close runs.
@@ -753,6 +761,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             viewModelScope.launch {
                 withContext(NonCancellable + Dispatchers.IO) {
                     runCatching { cancelledScanJob?.join() }
+                    runCatching { cancelledPrepJob?.join() }
                     closingSession.close()
                 }
             }
@@ -2079,12 +2088,29 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         archiveScanning = true
         archiveEntryRefusalText = null
         // Held in archiveScanJob like the scan itself: a reset
-        // cancels the retry too, and a relaunch replaces it.
+        // cancels the retry too, and a relaunch replaces it --
+        // joining the replaced job first (below), so two retries
+        // never settle the same entry against the session at
+        // once.
+        val previousJob = archiveScanJob
         archiveScanJob?.cancel()
         val session = archiveSessionOrCreate()
         var retryJob: Job? = null
         retryJob = viewModelScope.launch {
             try {
+                // Join the job this retry replaced (the scan or an
+                // earlier retry) before touching the session: its
+                // settle may still be staging the entry, and two
+                // settles copying the same pipe archive at once
+                // waste a full copy and can refuse on space.
+                // NonCancellable, as the session close's join: a
+                // further relaunch cancels this job, and the join
+                // must still land so the chain settles one at a
+                // time rather than jumping ahead of a predecessor
+                // whose cancelled settle is still unwinding.
+                if (previousJob != null) {
+                    withContext(NonCancellable) { previousJob.join() }
+                }
                 val settled = withContext(Dispatchers.IO) {
                     settleArchiveEntryVerdictDetailed(appContext, archiveUri, pickedArchiveName, entry, session)
                 }
@@ -4304,8 +4330,14 @@ internal fun PreviewCard(
                     Spacer(Modifier.width(12.dp))
                 }
                 Column(modifier = Modifier.weight(1f)) {
+                    // Display only: a title/subtitle/badge can carry
+                    // a provider or entry name, and a crafted name's
+                    // bidi/C1 controls would reorder the tile
+                    // visually (a VIEW sender controls its names).
+                    // panelLine masks the panel-control set, as the
+                    // log does; clean strings pass through unchanged.
                     Text(
-                        text = title,
+                        text = panelLine(title),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 2,
@@ -4313,7 +4345,7 @@ internal fun PreviewCard(
                     )
                     if (subtitle.isNotEmpty()) {
                         Text(
-                            text = subtitle,
+                            text = panelLine(subtitle),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = subtitleMaxLines,
@@ -4322,7 +4354,7 @@ internal fun PreviewCard(
                     }
                     if (badge != null) {
                         Text(
-                            text = badge,
+                            text = panelLine(badge),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.tertiary,
                             maxLines = 1,

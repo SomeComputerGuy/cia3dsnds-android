@@ -93,6 +93,7 @@ import io.github.cia3ds.util.RefusalKind
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.buildBundleMetadata
+import io.github.cia3ds.util.panelLine
 import io.github.cia3ds.util.bundleEntryName
 import io.github.cia3ds.util.bundleVerdict
 import io.github.cia3ds.util.chooseKinds
@@ -2438,12 +2439,14 @@ private fun PackEntryRow(
             // while the extension stays pinned beside it, so the
             // name's distinguishing tail (the part after the game
             // name) stays readable and the extension is always
-            // visible however long the game name runs.
+            // visible however long the game name runs. panelLine
+            // masks a crafted bundle name's bidi/C1 controls,
+            // which would otherwise reorder the row visually.
             Row(verticalAlignment = Alignment.Top) {
                 val dot = entry.name.lastIndexOf('.')
                 val hasExt = dot > 0 && dot > entry.name.lastIndexOf('/')
                 Text(
-                    text = if (hasExt) entry.name.substring(0, dot) else entry.name,
+                    text = panelLine(if (hasExt) entry.name.substring(0, dot) else entry.name),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 2,
@@ -2452,7 +2455,7 @@ private fun PackEntryRow(
                 )
                 if (hasExt) {
                     Text(
-                        text = entry.name.substring(dot),
+                        text = panelLine(entry.name.substring(dot)),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
