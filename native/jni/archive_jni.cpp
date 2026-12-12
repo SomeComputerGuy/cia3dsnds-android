@@ -13,7 +13,10 @@
  * as byte arrays (never NewStringUTF on archive bytes); error text
  * is made plain ASCII for the log. Exceptions from callback
  * methods become CANCELLED/IO_ERROR and are cleared, so the call
- * site sees a result, never a stray throw. A null callback (the
+ * site sees a result, never a stray throw. A C++ exception out of
+ * the core (a bad_alloc from its entry vectors or name copies on a
+ * crafted archive) is caught the same way: an exception escaping
+ * a JNI entry point aborts the process. A null callback (the
  * Kotlin declarations are non-null, but JNI can be reached without
  * Kotlin) answers IO_ERROR without touching the archive. */
 
@@ -372,7 +375,13 @@ Java_io_github_cia3ds_jni_ArchiveNative_nativeScan(
     limits.maxRetainedNameBytes = limit_or_zero(maxRetainedNameBytes);
     ArchiveScanOutcome outcome;
     if (resolve_callbacks(env, callback, cb)) {
-        outcome = archive_scan_fd((int)fd, cb, limits);
+        try {
+            outcome = archive_scan_fd((int)fd, cb, limits);
+        } catch (...) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            outcome = ArchiveScanOutcome();
+            outcome.status = ArchiveStatus::IO_ERROR;
+        }
         if (apply_callback_failure(cb, outcome.status, outcome.message)) {
             outcome.entries.clear();
         }
@@ -386,7 +395,8 @@ Java_io_github_cia3ds_jni_ArchiveNative_nativeScan(
 extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_ArchiveNative_nativeExtract(
     JNIEnv *env, jclass, jint fd, jint entryIndex, jlong expectedSize,
-    jint outFd, jobject callback, jlong maxEntries, jlong maxEntryBytes) {
+    jint outFd, jobject callback, jlong maxEntries, jlong maxEntryBytes,
+    jlong maxBytes) {
     JniCallbacks cb;
     ArchiveLimits limits;
     limits.maxEntries = (int64_t)limit_or_zero(maxEntries);
@@ -395,9 +405,17 @@ Java_io_github_cia3ds_jni_ArchiveNative_nativeExtract(
     limits.maxRetainedNameBytes = 0;
     ArchiveExtractOutcome outcome;
     if (resolve_callbacks(env, callback, cb)) {
-        outcome = archive_extract_fd(
-            (int)fd, (int)entryIndex, (int64_t)expectedSize, (int)outFd, cb,
-            limits);
+        try {
+            /* maxBytes crosses signed: < 0 extracts whole, >= 0
+             * caps the copy at that bounded head. */
+            outcome = archive_extract_fd(
+                (int)fd, (int)entryIndex, (int64_t)expectedSize, (int)outFd, cb,
+                limits, (int64_t)maxBytes);
+        } catch (...) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            outcome = ArchiveExtractOutcome();
+            outcome.status = ArchiveStatus::IO_ERROR;
+        }
         apply_callback_failure(cb, outcome.status, outcome.message);
     } else {
         if (env->ExceptionCheck()) env->ExceptionClear();

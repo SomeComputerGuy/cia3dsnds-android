@@ -104,8 +104,12 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                                    const ArchiveLimits &limits);
 
 /* Writes entry entryIndex (position among regular-file entries) to
- * outFd, enforcing expectedSize when >= 0. */
+ * outFd, enforcing expectedSize when >= 0. maxOutputBytes >= 0 caps
+ * the bytes written: the copy stops there and returns OK with the
+ * bounded head (the expected/declared equality checks are skipped,
+ * as at a zip head stop); < 0 writes the whole entry. */
 ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex,
                                          int64_t expectedSize, int outFd,
                                          ArchiveCallbacks &cb,
-                                         const ArchiveLimits &limits);
+                                         const ArchiveLimits &limits,
+                                         int64_t maxOutputBytes);

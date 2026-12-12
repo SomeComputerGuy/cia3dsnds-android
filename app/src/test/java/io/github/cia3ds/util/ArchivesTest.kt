@@ -159,6 +159,42 @@ class ArchivesTest {
     }
 
     @Test
+    fun containerMultiVolumeNamesRefuseByNameBareOnesDoNot() {
+        // The scan's upfront refusal is container-named volumes
+        // only: a bare ".r00" / ".z01" reaches the head-bytes magic
+        // gate, so a tar/7z merely renamed with a bare suffix is
+        // not refused unread (isMultiVolumeArchiveName above still
+        // classifies both spellings as archive picks).
+        val containers = listOf(
+            "game.part1.rar", "game.part12.rar", "game.7z.001",
+            "game.zip.001", "game.tar.001", "game.rar.001", "GAME.PART2.RAR",
+        )
+        containers.forEach { name ->
+            assertTrue(name, name.isContainerMultiVolumeArchiveName())
+        }
+        // Bare volumes and plain containers are not refused by name.
+        assertFalse("game.r00".isContainerMultiVolumeArchiveName())
+        assertFalse("game.z01".isContainerMultiVolumeArchiveName())
+        assertFalse("game.zip".isContainerMultiVolumeArchiveName())
+        assertFalse("game.rar".isContainerMultiVolumeArchiveName())
+        assertFalse("game.7z".isContainerMultiVolumeArchiveName())
+    }
+
+    @Test
+    fun spannedZipHeadPicksNoReaderWhateverTheName() {
+        val spanned = head(0x50, 0x4B, 0x07, 0x08)
+        assertTrue(isSpannedZipHead(spanned))
+        assertFalse(isSpannedZipHead(head(0x50, 0x4B, 0x03, 0x04)))
+        assertFalse(isSpannedZipHead(head(0x50, 0x4B)))
+        // No reader is picked for a lone first segment -- in
+        // particular a ".zip" name no longer selects the zip
+        // reader (scanArchive refuses it MultiVolume by the head).
+        assertNull(detectArchiveKind(spanned, "game.zip"))
+        assertNull(detectArchiveKind(spanned, "game.bin"))
+        assertNull(detectArchiveKind(spanned, null))
+    }
+
+    @Test
     fun bareZ64IsAnN64RomNotAMultiVolumeArchive() {
         // ".z64" is the N64 ROM extension: by name alone it is an
         // ordinary unsupported file (never a multi-volume archive
@@ -398,7 +434,12 @@ class ArchivesTest {
         assertTrue(bareVolumeMagicMatches(rarHead, "game.r00"))
         assertTrue(bareVolumeMagicMatches(splitZipHead, "game.z01"))
         assertTrue(bareVolumeMagicMatches(localZipHead, "game.z64"))
+        assertTrue(bareVolumeMagicMatches(head(0x50, 0x4B, 0x05, 0x06), "game.z01"))
         assertFalse(bareVolumeMagicMatches(n64Head, "mario.z64"))
+        // A bare 2-byte "PK" is no longer enough: the zip magic is
+        // the full 4-byte signatures above.
+        assertFalse(bareVolumeMagicMatches(head(0x50, 0x4B), "game.z01"))
+        assertFalse(bareVolumeMagicMatches(head(0x50, 0x4B, 0x03), "game.z01"))
         // The other family's magic does not confirm a bare name.
         assertFalse(bareVolumeMagicMatches(rarHead, "game.z01"))
         assertFalse(bareVolumeMagicMatches(splitZipHead, "game.r00"))

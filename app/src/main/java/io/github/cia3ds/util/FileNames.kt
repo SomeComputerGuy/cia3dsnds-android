@@ -85,9 +85,11 @@ fun String.isArchiveName(): Boolean {
 // True when the name says the file is one volume of a multi-part
 // archive (".part1.rar", ".r00", ".7z.001", ".zip.001", ".z01"): the
 // picker hands over one document per pick, so a volume on its own
-// can never be read whole -- such a pick is refused as multi-volume
-// before any scan runs (see Archives.scanArchive). The bare ".rNN" /
-// ".zNN" spellings follow the RAR and ZIP volume schemes, with one
+// can never be read whole. A container-named volume is refused as
+// multi-volume before any scan runs (see Archives.scanArchive and
+// isContainerMultiVolumeArchiveName below); a bare ".rNN" / ".zNN"
+// name reaches the scan's head-bytes magic gate first. The bare
+// spellings follow the RAR and ZIP volume schemes, with one
 // exception: ".z64" is the N64 ROM extension, not ZIP volume 64, so
 // a bare ".z64" name is an ordinary non-game file here (the scan
 // still refuses a bare volume whose head bytes carry its family's
@@ -100,6 +102,24 @@ private val MULTI_VOLUME_SUFFIX = Regex(
 fun String.isMultiVolumeArchiveName(): Boolean {
     val leaf = substringAfterLast('/').substringAfterLast('\\')
     return MULTI_VOLUME_SUFFIX.findAll(leaf).any { it.range.last == leaf.length - 1 }
+}
+
+// True when the name says the file is one volume of a multi-part
+// archive under a NAMED container (".part1.rar", ".7z.001",
+// ".zip.001", ".tar.001", ".rar.001"): the volumes the scan refuses
+// by name alone, before reading anything (see Archives.scanArchive).
+// A bare ".rNN" / ".zNN" name is not here: alone it is ambiguous
+// ("game.r00" can be a renamed tar), so the scan lets it reach the
+// head-bytes magic gate and refuses it only when its bytes confirm
+// the family (Archives.bareVolumeMagicMatches).
+private val CONTAINER_MULTI_VOLUME_SUFFIX = Regex(
+    """\.part\d+\.rar|\.(?:7z|zip|tar|rar)\.\d{3}""",
+    RegexOption.IGNORE_CASE,
+)
+
+fun String.isContainerMultiVolumeArchiveName(): Boolean {
+    val leaf = substringAfterLast('/').substringAfterLast('\\')
+    return CONTAINER_MULTI_VOLUME_SUFFIX.findAll(leaf).any { it.range.last == leaf.length - 1 }
 }
 
 // The bare RAR/ZIP volume suffixes (".r00", ".z01", ".z64") with no
@@ -272,7 +292,8 @@ fun classifyPickedName(name: String?): PickFileKind = when {
     name.isSupportedInputName() -> PickFileKind.Supported
     // A multi-volume suffix (.r00, .7z.001) names no container on
     // its own, but it is still an archive pick: it lands here so
-    // the archive scan refuses it as multi-volume before reading.
+    // the archive scan refuses it as multi-volume (by name for a
+    // container-named volume, by head-bytes magic for a bare one).
     name.isArchiveName() || name.isMultiVolumeArchiveName() -> PickFileKind.Archive
     else -> PickFileKind.Unsupported
 }
