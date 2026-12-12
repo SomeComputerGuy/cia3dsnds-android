@@ -1136,6 +1136,20 @@ class DecryptionService : Service() {
                     results += BatchResult(item.displayName, r, currentMetadata)
                     completedCount.incrementAndGet()
                     LogStream.append("== batch item ${index + 1} result: $r ==")
+                    // A Cancelled result settles on the cancel path
+                    // below, never on the finished path: cancel()
+                    // sets the native cancel flag before it cancels
+                    // this job, so the engine can report Cancelled
+                    // (rc 13) while ensureActive() still passes --
+                    // and on the last item the loop would then reach
+                    // settleDone, publishing Done with summary counts
+                    // (finish and the done notification count only
+                    // ok/skipped/failed) summing below the item
+                    // total. Throwing here lands in the
+                    // CancellationException catch with this item's
+                    // result recorded (its output already taken back
+                    // above) and every unreached item unfinished.
+                    if (r is DecryptResult.Cancelled) throw CancellationException()
                     ensureActive()
                 }
                 settleDone(batchLog, results.toList())
@@ -1247,6 +1261,18 @@ class DecryptionService : Service() {
             // field, the state or the foreground that this handler
             // is still settling.
             if (batchJob === job) {
+                // The pick's staged session this job took over when
+                // it started (Started: the caller dropped its own
+                // reference), derived from the items here because a
+                // job cancelled before its body ran never adopted it
+                // into the body's stagedSession -- so the body's
+                // finally-close cannot be relied on. close() is
+                // idempotent (a closed session's second close is a
+                // no-op), so closing it here on paths where the body
+                // already closed it is harmless.
+                val backstopStagedSession = items.firstNotNullOfOrNull { item ->
+                    (item.source as? BatchSource.ArchiveEntry)?.session
+                }
                 // The log itself already sits in this job's
                 // BatchLog (read by cursor into the UI mirror);
                 // Cancelled carries the total, isBatch, the cancel
@@ -1279,6 +1305,12 @@ class DecryptionService : Service() {
                                     .forEach { deleteOutput(it) }
                             }
                         } finally {
+                            // The staged archive copy ends here too:
+                            // the body never ran (or never reached its
+                            // finally), so this backstop is the only
+                            // close it gets -- otherwise gigabytes
+                            // sit in cache until a later sweep.
+                            backstopStagedSession?.close()
                             _state.value = BatchState.Cancelled(
                                 running.total, running.isBatch, cancelReason,
                                 emptyList(),
@@ -1289,6 +1321,7 @@ class DecryptionService : Service() {
                         }
                     }
                 } else {
+                    backstopStagedSession?.close()
                     batchJob = null
                 }
             }
