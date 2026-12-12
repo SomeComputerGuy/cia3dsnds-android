@@ -36,6 +36,7 @@ import io.github.cia3ds.util.inputExtensionOf
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.spaceChargeBytes
 import io.github.cia3ds.util.spaceFlagsForVerdict
+import io.github.cia3ds.util.wiiuChargedDestBytes
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -334,7 +335,7 @@ class DecryptionService : Service() {
                     // the pre-extract, pre-sniff and post-sniff checks
                     // alike: log lines recorded, Failure built.
                     fun lowSpaceFailure(needed: Long, available: Long): DecryptResult {
-                        val err = lowSpaceLogLine(item.inputSizeBytes, needed, available)
+                        val err = spaceLogLine(item.inputSizeBytes, needed, available, failed = true)
                         android.util.Log.e(TAG, err)
                         addLog("ERR: $err")
                         LogStream.append("ERR: $err")
@@ -387,6 +388,34 @@ class DecryptionService : Service() {
                             ?: resolveSpaceVolumes(this@DecryptionService, item.output)
                                 .also { spaceVolumes = it }
                         return volumes.checkFreeSpace(cacheNeededBytes, destNeededBytes)
+                    }
+
+                    // The one outcome logging for a passed or
+                    // unknown preflight, shared by the Wii U branch
+                    // and the generic post-sniff check: Ok logs its
+                    // line at info, Unknown at warn. Low is the
+                    // caller's lowSpaceFailure, which logs its own
+                    // line -- never reworded from this one's text.
+                    fun logSpaceOutcome(space: SpaceCheckResult) {
+                        when (space) {
+                            is SpaceCheckResult.Ok -> {
+                                val msg = spaceLogLine(
+                                    item.inputSizeBytes, space.needed, space.available,
+                                    failed = false,
+                                )
+                                android.util.Log.i(TAG, msg)
+                                addLog(msg)
+                                LogStream.append(msg)
+                            }
+                            SpaceCheckResult.Unknown -> {
+                                val msg =
+                                    "space preflight unknown: inputBytes=${item.inputSizeBytes}"
+                                android.util.Log.w(TAG, msg)
+                                addLog(msg)
+                                LogStream.append(msg)
+                            }
+                            is SpaceCheckResult.Low -> Unit
+                        }
                     }
 
                     var tempFile: java.io.File? = null
@@ -540,29 +569,17 @@ class DecryptionService : Service() {
                         // other engine's.
                         val wiiuOp = item.wiiuOp
                         if (wiiuOp != null) {
-                            val destBytes = item.wiiuOutputBytes
-                                .takeIf { it > 0L } ?: item.inputSizeBytes
-                            when (val space = checkSpace(0L, destBytes)) {
-                                is SpaceCheckResult.Low -> return lowSpaceFailure(
-                                    space.needed,
-                                    space.available,
-                                )
-                                is SpaceCheckResult.Ok -> {
-                                    val msg = lowSpaceLogLine(
-                                        item.inputSizeBytes, space.needed, space.available,
-                                    ).replace("failed", "ok")
-                                    android.util.Log.i(TAG, msg)
-                                    addLog(msg)
-                                    LogStream.append(msg)
-                                }
-                                SpaceCheckResult.Unknown -> {
-                                    val msg =
-                                        "space preflight unknown: inputBytes=${item.inputSizeBytes}"
-                                    android.util.Log.w(TAG, msg)
-                                    addLog(msg)
-                                    LogStream.append(msg)
-                                }
+                            // A zero estimate charges the input-size
+                            // fallback, the same charge the UI's
+                            // preflight applied (wiiuChargedDestBytes).
+                            val destBytes = wiiuChargedDestBytes(
+                                item.wiiuOutputBytes, item.inputSizeBytes,
+                            )
+                            val space = checkSpace(0L, destBytes)
+                            if (space is SpaceCheckResult.Low) {
+                                return lowSpaceFailure(space.needed, space.available)
                             }
+                            logSpaceOutcome(space)
                             return try {
                                 val candidates = WiiuKeyStore
                                     .get(this@DecryptionService).candidates()
@@ -701,18 +718,8 @@ class DecryptionService : Service() {
                                 preSniffCharge == (cacheBytes to destBytes)
                             } ?: checkSpace(cacheBytes, destBytes)) {
                             is SpaceCheckResult.Low -> lowSpaceFailure(space.needed, space.available)
-                            is SpaceCheckResult.Ok -> {
-                                val msg = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available).replace("failed", "ok")
-                                android.util.Log.i(TAG, msg)
-                                addLog(msg)
-                                LogStream.append(msg)
-                                runEngineCancellable()
-                            }
-                            SpaceCheckResult.Unknown -> {
-                                val msg = "space preflight unknown: inputBytes=${item.inputSizeBytes}"
-                                android.util.Log.w(TAG, msg)
-                                addLog(msg)
-                                LogStream.append(msg)
+                            else -> {
+                                logSpaceOutcome(space)
                                 runEngineCancellable()
                             }
                         }
@@ -1115,8 +1122,13 @@ sealed interface BatchState {
     ) : BatchState
 }
 
-private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes: Long): String =
-    "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
+private fun spaceLogLine(
+    inputBytes: Long,
+    neededBytes: Long,
+    availableBytes: Long,
+    failed: Boolean,
+): String =
+    "space preflight ${if (failed) "failed" else "ok"}: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
 
 private const val MAX_PER_FILE_LOG = 50000
 // Bounds a leaked wake lock; job completion releases it long

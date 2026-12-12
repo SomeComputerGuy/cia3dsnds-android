@@ -29,7 +29,7 @@ fun String.isCiaName(): Boolean {
 
 // Wii U disc image names. A Wii U image is a single-file input only:
 // a multi-pick or a zip lists it as skipped (see multiPickSplit and
-// the zip scan's split in DecryptScreen) instead of batching it.
+// the zip scan's own split in scanSettledZip) instead of batching it.
 fun String.isWiiuImageName(): Boolean {
     val lower = substringAfterLast('/').lowercase(Locale.ROOT)
     return lower.endsWith(".wud") || lower.endsWith(".wux")

@@ -927,20 +927,79 @@ enum class WiiuOp(val code: Int, val extension: String) {
 }
 
 // The result of Cia3ds.wiiuProbe: a settled probe (whose info.state
-// says how far key matching got: notwiiu, nodisckey, notitlekey,
-// ready, or corrupt), or a probe that could not settle at all.
+// says how far key matching got), or a probe that could not settle
+// at all.
 sealed interface WiiuProbe {
     data class Failed(val reason: String) : WiiuProbe
     data class Parsed(val info: WiiuInfo) : WiiuProbe
 }
 
+// The disc image's container (native "container=wud|wux"); Unknown
+// when the probe found no Wii U image, so the empty native value
+// never reaches callers as a format guess.
+enum class WiiuContainer {
+    Wud,
+    Wux,
+    Unknown;
+
+    companion object {
+        fun fromNative(s: String?): WiiuContainer = when (s) {
+            "wud" -> Wud
+            "wux" -> Wux
+            else -> Unknown
+        }
+    }
+}
+
+// How far a settled probe got (native "state=..."): NotWiiu found
+// no disc image, NoDiscKey/NoTitleKey settled the disc but matched
+// no key at that tier, Ready matched every key it needs, Corrupt
+// settled a disc whose structure failed past tier 0. Unknown covers
+// a native value this build does not know: callers treat it as
+// settled-but-not-ready, never as ready or corrupt.
+enum class WiiuProbeState {
+    NotWiiu,
+    NoDiscKey,
+    NoTitleKey,
+    Ready,
+    Corrupt,
+    Unknown;
+
+    companion object {
+        fun fromNative(s: String?): WiiuProbeState = when (s) {
+            "notwiiu" -> NotWiiu
+            "nodisckey" -> NoDiscKey
+            "notitlekey" -> NoTitleKey
+            "ready" -> Ready
+            "corrupt" -> Corrupt
+            else -> Unknown
+        }
+    }
+}
+
+// Where a title's key came from (native "title.<i>.keySource=..."):
+// TitleKey is a TID-matched candidate used directly, Common a
+// candidate unwrapping the ticket, None no match. An unrecognized
+// native value is None, so it can never be recorded as a match.
+enum class WiiuKeySource {
+    TitleKey,
+    Common,
+    None;
+
+    companion object {
+        fun fromNative(s: String?): WiiuKeySource = when (s) {
+            "titlekey" -> TitleKey
+            "common" -> Common
+            else -> None
+        }
+    }
+}
+
 data class WiiuTitle(
     val titleId: String = "",
     val version: Int = 0,
-    // "titlekey" (a TID-matched candidate used directly), "common"
-    // (a candidate unwrapping the ticket), or "none"; keyIndex is
-    // the matched candidate, -1 when keySource is "none".
-    val keySource: String = "none",
+    // keyIndex is the matched candidate, -1 when keySource is None.
+    val keySource: WiiuKeySource = WiiuKeySource.None,
     val keyIndex: Int = -1,
     val name: String = "",
     val shortName: String = "",
@@ -950,13 +1009,13 @@ data class WiiuTitle(
 )
 
 data class WiiuInfo(
-    val container: String = "",
+    val container: WiiuContainer = WiiuContainer.Unknown,
     val fileSize: Long = 0,
     val imageSize: Long = 0,
     val sectorSize: Int = 0,
     val productCode: String = "",
     val regionHint: String = "",
-    val state: String = "",
+    val state: WiiuProbeState = WiiuProbeState.Unknown,
     val discKeyIndex: Int = -1,
     val partitions: List<String> = emptyList(),
     val titles: List<WiiuTitle> = emptyList(),
@@ -965,8 +1024,8 @@ data class WiiuInfo(
     // only); decoding it is the caller's job.
     val iconBytes: ByteArray? = null,
 ) {
-    val isWiiu: Boolean get() = container.isNotEmpty()
-    val ready: Boolean get() = state == "ready"
+    val isWiiu: Boolean get() = container != WiiuContainer.Unknown
+    val ready: Boolean get() = state == WiiuProbeState.Ready
 
     companion object {
         fun fromNative(raw: String?, iconBytes: ByteArray? = null): WiiuInfo? {
@@ -985,7 +1044,7 @@ data class WiiuInfo(
                 titles += WiiuTitle(
                     titleId = titleId,
                     version = kv["title.$i.version"]?.toIntOrNull() ?: 0,
-                    keySource = kv["title.$i.keySource"] ?: "none",
+                    keySource = WiiuKeySource.fromNative(kv["title.$i.keySource"]),
                     keyIndex = kv["title.$i.keyIndex"]?.toIntOrNull() ?: -1,
                     name = kv["title.$i.name"] ?: "",
                     shortName = kv["title.$i.shortName"] ?: "",
@@ -996,13 +1055,13 @@ data class WiiuInfo(
                 i++
             }
             return WiiuInfo(
-                container = kv["container"] ?: "",
+                container = WiiuContainer.fromNative(kv["container"]),
                 fileSize = kv["fileSize"]?.toLongOrNull() ?: 0,
                 imageSize = kv["imageSize"]?.toLongOrNull() ?: 0,
                 sectorSize = kv["sectorSize"]?.toIntOrNull() ?: 0,
                 productCode = kv["productCode"] ?: "",
                 regionHint = kv["regionHint"] ?: "",
-                state = state,
+                state = WiiuProbeState.fromNative(state),
                 discKeyIndex = kv["discKeyIndex"]?.toIntOrNull() ?: -1,
                 partitions = kv["partitions"]
                     ?.split(',')?.filter { it.isNotEmpty() } ?: emptyList(),

@@ -99,6 +99,16 @@ fun wiiuSpaceDestBytes(op: WiiuOp, dataBytes: Long, imageSizeBytes: Long): Long 
         WiiuOp.Wux, WiiuOp.Wud -> imageSizeBytes.coerceAtLeast(0L)
     }
 
+// The charge both Wii U space checks actually gate on, from an
+// estimate: a zero estimate (no settled probe sizes, or a probe that
+// reported none) means "unknown", charged as the picked file's own
+// size -- the same fallback the service has always applied -- so the
+// UI preflight and the service preflight never charge two different
+// amounts for one job, and a zero estimate can never sail through
+// checkFreeSpace(0, 0) silently.
+fun wiiuChargedDestBytes(estimateBytes: Long, inputSizeBytes: Long): Long =
+    if (estimateBytes > 0L) estimateBytes else inputSizeBytes.coerceAtLeast(0L)
+
 // The one per-volume charge, beside the total it splits: returns
 // the (cacheBytes, destinationBytes) pair SpaceVolumes gates on.
 // The destination side is one input-sized output file -- a trimmed
