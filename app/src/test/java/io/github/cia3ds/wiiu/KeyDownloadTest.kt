@@ -18,9 +18,10 @@ class KeyDownloadTest {
 
     // A fake HttpsURLConnection: canned status, headers and body,
     // recording the request headers the downloader sets. Basic
-    // auth is not exercised here (it goes through android.util.
-    // Base64, which a plain JVM test cannot run); Bearer covers
-    // the credential-carrying paths, including redirect stripping.
+    // auth goes through the injected encoder seam (production
+    // encodes with android.util.Base64, which a plain JVM test
+    // cannot run; the test encoder is java.util.Base64, an
+    // independent oracle for the same bytes).
     private class FakeConnection(
         url: URL,
         private val code: Int,
@@ -79,10 +80,14 @@ class KeyDownloadTest {
     @Test
     fun httpUrlIsRefusedBeforeAnyConnection() = runBlocking {
         var opened = false
-        val result = downloadKeyText("http://example.test/keys.txt", UrlAuth.None) {
-            opened = true
-            throw AssertionError("must not connect")
-        }
+        val result = downloadKeyText(
+            "http://example.test/keys.txt",
+            UrlAuth.None,
+            openConnection = {
+                opened = true
+                throw AssertionError("must not connect")
+            },
+        )
         assertFalse(opened)
         assertEquals("only https URLs can be used", result.exceptionOrNull()?.message)
     }
@@ -131,6 +136,47 @@ class KeyDownloadTest {
         )
         assertEquals("ok\n", result.getOrThrow())
         assertEquals("Bearer secret-token", second.requestHeaders["Authorization"])
+    }
+
+    @Test
+    fun httpsToHttpRedirectIsRefusedEvenToTheSameHost() = runBlocking {
+        val seen = mutableListOf<FakeConnection>()
+        val first = FakeConnection(
+            URL("https://first.test/keys.txt"),
+            code = 302,
+            location = "http://first.test/keys.txt",
+        )
+        val result = downloadKeyText(
+            "https://first.test/keys.txt",
+            UrlAuth.Bearer("secret-token"),
+            opener(seen, first),
+        )
+        assertEquals("only https URLs can be used", result.exceptionOrNull()?.message)
+        // Refused before any second connection: credentials never
+        // had the chance to travel to the http URL.
+        assertEquals(1, seen.size)
+        assertEquals("Bearer secret-token", first.requestHeaders["Authorization"])
+    }
+
+    @Test
+    fun basicAuthHeaderIsBase64OfUserColonPassword() = runBlocking {
+        val only = FakeConnection(
+            URL("https://first.test/keys.txt"),
+            code = 200,
+            body = "ok\n".toByteArray(Charsets.UTF_8),
+        )
+        val result = downloadKeyText(
+            "https://first.test/keys.txt",
+            UrlAuth.Basic("user", "p@ss"),
+            opener(mutableListOf(), only),
+            encodeBasic = { credentials ->
+                java.util.Base64.getEncoder().encodeToString(credentials)
+            },
+        )
+        assertEquals("ok\n", result.getOrThrow())
+        val expected = java.util.Base64.getEncoder()
+            .encodeToString("user:p@ss".toByteArray(Charsets.UTF_8))
+        assertEquals("Basic $expected", only.requestHeaders["Authorization"])
     }
 
     @Test

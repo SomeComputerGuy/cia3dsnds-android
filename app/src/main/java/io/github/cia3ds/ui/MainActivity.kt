@@ -83,7 +83,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.InputStream
 import java.io.PushbackInputStream
+import java.util.zip.GZIPInputStream
 
 val LocalIncomingUri = compositionLocalOf<MutableState<Uri?>> {
     error("LocalIncomingUri not provided")
@@ -260,29 +262,31 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     // stored: a file past a vault cap, a damaged archive, an
     // otp.bin lookalike or a read failure stops the whole batch
     // with nothing stored, so a multi-select never lands half of
-    // itself. The common key a ticket needs is fetched once as a
-    // copy and wiped when the batch is read.
+    // itself. The common key a ticket needs is fetched lazily —
+    // only a picked ticket (loose, or inside a package) asks for
+    // it, once per batch — as a copy wiped when the batch is read,
+    // so a plain keys.txt batch never touches the store for it.
     fun importKeyFiles(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            val commonKey = try {
-                withContext(Dispatchers.IO) { store.commonKey() }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                showMessage(appContext.getString(R.string.wiiu_store_failed), isError = true)
-                return@launch
-            }
+            var fetchedCommonKey: ByteArray? = null
+            var commonKeyFetched = false
             val read = try {
                 withContext(Dispatchers.IO) {
-                    readKeyFiles(appContext, uris, commonKey)
+                    readKeyFiles(appContext, uris) {
+                        if (!commonKeyFetched) {
+                            commonKeyFetched = true
+                            fetchedCommonKey = store.commonKey()
+                        }
+                        fetchedCommonKey
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 KeyFilesRead.ReadFailed
             } finally {
-                commonKey?.fill(0)
+                fetchedCommonKey?.fill(0)
             }
             when (read) {
                 is KeyFilesRead.Success -> {
@@ -544,11 +548,15 @@ private const val MAX_KEY_FILE_BYTES = 1024 * 1024
 // anything else - exactly as before (text keys under the 1 MiB cap,
 // a 16-byte binary key, the otp.bin lookalike). Vault results merge
 // into the same batch; the first failure ends the read and the
-// caller stores nothing.
-private fun readKeyFiles(
+// caller stores nothing. A gzip file whose decompressed stream is
+// not a tar, and a '[' file that does not parse as JSON, fall back
+// to that text treatment instead of failing the batch: the sniff
+// claims formats by their first bytes, and text can share them.
+// `commonKey` is asked for only when a ticket actually needs it.
+private suspend fun readKeyFiles(
     ctx: Context,
     uris: List<Uri>,
-    commonKey: ByteArray?,
+    commonKey: suspend () -> ByteArray?,
 ): KeyFilesRead {
     val items = ArrayList<SourcedKey>()
     var ignoredLines = 0
@@ -561,6 +569,67 @@ private fun readKeyFiles(
         ignoredEntries += result.ignoredEntries
         skippedPersonalized += result.skippedPersonalized
         skippedNeedsCommonKey += result.skippedNeedsCommonKey
+    }
+
+    // The text treatment, for the unclaimed branch and for the two
+    // fallbacks above: parses the bytes, merges any keys, and
+    // returns the failure to stop the batch with, or null.
+    fun textKeys(bytes: ByteArray, source: String): KeyFilesRead? {
+        val parsed = WiiuKeyParser.parseFile(bytes, source)
+        if (parsed.looksLikeOtp) {
+            return KeyFilesRead.LooksLikeOtp
+        }
+        ignoredLines += parsed.ignoredLines
+        parsed.keys.mapTo(items) { SourcedKey(it, source) }
+        return null
+    }
+
+    // A gzip file: a package when its decompressed stream starts
+    // with a tar header (or an empty tar's zero block), parsed as
+    // one; anything else is a gzipped text key file and takes the
+    // text treatment on the decompressed bytes. A stream that is
+    // not gzip at all behind the magic is Corrupt, as a package
+    // claimed by content failing to decompress always was.
+    suspend fun readGzipped(
+        raw: InputStream,
+        commonKey: suspend () -> ByteArray?,
+        source: String,
+    ): KeyFilesRead? {
+        val gunzipped = try {
+            GZIPInputStream(raw)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw VaultImportException(VaultImportError.Corrupt)
+        }
+        val pushed = PushbackInputStream(gunzipped, 512)
+        val head = ByteArray(512)
+        var headRead = 0
+        try {
+            while (headRead < head.size) {
+                val n = pushed.read(head, headRead, head.size - headRead)
+                if (n < 0) break
+                headRead += n
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw VaultImportException(VaultImportError.Corrupt)
+        }
+        pushed.unread(head, 0, headRead)
+        val isPackage = headRead == head.size &&
+            (WiiuVaultParser.isTarHeader(head) ||
+                head.all { it == 0.toByte() })
+        if (isPackage) {
+            merge(WiiuVaultParser.parseArchive(pushed, gzipped = false, commonKey), source)
+            return null
+        }
+        val bytes = try {
+            pushed.readBytesCapped(MAX_KEY_FILE_BYTES)
+        } catch (e: StreamTooLargeException) {
+            return KeyFilesRead.TextTooLarge
+        }
+        return textKeys(bytes, source)
     }
 
     for (uri in uris) {
@@ -590,8 +659,10 @@ private fun readKeyFiles(
             peek.unread(header, 0, read)
             try {
                 when (WiiuVaultParser.sniff(header, read)) {
-                    VaultKind.GzipTar ->
-                        merge(WiiuVaultParser.parseArchive(peek, gzipped = true, commonKey), name)
+                    VaultKind.GzipTar -> {
+                        val failure = readGzipped(peek, commonKey, name)
+                        if (failure != null) return@use failure
+                    }
                     VaultKind.Tar ->
                         merge(WiiuVaultParser.parseArchive(peek, gzipped = false, commonKey), name)
                     VaultKind.Json -> {
@@ -605,6 +676,18 @@ private fun readKeyFiles(
                                 WiiuVaultParser.parseJson(bytes.toString(Charsets.UTF_8)),
                                 name,
                             )
+                        } catch (e: VaultImportException) {
+                            // Claimed as JSON by its first bytes but
+                            // does not parse as one: fall back to the
+                            // text parser on the same bytes (within
+                            // the text cap), never a hard failure.
+                            if (e.error != VaultImportError.Corrupt ||
+                                bytes.size > MAX_KEY_FILE_BYTES
+                            ) {
+                                throw e
+                            }
+                            val failure = textKeys(bytes, name)
+                            if (failure != null) return@use failure
                         } finally {
                             bytes.fill(0)
                         }
@@ -616,7 +699,7 @@ private fun readKeyFiles(
                             return@use KeyFilesRead.TooLarge
                         }
                         try {
-                            merge(WiiuVaultParser.parseTicket(bytes, commonKey), name)
+                            merge(WiiuVaultParser.parseTicket(bytes, commonKey()), name)
                         } finally {
                             bytes.fill(0)
                         }
@@ -627,12 +710,8 @@ private fun readKeyFiles(
                         } catch (e: StreamTooLargeException) {
                             return@use KeyFilesRead.TextTooLarge
                         }
-                        val parsed = WiiuKeyParser.parseFile(bytes, name)
-                        if (parsed.looksLikeOtp) {
-                            return@use KeyFilesRead.LooksLikeOtp
-                        }
-                        ignoredLines += parsed.ignoredLines
-                        parsed.keys.mapTo(items) { SourcedKey(it, name) }
+                        val failure = textKeys(bytes, name)
+                        if (failure != null) return@use failure
                     }
                 }
             } catch (e: VaultImportException) {

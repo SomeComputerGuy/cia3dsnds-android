@@ -63,15 +63,58 @@ class WiiuKeyStoreTest {
         val store = store(dir)
 
         assertEquals(emptyList<WiiuKey>(), store.keys())
+        // The empty database is not served silently: loadError
+        // says the file on disk could not be loaded.
+        assertTrue(store.loadError.value)
+        assertTrue(store.revision.value > 0)
         val bad = File(dir, "keys.json.bad")
         assertTrue(bad.isFile)
         assertEquals("this is not json", bad.readText())
         assertFalse(File(dir, "keys.json").exists())
 
-        // The database then starts fresh beside the quarantine.
+        // The database then starts fresh beside the quarantine,
+        // and a successful persist clears the load-error state.
         store.add(listOf(parsed(keyA, label = "Game A")), source = "pasted")
+        assertEquals(listOf(keyA), store.keys().map { it.key })
+        assertFalse(store.loadError.value)
         assertEquals(listOf(keyA), store(dir).keys().map { it.key })
+        assertFalse(store(dir).loadError.value)
         assertEquals("this is not json", bad.readText())
+    }
+
+    @Test
+    fun unreadableKeysFileIsCachedUntilAnExplicitStoreAction() = runBlocking {
+        val dir = tmp.newFolder()
+        File(dir, "keys.json").writeText("this is not json")
+        // Quarantine is blocked: the .bad slot is a non-empty
+        // directory, so it can neither be deleted nor replaced.
+        val badDir = File(dir, "keys.json.bad")
+        assertTrue(badDir.mkdir())
+        File(badDir, "child").writeText("x")
+        val store = store(dir)
+
+        assertEquals(emptyList<WiiuKey>(), store.keys())
+        assertTrue(store.loadError.value)
+        assertTrue(store.candidates().keys.isEmpty())
+
+        // Repair the file underneath the store (a valid database
+        // holding keyA). Reads still serve the cached failure: no
+        // re-read, no re-quarantine, no new revision transition.
+        val repaired =
+            "[{\"key\":\"$keyA\",\"label\":\"Game A\",\"source\":\"pasted\",\"addedAt\":1}]"
+        File(dir, "keys.json").writeText(repaired)
+        val revisionBefore = store.revision.value
+        assertEquals(emptyList<WiiuKey>(), store.keys())
+        assertTrue(store.candidates().keys.isEmpty())
+        assertTrue(store.loadError.value)
+        assertEquals(revisionBefore, store.revision.value)
+        assertEquals(repaired, File(dir, "keys.json").readText())
+
+        // An explicit store action retries the load, finds the
+        // repaired database, and persists alongside it.
+        store.add(listOf(parsed(keyB, label = "Game B")), source = "pasted")
+        assertEquals(setOf(keyA, keyB), store.keys().map { it.key }.toSet())
+        assertFalse(store.loadError.value)
     }
 
     @Test

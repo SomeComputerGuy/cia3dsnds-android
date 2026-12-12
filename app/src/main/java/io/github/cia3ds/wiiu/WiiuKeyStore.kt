@@ -127,9 +127,15 @@ class KeyCandidates(
 // replaced, and the otp.bin common key is cached alongside it
 // (invalidated by import/remove), so candidates() does no per-probe
 // decoding or file reading. An unreadable keys.json is never
-// treated as an empty database to overwrite: unparseable content
-// is quarantined to keys.json.bad, and a file that cannot be read
-// or quarantined blocks persistence until it can.
+// silently treated as an empty database: unparseable content is
+// quarantined to keys.json.bad (starting fresh beside it), and a
+// file that cannot be read or quarantined blocks persistence
+// until it can. Either way `loadError` is true while the database
+// on disk could not be loaded, so a screen can say it is
+// unreadable instead of claiming it holds no keys; the failure
+// itself is cached like a successful load (no file re-read per
+// probe) and retried only by the next explicit store action
+// (add, delete, recordMatches).
 class WiiuKeyStore internal constructor(
     private val dir: File,
     private val openStream: (Uri) -> InputStream?,
@@ -140,6 +146,28 @@ class WiiuKeyStore internal constructor(
 
     private val _revision = MutableStateFlow(0L)
     val revision: StateFlow<Long> = _revision.asStateFlow()
+
+    // True while the keys.json on disk could not be loaded: either
+    // it did not parse and was quarantined (the in-memory database
+    // then starts fresh beside the kept-aside copy), or it could
+    // not be read or quarantined at all (nothing may be persisted
+    // over it). keys() then returns empty without claiming the
+    // database is empty; the failure is cached and retried only
+    // on an explicit store action (see keysLocked). Entering or
+    // leaving this state bumps `revision`, the flow screens
+    // already collect, so they re-read and can show the state.
+    private val _loadError = MutableStateFlow(false)
+    val loadError: StateFlow<Boolean> = _loadError.asStateFlow()
+
+    // A failed load, cached: while set, keysLocked returns empty
+    // without touching the file again. Cleared when a load (or a
+    // retry forced by retryLoad) succeeds.
+    private var loadFailureCached = false
+
+    // Set by explicit store actions (addAll, delete,
+    // recordMatches) so their keysLocked call retries a cached
+    // failure instead of serving the empty placeholder.
+    private var retryLoad = false
 
     // The in-memory snapshot of keys.json: loaded on first use under
     // the mutex, then replaced (never mutated) on every change, so
@@ -165,7 +193,12 @@ class WiiuKeyStore internal constructor(
     // A database key decoded for probing: its hex key, its 16
     // bytes and its title ID (0 when none). Built when the row
     // snapshot is replaced, never per probe.
-    private class DecodedKey(val key: String, val bytes: ByteArray, val titleId: Long)
+    private class DecodedKey(
+        val key: String,
+        val bytes: ByteArray,
+        val titleId: Long,
+        val role: KeyRole?,
+    )
 
     suspend fun keys(): List<WiiuKey> = withContext(Dispatchers.IO) {
         mutex.withLock { keysLocked() }
@@ -185,6 +218,7 @@ class WiiuKeyStore internal constructor(
     suspend fun addAll(items: List<SourcedKey>): AddResult =
         withContext(Dispatchers.IO) {
             mutex.withLock {
+                retryLoad = true
                 val rows = keysLocked().toMutableList()
                 val indexByKey = HashMap<String, Int>(rows.size * 2)
                 rows.forEachIndexed { index, row ->
@@ -242,6 +276,7 @@ class WiiuKeyStore internal constructor(
     suspend fun delete(keys: Collection<String>) {
         withContext(Dispatchers.IO) {
             mutex.withLock {
+                retryLoad = true
                 val drop = keys.mapTo(HashSet()) { it.lowercase() }
                 val rows = keysLocked()
                 val kept = rows.filterNot { it.key in drop }
@@ -263,6 +298,7 @@ class WiiuKeyStore internal constructor(
         if (matches.isEmpty()) return
         withContext(Dispatchers.IO) {
             mutex.withLock {
+                retryLoad = true
                 val rows = keysLocked().toMutableList()
                 val indexByKey = HashMap<String, Int>(rows.size * 2)
                 rows.forEachIndexed { index, row ->
@@ -299,7 +335,10 @@ class WiiuKeyStore internal constructor(
     // Copies the picked file in through AtomicFile, checks its
     // size, and commits it atomically; a file of any other size is
     // refused and the previous copy kept, as is a copy that fails
-    // for any reason.
+    // for any reason. The picked file is read before the mutex is
+    // taken: a slow or hung provider must not block probes behind
+    // a database lock, and only the commit (and the otp cache
+    // invalidation) needs it.
     suspend fun importConsoleFile(kind: ConsoleFile, uri: Uri): ConsoleImportResult =
         importConsoleFile(kind) { openStream(uri) }
 
@@ -308,24 +347,24 @@ class WiiuKeyStore internal constructor(
         open: () -> InputStream?,
     ): ConsoleImportResult =
         withContext(Dispatchers.IO) {
+            val bytes = try {
+                val input = open() ?: return@withContext ConsoleImportResult.Failed
+                input.use { it.readBytesCapped(kind.expectedSize) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: StreamTooLargeException) {
+                return@withContext ConsoleImportResult.WrongSize(
+                    kind.expectedSize,
+                    e.bytesRead,
+                )
+            } catch (e: Exception) {
+                return@withContext ConsoleImportResult.Failed
+            }
+            if (bytes.size != kind.expectedSize) {
+                return@withContext ConsoleImportResult.WrongSize(kind.expectedSize, bytes.size)
+            }
             mutex.withLock {
                 dir.mkdirs()
-                val bytes = try {
-                    val input = open() ?: return@withLock ConsoleImportResult.Failed
-                    input.use { it.readBytesCapped(kind.expectedSize) }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: StreamTooLargeException) {
-                    return@withLock ConsoleImportResult.WrongSize(
-                        kind.expectedSize,
-                        e.bytesRead,
-                    )
-                } catch (e: Exception) {
-                    return@withLock ConsoleImportResult.Failed
-                }
-                if (bytes.size != kind.expectedSize) {
-                    return@withLock ConsoleImportResult.WrongSize(kind.expectedSize, bytes.size)
-                }
                 val atomic = AtomicFile(File(dir, kind.fileName))
                 val out = atomic.startWrite()
                 try {
@@ -375,11 +414,23 @@ class WiiuKeyStore internal constructor(
             }
         }
 
-    fun consoleFileInfo(kind: ConsoleFile): ConsoleFileInfo? {
-        val file = File(dir, kind.fileName)
-        if (!file.isFile) return null
-        return ConsoleFileInfo(size = file.length().toInt(), importedAt = file.lastModified())
-    }
+    suspend fun consoleFileInfo(kind: ConsoleFile): ConsoleFileInfo? =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val file = File(dir, kind.fileName)
+                if (!file.isFile) {
+                    null
+                } else {
+                    // Both stats under the same lock acquisition, so
+                    // the pair cannot straddle an import replacing
+                    // the file.
+                    ConsoleFileInfo(
+                        size = file.length().toInt(),
+                        importedAt = file.lastModified(),
+                    )
+                }
+            }
+        }
 
     // otp.bin's common key first (bytes 0x0E0..0x0EF, titleId 0),
     // then every database key with its stored titleId (0 when none);
@@ -415,31 +466,63 @@ class WiiuKeyStore internal constructor(
     // source has one.
     suspend fun commonKey(): ByteArray? = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val rows = keysLocked()
+            keysLocked()
             otpCommonKeyLocked()?.let { return@withLock it.copyOf() }
-            val decodedByKey = cachedDecoded.orEmpty().associateBy { it.key }
-            for (row in rows) {
-                if (row.role == KeyRole.Common) {
-                    decodedByKey[row.key]?.let { return@withLock it.bytes.copyOf() }
-                }
-            }
-            null
+            // The decoded snapshot is built in row order alongside
+            // the rows and carries each row's role, so the first
+            // Common decode is a plain scan: no per-call map of
+            // every decoded key just to look one row up.
+            cachedDecoded.orEmpty().firstOrNull { it.role == KeyRole.Common }
+                ?.bytes?.copyOf()
         }
     }
 
     // Callers hold the mutex. The snapshot is loaded from keys.json
     // on first use only; after that it is replaced by persistLocked.
-    // A load that fails (unreadable, or unquarantinable) is not
-    // cached: keys() hands back the empty list for now and the next
-    // call retries, while keysUnreadable blocks persistence over
-    // the file in the meantime (persistLocked).
+    // A load that fails (unreadable, or unquarantinable) is cached
+    // as a failure: keys() hands back the empty list and sets
+    // loadError, but the file is not re-read (and no quarantine
+    // re-attempted) on the next call — a probe must not pay a
+    // failed parse per call. Only an explicit store action
+    // (retryLoad, set by addAll/delete/recordMatches) retries, and
+    // keysUnreadable blocks persistence over the file meanwhile
+    // (persistLocked). Content quarantined as unparseable loads
+    // as a cached empty snapshot with loadError still set, until
+    // the next successful persist replaces it.
     private fun keysLocked(): List<WiiuKey> {
         cachedKeys?.let { return it }
-        val rows = readKeysLocked() ?: return emptyList()
-        cachedKeys = rows
-        cachedDecoded = decodedOf(rows)
-        return rows
+        if (loadFailureCached && !retryLoad) return emptyList()
+        retryLoad = false
+        val loaded = readKeysLocked()
+        if (loaded == null) {
+            loadFailureCached = true
+            setLoadError(true)
+            return emptyList()
+        }
+        loadFailureCached = false
+        cachedKeys = loaded.rows
+        cachedDecoded = decodedOf(loaded.rows)
+        setLoadError(loaded.quarantined)
+        return loaded.rows
     }
+
+    // Callers hold the mutex. Flips the load-error state screens
+    // observe; a change bumps the revision (the flow they already
+    // collect) so they re-read and show the state. persistLocked
+    // passes bumpRevision = false: its callers bump for the write
+    // itself.
+    private fun setLoadError(value: Boolean, bumpRevision: Boolean = true) {
+        if (_loadError.value != value) {
+            _loadError.value = value
+            if (bumpRevision) bump()
+        }
+    }
+
+    // What one load of keys.json found: the rows, and whether they
+    // are empty because unparseable content was quarantined aside
+    // (loadError stays set) rather than because the file is a
+    // valid empty database.
+    private class LoadedKeys(val rows: List<WiiuKey>, val quarantined: Boolean)
 
     // Callers hold the mutex. Writes the whole database in one
     // AtomicFile write, then swaps the in-memory snapshot; a failed
@@ -451,6 +534,9 @@ class WiiuKeyStore internal constructor(
         writeKeysLocked(rows)
         cachedKeys = rows.toList()
         cachedDecoded = decodedOf(rows)
+        // The file on disk is a valid database again, whatever it
+        // held before (a quarantined load's fresh start included).
+        setLoadError(false, bumpRevision = false)
     }
 
     // Callers hold the mutex (or are building a snapshot for it).
@@ -460,19 +546,20 @@ class WiiuKeyStore internal constructor(
             val titleId = row.titleId?.let { stored ->
                 stored.toULongOrNull(16)?.toLong()
             } ?: 0L
-            DecodedKey(row.key, bytes, titleId)
+            DecodedKey(row.key, bytes, titleId, row.role)
         }
 
     // Callers hold the mutex. Null means the file could not be
     // loaded and must not be cached or overwritten (see
     // keysLocked). Content that does not parse is quarantined to
     // keys.json.bad and loads as an empty database, the original
-    // preserved beside it; a read failure is left in place and
-    // retried on the next call, since the file itself may be fine.
-    private fun readKeysLocked(): List<WiiuKey>? {
+    // preserved beside it (LoadedKeys.quarantined keeps loadError
+    // set); a read failure is left in place, its failure cached
+    // by the caller and retried only on an explicit store action.
+    private fun readKeysLocked(): LoadedKeys? {
         if (!keysFile.isFile) {
             keysUnreadable = false
-            return emptyList()
+            return LoadedKeys(emptyList(), quarantined = false)
         }
         val text = try {
             keysFile.readText(Charsets.UTF_8)
@@ -492,7 +579,7 @@ class WiiuKeyStore internal constructor(
                 return null
             }
             keysUnreadable = false
-            return emptyList()
+            return LoadedKeys(emptyList(), quarantined = true)
         }
         val rows = ArrayList<WiiuKey>()
         for (i in 0 until array.length()) {
@@ -524,7 +611,7 @@ class WiiuKeyStore internal constructor(
             )
         }
         keysUnreadable = false
-        return rows
+        return LoadedKeys(rows, quarantined = false)
     }
 
     // Callers hold the mutex. Moves an unparseable keys.json aside
@@ -624,12 +711,18 @@ class WiiuKeyStore internal constructor(
         @Volatile
         private var instance: WiiuKeyStore? = null
 
-        fun get(ctx: Context): WiiuKeyStore =
-            instance ?: synchronized(this) {
+        fun get(ctx: Context): WiiuKeyStore {
+            // The application context, captured once: the instance
+            // lives for the process, so neither the directory nor
+            // the stream lambda may retain the caller's (an
+            // Activity's) context.
+            val appCtx = ctx.applicationContext
+            return instance ?: synchronized(this) {
                 instance ?: WiiuKeyStore(
-                    dir = File(ctx.applicationContext.filesDir, DIR_NAME),
-                    openStream = { uri -> ctx.applicationContext.contentResolver.openInputStream(uri) },
+                    dir = File(appCtx.filesDir, DIR_NAME),
+                    openStream = { uri -> appCtx.contentResolver.openInputStream(uri) },
                 ).also { instance = it }
             }
+        }
     }
 }

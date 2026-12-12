@@ -45,22 +45,29 @@ private class DownloadException(message: String) : IOException(message)
 // are fixed strings naming the problem; they never contain the URL
 // or any credential.
 suspend fun downloadKeyText(url: String, auth: UrlAuth): Result<String> =
-    downloadKeyText(url, auth) { uri ->
-        uri.toURL().openConnection() as HttpsURLConnection
-    }
+    downloadKeyText(
+        url = url,
+        auth = auth,
+        openConnection = { uri -> uri.toURL().openConnection() as HttpsURLConnection },
+    )
 
-// The opener is a seam for tests: production opens a real
-// HttpsURLConnection, a test hands back a fake one. Cancellation
+// The opener and the Basic-auth encoder are seams for tests:
+// production opens a real HttpsURLConnection and encodes with
+// android.util.Base64 (which a plain JVM test cannot run), a test
+// hands back a fake connection and its own encoder. Cancellation
 // propagates; every other failure becomes a Result failure with a
 // fixed, credential-free message.
 internal suspend fun downloadKeyText(
     url: String,
     auth: UrlAuth,
     openConnection: (URI) -> HttpsURLConnection,
+    encodeBasic: (ByteArray) -> String = { credentials ->
+        Base64.encodeToString(credentials, Base64.NO_WRAP)
+    },
 ): Result<String> =
     withContext(Dispatchers.IO) {
         try {
-            Result.success(downloadHttps(url, auth, openConnection))
+            Result.success(downloadHttps(url, auth, openConnection, encodeBasic))
         } catch (e: CancellationException) {
             throw e
         } catch (e: DownloadException) {
@@ -74,6 +81,7 @@ private fun downloadHttps(
     url: String,
     auth: UrlAuth,
     openConnection: (URI) -> HttpsURLConnection,
+    encodeBasic: (ByteArray) -> String,
 ): String {
     var current = parseHttps(url)
     var currentAuth = auth
@@ -89,8 +97,7 @@ private fun downloadHttps(
                 is UrlAuth.Basic -> {
                     val credentials = "${a.username}:${a.password}"
                         .toByteArray(Charsets.UTF_8)
-                    val encoded = Base64.encodeToString(credentials, Base64.NO_WRAP)
-                    setRequestProperty("Authorization", "Basic $encoded")
+                    setRequestProperty("Authorization", "Basic ${encodeBasic(credentials)}")
                 }
                 is UrlAuth.Bearer ->
                     setRequestProperty("Authorization", "Bearer ${a.token}")
