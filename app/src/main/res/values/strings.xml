@@ -107,7 +107,7 @@
 
     <string name="about_title">About</string>
     <string name="about_version">Version %1$s</string>
-    <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds/.cci and Nintendo DS/DSi .nds/.dsi/.srl files, picked singly or from an archive, and creator and unpacker of 3DS bundles (.bcci/.bcxi/.bcia).</string>
+    <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds/.cci and Nintendo DS/DSi .nds/.dsi/.srl files, picked singly or from an archive, and creator of .bcci/.bcxi bundles and unpacker of .bcci/.bcxi/.bcia bundles.</string>
     <string name="about_attribution">Built on ctrtool and makerom by 3DSGuy/Project_CTR (MIT). seeddb.bin generated with SEEDconv by d0k3. Original Windows tool by matiffeder; redux by xxmichibxx.</string>
     <string name="about_license_title">License</string>
     <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0 and the vendored libblz code is GPL-3.0-or-later. Upstream cia3ds-android\'s original code remains under the MIT License. This fork\'s additions (the NDS/DSi code, the archive reading code, the Bundle code and any other code new in this fork) are under GPL-3.0. The full texts are shown below.</string>
@@ -242,7 +242,7 @@
     <string name="pack_refuse_zip_bundle">Archives holding bundles aren\'t supported — pick the bundle file itself.</string>
     <string name="pack_refuse_bundle_corrupt">This bundle is corrupt, or not a ROM bundle.</string>
     <string name="pack_refuse_bundle_too_many">This bundle has too many files to list here.</string>
-    <string name="pack_refuse_encrypted_cxi">An encrypted .cxi base can\'t be packed — the pack job reads .cia and .cci/.3ds files. Pick the .cia or .cci instead.</string>
+    <string name="pack_refuse_encrypted_cxi">An encrypted .cxi/.app base can\'t be packed — the pack job reads .cia and .cci/.3ds files. Pick the .cia, .cci or .3ds instead.</string>
     <string name="pack_refuse_bundle_empty">This bundle has no ROM files to unpack.</string>
 
     <string name="pack_action_pack">Create bundle</string>
