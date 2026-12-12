@@ -366,7 +366,11 @@ jobject make_nds_info_result(JNIEnv *env, const std::string &text,
         env->DeleteLocalRef(cls);
         return nullptr;
     }
-    jstring jtext = new_string_or_empty(env, text.c_str());
+    /* text is nds_format_info's multi-line key=value block: its LFs
+     * are the structural separators the Kotlin parser splits on, so
+     * they pass through (keep_newlines); every other control in a
+     * value is still neutralised by the sanitiser. */
+    jstring jtext = new_string_or_empty(env, text.c_str(), true);
     jfieldID ft = env->GetFieldID(cls, "text", "Ljava/lang/String;");
     if (ft && jtext) env->SetObjectField(result, ft, jtext);
     if (jtext) env->DeleteLocalRef(jtext);

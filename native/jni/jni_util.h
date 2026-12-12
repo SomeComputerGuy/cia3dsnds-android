@@ -41,8 +41,20 @@
  * one bad sequence cannot make the whole line fail and vanish;
  * overlong forms, surrogate code points in the input and values past
  * U+10FFFF count as invalid. The result is modified UTF-8 for
- * NewStringUTF: the only NUL-free, supplementary-safe form. */
-inline std::string utf8_sanitised(const std::string &text) {
+ * NewStringUTF: the only NUL-free, supplementary-safe form.
+ *
+ * keep_newlines (default off) is for the one caller whose text is a
+ * structured multi-line key=value block rather than one line or one
+ * field (NdsInfoResult.text, built by nds_format_info): there LF is
+ * the structural separator the Kotlin parser splits on, so escaping
+ * it to the two characters \n would collapse the block into a single
+ * line whose first value never parses. Only LF passes through then;
+ * CR is still escaped and every other control is still neutralised,
+ * so a value inside the block still cannot forge a line of its own
+ * (its fields are printable-ASCII or space-joined by construction).
+ * Every single-line/single-field caller keeps the default. */
+inline std::string utf8_sanitised(const std::string &text,
+                                  bool keep_newlines = false) {
     std::string out;
     out.reserve(text.size());
     size_t i = 0;
@@ -53,6 +65,8 @@ inline std::string utf8_sanitised(const std::string &text) {
                 out.push_back('\t');
             } else if (c == '\r') {
                 out.append("\\r");
+            } else if (c == '\n' && keep_newlines) {
+                out.push_back('\n');
             } else if (c == '\n') {
                 out.append("\\n");
             } else if (c < 0x20 || c == 0x7F) {
@@ -324,8 +338,9 @@ inline bool jstring_to_string(JNIEnv *env, jstring value, std::string &out) {
  * surrogates from CESU-8-shaped input -- while the callers that
  * already pass safe text (ascii_only, hex IDs) pass through
  * unchanged. */
-inline jstring new_string_or_empty(JNIEnv *env, const char *text) {
-    std::string clean = utf8_sanitised(text ? text : "");
+inline jstring new_string_or_empty(JNIEnv *env, const char *text,
+                                   bool keep_newlines = false) {
+    std::string clean = utf8_sanitised(text ? text : "", keep_newlines);
     jstring result = env->NewStringUTF(clean.c_str());
     if (!result && env->ExceptionCheck()) {
         env->ExceptionClear();
