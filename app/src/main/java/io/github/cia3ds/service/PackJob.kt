@@ -24,7 +24,7 @@ import kotlinx.coroutines.ensureActive
 // the base pick (a 3DS base today); slot and unpack-row models are
 // platform-neutral so a later platform's tot slot can set this
 // without reshaping them. No other platform packs yet.
-enum class PackPlatform { ThreeDs }
+enum class PackPlatform { ThreeDs, WiiU }
 
 enum class PackJobMode { Pack, Unpack }
 
@@ -81,6 +81,43 @@ data class PackJobRequest(
     val metadata: ByteArray = ByteArray(0),
     val bundleUri: Uri? = null,
     val unpackEntries: List<UnpackEntryRequest> = emptyList(),
+
+    // Wii U pack parts (platform WiiU; `parts` stays empty then):
+    // the job builds one engine call over them in list order.
+    val wiiuParts: List<WiiuPackPart> = emptyList(),
+    // Wii U unpack titles (platform WiiU, mode Unpack): each is
+    // written as its own single-title .wua into `tree`.
+    val wiiuUnpackTitles: List<WiiuUnpackTitleRequest> = emptyList(),
+)
+
+// How one Wii U pack part's title is reached at run time.
+enum class WiiuPackSourceKind { Disc, Wua, Folder, ArchivedFolder }
+
+// One Wii U pack part as the service needs it. `uri` serves the
+// Disc/Wua/ArchivedFolder kinds (a document), `treeUri` +
+// `folderKind` the Folder kind (an installed/NUS tree the user
+// picked). An ArchivedFolder part carries the archive document
+// and the entry prefix of its title root inside it ("" for the
+// archive root); the job stages that title's entries into cache
+// (space preflight on `stagedBytes`) and deletes them at job end.
+// `sizeBytes` is the part's estimated decrypted size (the
+// destination charge), `stagedBytes` its cache charge.
+data class WiiuPackPart(
+    val label: String,
+    val kind: WiiuPackSourceKind,
+    val uri: Uri? = null,
+    val treeUri: Uri? = null,
+    val folderKind: io.github.cia3ds.util.WiiuFolderKind? = null,
+    val archivePrefix: String = "",
+    val displayName: String,
+    val sizeBytes: Long,
+    val stagedBytes: Long = 0L,
+)
+
+// One checked .wua title to unpack: its archive root folder.
+data class WiiuUnpackTitleRequest(
+    val root: String,
+    val dataBytes: Long,
 )
 
 sealed interface PackState {
@@ -326,6 +363,21 @@ fun packRemainingSpaceCharges(
 // from the listing, never estimates.
 fun unpackSpaceCharges(selectedBytes: Long): Pair<Long, Long> =
     0L to selectedBytes.coerceAtLeast(0L)
+
+// Wii U pack charges: destination is the parts' estimated
+// decrypted bytes (the WUA holds plaintext), cache is what the
+// job stages for archived title folders (deleted at job end).
+// Unknown (-1) sizes charge 0, the pack rule above; sums
+// saturate like every charge here.
+fun wiiuPackSpaceCharges(parts: List<WiiuPackPart>): Pair<Long, Long> {
+    var cache = 0L
+    var dest = 0L
+    for (part in parts) {
+        cache = saturatingAdd(cache, part.stagedBytes.coerceAtLeast(0L))
+        dest = saturatingAdd(dest, part.sizeBytes.coerceAtLeast(0L))
+    }
+    return cache to dest
+}
 
 // Stages one part's bytes into dest (a fresh cache temp the caller
 // owns and deletes): the chunked, cancellable copy a pipe-backed

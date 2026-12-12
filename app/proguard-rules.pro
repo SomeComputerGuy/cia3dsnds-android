@@ -32,6 +32,12 @@
 -keep class io.github.cia3ds.jni.WiiuFolderTitle { *; }
 -keep class io.github.cia3ds.jni.WiiuFolderAccess { *; }
 -keep class io.github.cia3ds.jni.WiiuTreeFolderAccess { *; }
+# WiiuBundleSource fields are read from native code (nativeWiiuBundleToWua:
+# GetFieldID kind/fd/folder), and WiiuFileFolderAccess methods are looked
+# up by name on the access object's own class like the tree access, so
+# both classes survive shrinking whole.
+-keep class io.github.cia3ds.jni.WiiuBundleSource { *; }
+-keep class io.github.cia3ds.jni.WiiuFileFolderAccess { *; }
 # Archive results are constructed and filled from native code (JNI
 # FindClass + no-arg ctor + GetFieldID), and ArchiveCallback methods
 # are looked up by name, so these must survive shrinking.
