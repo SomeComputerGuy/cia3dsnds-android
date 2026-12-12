@@ -9,7 +9,9 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -28,6 +30,15 @@ private val DarkColors = darkColorScheme(
     background = Color(0xFF101418),
     surface = Color(0xFF1A1F25),
 )
+
+// The one place the bundle verdict's green is defined (Material
+// has no success colour in the scheme): a green that reads on
+// the light surface and on the dark one alike, resolved by the
+// theme above, never picked inline at a call site.
+private val SuccessLight = Color(0xFF2E7D32)
+private val SuccessDark = Color(0xFF81C784)
+
+val LocalSuccessColor = staticCompositionLocalOf<Color> { Color.Unspecified }
 
 @Composable
 fun Cia3dsTheme(
@@ -60,5 +71,9 @@ fun Cia3dsTheme(
             }
         }
     }
-    MaterialTheme(colorScheme = colors, content = content)
+    CompositionLocalProvider(
+        LocalSuccessColor provides if (isDark) SuccessDark else SuccessLight,
+    ) {
+        MaterialTheme(colorScheme = colors, content = content)
+    }
 }
