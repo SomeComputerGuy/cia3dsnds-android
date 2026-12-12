@@ -275,8 +275,15 @@ inline bool jstring_to_string(JNIEnv *env, jstring value, std::string &out) {
     return true;
 }
 
+/* Every string crossing to Kotlin goes through here, so sanitise
+ * once, here: a caller passing foreign bytes (a bundle entry name)
+ * must not reach NewStringUTF raw and fail -- or carry lone
+ * surrogates from CESU-8-shaped input -- while the callers that
+ * already pass safe text (ascii_only, hex IDs) pass through
+ * unchanged. */
 inline jstring new_string_or_empty(JNIEnv *env, const char *text) {
-    jstring result = env->NewStringUTF(text);
+    std::string clean = utf8_sanitised(text ? text : "");
+    jstring result = env->NewStringUTF(clean.c_str());
     if (!result && env->ExceptionCheck()) {
         env->ExceptionClear();
         result = env->NewStringUTF("");
