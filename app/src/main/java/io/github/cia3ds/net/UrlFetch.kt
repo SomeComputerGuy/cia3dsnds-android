@@ -137,6 +137,11 @@ internal suspend fun fetchUrlStream(
         registration?.dispose()
         active.compareAndSet(connection, null)
         connection.disconnect()
+        // A cancel that lands while the getter runs disconnects
+        // the connection (see invokeOnCompletion above), so the
+        // getter can fail because the job was cancelled: surface
+        // that as CancellationException, not a fetch failure.
+        currentCoroutineContext().ensureActive()
         return Result.failure(UrlFetchException(UrlFetchErrorKind.Failed))
     }
     return Result.success(FetchStream(raw, connection, registration))

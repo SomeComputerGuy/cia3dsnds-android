@@ -236,8 +236,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         _urlError.value = null
         val host = try {
             java.net.URI(url).host?.takeIf { it.isNotEmpty() }
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
             null
         } ?: appContext.getString(R.string.wiiu_source_url)

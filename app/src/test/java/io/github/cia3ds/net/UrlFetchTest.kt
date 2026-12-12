@@ -9,6 +9,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
@@ -18,6 +19,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.net.URI
 import java.net.URL
@@ -49,6 +51,7 @@ class UrlFetchTest {
         val requestHeaders = LinkedHashMap<String, String>()
         var onDisconnect: () -> Unit = {}
         var onLocation: () -> Unit = {}
+        var onGetInputStream: () -> Unit = {}
 
         override fun setRequestProperty(key: String, value: String) {
             requestHeaders[key] = value
@@ -64,8 +67,10 @@ class UrlFetchTest {
                 null
             }
 
-        override fun getInputStream(): InputStream =
-            bodyStream ?: ByteArrayInputStream(body)
+        override fun getInputStream(): InputStream {
+            onGetInputStream()
+            return bodyStream ?: ByteArrayInputStream(body)
+        }
 
         override fun disconnect() {
             onDisconnect()
@@ -426,6 +431,71 @@ class UrlFetchTest {
         }
         assertTrue(cancelled)
         assertEquals(1, seen.size)
+    }
+
+    // Cancel lands while the body stream is being obtained, and
+    // the getter fails because the cancel disconnected the
+    // connection: that is a cancellation, not a fetch failure,
+    // so it must propagate as CancellationException instead of
+    // coming back as a Failed result. The fold mirrors the URL
+    // import caller, whose onFailure reports the failure (as
+    // "Download failed.") for what was the user's own Cancel:
+    // a cancelled download must report nothing.
+    @Test
+    fun cancellationWhileBodyStreamGetterFailsPropagatesCancellation() = runBlocking {
+        var disconnected = false
+        val fake = FakeConnection(
+            URL("https://first.test/keys.txt"),
+            code = 200,
+            body = "ok\n".toByteArray(Charsets.UTF_8),
+        )
+        fake.onDisconnect = { disconnected = true }
+        val selfJob = AtomicReference<Job?>(null)
+        fake.onGetInputStream = {
+            selfJob.get()?.cancel()
+            throw IOException("connection gone")
+        }
+        val reported = AtomicReference<String?>(null)
+        val job = launch {
+            selfJob.set(currentCoroutineContext()[Job])
+            fetchUrlStream(
+                "https://first.test/keys.txt",
+                UrlAuth.None,
+                opener(mutableListOf(), fake),
+            ).fold(
+                onSuccess = { reported.set("success") },
+                onFailure = { reported.set("failed") },
+            )
+        }
+        job.join()
+        assertTrue(job.isCancelled)
+        assertEquals(null, reported.get())
+        assertTrue(disconnected)
+    }
+
+    // The same getter failure without a cancel is an ordinary
+    // fetch failure: the cancellation recheck must not turn a
+    // live job's failure into anything else.
+    @Test
+    fun bodyStreamGetterFailureWithoutCancellationIsFailed() = runBlocking {
+        var disconnected = false
+        val fake = FakeConnection(
+            URL("https://first.test/keys.txt"),
+            code = 200,
+            body = "ok\n".toByteArray(Charsets.UTF_8),
+        )
+        fake.onDisconnect = { disconnected = true }
+        fake.onGetInputStream = { throw IOException("connection gone") }
+        val result = fetchUrlStream(
+            "https://first.test/keys.txt",
+            UrlAuth.None,
+            opener(mutableListOf(), fake),
+        )
+        assertEquals(
+            UrlFetchErrorKind.Failed,
+            (result.exceptionOrNull() as UrlFetchException).kind,
+        )
+        assertTrue(disconnected)
     }
 
     // The URL import path's second half: fetched bytes go to the
