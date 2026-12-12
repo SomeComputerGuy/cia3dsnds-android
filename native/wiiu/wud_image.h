@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 #pragma once
 
 #include <cstdint>
@@ -32,12 +34,10 @@ public:
 
     WiiuReadStatus readAt(uint64_t offset, uint8_t *buf, size_t len);
 
-    int fd() const { return fd_; }
     uint64_t fileSize() const { return fileSize_; }
     uint64_t imageSize() const { return imageSize_; }
     uint32_t sectorSize() const { return sectorSize_; }
     bool isWux() const { return isWux_; }
-    bool opened() const { return fd_ >= 0; }
 
 private:
     WiiuReadStatus preadExact(uint64_t physOffset, uint8_t *buf, size_t len);

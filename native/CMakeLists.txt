@@ -223,11 +223,11 @@ target_compile_options(ndstool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 # (the WUA export path), the reader (Bundle .wua inputs and the
 # unpack list; the engine reaches it through an fd stream, never
 # OpenFromFile), plus sha_256. The standalone tool's main() is not
-# built. zstd likewise builds only common +
-# compress: the writer only compresses (ZSTD_compress), so the
+# built. zstd likewise builds only common + compress +
+# decompress: the writer only compresses (ZSTD_compress) and
+# libarchive's .zst filter reads through the same library, so the
 # dictBuilder sources would be compiled on every ABI build solely
-# for the linker to discard them. The decompress sources are built
-# too: libarchive's .zst filter reads through the same library.
+# for the linker to discard them.
 #-----------------------------------------------------------------------------
 set(ZSTD_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib)
 file(GLOB ZSTD_SOURCES

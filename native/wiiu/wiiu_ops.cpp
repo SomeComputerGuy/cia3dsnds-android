@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 /* Wii U probe and process ops: WUA export through ZArchive, and the
  * WUD <-> WUX container conversions. Formats per RESEARCH.md
  * sections 1.4/1.5/5/6.1, verified against Cemu's wud.cpp/FST.cpp,
@@ -32,6 +34,18 @@ namespace {
 
 constexpr uint64_t kCacheWindow = 64ull * 1024 * 1024;
 constexpr uint32_t kWuxSectorSize = 0x8000;
+
+/* CopyOptions whose cancelled hook polls the Wii U env's cancel
+ * flag, so a stalled pipe-backed SAF destination cannot park a
+ * write past Stop (copy_file.h's wait_ready). The env must outlive
+ * the options; every caller keeps it in scope for the whole op. */
+CopyOptions envCopyOptions(const WiiuEnv &env) {
+    CopyOptions opts;
+    if (env.cancelled) {
+        opts.cancelled = [&env]() { return env.isCancelled(); };
+    }
+    return opts;
+}
 
 void logf(const WiiuEnv &env, const char *fmt, ...) {
     if (!env.log) return;
@@ -523,6 +537,7 @@ struct WuaCtx {
     int fd = -1;
     bool error = false;
     CopyOutcome ioOut;
+    CopyOptions opts;
     uint64_t windowStart = 0;
     uint64_t windowLen = 0;
 };
@@ -536,7 +551,7 @@ void wuaWrite(const void *data, size_t length, void *ctxPtr) {
     WuaCtx *ctx = static_cast<WuaCtx *>(ctxPtr);
     if (ctx->error) return;
     if (!copy_file_detail::write_all(ctx->fd, (const char *)data, length,
-                                     ctx->ioOut)) {
+                                     ctx->ioOut, ctx->opts)) {
         ctx->error = true;
         return;
     }
@@ -619,6 +634,7 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
     storeU32Le(header + 8, sectorSize);
     storeU64Le(header + 16, imageSize);
     CopyOutcome ioOut;
+    CopyOptions opts = envCopyOptions(env);
     if (!copy_file_detail::pwrite_all(outFd, (const char *)header,
                                       sizeof(header), 0, ioOut)) {
         return (ioOut.error == ESPIPE) ? kWiiuNotSeekable : kWiiuIo;
@@ -634,8 +650,8 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
             if (env.isCancelled()) return kWiiuCancelled;
             size_t chunk = (size_t)std::min<uint64_t>(left, zeros.size());
             if (!copy_file_detail::write_all(outFd, (const char *)zeros.data(),
-                                             chunk, ioOut)) {
-                return kWiiuIo;
+                                             chunk, ioOut, opts)) {
+                return ioOut.cancelled ? kWiiuCancelled : kWiiuIo;
             }
             at += chunk;
             left -= chunk;
@@ -680,8 +696,8 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
         if (physIdx == UINT32_MAX) {
             if (appended > 0xFFFFFFFFull) return kWiiuCorrupt;
             if (!copy_file_detail::write_all(outFd, (const char *)sector.data(),
-                                             sectorSize, ioOut)) {
-                return kWiiuIo;
+                                             sectorSize, ioOut, opts)) {
+                return ioOut.cancelled ? kWiiuCancelled : kWiiuIo;
             }
             physIdx = (uint32_t)appended++;
             seen.emplace(hash, physIdx);
@@ -745,6 +761,7 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
     const uint64_t imageSize = image.imageSize();
     std::vector<uint8_t> buf(1024 * 1024);
     CopyOutcome ioOut;
+    CopyOptions opts = envCopyOptions(env);
     uint64_t written = 0;
     uint64_t outWindowStart = 0;
     uint64_t outWindowLen = 0;
@@ -756,8 +773,8 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
         if (rst == WiiuReadStatus::IoError) return kWiiuIo;
         if (rst != WiiuReadStatus::Ok) return kWiiuCorrupt;
         if (!copy_file_detail::write_all(outFd, (const char *)buf.data(), want,
-                                         ioOut)) {
-            return kWiiuIo;
+                                         ioOut, opts)) {
+            return ioOut.cancelled ? kWiiuCancelled : kWiiuIo;
         }
         written += want;
         outWindowLen += want;
@@ -896,6 +913,7 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
 
     WuaCtx ctx;
     ctx.fd = outFd;
+    ctx.opts = envCopyOptions(env);
     ZArchiveWriter writer(wuaNewFile, wuaWrite, &ctx);
 
     uint64_t doneBytes = 0;
@@ -949,13 +967,17 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
                     postProgress(archivePath);
                     return true;
                 });
-            if (src == kWiiuCancelled) return kWiiuCancelled;
+            if (src == kWiiuCancelled || env.isCancelled()) {
+                return kWiiuCancelled;
+            }
             if (src != 0) return src;
         }
     }
 
     writer.Finalize();
-    if (ctx.error) return kWiiuIo;
+    if (ctx.error) {
+        return env.isCancelled() ? kWiiuCancelled : kWiiuIo;
+    }
     {
         CopyOutcome flushOut;
         if (!copy_flush_fd(outFd, flushOut)) return kWiiuIo;

@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 /* Wii U disc parsing: headers, partition table, partition headers,
  * FST, ticket/TMD, and cluster file reads. Written from RESEARCH.md
  * section 1, verified against Cemu's FST.cpp/ncrypto.cpp (MPL-2.0,
@@ -120,18 +122,17 @@ uint64_t clusterDiscExtent(const WiiuCluster &cluster) {
 }
 
 /* Resolve a file entry to its start offset inside its cluster and
- * the cluster itself: 34 when the entry is a directory, names a
- * cluster the FST does not have, or starts past the 4 GiB the
- * cluster-relative offsets can address. The caller checks its own
- * length against clusterCapacity. */
+ * the cluster itself: 34 when the entry is a directory or names a
+ * cluster the FST does not have. The caller checks its own length
+ * (and start) against clusterCapacity. */
 int fileRange(const WiiuFst &fst, const WiiuFileEntry &entry,
               uint64_t &absStartOut, const WiiuCluster *&clusterOut) {
     if (entry.isDir) return 34;
     if (entry.clusterIndex >= fst.clusters.size()) return 34;
     clusterOut = &fst.clusters[entry.clusterIndex];
-    /* Both factors are u32, so the product fits in u64. */
+    /* Both factors are u32, so the product fits in u64. Cemu
+     * computes the same product in u64 with no cap. */
     absStartOut = (uint64_t)entry.offset * fst.offsetFactor;
-    if (absStartOut > 0xFFFFFFFFull) return 34;
     return 0;
 }
 

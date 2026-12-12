@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 /* Reading .wua archives back (Pack mode): one ZArchive holds a
  * root folder per title, `<tid:016x>_v<ver>/` (Cemu
  * ParseWuaTitleFolderName). The reader seeks by pread over a dup
@@ -23,10 +25,17 @@ namespace {
 
 constexpr size_t kMetaMaxBytes = 256 * 1024;
 
-/* pread-backed streambuf over an owned dup of the archive fd. */
+/* pread-backed streambuf over an owned dup of the archive fd.
+ * One fixed read-ahead window [winStart_, winStart_ + winLen_):
+ * egptr is always buf_ + winLen_, and the logical position is
+ * derived from gptr (winStart_ + (gptr() - buf_)), never tracked
+ * separately, so consumption by xsgetn, underflow/sbumpc, or a
+ * seek cannot desynchronise the window from the cursor. Large
+ * reads bypass the window with a direct pread at the logical
+ * position. */
 class FdStreamBuf : public std::streambuf {
 public:
-    explicit FdStreamBuf(int fd) : fd_(dup(fd)) {}
+    explicit FdStreamBuf(int fd) : fd_(dup(fd)) { setg(buf_, buf_, buf_); }
     ~FdStreamBuf() override {
         if (fd_ >= 0) close(fd_);
     }
@@ -34,17 +43,20 @@ public:
     FdStreamBuf &operator=(const FdStreamBuf &) = delete;
 
     bool valid() const { return fd_ >= 0; }
-    uint64_t position() const { return pos_; }
 
 protected:
     int_type underflow() override {
         if (fd_ < 0) return traits_type::eof();
-        if (pos_ >= end_) {
-            ssize_t n = pread(fd_, buf_, sizeof(buf_), (off_t)pos_);
-            if (n < 0 && errno == EINTR) n = pread(fd_, buf_, sizeof(buf_), (off_t)pos_);
+        if (gptr() >= egptr()) {
+            uint64_t at = winStart_ + winLen_;
+            ssize_t n;
+            do {
+                n = pread(fd_, buf_, sizeof(buf_), (off_t)at);
+            } while (n < 0 && errno == EINTR);
             if (n <= 0) return traits_type::eof();
+            winStart_ = at;
+            winLen_ = (uint64_t)n;
             setg(buf_, buf_, buf_ + n);
-            end_ = pos_ + (uint64_t)n;
         }
         return traits_type::to_int_type(*gptr());
     }
@@ -54,22 +66,25 @@ protected:
         std::streamsize done = 0;
         while (done < count) {
             if (gptr() < egptr()) {
-                std::streamsize avail = egptr() - gptr();
-                std::streamsize take = std::min<std::streamsize>(avail, count - done);
+                std::streamsize take =
+                    std::min<std::streamsize>(egptr() - gptr(), count - done);
                 std::memcpy(s + done, gptr(), (size_t)take);
                 done += take;
-                setg(buf_, gptr() + take, buf_ + (end_ - pos_));
-                pos_ += (uint64_t)take;
+                setg(buf_, gptr() + take, buf_ + winLen_);
                 continue;
             }
             std::streamsize want = count - done;
+            uint64_t at = winStart_ + winLen_;
             if (want >= (std::streamsize)sizeof(buf_)) {
-                ssize_t n = pread(fd_, s + done, (size_t)want, (off_t)pos_);
-                if (n < 0 && errno == EINTR) continue;
+                ssize_t n;
+                do {
+                    n = pread(fd_, s + done, (size_t)want, (off_t)at);
+                } while (n < 0 && errno == EINTR);
                 if (n <= 0) break;
                 done += n;
-                pos_ += (uint64_t)n;
-                end_ = pos_;
+                winStart_ = at + (uint64_t)n;
+                winLen_ = 0;
+                setg(buf_, buf_, buf_);
                 continue;
             }
             if (underflow() == traits_type::eof()) break;
@@ -81,7 +96,7 @@ protected:
                      std::ios_base::openmode) override {
         int64_t base = 0;
         if (way == std::ios_base::cur) {
-            base = (int64_t)pos_ - (egptr() - gptr());
+            base = (int64_t)(winStart_ + (uint64_t)(gptr() - buf_));
         } else if (way == std::ios_base::end) {
             if (fd_ < 0) return pos_type(off_type(-1));
             off_t end = lseek(fd_, 0, SEEK_END);
@@ -90,10 +105,10 @@ protected:
         }
         int64_t target = base + (int64_t)off;
         if (target < 0) return pos_type(off_type(-1));
-        pos_ = (uint64_t)target;
-        end_ = pos_;
+        winStart_ = (uint64_t)target;
+        winLen_ = 0;
         setg(buf_, buf_, buf_);
-        return pos_type((off_type)pos_);
+        return pos_type((off_type)target);
     }
 
     pos_type seekpos(pos_type position,
@@ -103,8 +118,8 @@ protected:
 
 private:
     int fd_ = -1;
-    uint64_t pos_ = 0;
-    uint64_t end_ = 0;
+    uint64_t winStart_ = 0;
+    uint64_t winLen_ = 0;
     char buf_[64 * 1024];
 };
 
