@@ -168,6 +168,7 @@
         <item quantity="other">%1$d other files skipped</item>
     </plurals>
     <string name="archive_skipped_log">Skipped in %1$s: %2$s</string>
+    <string name="archive_tile_not_checked">From %1$s · not checked yet</string>
     <plurals name="archive_skipped_more">
         <item quantity="one">+%1$d more</item>
         <item quantity="other">+%1$d more</item>

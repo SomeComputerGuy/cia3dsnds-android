@@ -42,7 +42,6 @@ int makerom_main(int argc, char *argv[]);
 #include "metadata_sniff.h"
 #include "ncsd_header.h"
 #include "stdout_capture.h"
-#include "tool_child.h"
 
 int ctrtool_main(int argc, char *argv[], char *envp[]);
 
@@ -1048,16 +1047,10 @@ jint decrypt_cia_impl(
         });
         argv.push(input_path_for_tools);
         char *empty_envp[] = {nullptr};
-        int rc = 1;
-        bool tool_done = run_tool_in_child(
-            [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp); },
-            cancelled, rc);
+        int rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
         std::string out = cap.read();
         sink.emitBlock(out);
-        if (!tool_done) {
-            sink.emit("Cancelled by user.");
-            return 13;
-        }
+        if (bail_if_cancelled()) return 13;
         sink.emitf("[ctrtool extract exit=%d]", rc);
         if (rc != 0) {
             sink.emit("ERR: ctrtool failed while extracting partitions from this file.");
@@ -1170,16 +1163,10 @@ jint decrypt_cia_impl(
         argv.push("--seeddb=" + seeddb_path);
         argv.push(p.path);
         char *empty_envp2[] = {nullptr};
-        int rc = 1;
-        bool tool_done = run_tool_in_child(
-            [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp2); },
-            cancelled, rc);
+        int rc = ctrtool_main(argv.size(), argv.data(), empty_envp2);
         std::string out = cap.read();
         sink.emitBlock(out);
-        if (!tool_done) {
-            sink.emit("Cancelled by user.");
-            return 13;
-        }
+        if (bail_if_cancelled()) return 13;
         sink.emitf("[ctrtool decrypt-regions exit=%d]", rc);
         if (rc != 0) {
             sink.emit("ERR: ctrtool failed while decrypting NCCH regions for this partition.");
@@ -1371,16 +1358,10 @@ jint decrypt_cia_impl(
         for (int j = 0; j < argv.size(); ++j) cmd += " " + std::string(argv.data()[j]);
         sink.emit(cmd);
         StdoutCapture cap(log_path);
-        int rc = 1;
-        bool tool_done = run_tool_in_child(
-            [&]() { return makerom_main(argv.size(), argv.data()); },
-            cancelled, rc);
+        int rc = makerom_main(argv.size(), argv.data());
         std::string out = cap.read();
         sink.emitBlock(out);
-        if (!tool_done) {
-            sink.emit("Cancelled by user.");
-            return 13;
-        }
+        if (bail_if_cancelled()) return 13;
         sink.emitf("[makerom streaming %s rebuild exit=%d]",
                    build_ncsd ? "NCSD" : "CIA", rc);
         if (rc != 0) {
@@ -1451,11 +1432,11 @@ jobject preview_impl(
     /* Never clear or poll g_cancel here: clearing would steal a stop
      * pressed for a job queued on g_process_mutex behind this
      * preview, and polling it would let a stale flag from a finished
-     * job kill this preview's icon child (and a preview cancellation
+     * job skip this preview's icon run (and a preview cancellation
      * never reaches the global flag at all). The preview polls its
      * own per-call token instead (the sniff-cancel callback, the
-     * ndsInfo pattern): the caller job's cancellation kills the
-     * ctrtool icon child early below -- the sniff fields are then
+     * ndsInfo pattern) only to skip its ctrtool icon run when the
+     * caller job has already cancelled -- the sniff fields are then
      * returned without a name/icon, exactly like a failed --exefs
      * run -- and Kotlin re-checks its job after this call and
      * propagates the cancellation. Jobs clear the global flag in
@@ -1531,12 +1512,12 @@ jobject preview_impl(
             char *empty_envp[] = {nullptr};
             int rc = 1;
             /* A cancellation landing before the run skips the icon
-             * run entirely; one landing during the run SIGKILLs
-             * the child through the token poll. */
+             * run entirely; one landing during the run lets it
+             * finish in-process, and Kotlin's re-check after this
+             * call drops the result. (There is no seed fetch here:
+             * the bundled seeddb is the only seed source.) */
             if (!sniff_cancel.cancelled()) {
-                run_tool_in_child(
-                    [&]() { return ctrtool_main(argv.size(), argv.data(), empty_envp); },
-                    [&]() { return sniff_cancel.cancelled(); }, rc);
+                rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
             }
             cap.read();
             /* A failed --exefs run (a seed missing from the
@@ -1588,6 +1569,51 @@ jobject preview_impl(
         }
         if (arr) env->DeleteLocalRef(arr);
     }
+    return result;
+}
+
+/* Tile fields from a CIA/NCSD entry's retained prefix bytes (the
+ * sniff_tile_prefix half of nativePreview's result: title id,
+ * version, kind, NCSD-or-CIA -- no name/icon, which live deep in the
+ * encrypted ExeFS and preview's ctrtool run reads them from a whole
+ * extracted entry). Display only for an archive entry's tile; the fd
+ * sniff decides the process fields. A TWL CIA (bit 47) reads null
+ * here too, as in nativeCiaProfile: it is an NDS-family input whose
+ * tile comes from the NDS side. Takes no lock and polls nothing:
+ * a pure buffer parse like nativeCiaProfile's sniff. */
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeCiaTileInfo(
+    JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
+    ByteArrayGuard prefix(env, jPrefix);
+    if (!prefix.ok()) return nullptr;
+    SniffedMetadata sniffed;
+    if (!sniff_tile_prefix((const uint8_t *)prefix.bytes,
+                           (size_t)prefix.len, sniffed) || !sniffed.valid
+        || sniffed.is_twl_cia) {
+        return nullptr;
+    }
+    CiaKind kind = classify_kind(sniffed.title_id);
+
+    jclass cls = env->FindClass("io/github/cia3ds/jni/Cia3ds$PreviewResult");
+    if (!cls) return nullptr;
+    jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
+    jobject result = ctor ? env->NewObject(cls, ctor) : nullptr;
+    if (!result) {
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
+    auto set_string = [&](const char *field, const std::string &val) {
+        jfieldID f = env->GetFieldID(cls, field, "Ljava/lang/String;");
+        if (!f) return;
+        jstring js = env->NewStringUTF(val.c_str());
+        env->SetObjectField(result, f, js);
+        env->DeleteLocalRef(js);
+    };
+    set_string("name", std::string());
+    set_string("titleId", sniffed.title_id);
+    set_string("version", sniffed.title_version);
+    fill_sniff_fields(env, cls, result, sniffed, kind);
+    env->DeleteLocalRef(cls);
     return result;
 }
 

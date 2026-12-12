@@ -595,6 +595,43 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeIsNdsRomPrefix(
                                      (size_t)prefix.len) ? JNI_TRUE : JNI_FALSE;
 }
 
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeNdsTileInfo(
+    JNIEnv *env, jobject /*thiz*/, jbyteArray jHeader, jbyteArray jBanner) {
+    /* Display-only tile info from an archive entry's retained header
+     * and banner bytes (nds_info_from_header_banner): the same
+     * NdsInfoResult nativeNdsInfo returns, but from buffers alone --
+     * no fd, no extraction, no process lock (a pure parse touching
+     * none of the shared job state, like nativeIsNdsRomPrefix). The
+     * area fields in the text are the core's unchecked defaults;
+     * Kotlin reads this info for the tile only, never for a process
+     * decision. Null when the header is not a ROM header (or the
+     * banner is null/short: the header fields still report, with no
+     * banner title or icon). */
+    ByteArrayGuard header(env, jHeader);
+    if (!header.ok()) return nullptr;
+    /* The banner bytes are copied out of their guard (which cannot
+     * be reseated) before the header parse below. */
+    std::vector<uint8_t> banner_copy;
+    if (jBanner != nullptr) {
+        ByteArrayGuard banner_guard(env, jBanner);
+        if (banner_guard.ok()) {
+            banner_copy.assign((const uint8_t *)banner_guard.bytes,
+                               (const uint8_t *)banner_guard.bytes
+                                   + banner_guard.len);
+        }
+    }
+    NdsInfo info;
+    if (!nds_info_from_header_banner((const uint8_t *)header.bytes,
+                                     (size_t)header.len,
+                                     banner_copy.data(), banner_copy.size(),
+                                     info)) {
+        return nullptr;
+    }
+    return make_nds_info_result(env, nds_format_info(info), info.banner_icon,
+                                info.has_banner_icon, false);
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     JNIEnv *env, jobject /*thiz*/,

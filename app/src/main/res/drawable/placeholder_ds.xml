@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Placeholder DS cartridge for archive tiles whose bytes were not
+     read, converted from the approved placeholder artwork (100x100:
+     dark card, grey contacts, blue label panel; the DS label itself
+     is drawn by PlaceholderGameIcon, like ArchiveFormatIcon's). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="100dp"
+    android:height="100dp"
+    android:viewportWidth="100"
+    android:viewportHeight="100">
+    <path
+        android:fillColor="#FF33363C"
+        android:strokeColor="#FF5A5E66"
+        android:strokeWidth="1.5"
+        android:pathData="M20 6L80 6C84 6 86 8 86 12L86 88C86 92 84 94 80 94L20 94C17 94 14 91 14 88L14 76L18 76L18 68L14 68L14 12C14 9 17 6 20 6Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF5A5E66"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:pathData="M34 12L66 12M34 17L66 17" />
+    <path
+        android:fillColor="#FF0F78B4"
+        android:pathData="M22 27L22 83C22 84.7 23.3 86 25 86L75 86C76.7 86 78 84.7 78 83L78 27C78 25.3 76.7 24 75 24L25 24C23.3 24 22 25.3 22 27Z" />
+</vector>
