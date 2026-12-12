@@ -54,13 +54,15 @@ bool fd_is_regular(int fd) {
  * metadata sniff settles the DSiWare (TWL) case, the ROM sniff the
  * rest. Truncated is a ROM with a valid header whose sniff stopped
  * at that header (info.truncated): the info tails still report it,
- * process refuses it as truncated (23). A failed sniff without the
- * flag is an IO error -- the core stops early after filling the
- * info fields too, so family alone cannot tell the two apart. The
- * two helpers below map a kind to its info outcome / process return
- * code exactly once -- every edge calls them instead of switching
- * on the kind itself. */
-enum class InputKind { Rom, Twl, NotRom, IoError, Truncated };
+ * process refuses it as truncated (23). Cancelled is a sniff the
+ * detect pass aborted (13): the info tails report a failed sniff,
+ * process returns the cancel. A failed sniff without the flag is an
+ * IO error -- the core stops early after filling the info fields
+ * too, so family alone cannot tell the two apart. The two helpers
+ * below map a kind to its info outcome / process return code
+ * exactly once -- every edge calls them instead of switching on
+ * the kind itself. */
+enum class InputKind { Rom, Twl, NotRom, IoError, Truncated, Cancelled };
 
 struct SniffedInput {
     InputKind kind = InputKind::IoError;
@@ -74,6 +76,7 @@ struct SniffedInput {
 
 InputKind classify_sniff(bool is_twl, int sniff_rc, const NdsInfo &info) {
     if (is_twl) return InputKind::Twl;
+    if (sniff_rc == 13) return InputKind::Cancelled;
     if (sniff_rc == 20) return InputKind::NotRom;
     if (sniff_rc != 0) {
         return info.truncated ? InputKind::Truncated : InputKind::IoError;
@@ -100,12 +103,12 @@ InfoOutcome info_outcome_for_kind(InputKind kind, bool from_twl_srl) {
 }
 
 /* The one kind -> process-rc mapping for nativeProcessNds: 0 when
- * the job may proceed (Rom, or Twl before extraction), 20 for
- * NotRom, 22 for IoError and 23 for Truncated everywhere --
- * including the post-extraction SRL re-sniff, where an unreadable
- * extracted file is an IO error, not a not-a-ROM verdict (the
- * header's rc table above; Kotlin shows different messages for 20,
- * 22 and 23). Truncated is rejected here at every edge: the core
+ * the job may proceed (Rom, or Twl before extraction), 13 for
+ * Cancelled, 20 for NotRom, 22 for IoError and 23 for Truncated
+ * everywhere -- including the post-extraction SRL re-sniff, where an
+ * unreadable extracted file is an IO error, not a not-a-ROM verdict
+ * (the header's rc table above; Kotlin shows different messages for
+ * 20, 22 and 23). Truncated is rejected here at every edge: the core
  * sniff already stopped at the header (its truncated flag), and
  * 23 names that case instead of the core's 22. An IoError logs the
  * sniff read's errno when one is available (io_errno), and says
@@ -117,6 +120,9 @@ int reject_input_kind(const Log &sink, InputKind kind, bool from_twl_srl,
         case InputKind::Rom:
         case InputKind::Twl:
             return 0;
+        case InputKind::Cancelled:
+            sink.emit("Cancelled by user.");
+            return 13;
         case InputKind::NotRom:
             sink.emit(from_twl_srl
                           ? "ERR: the title inside this CIA is not a DS/DSi ROM"
@@ -148,8 +154,13 @@ int reject_input_kind(const Log &sink, InputKind kind, bool from_twl_srl,
  * previews (they report the modcrypt state and the banner), and
  * the modcrypt bit alone for the process entries when the job
  * asked for that op (they hand their info to the core, which
- * reuses that detect; nobody there reads the banner). */
-SniffedInput sniff_input_fd(int fd, int wants) {
+ * reuses that detect; nobody there reads the banner). cancelled /
+ * progress go straight to the sniff's detect pass (defaults: no
+ * poll, no report, for callers with nothing behind the sniff). */
+SniffedInput sniff_input_fd(int fd, int wants,
+                            const std::function<bool()> &cancelled = nullptr,
+                            const std::function<void(int)> &progress =
+                                nullptr) {
     SniffedInput in;
     /* The layout probe settles TWL (and fills content0's hash for a
      * TWL CIA) without sniff_cia's record/NCCH walk: this side never
@@ -157,7 +168,8 @@ SniffedInput sniff_input_fd(int fd, int wants) {
      * the callers that do. */
     bool is_twl = sniff_cia_twl_fd(fd, in.meta) && in.meta.valid &&
                   in.meta.is_twl_cia;
-    int sniff_rc = is_twl ? 0 : nds_sniff_fd(fd, in.info, wants);
+    int sniff_rc = is_twl ? 0 : nds_sniff_fd(fd, in.info, wants, cancelled,
+                                             progress);
     in.kind = classify_sniff(is_twl, sniff_rc, in.info);
     in.io_errno = in.info.io_errno;
     return in;
@@ -168,9 +180,12 @@ SniffedInput sniff_input_fd(int fd, int wants) {
  * it (classify_sniff with is_twl false) and it can never classify as
  * Twl. Both the info tail and the process re-sniff go through here
  * on the one fd they hold open. */
-SniffedInput sniff_extracted_srl_fd(int fd, int wants) {
+SniffedInput sniff_extracted_srl_fd(
+    int fd, int wants,
+    const std::function<bool()> &cancelled = nullptr,
+    const std::function<void(int)> &progress = nullptr) {
     SniffedInput in;
-    int sniff_rc = nds_sniff_fd(fd, in.info, wants);
+    int sniff_rc = nds_sniff_fd(fd, in.info, wants, cancelled, progress);
     in.kind = classify_sniff(false, sniff_rc, in.info);
     in.io_errno = in.info.io_errno;
     return in;
@@ -249,8 +264,8 @@ bool prefix_might_be_nds(const std::vector<uint8_t> &prefix, bool eof) {
     /* Settled: a CIA, but not TWL. Staging it whole could only
      * confirm not-NDS after a full download. */
     if (twl == 0) return false;
-    return !eof && prefix.size() >= 4 && prefix[0] == 0x20 && prefix[1] == 0 &&
-           prefix[2] == 0 && prefix[3] == 0;
+    return !eof && prefix.size() >= 4 && prefix[0] == 0x20 &&
+           prefix[1] == 0x20 && prefix[2] == 0 && prefix[3] == 0;
 }
 
 /* Extracts the SRL of a DSiWare (TWL) CIA under work (which must
@@ -366,12 +381,13 @@ jobject make_info_result_from_fd(JNIEnv *env, const SniffedInput &in) {
  * banner icon from its one banner read, so no second icon call or
  * cache is needed. */
 jobject make_info_result_from_twl_srl(JNIEnv *env,
-                                      const std::string &srl_path) {
+                                      const std::string &srl_path,
+                                      const std::function<bool()> &cancelled) {
     FdGuard srl_fd;
     srl_fd.fd = open(srl_path.c_str(), O_RDONLY);
     if (srl_fd.fd < 0) return make_failed_nds_info_result(env);
     SniffedInput in = sniff_extracted_srl_fd(
-        srl_fd.fd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER);
+        srl_fd.fd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER, cancelled);
     if (info_outcome_for_kind(in.kind, true) != InfoOutcome::Report) {
         return make_failed_nds_info_result(env);
     }
@@ -408,7 +424,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
      * one cancel rule every entry point follows; the sniff token
      * starts clear with every call. The pure pread sniff of a
      * regular non-TWL fd touches none of that state and stays
-     * lock-free. */
+     * lock-free; it polls the same combined flag during its
+     * modcrypt detect pass, the one long pass it runs. */
     CancelPoller sniff_cancel = cancel_poller(env, jSniffCancel);
     auto cancelled = [&]() -> bool {
         return g_cancel.load(std::memory_order_relaxed) ||
@@ -416,7 +433,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
     };
     if (fd_is_regular((int)inFd)) {
         SniffedInput in = sniff_input_fd(
-            (int)inFd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER);
+            (int)inFd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER,
+            cancelled);
         if (in.kind == InputKind::Twl) {
             std::lock_guard<std::mutex> lock(g_process_mutex);
             std::string tmp_dir;
@@ -433,7 +451,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
                                      NullSink{}, std::function<void(int)>(),
                                      cancelled, srl_path);
             if (rc != 0) return make_failed_nds_info_result(env);
-            return make_info_result_from_twl_srl(env, srl_path);
+            return make_info_result_from_twl_srl(env, srl_path, cancelled);
         }
         return make_info_result_from_fd(env, in);
     }
@@ -479,7 +497,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         staged_fd.fd = open(staged_path.c_str(), O_RDONLY);
         if (staged_fd.fd < 0) return make_failed_nds_info_result(env);
         SniffedInput in = sniff_input_fd(
-            staged_fd.fd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER);
+            staged_fd.fd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER,
+            cancelled);
         if (in.kind == InputKind::Twl) {
             std::string srl_path;
             int rc = extract_twl_srl(staged_fd.fd, staged_path,
@@ -487,7 +506,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
                                      std::function<void(int)>(), cancelled,
                                      srl_path);
             if (rc != 0) return make_failed_nds_info_result(env);
-            return make_info_result_from_twl_srl(env, srl_path);
+            return make_info_result_from_twl_srl(env, srl_path, cancelled);
         }
         return make_info_result_from_fd(env, in);
     }
@@ -588,7 +607,15 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     bool want_modcrypt = ((int)ops & NDS_OP_MODCRYPT_DECRYPT) != 0;
     int sniff_wants = want_modcrypt ? NDS_SNIFF_WANT_MODCRYPT : 0;
     if (regular) {
-        SniffedInput in = sniff_input_fd((int)inFd, sniff_wants);
+        /* The detect pass reports into the opening Reading-metadata
+         * mark (2..4; the next leg starts at 5) and polls the job
+         * cancel, so Stop lands during the one long sniff pass
+         * instead of after it. */
+        auto sniff_progress = [&](int pct) {
+            progress.post(2 + pct * 2 / 100, "Reading metadata");
+        };
+        SniffedInput in = sniff_input_fd((int)inFd, sniff_wants, cancelled,
+                                         sniff_progress);
         meta = in.meta;
         info = in.info;
         is_twl = in.kind == InputKind::Twl;
@@ -635,7 +662,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
                  std::string(strerror(e)) + " (errno " + std::to_string(e) + ").");
             return 22;
         }
-        SniffedInput in = sniff_input_fd(staged_fd.fd, sniff_wants);
+        SniffedInput in = sniff_input_fd(staged_fd.fd, sniff_wants, cancelled);
         meta = in.meta;
         info = in.info;
         is_twl = in.kind == InputKind::Twl;
@@ -678,7 +705,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         int open_errno = srl_fd.fd < 0 ? errno : 0;
         SniffedInput in;
         if (srl_fd.fd >= 0) {
-            in = sniff_extracted_srl_fd(srl_fd.fd, sniff_wants);
+            in = sniff_extracted_srl_fd(srl_fd.fd, sniff_wants, cancelled);
         } else {
             in.io_errno = open_errno;
         }
@@ -714,6 +741,36 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
             return 13;
         }
         if (src != 0) return 22;
+        /* Re-sniff the staged copy and carry on from it, exactly as
+         * the pipe path above does: the in-place sniff at the job's
+         * open and this staging copy are two reads of the provider
+         * fd, and a same-size rewrite between them would otherwise
+         * desync the secure/modcrypt/trim state handed to the core
+         * (plain areas XORed, encrypted ones left under a cleared
+         * header flag) while the job still reported success. A
+         * staged copy now settling as TWL changed kind under the
+         * job -- extraction was already ruled out for this input --
+         * so it fails as an IO error rather than running the ROM
+         * transforms on a CIA. */
+        FdGuard staged_fd;
+        staged_fd.fd = open(staged.c_str(), O_RDONLY);
+        int open_errno = staged_fd.fd < 0 ? errno : 0;
+        SniffedInput in;
+        if (staged_fd.fd >= 0) {
+            in = sniff_input_fd(staged_fd.fd, sniff_wants, cancelled);
+        } else {
+            in.io_errno = open_errno;
+        }
+        if (in.kind == InputKind::Twl) {
+            sink.emit("ERR: the staged copy does not match the "
+                      "sniffed input");
+            return 22;
+        }
+        if (int rc = reject_input_kind(sink, in.kind, false, in.io_errno);
+            rc != 0) {
+            return rc;
+        }
+        info = in.info;
     }
 
     sink.emitf("nds: family=%s title=%s gamecode=%s secure=%s modcrypt=%s "

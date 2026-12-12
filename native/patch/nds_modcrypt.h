@@ -71,15 +71,25 @@ enum NdsModcryptState {
  * over the ARM7i binary (0x1D0 / 0x1DC); the decrypted form XORs
  * every byte with the keystream of each modcrypt area overlapping
  * it, mirroring nds_modcrypt_apply. A binary with size 0, one lying
- * outside file_size, or one overlapped by no modcrypt area (its
- * stored and decrypted forms are then identical) gives no evidence.
- * Returns 0 with *state_out set (UNKNOWN when the digests match
- * neither form), EIO on any read or crypto failure (the state could
- * not be checked), EINVAL for NULL arguments. */
+ * outside file_size, one overlapped by no modcrypt area (its stored
+ * and decrypted forms are then identical), or one whose digests
+ * match neither form gives no evidence. A DECRYPTED or ENCRYPTED
+ * verdict requires evidence covering every nonzero area: each such
+ * area must overlap at least one binary whose digest matched that
+ * form, so an area no checked binary covers reports UNKNOWN rather
+ * than riding on another binary's verdict. progress, when non-NULL,
+ * is called with a percentage 0..100 across the examined binaries
+ * and may return nonzero to abort. Returns 0 with *state_out set
+ * (UNKNOWN when the digests match neither form, or the evidence
+ * does not cover every nonzero area), ECANCELED when progress
+ * requested an abort, EIO on any read or crypto failure (the state
+ * could not be checked), EINVAL for NULL arguments. */
 int nds_modcrypt_detect_state(int fd, const uint8_t *header,
                               const struct NdsModcryptArea areas[2],
                               uint64_t file_size,
-                              enum NdsModcryptState *state_out);
+                              enum NdsModcryptState *state_out,
+                              int (*progress)(void *ctx, int percent),
+                              void *ctx);
 
 #ifdef __cplusplus
 }
