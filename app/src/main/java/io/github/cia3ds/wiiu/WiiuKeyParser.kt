@@ -147,15 +147,4 @@ object WiiuKeyParser {
     private const val BOM_CHAR = 0xFEFF.toChar()
     private const val KEY_SIZE = 16
     private const val OTP_SIZE = 1024
-
-    private fun ByteArray.toHex(): String {
-        val sb = StringBuilder(size * 2)
-        for (b in this) {
-            val v = b.toInt() and 0xFF
-            sb.append(HEX_DIGITS[v ushr 4]).append(HEX_DIGITS[v and 0x0F])
-        }
-        return sb.toString()
-    }
-
-    private const val HEX_DIGITS = "0123456789abcdef"
 }

@@ -64,6 +64,9 @@ object WiiuVaultParser {
     internal const val MAX_TICKET_BYTES = 64 * 1024
 
     private const val MAX_ENTRIES = 20000
+    // A long-name / pax record past this is not a path anyone
+    // wrote on purpose; the import stops as too large.
+    private const val MAX_LINK_BYTES = 64 * 1024
     private const val HEADER_BYTES = 512
 
     // Ticket layout (RESEARCH.md 1.2; Cemu ncrypto.cpp ETicket): the
@@ -95,23 +98,33 @@ object WiiuVaultParser {
         if (n >= HEADER_BYTES && isTarHeader(firstBytes)) {
             return VaultKind.Tar
         }
-        // A JSON array: optional BOM and whitespace, then '['.
+        // A JSON object array (the loose `json` backup file): a BOM
+        // and whitespace may precede '[', and the next non-whitespace
+        // byte must be '{' (an object row) or ']' (an empty array).
+        // A '[' that opens neither — a keys.txt "[section]" header —
+        // is not claimed as JSON here and goes to the text parser.
         var i = 0
         if (n >= 3 && firstBytes[0] == 0xEF.toByte() &&
             firstBytes[1] == 0xBB.toByte() && firstBytes[2] == 0xBF.toByte()
         ) {
             i = 3
         }
-        while (i < n && (firstBytes[i] == ' '.code.toByte() || firstBytes[i] == '\t'.code.toByte() ||
-                firstBytes[i] == '\n'.code.toByte() || firstBytes[i] == '\r'.code.toByte())
-        ) {
-            i++
-        }
+        while (i < n && isSpace(firstBytes[i])) i++
         if (i < n && firstBytes[i] == '['.code.toByte()) {
-            return VaultKind.Json
+            var j = i + 1
+            while (j < n && isSpace(firstBytes[j])) j++
+            if (j < n && (firstBytes[j] == '{'.code.toByte() ||
+                    firstBytes[j] == ']'.code.toByte())
+            ) {
+                return VaultKind.Json
+            }
         }
         return null
     }
+
+    private fun isSpace(b: Byte): Boolean =
+        b == ' '.code.toByte() || b == '\t'.code.toByte() ||
+            b == '\n'.code.toByte() || b == '\r'.code.toByte()
 
     private fun isTicketSignature(bytes: ByteArray): Boolean =
         bytes[0] == 0x00.toByte() && bytes[1] == 0x01.toByte() &&
@@ -125,13 +138,17 @@ object WiiuVaultParser {
             bytes.size >= 4 && isTicketSignature(bytes)
 
     // Streams one package: gzip-wrapped when `gzipped`, plain tar
-    // otherwise. The caller owns `input` and the common key (a copy
-    // the caller wipes when done); decrypted title keys are wiped
-    // here as soon as their hex form exists.
-    fun parseArchive(
+    // otherwise. The caller owns `input`; `commonKey` supplies the
+    // Wii U common key (a copy the caller wipes when done) and is
+    // only called when a ticket entry actually needs it, so an
+    // import holding no tickets never fetches one. Decrypted title
+    // keys are wiped here as soon as their hex form exists. An
+    // archive that ends before its zero-block terminator is
+    // truncated, however cleanly: Corrupt, nothing usable in it.
+    suspend fun parseArchive(
         input: InputStream,
         gzipped: Boolean,
-        commonKey: ByteArray?,
+        commonKey: suspend () -> ByteArray?,
     ): VaultParseResult {
         val decompressed: InputStream = if (gzipped) {
             try {
@@ -153,11 +170,19 @@ object WiiuVaultParser {
         var skippedNeedsCommonKey = 0
         val header = ByteArray(HEADER_BYTES)
         var entries = 0
+        // A GNU long-name ('L') or pax ('x') record carries the next
+        // entry's real path (its header field holds only a truncated
+        // name); held here until that entry consumes it.
+        var pendingName: String? = null
+        var sawEndOfArchive = false
         while (true) {
             val read = counted.readUpTo(header)
             if (read == 0) break
             if (read < HEADER_BYTES) throw VaultImportException(VaultImportError.Corrupt)
-            if (header.all { it == 0.toByte() }) break
+            if (header.all { it == 0.toByte() }) {
+                sawEndOfArchive = true
+                break
+            }
             entries++
             if (entries > MAX_ENTRIES) {
                 throw VaultImportException(VaultImportError.TooLarge)
@@ -176,15 +201,28 @@ object WiiuVaultParser {
             val padding = (HEADER_BYTES - (size % HEADER_BYTES)) % HEADER_BYTES
             when {
                 // GNU long-name and pax records belong to the next
-                // entry; their data is consumed and skipped, and
-                // they are not entries of their own.
-                type == 'L' || type == 'x' || type == 'g' -> counted.skipExactly(size + padding)
-                type == '5' || unsafePath(path) -> {
+                // entry and are not entries of their own: hold the
+                // path they carry for that entry. A global pax record
+                // ('g') carries headers for every entry and no path
+                // of its own; its data is simply consumed.
+                type == 'L' -> {
+                    val longName = counted.readLongName(size.toInt())
+                    if (longName.isNotEmpty()) pendingName = longName
+                    counted.skipExactly(padding)
+                }
+                type == 'x' -> {
+                    counted.readPaxPath(size.toInt())?.let { pendingName = it }
+                    counted.skipExactly(padding)
+                }
+                type == 'g' -> counted.skipExactly(size + padding)
+                type == '5' || unsafePath(pendingName ?: path) -> {
+                    pendingName = null
                     ignored++
                     counted.skipExactly(size + padding)
                 }
                 type == '0' || type == '\u0000' -> {
-                    val last = path.trimEnd('/').substringAfterLast('/')
+                    val last = (pendingName ?: path).trimEnd('/').substringAfterLast('/')
+                    pendingName = null
                     when {
                         last == "json" -> {
                             if (size > MAX_JSON_BYTES) {
@@ -208,7 +246,7 @@ object WiiuVaultParser {
                             }
                             val bytes = counted.readEntryBytes(size.toInt())
                             try {
-                                val parsed = parseTicket(bytes, commonKey)
+                                val parsed = parseTicket(bytes, commonKey())
                                 keys += parsed.keys
                                 ignored += parsed.ignoredEntries
                                 skippedPersonalized += parsed.skippedPersonalized
@@ -227,11 +265,16 @@ object WiiuVaultParser {
                 else -> {
                     // Links and every other type: data consumed,
                     // entry ignored.
+                    pendingName = null
                     ignored++
                     counted.skipExactly(size + padding)
                 }
             }
         }
+        // EOF before the zero-block terminator is a truncated
+        // archive, even at a clean entry boundary: its later
+        // entries are missing, so nothing in it may be stored.
+        if (!sawEndOfArchive) throw VaultImportException(VaultImportError.Corrupt)
         return VaultParseResult(keys, ignored, skippedPersonalized, skippedNeedsCommonKey)
     }
 
@@ -345,7 +388,9 @@ object WiiuVaultParser {
     private fun unsafePath(path: String): Boolean =
         path.startsWith("/") || path.split('/').any { it == ".." }
 
-    private fun isTarHeader(header: ByteArray): Boolean {
+    // Internal: the key-file importer peeks a gzip stream's
+    // first block to tell a package from a gzipped text file.
+    internal fun isTarHeader(header: ByteArray): Boolean {
         if (header.size < HEADER_BYTES) return false
         // ustar magic at 257 ("ustar\0" POSIX, "ustar " GNU).
         val magic = "ustar"
@@ -409,20 +454,10 @@ object WiiuVaultParser {
         return value
     }
 
-    private fun ByteArray.toHex(): String {
-        val sb = StringBuilder(size * 2)
-        for (b in this) {
-            val v = b.toInt() and 0xFF
-            sb.append(HEX_DIGITS[v ushr 4]).append(HEX_DIGITS[v and 0x0F])
-        }
-        return sb.toString()
-    }
-
     private fun isHex(text: String, length: Int): Boolean =
         text.length == length && text.all { it in HEX }
 
     private const val HEX = "0123456789abcdefABCDEF"
-    private const val HEX_DIGITS = "0123456789abcdef"
 
     // Counts every decompressed byte the tar reader pulls (headers,
     // entry data and padding) against the import cap, so a gzip
@@ -485,6 +520,49 @@ object WiiuVaultParser {
                 read += n
             }
             return out
+        }
+
+        // A GNU long-name record: the next entry's path, NUL
+        // terminated, past every cap a header name fits in.
+        fun readLongName(size: Int): String {
+            if (size > MAX_LINK_BYTES) {
+                throw VaultImportException(VaultImportError.TooLarge)
+            }
+            val bytes = readEntryBytes(size)
+            try {
+                return bytes.toString(Charsets.UTF_8).substringBefore('\u0000')
+            } finally {
+                bytes.fill(0)
+            }
+        }
+
+        // A pax extended header: records of the form
+        // "<length> <key>=<value>\n". Only the path record matters
+        // here; null when the header carries none.
+        fun readPaxPath(size: Int): String? {
+            if (size > MAX_LINK_BYTES) {
+                throw VaultImportException(VaultImportError.TooLarge)
+            }
+            val bytes = readEntryBytes(size)
+            try {
+                val text = bytes.toString(Charsets.UTF_8)
+                var found: String? = null
+                var pos = 0
+                while (pos < text.length) {
+                    val space = text.indexOf(' ', pos)
+                    if (space < 0) break
+                    val length = text.substring(pos, space).toIntOrNull() ?: break
+                    if (length <= 0 || pos + length > text.length) break
+                    val record = text.substring(space + 1, pos + length).trimEnd('\n')
+                    if (record.startsWith("path=")) {
+                        found = record.substring(5)
+                    }
+                    pos += length
+                }
+                return found
+            } finally {
+                bytes.fill(0)
+            }
         }
 
         fun skipExactly(count: Long) {

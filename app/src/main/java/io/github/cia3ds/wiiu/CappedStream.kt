@@ -29,3 +29,17 @@ internal fun InputStream.readBytesCapped(maxBytes: Int): ByteArray {
     }
     return out.toByteArray()
 }
+
+// Lowercase hex, the form keys are stored and compared in. The one
+// spelling in this package: the key parser and the vault both
+// render key bytes through it.
+internal fun ByteArray.toHex(): String {
+    val sb = StringBuilder(size * 2)
+    for (b in this) {
+        val v = b.toInt() and 0xFF
+        sb.append(HEX_DIGITS[v ushr 4]).append(HEX_DIGITS[v and 0x0F])
+    }
+    return sb.toString()
+}
+
+private const val HEX_DIGITS = "0123456789abcdef"

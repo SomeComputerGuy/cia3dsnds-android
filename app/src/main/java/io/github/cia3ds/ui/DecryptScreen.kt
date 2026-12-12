@@ -812,7 +812,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // nothing (it is not a database row). All matches go in one
     // batched store call: the store writes once, bumps the revision
     // at most once, and leaves an unchanged row alone, so this
-    // caller needs no unchanged-row guard of its own.
+    // caller needs no unchanged-row guard of its own. A failed
+    // recording never reaches the caller (see the catch below).
     private suspend fun recordWiiuMatches(
         store: WiiuKeyStore,
         candidates: KeyCandidates,
@@ -852,7 +853,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        store.recordMatches(matches)
+        // Recording is bookkeeping on a result that has already
+        // settled: a failed write (storage full, keys.json
+        // unreadable) must not turn the settled probe into a
+        // failed one here, so it is logged and dropped, and the
+        // probe result standing in wiiuInfo carries the match.
+        try {
+            store.recordMatches(matches)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "ERR: recording Wii U probe matches failed", e)
+        }
     }
 
     // Re-probe the current Wii U single whenever the key store
