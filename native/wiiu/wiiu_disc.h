@@ -55,11 +55,8 @@ struct WiiuPartition {
 struct WiiuPartitionHeader {
     uint32_t magic = 0;
     uint32_t sectorSize = 0;
-    uint32_t h3HashNum = 0;
     uint32_t fstSize = 0;
     uint32_t fstSector = 0; /* relative to partition start, 0x8000 units */
-    uint8_t fstHashType = 0;
-    uint8_t fstEncryptionType = 0;
     uint64_t partitionByteOffset = 0;
 };
 
@@ -80,8 +77,6 @@ struct WiiuTmd {
 struct WiiuCluster {
     uint32_t offsetSectors = 0; /* relative to partition start */
     uint32_t size = 0;          /* bytes on disc */
-    uint64_t ownerTitleId = 0;
-    uint32_t groupId = 0;
     uint8_t hashMode = 0; /* 0 raw, 1 raw stream, 2 hashed interleaved */
 };
 
@@ -159,9 +154,9 @@ enum class WiiuDetect {
 WiiuDetect wiiuDetect(WudImage &image, std::string &productCode,
                       std::string &regionHint);
 
-/* Try one disc-key candidate: decrypt the first partition-table
- * block (IV 0) and require the table magic + block size, then parse
- * the whole decrypted sector. Returns 0 when the key is proven
+/* Try one disc-key candidate: decrypt the partition-table sector
+ * (IV 0) and require the table magic + block size, then parse the
+ * decrypted sector. Returns 0 when the key is proven
  * (partitions filled), 31 when it is simply wrong, 34 when the key
  * is right but the table is malformed, 33 on I/O failure. */
 int wiiuTryDiscKey(WudImage &image, const WiiuKey &candidate,
@@ -203,9 +198,12 @@ int wiiuReadFileAt(WudImage &image, const WiiuFst &fst,
                    const WiiuFileEntry &entry, uint64_t offset,
                    uint8_t *buf, size_t len);
 
-/* Stream one whole file in <=64 KiB plaintext chunks, polling the
- * cancel flag between chunks. The sink returns false to abort on a
- * write failure (reported as 33). */
+/* Stream one whole file disc-block by disc-block (each hashed/raw
+ * block decrypted and verified exactly once, in disc order),
+ * polling the cancel flag between blocks. The sink receives slices
+ * of the current plaintext block and must consume them before
+ * returning; it returns false to abort on a write failure
+ * (reported as 33). */
 int wiiuStreamFile(WudImage &image, const WiiuFst &fst,
                    const WiiuFileEntry &entry, const WiiuEnv &env,
                    const std::function<bool(const uint8_t *, size_t)> &sink);

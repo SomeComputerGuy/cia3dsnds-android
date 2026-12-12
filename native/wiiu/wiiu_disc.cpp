@@ -115,59 +115,86 @@ uint64_t clusterCapacity(const WiiuCluster &cluster) {
     return cluster.size;
 }
 
-/* Decrypt one 0x8000 raw sector and return its plaintext. `plain`
- * must hold kDiscSectorSize bytes. */
-int decryptRawSector(WudImage &image, const WiiuFst &fst,
-                     uint32_t clusterIndex, uint32_t blockIndex,
-                     uint8_t *plain) {
-    const WiiuCluster &cluster = fst.clusters[clusterIndex];
-    uint64_t base = clusterByteOffset(fst, cluster);
-    uint64_t at = base + (uint64_t)blockIndex * kDiscSectorSize;
-    std::vector<uint8_t> cipher(kDiscSectorSize);
-    int rc = mapRead(image.readAt(at, cipher.data(), cipher.size()));
-    if (rc != 0) return rc;
-
-    uint8_t iv[16] = {};
-    if (blockIndex == 0) {
-        iv[0] = (uint8_t)(clusterIndex >> 8);
-        iv[1] = (uint8_t)(clusterIndex & 0xFF);
-    } else {
-        /* CBC chaining across the cluster stream: the previous
-         * sector's last ciphertext block is this sector's IV. */
-        uint64_t prevTail = at - 16;
-        rc = mapRead(image.readAt(prevTail, iv, 16));
-        if (rc != 0) return rc;
-    }
-    std::memcpy(plain, cipher.data(), cipher.size());
-    if (!aesCbcDecryptInPlace(plain, cipher.size(), fst.key, iv)) return 33;
+/* Resolve a file entry to its start offset inside its cluster and
+ * the cluster itself: 34 when the entry is a directory, names a
+ * cluster the FST does not have, or starts past the 4 GiB the
+ * cluster-relative offsets can address. The caller checks its own
+ * length against clusterCapacity. */
+int fileRange(const WiiuFst &fst, const WiiuFileEntry &entry,
+              uint64_t &absStartOut, const WiiuCluster *&clusterOut) {
+    if (entry.isDir) return 34;
+    if (entry.clusterIndex >= fst.clusters.size()) return 34;
+    clusterOut = &fst.clusters[entry.clusterIndex];
+    /* Both factors are u32, so the product fits in u64. */
+    absStartOut = (uint64_t)entry.offset * fst.offsetFactor;
+    if (absStartOut > 0xFFFFFFFFull) return 34;
     return 0;
 }
 
-/* Decrypt and H0-verify one 0x10000 hashed disc block; `plain`
- * receives its 0xFC00 data bytes. */
+/* The CBC IV for one raw-cluster disc sector read on its own: block
+ * 0 uses the cluster-index IV, later blocks chain from the previous
+ * sector's last ciphertext block (one 16-byte read). Sequential
+ * readers call this once for their first block and then carry the
+ * tail captured by decryptRawSector. */
+int rawSectorIv(WudImage &image, const WiiuFst &fst, uint32_t clusterIndex,
+                uint32_t blockIndex, uint8_t ivOut[16]) {
+    if (blockIndex == 0) {
+        std::memset(ivOut, 0, 16);
+        ivOut[0] = (uint8_t)(clusterIndex >> 8);
+        ivOut[1] = (uint8_t)(clusterIndex & 0xFF);
+        return 0;
+    }
+    uint64_t at = clusterByteOffset(fst, fst.clusters[clusterIndex]) +
+                  (uint64_t)(blockIndex - 1) * kDiscSectorSize +
+                  (kDiscSectorSize - 16);
+    return mapRead(image.readAt(at, ivOut, 16));
+}
+
+/* Decrypt one 0x8000 raw sector in place in `scratch` (the caller
+ * owns the kDiscSectorSize buffer, so sequential readers reuse it).
+ * `iv` is this sector's CBC IV; when `nextIvOut` is non-null it
+ * receives this sector's last ciphertext block, the next sector's
+ * IV, captured before the in-place decrypt overwrites scratch. */
+int decryptRawSector(WudImage &image, const WiiuFst &fst,
+                     uint32_t clusterIndex, uint32_t blockIndex,
+                     const uint8_t iv[16], uint8_t *scratch,
+                     uint8_t *nextIvOut) {
+    const WiiuCluster &cluster = fst.clusters[clusterIndex];
+    uint64_t at = clusterByteOffset(fst, cluster) +
+                  (uint64_t)blockIndex * kDiscSectorSize;
+    int rc = mapRead(image.readAt(at, scratch, kDiscSectorSize));
+    if (rc != 0) return rc;
+    if (nextIvOut) {
+        std::memcpy(nextIvOut, scratch + kDiscSectorSize - 16, 16);
+    }
+    if (!aesCbcDecryptInPlace(scratch, kDiscSectorSize, fst.key, iv)) return 33;
+    return 0;
+}
+
+/* Decrypt and H0-verify one 0x10000 hashed disc block in place in
+ * `block` (the caller owns the kHashedBlockOnDisc buffer); the
+ * 0xFC00 plaintext data bytes end up at block + kHashedBlockHash. */
 int decryptHashedBlock(WudImage &image, const WiiuFst &fst,
                        uint32_t clusterIndex, uint64_t blockIndex,
-                       uint8_t *plain) {
+                       uint8_t *block) {
     const WiiuCluster &cluster = fst.clusters[clusterIndex];
     uint64_t at = clusterByteOffset(fst, cluster) + blockIndex * kHashedBlockOnDisc;
-    std::vector<uint8_t> block(kHashedBlockOnDisc);
-    int rc = mapRead(image.readAt(at, block.data(), block.size()));
+    int rc = mapRead(image.readAt(at, block, kHashedBlockOnDisc));
     if (rc != 0) return rc;
 
     uint8_t zeroIv[16] = {};
-    if (!aesCbcDecryptInPlace(block.data(), kHashedBlockHash, fst.key, zeroIv)) {
+    if (!aesCbcDecryptInPlace(block, kHashedBlockHash, fst.key, zeroIv)) {
         return 33;
     }
-    const uint8_t *h0 = block.data() + (blockIndex % 16) * 20;
+    const uint8_t *h0 = block + (blockIndex % 16) * 20;
     uint8_t iv[16];
     std::memcpy(iv, h0, 16);
-    uint8_t *data = block.data() + kHashedBlockHash;
+    uint8_t *data = block + kHashedBlockHash;
     if (!aesCbcDecryptInPlace(data, kHashedBlockData, fst.key, iv)) return 33;
 
     uint8_t digest[20];
     mbedtls_sha1(data, kHashedBlockData, digest);
     if (std::memcmp(digest, h0, 20) != 0) return 34;
-    std::memcpy(plain, data, kHashedBlockData);
     return 0;
 }
 
@@ -212,26 +239,19 @@ int wiiuTryDiscKey(WudImage &image, const WiiuKey &candidate,
     if (partitionsOut) partitionsOut->clear();
     if (image.imageSize() < 0x18000 + 16) return 34;
 
-    uint8_t first[16];
-    int rc = mapRead(image.readAt(0x18000, first, 16));
+    /* One read of the whole table sector: the magic/block-size check
+     * on the decrypted head is the wrong-key test (31), everything
+     * structural past it is corrupt (34). */
+    std::vector<uint8_t> sector(kDiscSectorSize);
+    int rc = mapRead(image.readAt(0x18000, sector.data(), sector.size()));
     if (rc != 0) return rc;
     uint8_t zeroIv[16] = {};
-    uint8_t plain[16];
-    if (!aesCbcDecrypt(first, plain, 16, candidate, zeroIv)) return 33;
-    if (be32(plain) != kPartitionTableMagic ||
-        be32(plain + 4) != kDiscSectorSize) {
-        return 31; /* wrong key (or this sector is not a table) */
-    }
-
-    std::vector<uint8_t> sector(kDiscSectorSize);
-    rc = mapRead(image.readAt(0x18000, sector.data(), sector.size()));
-    if (rc != 0) return rc;
     if (!aesCbcDecryptInPlace(sector.data(), sector.size(), candidate, zeroIv)) {
         return 33;
     }
     if (be32(sector.data()) != kPartitionTableMagic ||
         be32(sector.data() + 4) != kDiscSectorSize) {
-        return 34;
+        return 31; /* wrong key (or this sector is not a table) */
     }
     uint32_t count = be32(sector.data() + 0x1C);
     if (count > kMaxPartitions) return 34;
@@ -290,11 +310,8 @@ int wiiuReadPartitionHeader(WudImage &image, const WiiuPartition &part,
     if (out.magic != kPartitionHeaderMagic) return 34;
     out.sectorSize = be32(raw + 0x04);
     if (out.sectorSize != kDiscSectorSize) return 34;
-    out.h3HashNum = be32(raw + 0x10);
     out.fstSize = be32(raw + 0x14);
     out.fstSector = be32(raw + 0x18);
-    out.fstHashType = raw[0x24];
-    out.fstEncryptionType = raw[0x25];
     out.partitionByteOffset = part.byteOffset;
     if (out.fstSize < 0x20) return 34;
     uint64_t fstAt = part.byteOffset + (uint64_t)out.fstSector * kDiscSectorSize;
@@ -335,8 +352,6 @@ int wiiuLoadFst(WudImage &image, const WiiuPartitionHeader &header,
         WiiuCluster &cl = clusters[i];
         cl.offsetSectors = be32(c);
         cl.size = be32(c + 4);
-        cl.ownerTitleId = be64(c + 8);
-        cl.groupId = be32(c + 0x10);
         cl.hashMode = c[0x14];
         if (cl.hashMode > 2) return 34;
         uint64_t at = header.partitionByteOffset +
@@ -415,10 +430,6 @@ int wiiuLoadFst(WudImage &image, const WiiuPartitionHeader &header,
         } else {
             if (!nameIsSafe(name)) return 34;
             entry.path = stack.back().prefix + name;
-            if (entry.offset == 0 && isDir) {
-                /* Parent fields are validated below; 0 is only the
-                 * root's self-reference. */
-            }
             if (!isDir) {
                 if (entry.clusterIndex >= volume.clusters.size()) return 34;
             } else {
@@ -481,40 +492,57 @@ int wiiuReadFileAt(WudImage &image, const WiiuFst &fst,
                    const WiiuFileEntry &entry, uint64_t offset,
                    uint8_t *buf, size_t len) {
     if (len == 0) return 0;
-    if (entry.isDir) return 34;
-    if (entry.clusterIndex >= fst.clusters.size()) return 34;
-    const WiiuCluster &cluster = fst.clusters[entry.clusterIndex];
-    /* Both factors are u32, so the product fits in u64. */
-    uint64_t absStart = (uint64_t)entry.offset * fst.offsetFactor;
-    if (absStart > 0xFFFFFFFFull) return 34;
+    const WiiuCluster *clusterPtr;
+    uint64_t absStart;
+    int rc = fileRange(fst, entry, absStart, clusterPtr);
+    if (rc != 0) return rc;
+    const WiiuCluster &cluster = *clusterPtr;
     uint64_t absPos = absStart + offset;
     uint64_t capacity = clusterCapacity(cluster);
     if (absPos > capacity || len > capacity - absPos) return 34;
 
     size_t done = 0;
-    while (done < len) {
-        uint64_t cur = absPos + done;
-        if (cluster.hashMode == 2) {
+    if (cluster.hashMode == 2) {
+        /* One block buffer for the whole read: each disc block is
+         * decrypted and H0-verified once, then sliced out. */
+        std::vector<uint8_t> block(kHashedBlockOnDisc);
+        while (done < len) {
+            uint64_t cur = absPos + done;
             uint64_t blockIndex = cur / kHashedBlockData;
             uint32_t within = (uint32_t)(cur % kHashedBlockData);
-            std::vector<uint8_t> plain(kHashedBlockData);
             int rc = decryptHashedBlock(image, fst, entry.clusterIndex,
-                                        blockIndex, plain.data());
+                                        blockIndex, block.data());
             if (rc != 0) return rc;
             size_t chunk = std::min<size_t>(len - done, kHashedBlockData - within);
-            std::memcpy(buf + done, plain.data() + within, chunk);
-            done += chunk;
-        } else {
-            uint64_t blockIndex = cur / kDiscSectorSize;
-            uint32_t within = (uint32_t)(cur % kDiscSectorSize);
-            std::vector<uint8_t> plain(kDiscSectorSize);
-            int rc = decryptRawSector(image, fst, entry.clusterIndex,
-                                      (uint32_t)blockIndex, plain.data());
-            if (rc != 0) return rc;
-            size_t chunk = std::min<size_t>(len - done, kDiscSectorSize - within);
-            std::memcpy(buf + done, plain.data() + within, chunk);
+            std::memcpy(buf + done, block.data() + kHashedBlockHash + within,
+                        chunk);
             done += chunk;
         }
+        return 0;
+    }
+
+    std::vector<uint8_t> scratch(kDiscSectorSize);
+    uint8_t iv[16];
+    uint8_t nextIv[16];
+    bool haveIv = false;
+    while (done < len) {
+        uint64_t cur = absPos + done;
+        uint64_t blockIndex = cur / kDiscSectorSize;
+        uint32_t within = (uint32_t)(cur % kDiscSectorSize);
+        if (!haveIv) {
+            int rc = rawSectorIv(image, fst, entry.clusterIndex,
+                                 (uint32_t)blockIndex, iv);
+            if (rc != 0) return rc;
+            haveIv = true;
+        }
+        int rc = decryptRawSector(image, fst, entry.clusterIndex,
+                                  (uint32_t)blockIndex, iv, scratch.data(),
+                                  nextIv);
+        if (rc != 0) return rc;
+        std::memcpy(iv, nextIv, 16);
+        size_t chunk = std::min<size_t>(len - done, kDiscSectorSize - within);
+        std::memcpy(buf + done, scratch.data() + within, chunk);
+        done += chunk;
     }
     return 0;
 }
@@ -522,16 +550,64 @@ int wiiuReadFileAt(WudImage &image, const WiiuFst &fst,
 int wiiuStreamFile(WudImage &image, const WiiuFst &fst,
                    const WiiuFileEntry &entry, const WiiuEnv &env,
                    const std::function<bool(const uint8_t *, size_t)> &sink) {
-    constexpr size_t kChunk = 64 * 1024;
-    std::vector<uint8_t> buf(kChunk);
-    uint64_t offset = 0;
-    while (offset < entry.size) {
+    if (entry.size == 0) return 0;
+    const WiiuCluster *clusterPtr;
+    uint64_t absStart;
+    int rc = fileRange(fst, entry, absStart, clusterPtr);
+    if (rc != 0) return rc;
+    const WiiuCluster &cluster = *clusterPtr;
+    uint64_t capacity = clusterCapacity(cluster);
+    if (absStart > capacity || entry.size > capacity - absStart) return 34;
+
+    /* Walk the file disc-block by disc-block in order. Each hashed
+     * or raw block is read, decrypted (and H0-verified) exactly
+     * once into a reused buffer and sliced to the sink; the raw
+     * CBC IV is carried across sectors in-stream instead of
+     * re-reading the previous sector's tail per block. Chunking by
+     * 64 KiB here (as this used to do through wiiuReadFileAt) drifted
+     * against the 0xFC00 hashed-block size and re-decrypted most
+     * blocks twice. */
+    uint64_t pos = absStart;
+    uint64_t left = entry.size;
+    if (cluster.hashMode == 2) {
+        std::vector<uint8_t> block(kHashedBlockOnDisc);
+        while (left > 0) {
+            if (env.isCancelled()) return 13;
+            uint64_t blockIndex = pos / kHashedBlockData;
+            uint32_t within = (uint32_t)(pos % kHashedBlockData);
+            int rc = decryptHashedBlock(image, fst, entry.clusterIndex,
+                                        blockIndex, block.data());
+            if (rc != 0) return rc;
+            size_t chunk = (size_t)std::min<uint64_t>(left,
+                                                      kHashedBlockData - within);
+            if (sink && !sink(block.data() + kHashedBlockHash + within, chunk)) {
+                return 33;
+            }
+            pos += chunk;
+            left -= chunk;
+        }
+        return 0;
+    }
+
+    std::vector<uint8_t> scratch(kDiscSectorSize);
+    uint8_t iv[16];
+    rc = rawSectorIv(image, fst, entry.clusterIndex,
+                     (uint32_t)(absStart / kDiscSectorSize), iv);
+    if (rc != 0) return rc;
+    while (left > 0) {
         if (env.isCancelled()) return 13;
-        size_t want = (size_t)std::min<uint64_t>(kChunk, entry.size - offset);
-        int rc = wiiuReadFileAt(image, fst, entry, offset, buf.data(), want);
+        uint64_t blockIndex = pos / kDiscSectorSize;
+        uint32_t within = (uint32_t)(pos % kDiscSectorSize);
+        uint8_t nextIv[16];
+        rc = decryptRawSector(image, fst, entry.clusterIndex,
+                              (uint32_t)blockIndex, iv, scratch.data(), nextIv);
         if (rc != 0) return rc;
-        if (sink && !sink(buf.data(), want)) return 33;
-        offset += want;
+        std::memcpy(iv, nextIv, 16);
+        size_t chunk = (size_t)std::min<uint64_t>(left,
+                                                  kDiscSectorSize - within);
+        if (sink && !sink(scratch.data() + within, chunk)) return 33;
+        pos += chunk;
+        left -= chunk;
     }
     return 0;
 }
