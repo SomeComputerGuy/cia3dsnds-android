@@ -310,6 +310,11 @@ internal class TileCaptureBudget(
             return null
         }
         val offset = ndsBannerOffset(headerPrefix) ?: return null
+        // A window starting inside the retained prefix cannot be
+        // collected whole from the chunks after it (the streaming
+        // readers ask only once the prefix is in hand; a banner
+        // never legitimately sits inside the header span).
+        if (offset < headerPrefix.size) return null
         val end = offset.toLong() + NDS_BANNER_BYTES
         if (end > MAX_TILE_BANNER_END_BYTES) return null
         if (entrySize >= 0 && offset >= entrySize) return null
