@@ -130,8 +130,8 @@ internal suspend fun scanNativeArchive(
 
 // Extracts one native entry to a fresh temp under tmpRoot, at most
 // maxBytes of it when the caller only needs a bounded head (the
-// native reader has no bounded mode, so a bounded head extracts
-// whole and the temp is truncated to the head after), the
+// native reader stops inflating at the head and answers
+// OK-truncated, as the zip reader does), the
 // twin of the zip reader's extract: same shared temp naming, same
 // refused-on-failure with no temp left behind, seated on the
 // session's staged copy when sourceFor staged one.
@@ -161,6 +161,9 @@ internal suspend fun extractNativeEntryToTemp(
         ArchiveNative.nativeExtract(
             fd, entryIndex, expectedSize, outFd, callback,
             MAX_ARCHIVE_ENTRIES.toLong(), MAX_ARCHIVE_ENTRY_BYTES,
+            // The native cap crosses signed: the unbounded default
+            // (Long.MAX_VALUE on this side) reads whole there.
+            if (maxBytes == Long.MAX_VALUE) -1L else maxBytes,
         )
     val tmp = archiveEntryTempFile(tmpRoot, entryName)
     val result = try {
@@ -205,19 +208,6 @@ internal suspend fun extractNativeEntryToTemp(
         runCatching { tmp.delete() }
         val reason = refusalForArchiveStatus(result.status) ?: ArchiveRefusal.Unreadable
         return ArchiveExtract.Refused(reason, result.neededBytes, result.limitBytes)
-    }
-    // A bounded head: the native reader extracted whole (it has
-    // no bounded mode), so the temp is cut to the head asked for.
-    if (tmp.length() > maxBytes) {
-        try {
-            java.io.RandomAccessFile(tmp, "rw").use { it.setLength(maxBytes) }
-        } catch (t: CancellationException) {
-            runCatching { tmp.delete() }
-            throw t
-        } catch (_: Throwable) {
-            runCatching { tmp.delete() }
-            return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
-        }
     }
     return ArchiveExtract.Extracted(tmp)
 }

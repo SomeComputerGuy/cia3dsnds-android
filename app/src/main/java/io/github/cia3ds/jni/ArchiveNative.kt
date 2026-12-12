@@ -47,8 +47,9 @@ interface ArchiveCallback {
 // order: names[i] is the entry path as UTF-8 bytes (raw pathname
 // bytes where the format has no UTF-8 name; the raw single-file
 // format reports one EMPTY array, and Kotlin derives that entry's
-// name from the archive name), sizes[i] is the header size (-1
-// when the header has none and the entry was not counted), and
+// name from the archive name), sizes[i] is the header size, or the
+// counted size when the header has none (sizeless entries are
+// always counted through), and
 // prefixes[i] the retained leading bytes (null when 0 were asked
 // for or the full ask exceeds the scan's remaining prefix budget
 // -- no partial prefixes --, the short bytes themselves when the
@@ -81,7 +82,10 @@ class ArchiveExtractResult {
 // it -- the caller owns both fds. nativeExtract writes the entry
 // at entryIndex (position in the scan's regular-file list) to
 // outFd and stops CORRUPT when the data exceeds expectedSize
-// (>= 0) or ends short of it. Every limit crossing here is the
+// (>= 0) or ends short of it; maxBytes >= 0 instead caps the copy
+// at that bounded head and answers OK-truncated (short of the
+// expected/declared size is then the head asked for, not
+// corruption), while maxBytes < 0 extracts whole. Every limit crossing here is the
 // caller's own cap (util MAX_ARCHIVE_ENTRIES /
 // MAX_ARCHIVE_ENTRY_BYTES / MAX_RETAINED_PREFIX_BYTES /
 // MAX_RETAINED_NAME_BYTES), passed on
@@ -95,6 +99,6 @@ object ArchiveNative {
     ): ArchiveScanResult
     @JvmStatic external fun nativeExtract(
         fd: Int, entryIndex: Int, expectedSize: Long, outFd: Int, callback: ArchiveCallback,
-        maxEntries: Long, maxEntryBytes: Long,
+        maxEntries: Long, maxEntryBytes: Long, maxBytes: Long,
     ): ArchiveExtractResult
 }

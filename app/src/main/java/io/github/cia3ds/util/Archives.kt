@@ -212,6 +212,12 @@ fun detectArchiveKind(head: ByteArray, name: String?): ArchiveKind? {
         if (head.size < offset + bytes.size) return false
         return bytes.indices.all { (head[offset + it].toInt() and 0xFF) == bytes[it] }
     }
+    // A spanned/split zip's first segment opens with PK\x07\x08 (the
+    // spanning marker), never a local header: no reader here can
+    // serve a lone first segment, so it picks no reader (null) --
+    // scanArchive refuses it MultiVolume by these bytes whatever
+    // the name, ".zip" included.
+    if (startsWith(0x50, 0x4B, 0x07, 0x08)) return null
     // zip: local-file header, or the empty-archive end record alone.
     if (startsWith(0x50, 0x4B, 0x03, 0x04) || startsWith(0x50, 0x4B, 0x05, 0x06)) {
         return ArchiveKind.Zip
@@ -248,6 +254,16 @@ internal fun isSevenZipHead(head: ByteArray): Boolean {
         signature.indices.all { head[it] == signature[it] }
 }
 
+// Whether these head bytes open a spanned/split zip (PK\x07\x08, the
+// spanning marker): the first segment of a split zip, which carries
+// no central directory. scanArchive refuses MultiVolume by these
+// bytes whatever the file is named.
+internal fun isSpannedZipHead(head: ByteArray): Boolean {
+    val signature = byteArrayOf(0x50, 0x4B, 0x07, 0x08)
+    return head.size >= signature.size &&
+        signature.indices.all { head[it] == signature[it] }
+}
+
 // Whether a streamable (non-7z) pipe-backed archive may be staged
 // at all: staging one is only an optimisation (it reads in place
 // by stream either way), so it must never cost the job -- a copy
@@ -267,8 +283,10 @@ internal fun streamableArchiveStageHasRoom(
 
 // Whether these head bytes carry the archive magic of the family a
 // bare ".rNN" / ".zNN" name claims (see hasBareMultiVolumeSuffix):
-// RAR's "Rar!" signature for ".rNN", a PK signature for ".zNN" (the
-// split-archive PK\x07\x08 included). A bare volume name alone is
+// RAR's "Rar!" signature for ".rNN", a full 4-byte PK signature
+// (local-file header, empty-archive end record or the split-zip
+// PK\x07\x08 marker) for ".zNN" -- a bare 2-byte "PK" is not
+// enough, any PK-prefixed file would pass. A bare volume name alone is
 // ambiguous -- ".z64" is an N64 ROM -- so the scan refuses such a
 // name as multi-volume only when its bytes confirm the family.
 internal fun bareVolumeMagicMatches(head: ByteArray, name: String?): Boolean {
@@ -288,7 +306,9 @@ internal fun bareVolumeMagicMatches(head: ByteArray, name: String?): Boolean {
     }
     return when (bareFamily) {
         'r' -> startsWith(0x52, 0x61, 0x72, 0x21, 0x1A, 0x07)
-        'z' -> startsWith(0x50, 0x4B)
+        'z' -> startsWith(0x50, 0x4B, 0x03, 0x04) ||
+            startsWith(0x50, 0x4B, 0x05, 0x06) ||
+            startsWith(0x50, 0x4B, 0x07, 0x08)
         else -> false
     }
 }
@@ -393,11 +413,16 @@ private suspend fun readHeadBytes(stream: InputStream, maxBytes: Int): ByteArray
     return buf.copyOf(readTotal)
 }
 
-// One archive scan: a multi-volume name is refused before anything
-// is read (the picker owns one document, and a lone volume can
-// never be read whole), and a bare ".rNN" / ".zNN" name is refused
-// the same way once its head bytes carry that family's magic;
-// otherwise the head bytes pick the reader and the scan runs
+// One archive scan: a container-named multi-volume name (".part1.rar",
+// ".7z.001") is refused before anything is read (the picker owns one
+// document, and a lone volume can never be read whole); a bare
+// ".rNN" / ".zNN" name reaches the head bytes first and is refused
+// the same way only once its bytes carry that family's magic, so a
+// valid tar/7z merely renamed "game.r00" scans instead of refusing
+// unread. A spanned-zip head (PK\x07\x08) refuses MultiVolume
+// whatever the name, ".zip" included (a lone first segment has no
+// central directory to scan). Otherwise the head bytes pick the
+// reader and the scan runs
 // there. A uri that cannot be opened at all
 // refuses Unreadable -- a failed scan, not an empty archive. Every
 // entry carries the reader kind that produced it (see
@@ -414,7 +439,7 @@ suspend fun scanArchive(
     archiveName: String?,
     session: StagedArchiveSession,
 ): ArchiveScan {
-    if (archiveName?.isMultiVolumeArchiveName() == true) {
+    if (archiveName?.isContainerMultiVolumeArchiveName() == true) {
         return ArchiveScan.Refused(ArchiveRefusal.MultiVolume)
     }
     // The session's decision comes before any provider open: a
@@ -440,6 +465,12 @@ suspend fun scanArchive(
         return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
     }
     session.recordHeadFor(uri, head)
+    // The spanned-zip marker refuses by bytes alone, whatever the
+    // name: a first segment renamed ".zip" would otherwise scan as
+    // an empty/partial zip instead of the multi-volume refusal.
+    if (isSpannedZipHead(head)) {
+        return ArchiveScan.Refused(ArchiveRefusal.MultiVolume)
+    }
     // A bare ".rNN" / ".zNN" name counts as multi-volume only when
     // its head bytes carry that family's archive magic ("mario.z64"
     // is an N64 ROM, not a ZIP volume): without the magic the name
@@ -476,9 +507,8 @@ suspend fun scanArchive(
 // Extracts the entry at entryIndex to a fresh temp file under tmpRoot
 // (the shared cia3ds-archive-tmp cache dir by default), at most
 // maxBytes of it when the caller only needs a bounded head (the
-// default extracts the whole entry: the zip reader stops inflating
-// at the head, the native reader -- which has no bounded mode --
-// extracts whole and the temp is truncated to the head after),
+// default extracts the whole entry: both readers stop at the head
+// instead of inflating the entry's rest),
 // through the reader kind the scan stamped on the entry.
 // Returns ArchiveExtract.Refused (no temp left behind) when the
 // entry is missing or the archive cannot be read there; only the
@@ -564,8 +594,12 @@ internal data class SettledArchiveEntry(
 )
 
 // The settled outcome for one archive entry: the prefix
-// classification when it settles, otherwise the full native sniff of
-// the extracted entry. A failed sniff stays Unknown. Used for the
+// classification when it settles, otherwise a bounded head of the
+// entry (keepBytesFor bytes -- all the prefix tests read) extracted
+// and prefix-classified, and only when the head still settles
+// nothing the full native sniff of the whole extracted entry. A
+// head shorter than the bound is the whole entry, sniffed directly
+// below. A failed sniff stays Unknown. Used for the
 // pick-time settle in scanSettledArchive (which stamps the outcome
 // on the entry, so batch prep never pays it again), batch prep's
 // settle of an entry no scan tried, and the single-entry retry; the
@@ -585,6 +619,74 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
 ): SettledArchiveEntry {
     val verdict = classifyArchiveEntryPrefix(ctx, entry)
     if (verdict != NdsVerdict.Unknown) return SettledArchiveEntry(verdict)
+    // The full sniff of one extracted temp (the caller deletes it):
+    // a failed sniff stays Unknown.
+    suspend fun sniffTmp(tmp: File): SettledArchiveEntry = try {
+        SettledArchiveEntry(
+            when (val sniff = Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp))) {
+                is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
+                NdsSniffResult.NotNds -> NdsVerdict.NotNds
+                is NdsSniffResult.Failed -> NdsVerdict.Unknown
+            },
+        )
+    } catch (t: Throwable) {
+        // ndsInfo already folds its own failures into Failed and lets
+        // CancellationException through; this catch is the engine
+        // load (Cia3ds.get) failing before the sniff could run.
+        if (t is CancellationException) throw t
+        SettledArchiveEntry(NdsVerdict.Unknown)
+    }
+    // Bounded head first: entries past the scan's retained-prefix
+    // budget arrive with no prefix and an Unknown verdict, and the
+    // tests that settle them read only the head bytes -- extracting
+    // the whole entry (gigabytes, hundreds of times over at pick
+    // time) to sniff a 16 KiB / 0x160 test is the waste this avoids.
+    // A full retained prefix that settled nothing skips the head
+    // (it already held these bytes) and falls to the whole sniff.
+    val bound = keepBytesFor(entry.name)
+    val haveFullPrefix = entry.prefix != null && bound > 0 &&
+        entry.prefix.size >= bound
+    if (bound > 0 && !haveFullPrefix) {
+        val headExtracted = try {
+            extractArchiveEntryToTemp(
+                ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
+                kind = entry.kind, session = session, maxBytes = bound.toLong(),
+            )
+        } catch (t: CancellationException) {
+            throw t
+        } catch (_: Throwable) {
+            // Same contract as the whole extract below: Unknown for
+            // this entry, never a throw out of a settle.
+            return SettledArchiveEntry(NdsVerdict.Unknown)
+        }
+        if (headExtracted is ArchiveExtract.Refused) {
+            return SettledArchiveEntry(NdsVerdict.Unknown, headExtracted)
+        }
+        val headTmp = (headExtracted as ArchiveExtract.Extracted).file
+        try {
+            val headVerdict = runCatching { headTmp.readBytes() }.getOrNull()?.let { bytes ->
+                classifyArchiveEntryPrefix(
+                    ctx,
+                    ArchiveEntryInfo(
+                        entry.name, entry.size, entry.index,
+                        prefix = bytes, kind = entry.kind,
+                    ),
+                )
+            }
+            if (headVerdict != null && headVerdict != NdsVerdict.Unknown) {
+                return SettledArchiveEntry(headVerdict)
+            }
+            // A head shorter than the bound (or a known-size entry
+            // within it) is the whole entry already: sniff it here
+            // instead of extracting the same bytes again. Anything
+            // else falls through to the whole-entry extract below.
+            val headIsWhole = headTmp.length() < bound ||
+                (entry.size >= 0 && entry.size <= bound.toLong())
+            if (headIsWhole) return sniffTmp(headTmp)
+        } finally {
+            runCatching { headTmp.delete() }
+        }
+    }
     val extracted = try {
         extractArchiveEntryToTemp(
             ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
@@ -604,19 +706,7 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     }
     val tmp = (extracted as ArchiveExtract.Extracted).file
     return try {
-        SettledArchiveEntry(
-            when (val sniff = Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp))) {
-                is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
-                NdsSniffResult.NotNds -> NdsVerdict.NotNds
-                is NdsSniffResult.Failed -> NdsVerdict.Unknown
-            },
-        )
-    } catch (t: Throwable) {
-        // ndsInfo already folds its own failures into Failed and lets
-        // CancellationException through; this catch is the engine
-        // load (Cia3ds.get) failing before the sniff could run.
-        if (t is CancellationException) throw t
-        SettledArchiveEntry(NdsVerdict.Unknown)
+        sniffTmp(tmp)
     } finally {
         runCatching { tmp.delete() }
     }
