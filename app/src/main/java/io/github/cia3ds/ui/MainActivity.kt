@@ -3,6 +3,7 @@ package io.github.cia3ds.ui
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -63,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.cia3ds.R
 import io.github.cia3ds.prefs.rememberOutputTemplateState
@@ -97,6 +99,8 @@ private const val KEY_PENDING_INCOMING_URI = "pendingIncomingUri"
 private const val KEY_PENDING_INCOMING_IS_BUNDLE = "pendingIncomingIsBundle"
 private const val KEY_QUEUED_INCOMING_URI = "queuedIncomingUri"
 private const val KEY_QUEUED_INCOMING_IS_BUNDLE = "queuedIncomingIsBundle"
+
+private const val TAG = "cia3ds-main"
 
 // The pending-delivery slot with a one-deep queue behind it: a
 // second VIEW open while one delivery still awaits its tab (a
@@ -181,6 +185,18 @@ class MainActivity : ComponentActivity() {
         }
         incomingUriState = incoming
         queuedIncomingState = incoming
+        // A fresh VIEW delivery takes a persistable grant where
+        // the sender offered one, so a delivery still awaiting
+        // its tab survives process death and reboot (the saved
+        // uri string alone does not: intent grants clear at
+        // reboot). Restored deliveries re-take where the grant
+        // is still alive and offered, then revalidate below.
+        initial?.let { takePersistableIfOffered(it) }
+        restored?.uri?.let { takePersistableIfOffered(it) }
+        restoredQueued?.uri?.let { takePersistableIfOffered(it) }
+        if (restored != null || restoredQueued != null) {
+            revalidateRestoredDeliveries(restored, restoredQueued)
+        }
         setContent {
             Cia3dsApp(incoming)
         }
@@ -226,10 +242,66 @@ class MainActivity : ComponentActivity() {
             )
         }
 
+    // Take a persistable read grant on a VIEW uri where the
+    // sender offered one (FLAG_GRANT_PERSISTABLE_URI_PERMISSION):
+    // most VIEW senders do not, and the take then refuses with
+    // SecurityException -- expected, and the delivery keeps the
+    // ordinary temporary grant for this boot. Where it succeeds
+    // the grant survives reboot, which the saved-state restore
+    // above depends on.
+    private fun takePersistableIfOffered(uri: Uri) {
+        runCatching {
+            contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+    }
+
+    // Revalidate restored deliveries before a tab consumes one:
+    // a delivery restored after process death + reboot whose
+    // grant was never persistable (or was released) no longer
+    // opens, and consuming it would fail deep in a pick lane
+    // with a generic unreadable error. Probe each restored uri
+    // on IO; drop the dead ones from the slot (queued first, so
+    // clearing a dead pending cannot promote a dead queued into
+    // the slot) and say so once, so the user re-opens the file.
+    private fun revalidateRestoredDeliveries(
+        restored: IncomingFile?,
+        restoredQueued: IncomingFile?,
+    ) {
+        val candidates = listOfNotNull(restored?.uri, restoredQueued?.uri).distinct()
+        if (candidates.isEmpty()) return
+        lifecycleScope.launch {
+            val dead = withContext(Dispatchers.IO) {
+                candidates.filter { uri ->
+                    runCatching {
+                        contentResolver.openFileDescriptor(uri, "r")?.use { }
+                    }.isFailure
+                }
+            }
+            if (dead.isEmpty()) return@launch
+            dead.forEach { uri ->
+                Log.w(TAG, "restored incoming uri no longer readable: $uri")
+            }
+            queuedIncomingState?.let { state ->
+                if (state.queued?.uri in dead) {
+                    state.queued = null
+                }
+                if (state.value?.uri in dead) {
+                    state.value = null
+                }
+            }
+            Toast.makeText(
+                this@MainActivity, R.string.incoming_open_failed, Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         extractUri(intent)?.let { uri ->
+            takePersistableIfOffered(uri)
             // A delivery still awaiting its tab keeps the slot:
             // the tabs clear the state only when they consume it,
             // and that clear hands a queued delivery into the

@@ -716,6 +716,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         inputGeneration++
         singleSniffJob?.cancel()
         singleSniffJob = null
+        val cancelledScanJob = archiveScanJob
         archiveScanJob?.cancel()
         archiveScanJob = null
         // The pick's staged copy ends with the pick: a replaced
@@ -724,9 +725,23 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // at hand-off (that job closes it at its end), so this
         // closes only a session this pick still owned (its scan
         // or prep made it, but no job started); close is
-        // idempotent.
-        archiveSession?.close()
+        // idempotent. The close settles the cancelled scan first
+        // and runs on IO: close() deletes staged files and closes
+        // held ZipFiles under the session the scan (or its retry,
+        // held in the same archiveScanJob field) is still reading,
+        // and file deletes must never sit on this calling thread.
+        // The session reference drops synchronously below, so the
+        // next pick creates a fresh one while this close runs.
+        val closingSession = archiveSession
         archiveSession = null
+        if (closingSession != null) {
+            viewModelScope.launch {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { cancelledScanJob?.join() }
+                    closingSession.close()
+                }
+            }
+        }
         multiPickScanJob?.cancel()
         multiPickScanJob = null
         additionalAcceptJob?.cancel()
@@ -1064,11 +1079,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // take-backs in the batch prep path: the delete is the whole
     // point of the call, so clearing this ViewModel (which cancels
     // viewModelScope) must not cancel it and leave the empty file
-    // the picker created behind.
+    // the picker created behind. The outcome is logged rather
+    // than discarded (the Pack twin's rule: a refused delete
+    // strands the empty output the same way a thrown one does).
     private fun deleteOutputAsync(uri: Uri) {
         viewModelScope.launch {
-            withContext(NonCancellable + Dispatchers.IO) {
+            val result = withContext(NonCancellable + Dispatchers.IO) {
                 runCatching { DocumentFile.fromSingleUri(appContext, uri)?.delete() }
+            }
+            result.exceptionOrNull()?.let {
+                Log.e(TAG, "decrypt output delete failed", it)
+            }
+            if (result.getOrNull() == false) {
+                Log.e(TAG, "decrypt output delete refused")
             }
         }
     }
@@ -1115,7 +1138,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // so the picker's session grant covers every read here and
     // in the service job, and no finite persisted-grant quota is
     // spent on superseded inputs.
-    fun acceptPickedUris(uris: List<Uri>, unsupportedErrorRes: Int) {
+    fun acceptPickedUris(
+        uris: List<Uri>,
+        unsupportedErrorRes: Int,
+        // A VIEW-intent delivery (another app's explicit open):
+        // the other app's tap is not this app's gesture, so a
+        // single supported file lands un-previewed -- no sniff,
+        // no native preview parse (and no CDN seed fetch keyed by
+        // a parsed title id) until the user taps the tile's retry
+        // (see the Supported branch). Picker deliveries (the
+        // default) preview at once, as before.
+        fromViewDelivery: Boolean = false,
+    ) {
         if (uris.isEmpty()) return
         // Supersede a prior in-flight single-file accept
         // synchronously at entry, before any IO: while its query
@@ -1162,9 +1196,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // Until the sniff below settles, the verdict is
                     // Unknown; mark it detecting now so the unsettled
                     // state never flashes as a failure for a
-                    // just-picked file.
-                    previewLoading = true
-                    startSingleSniff()
+                    // just-picked file. A VIEW delivery installs
+                    // without the sniff instead: the verdict stays
+                    // Unknown with previewLoading clear, so the tile
+                    // shows its retry -- the user's own tap in this
+                    // app -- which runs the sniff and preview then.
+                    if (!fromViewDelivery) {
+                        previewLoading = true
+                        startSingleSniff()
+                    }
                 }
                 PickFileKind.Unsupported -> {
                     // An unsupported name can still be an archive
@@ -1461,47 +1501,63 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val capturedFormat = format
         val capturedNdsFormat = ndsFormat
         viewModelScope.launch {
-            val check = withContext(Dispatchers.IO) {
-                val (spaceCacheBytes, spaceDestBytes) = spaceChargeBytes(
-                    inputBytes,
-                    isNds = spaceIsNds,
-                    isTwlCia = spaceIsTwlCia,
-                    // An archive entry's extracted temp is charged
-                    // as zipTemp; a direct file is charged for the
-                    // staged copy only when its fd kind forces the
-                    // native side to stage it (pipe/streaming) --
-                    // and only when this charge would use it: the
-                    // multiplier ignores staging for NDS/TWL (and
-                    // under zipTemp), so an NDS/TWL or archive
-                    // input never pays for the probe.
-                    needsStaging = if (!fromArchive && !spaceIsNds && !spaceIsTwlCia) {
-                        singleUri?.let { inputNeedsStaging(appContext, it) } ?: false
-                    } else {
-                        false
-                    },
-                    zipTemp = fromArchive,
-                    stagedArchiveBytes = stagedArchiveBytes,
-                )
-                resolveSpaceVolumes(appContext, outUri)
-                    .checkFreeSpace(spaceCacheBytes, spaceDestBytes)
-            }
-            if (inputGeneration != pickGeneration) {
-                // Superseded while the check ran: the picker
-                // already created this output and no job will
-                // write it -- take it back.
-                deleteOutputAsync(outUri)
-                return@launch
-            }
-            if (check is SpaceCheckResult.Low) {
-                Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
-                pendingLowSpace = PendingSpaceWarning.Single(
-                    outUri, inputBytes, check.available, check.needed,
-                    capturedFormat, capturedNdsFormat,
-                )
-            } else {
-                pendingStart = PendingStart.Single(
-                    outUri, inputBytes, capturedFormat, capturedNdsFormat,
-                )
+            // The picker already created this output: whichever way
+            // this check ends without producing a pending start or
+            // warning to own it (superseded, or this ViewModel
+            // cleared during the IO check, which cancels this
+            // coroutine before the stale branch below can run), the
+            // finally takes the empty output back.
+            var produced = false
+            var tookBack = false
+            try {
+                val check = withContext(Dispatchers.IO) {
+                    val (spaceCacheBytes, spaceDestBytes) = spaceChargeBytes(
+                        inputBytes,
+                        isNds = spaceIsNds,
+                        isTwlCia = spaceIsTwlCia,
+                        // An archive entry's extracted temp is charged
+                        // as zipTemp; a direct file is charged for the
+                        // staged copy only when its fd kind forces the
+                        // native side to stage it (pipe/streaming) --
+                        // and only when this charge would use it: the
+                        // multiplier ignores staging for NDS/TWL (and
+                        // under zipTemp), so an NDS/TWL or archive
+                        // input never pays for the probe.
+                        needsStaging = if (!fromArchive && !spaceIsNds && !spaceIsTwlCia) {
+                            singleUri?.let { inputNeedsStaging(appContext, it) } ?: false
+                        } else {
+                            false
+                        },
+                        zipTemp = fromArchive,
+                        stagedArchiveBytes = stagedArchiveBytes,
+                    )
+                    resolveSpaceVolumes(appContext, outUri)
+                        .checkFreeSpace(spaceCacheBytes, spaceDestBytes)
+                }
+                if (inputGeneration != pickGeneration) {
+                    // Superseded while the check ran: the picker
+                    // already created this output and no job will
+                    // write it -- take it back.
+                    deleteOutputAsync(outUri)
+                    tookBack = true
+                    return@launch
+                }
+                if (check is SpaceCheckResult.Low) {
+                    Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
+                    pendingLowSpace = PendingSpaceWarning.Single(
+                        outUri, inputBytes, check.available, check.needed,
+                        capturedFormat, capturedNdsFormat,
+                    )
+                } else {
+                    pendingStart = PendingStart.Single(
+                        outUri, inputBytes, capturedFormat, capturedNdsFormat,
+                    )
+                }
+                produced = true
+            } finally {
+                if (!produced && !tookBack) {
+                    deleteOutputAsync(outUri)
+                }
             }
         }.invokeOnCompletion {
             // Stays set while a pending start/warning from this
@@ -2551,7 +2607,8 @@ fun DecryptScreen(
         // Single-entry archives have no separate preview flight:
         // their entries settled in the pick-time scan, which
         // archiveScanning above already gates.
-        val canStart = !state.inputLocked &&
+        val canStart = !packPreStartBusy &&
+            !state.inputLocked &&
             !previewLoading &&
             !singleUnsettled &&
             service != null &&
@@ -3367,7 +3424,10 @@ fun DecryptScreen(
             }
             false -> {
                 incomingUriState.value = null
-                state.acceptPickedUris(listOf(uri), R.string.single_pick_rejected_other)
+                state.acceptPickedUris(
+                    listOf(uri), R.string.single_pick_rejected_other,
+                    fromViewDelivery = true,
+                )
                 return@LaunchedEffect
             }
             null -> {}
@@ -3391,7 +3451,10 @@ fun DecryptScreen(
         // Forward only: the name lookup and install run on
         // IO in the state (acceptPickedUris), generation-guarded.
         incomingUriState.value = null
-        state.acceptPickedUris(listOf(uri), R.string.single_pick_rejected_other)
+        state.acceptPickedUris(
+                    listOf(uri), R.string.single_pick_rejected_other,
+                    fromViewDelivery = true,
+                )
     }
 }
 

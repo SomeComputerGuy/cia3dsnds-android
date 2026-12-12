@@ -458,9 +458,18 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // a started job took the session on the request it was handed
     // (and refreshed the part's source with a fresh one -- see
     // startWithService), so closing here only ever closes a
-    // session this state still owns; close is idempotent.
+    // session this state still owns; close is idempotent. Every
+    // caller here is on the main thread (slot clears, landings,
+    // dropped outcomes), and close() deletes staged files and
+    // closes held ZipFiles, so it runs on IO like the Decrypt
+    // twin's reset close; the session stays registered (sparing
+    // its temps from a pick-time sweep) until the IO close runs.
     private fun closePartSession(part: PackPartInfo) {
-        (part.source as? BatchSource.ArchiveEntry)?.session?.close()
+        val session = (part.source as? BatchSource.ArchiveEntry)?.session
+            ?: return
+        viewModelScope.launch {
+            withContext(NonCancellable + Dispatchers.IO) { session.close() }
+        }
     }
 
     // Every supersede of a slot funnels through here, so this is
@@ -1408,38 +1417,54 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         }
         checkingSpace = true
         viewModelScope.launch {
-            val check = withContext(Dispatchers.IO) {
-                // Known-size pipe-backed direct decrypt parts
-                // charge the copy the native engine stages beside
-                // its decrypt work (needsEngineStaging), as the
-                // service's own preflight and rechecks do.
-                val (cacheBytes, destBytes) = packSpaceCharges(
-                    request.parts,
-                    request.metadata.size,
-                ) { part ->
-                    part.needsDecrypt && part.sizeBytes >= 0L &&
-                        (part.source as? BatchSource.Direct)?.let {
-                            inputNeedsStaging(appContext, it.uri)
-                        } == true
+            // The picker already created this output: whichever way
+            // this check ends without producing a pending start or
+            // warning to own it (superseded, or this ViewModel
+            // cleared during the IO check, which cancels this
+            // coroutine before the stale branch below can run), the
+            // finally takes the empty output back.
+            var produced = false
+            var tookBack = false
+            try {
+                val check = withContext(Dispatchers.IO) {
+                    // Known-size pipe-backed direct decrypt parts
+                    // charge the copy the native engine stages beside
+                    // its decrypt work (needsEngineStaging), as the
+                    // service's own preflight and rechecks do.
+                    val (cacheBytes, destBytes) = packSpaceCharges(
+                        request.parts,
+                        request.metadata.size,
+                    ) { part ->
+                        part.needsDecrypt && part.sizeBytes >= 0L &&
+                            (part.source as? BatchSource.Direct)?.let {
+                                inputNeedsStaging(appContext, it.uri)
+                            } == true
+                    }
+                    resolveSpaceVolumes(appContext, outUri)
+                        .checkFreeSpace(cacheBytes, destBytes)
                 }
-                resolveSpaceVolumes(appContext, outUri)
-                    .checkFreeSpace(cacheBytes, destBytes)
-            }
-            if (selectionGeneration != checkGeneration) {
-                deleteOutputAsync(outUri)
-                return@launch
-            }
-            if (check is SpaceCheckResult.Low) {
-                Log.e(
-                    TAG,
-                    "space preflight failed: neededBytes=${check.needed} " +
-                        "availableBytes=${check.available}",
-                )
-                pendingLowSpace = PackPendingSpace(
-                    request, check.available, check.needed,
-                )
-            } else {
-                pendingStart = PackPendingStart.Pack(request)
+                if (selectionGeneration != checkGeneration) {
+                    deleteOutputAsync(outUri)
+                    tookBack = true
+                    return@launch
+                }
+                if (check is SpaceCheckResult.Low) {
+                    Log.e(
+                        TAG,
+                        "space preflight failed: neededBytes=${check.needed} " +
+                            "availableBytes=${check.available}",
+                    )
+                    pendingLowSpace = PackPendingSpace(
+                        request, check.available, check.needed,
+                    )
+                } else {
+                    pendingStart = PackPendingStart.Pack(request)
+                }
+                produced = true
+            } finally {
+                if (!produced && !tookBack) {
+                    deleteOutputAsync(outUri)
+                }
             }
         }.invokeOnCompletion {
             // Stays set while a pending start/warning from this
