@@ -37,11 +37,14 @@ struct JniCallbacks : ArchiveCallbacks {
     JNIEnv *env = nullptr;
     jobject callback = nullptr;
     jmethodID prefixMid = nullptr;
+    jmethodID tileMid = nullptr;
     jmethodID keepMid = nullptr;
     bool prefixFailed = false;
     bool keepFailed = false;
 
     int prefixBytesFor(const std::string &name) override;
+    std::pair<int64_t, int64_t> tileWindowFor(
+        const std::string &name, const std::vector<uint8_t> &prefix) override;
     bool keepGoing(int64_t bytesDone) override {
         jboolean ok = env->CallBooleanMethod(
             callback, keepMid, (jlong)bytesDone);
@@ -87,6 +90,40 @@ int JniCallbacks::prefixBytesFor(const std::string &name) {
     return (int)want;
 }
 
+/* The tile-window ask crosses as a two-int array {offset, length}
+ * (jint pair: entry offsets and window lengths are far inside int
+ * range, and the core validates the pair before use). A callback
+ * failure here only loses the window -- unlike a prefix failure it
+ * never refuses the scan -- so any failure reads as no window. */
+std::pair<int64_t, int64_t> JniCallbacks::tileWindowFor(
+    const std::string &name, const std::vector<uint8_t> &prefix) {
+    jbyteArray nameArr =
+        byte_array(env, (const uint8_t *)name.data(), name.size());
+    if (nameArr == nullptr) return {-1, 0};
+    jbyteArray prefixArr =
+        byte_array(env, prefix.data(), prefix.size());
+    if (prefixArr == nullptr) {
+        env->DeleteLocalRef(nameArr);
+        return {-1, 0};
+    }
+    jintArray win = (jintArray)env->CallObjectMethod(
+        callback, tileMid, nameArr, prefixArr);
+    env->DeleteLocalRef(nameArr);
+    env->DeleteLocalRef(prefixArr);
+    if (env->ExceptionCheck() || win == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (win != nullptr) env->DeleteLocalRef(win);
+        return {-1, 0};
+    }
+    jint pair[2] = {-1, 0};
+    if (env->GetArrayLength(win) >= 2) {
+        env->GetIntArrayRegion(win, 0, 2, pair);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    env->DeleteLocalRef(win);
+    return {pair[0], pair[1]};
+}
+
 /* libarchive messages are ASCII except for any file name embedded
  * in them; pass only printable ASCII to NewStringUTF. */
 std::string ascii_only(const std::string &text) {
@@ -105,9 +142,11 @@ bool setup_callbacks(JNIEnv *env, jobject callback, JniCallbacks &out) {
         return false;
     }
     out.prefixMid = env->GetMethodID(cls, "prefixBytesFor", "([B)I");
+    out.tileMid = env->GetMethodID(cls, "tileWindowFor", "([B[B)[I");
     out.keepMid = env->GetMethodID(cls, "keepGoing", "(J)Z");
     env->DeleteLocalRef(cls);
-    if (out.prefixMid == nullptr || out.keepMid == nullptr) {
+    if (out.prefixMid == nullptr || out.tileMid == nullptr
+        || out.keepMid == nullptr) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         return false;
     }
@@ -264,6 +303,7 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
     if (outcome.status == ArchiveStatus::OK) {
         jfieldID fNames = env->GetFieldID(common.cls, "names", "[[B");
         jfieldID fPrefixes = env->GetFieldID(common.cls, "prefixes", "[[B");
+        jfieldID fWindows = env->GetFieldID(common.cls, "windows", "[[B");
         jfieldID fSizes = env->GetFieldID(common.cls, "sizes", "[J");
         jfieldID fDropped = env->GetFieldID(common.cls, "droppedNames", "[[B");
         jclass byteArrayCls = env->FindClass("[B");
@@ -271,22 +311,25 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
         jsize droppedCount = (jsize)outcome.droppedNames.size();
         jobjectArray names = nullptr;
         jobjectArray prefixes = nullptr;
+        jobjectArray windows = nullptr;
         jlongArray sizes = nullptr;
         jobjectArray dropped = nullptr;
-        if (fNames != nullptr && fPrefixes != nullptr && fSizes != nullptr &&
-            fDropped != nullptr && byteArrayCls != nullptr) {
+        if (fNames != nullptr && fPrefixes != nullptr && fWindows != nullptr &&
+            fSizes != nullptr && fDropped != nullptr && byteArrayCls != nullptr) {
             names = env->NewObjectArray(count, byteArrayCls, nullptr);
             prefixes = env->NewObjectArray(count, byteArrayCls, nullptr);
+            windows = env->NewObjectArray(count, byteArrayCls, nullptr);
             sizes = env->NewLongArray(count);
             dropped = env->NewObjectArray(droppedCount, byteArrayCls, nullptr);
         }
-        if (fNames == nullptr || fPrefixes == nullptr || fSizes == nullptr ||
-            fDropped == nullptr || byteArrayCls == nullptr ||
-            names == nullptr || prefixes == nullptr || sizes == nullptr ||
-            dropped == nullptr) {
+        if (fNames == nullptr || fPrefixes == nullptr || fWindows == nullptr ||
+            fSizes == nullptr || fDropped == nullptr || byteArrayCls == nullptr ||
+            names == nullptr || prefixes == nullptr || windows == nullptr ||
+            sizes == nullptr || dropped == nullptr) {
             if (env->ExceptionCheck()) env->ExceptionClear();
             if (names != nullptr) env->DeleteLocalRef(names);
             if (prefixes != nullptr) env->DeleteLocalRef(prefixes);
+            if (windows != nullptr) env->DeleteLocalRef(windows);
             if (sizes != nullptr) env->DeleteLocalRef(sizes);
             if (dropped != nullptr) env->DeleteLocalRef(dropped);
             if (byteArrayCls != nullptr) env->DeleteLocalRef(byteArrayCls);
@@ -309,6 +352,11 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
                 filled = put_bytes(env, prefixes, (jsize)i,
                                    entry.prefix.data(), entry.prefix.size());
             }
+            if (filled && entry.hasTileWindow) {
+                filled = put_bytes(env, windows, (jsize)i,
+                                   entry.tileWindow.data(),
+                                   entry.tileWindow.size());
+            }
             if (filled) {
                 jlong value = (jlong)entry.size;
                 env->SetLongArrayRegion(sizes, (jsize)i, 1, &value);
@@ -326,6 +374,7 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
         if (filled) {
             env->SetObjectField(result, fNames, names);
             env->SetObjectField(result, fPrefixes, prefixes);
+            env->SetObjectField(result, fWindows, windows);
             env->SetObjectField(result, fSizes, sizes);
             env->SetObjectField(result, fDropped, dropped);
             if (env->ExceptionCheck()) {
@@ -335,6 +384,7 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
         }
         env->DeleteLocalRef(names);
         env->DeleteLocalRef(prefixes);
+        env->DeleteLocalRef(windows);
         env->DeleteLocalRef(sizes);
         env->DeleteLocalRef(dropped);
         env->DeleteLocalRef(byteArrayCls);

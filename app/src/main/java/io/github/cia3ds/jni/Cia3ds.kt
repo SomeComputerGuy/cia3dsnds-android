@@ -69,6 +69,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     private external fun nativeIsNdsRomPrefix(prefix: ByteArray): Boolean
 
+    private external fun nativeNdsTileInfo(
+        header: ByteArray, banner: ByteArray?,
+    ): NdsInfoResult?
+
+    private external fun nativeCiaTileInfo(prefix: ByteArray): PreviewResult?
+
     private external fun nativeProcessNds(
         inFd: Int,
         outFd: Int,
@@ -312,6 +318,57 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // space checks tell an NDS/DSi ROM from anything else without
     // sniffing -- or, for an archive entry, extracting -- the whole file.
     fun isNdsRomPrefix(prefix: ByteArray): Boolean = nativeIsNdsRomPrefix(prefix)
+
+    // Display-only tile info from an archive entry's retained header
+    // and banner bytes (see nds_core.h nds_info_from_header_banner):
+    // the header/banner fields an archive tile shows, parsed from
+    // buffers alone. The secure/modcrypt/trim fields are forced
+    // unknown here -- no area pass ran on these bytes -- so this info
+    // is for the tile only and must never decide an op or a no-op
+    // (the full sniff of the extracted ROM, carried on the verdict,
+    // decides those). Null when the header is not a ROM header.
+    // A pure buffer parse; callers run it on their scan threads.
+    fun ndsTileInfo(header: ByteArray, banner: ByteArray?): NdsInfo? {
+        val result = runCatching {
+            nativeNdsTileInfo(header, banner?.takeIf { it.isNotEmpty() })
+        }.getOrNull() ?: return null
+        if (result.failed) return null
+        val info = NdsInfo.fromNative(result.text) ?: return null
+        val icon = result.icon?.takeIf { it.size == 32 * 32 }?.let { px ->
+            runCatching {
+                Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+                    setPixels(px, 0, 32, 0, 0, 32, 32)
+                }
+            }.getOrNull()
+        }
+        return info.copy(
+            secure = NdsAreaState.Unknown,
+            modcrypt = NdsAreaState.Unknown,
+            trimAvailable = false,
+            icon = icon,
+        )
+    }
+
+    // Display-only 3DS tile fields from an archive entry's retained
+    // prefix (see metadata_sniff.h sniff_tile_prefix): title id,
+    // version and kind for the tile subtitle, with no name/icon (the
+    // SMDH lives deep in the encrypted ExeFS; preview's ctrtool run
+    // reads it from a whole extracted entry, which a scan does not
+    // buy per entry). Null when the prefix settles nothing or is a
+    // TWL CIA (an NDS-family input: its tile comes from the NDS
+    // side). A pure buffer parse; callers run it on scan threads.
+    fun ciaTileInfo(prefix: ByteArray): GamePreview? {
+        val r = runCatching { nativeCiaTileInfo(prefix) }.getOrNull() ?: return null
+        return GamePreview(
+            name = r.name.takeIf { n -> n.isNotBlank() },
+            titleId = r.titleId,
+            kind = TitleKind.fromNative(r.kind),
+            version = r.version,
+            icon = null,
+            alreadyDecrypted = r.alreadyDecrypted,
+            isNcsd = r.isNcsd,
+        )
+    }
 
     // Tri-state sniff: the native call settles NDS vs not-NDS, and
     // anything that stopped the sniff from settling (unreadable

@@ -1637,6 +1637,51 @@ jobject preview_impl(
     return result;
 }
 
+/* Tile fields from a CIA/NCSD entry's retained prefix bytes (the
+ * sniff_tile_prefix half of nativePreview's result: title id,
+ * version, kind, NCSD-or-CIA -- no name/icon, which live deep in the
+ * encrypted ExeFS and preview's ctrtool run reads them from a whole
+ * extracted entry). Display only for an archive entry's tile; the fd
+ * sniff decides the process fields. A TWL CIA (bit 47) reads null
+ * here too, as in nativeCiaProfile: it is an NDS-family input whose
+ * tile comes from the NDS side. Takes no lock and polls nothing:
+ * a pure buffer parse like nativeCiaProfile's sniff. */
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeCiaTileInfo(
+    JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
+    ByteArrayGuard prefix(env, jPrefix);
+    if (!prefix.ok()) return nullptr;
+    SniffedMetadata sniffed;
+    if (!sniff_tile_prefix((const uint8_t *)prefix.bytes,
+                           (size_t)prefix.len, sniffed) || !sniffed.valid
+        || sniffed.is_twl_cia) {
+        return nullptr;
+    }
+    CiaKind kind = classify_kind(sniffed.title_id);
+
+    jclass cls = env->FindClass("io/github/cia3ds/jni/Cia3ds$PreviewResult");
+    if (!cls) return nullptr;
+    jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
+    jobject result = ctor ? env->NewObject(cls, ctor) : nullptr;
+    if (!result) {
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
+    auto set_string = [&](const char *field, const std::string &val) {
+        jfieldID f = env->GetFieldID(cls, field, "Ljava/lang/String;");
+        if (!f) return;
+        jstring js = env->NewStringUTF(val.c_str());
+        env->SetObjectField(result, f, js);
+        env->DeleteLocalRef(js);
+    };
+    set_string("name", std::string());
+    set_string("titleId", sniffed.title_id);
+    set_string("version", sniffed.title_version);
+    fill_sniff_fields(env, cls, result, sniffed, kind);
+    env->DeleteLocalRef(cls);
+    return result;
+}
+
 /* The header-only 3DS profile behind the already-decrypted
  * same-type decision (Kotlin Cia3ds.ciaProfile): the fd sniff
  * alone -- kind, decrypted state, NCSD-or-CIA -- with no

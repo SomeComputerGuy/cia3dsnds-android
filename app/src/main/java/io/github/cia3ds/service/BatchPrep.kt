@@ -252,6 +252,12 @@ suspend fun buildBatchItemsForArchive(
     archiveGrouped: Boolean,
     template: String,
     session: StagedArchiveSession,
+    // Called (on the prep thread) with each entry this prep's
+    // retry settled from Unknown, and its settled verdict, so the
+    // caller can refresh the entry's display tile from the sniff
+    // prep just paid for. Display only: the items built here
+    // carry the settled verdict either way.
+    onEntrySettled: ((ArchiveEntryInfo, NdsVerdict) -> Unit)? = null,
 ): List<BatchItem> {
     val archiveBaseName = archiveGroupedBaseName(archiveName)
     var createdDir: DocumentFile? = null
@@ -423,6 +429,7 @@ suspend fun buildBatchItemsForArchive(
                     )
                     continue
                 }
+                onEntrySettled?.invoke(entry, verdict)
             }
             // An entry the settled verdict already decides is an
             // already-decrypted no-op (same container, and for

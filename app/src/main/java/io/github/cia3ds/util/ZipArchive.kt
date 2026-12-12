@@ -81,6 +81,10 @@ internal class SeekableZip(
     val zipFile: ZipFile,
     private val pfd: ParcelFileDescriptor?,
     val entries: List<ZipEntry>,
+    // The fd serves reads through a provider round trip (see
+    // classifyPickFd): its tile captures take the proxy time
+    // budget. A staged copy is a plain local file: never a proxy.
+    val proxy: Boolean,
 ) : Closeable {
 
     override fun close() {
@@ -443,13 +447,45 @@ private fun openSeekableZip(ctx: Context, uri: Uri): SeekableZip? {
         runCatching { pfd.close() }
         return null
     }
-    return SeekableZip(zip, pfd, nonDirectoryZipEntries(zip))
+    return SeekableZip(
+        zip, pfd, nonDirectoryZipEntries(zip),
+        classifyPickFd(pfd) == PickFdKind.Proxy,
+    )
 }
 
 internal suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteArray {
     val buf = ByteArrayOutputStream()
     val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
     var remaining = keepBytes
+    while (remaining > 0) {
+        currentCoroutineContext().ensureActive()
+        val read = input.read(scratch, 0, minOf(scratch.size, remaining))
+        if (read <= 0) break
+        buf.write(scratch, 0, read)
+        remaining -= read
+    }
+    return buf.toByteArray()
+}
+
+// Reads one entry stream to a tile window: discards the bytes before
+// offset (the seekable scan's budgeted read-ahead to a banner end)
+// and keeps up to length bytes from there (short at the entry's
+// end). Cancellation checks between chunks, like readPrefixBytes.
+internal suspend fun readBannerWindow(
+    input: InputStream,
+    offset: Int,
+    length: Int,
+): ByteArray {
+    val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
+    var toSkip = offset.toLong()
+    while (toSkip > 0) {
+        currentCoroutineContext().ensureActive()
+        val read = input.read(scratch, 0, minOf(scratch.size.toLong(), toSkip).toInt())
+        if (read <= 0) return ByteArray(0)
+        toSkip -= read
+    }
+    val buf = ByteArrayOutputStream()
+    var remaining = length
     while (remaining > 0) {
         currentCoroutineContext().ensureActive()
         val read = input.read(scratch, 0, minOf(scratch.size, remaining))
@@ -495,6 +531,7 @@ internal suspend fun scanZipEntries(
     prefixBudgetBytes: Int = MAX_RETAINED_PREFIX_BYTES,
     maxEntryBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
     maxTotalBytes: Long = MAX_ARCHIVE_TOTAL_BYTES,
+    tileBudget: TileCaptureBudget = TileCaptureBudget(proxy = false),
 ): List<ArchiveEntryInfo> {
     val out = mutableListOf<ArchiveEntryInfo>()
     var retainedPrefixBytes = 0
@@ -528,6 +565,22 @@ internal suspend fun scanZipEntries(
                         size += prefix.size
                         retainedPrefixBytes += prefix.size
                     }
+                    // The tile banner window, collected from this
+                    // same read-through (the scan drains every entry
+                    // to count it, so the capture reads no extra
+                    // bytes): asked against the retained header, kept
+                    // only while the aggregate retained budget still
+                    // holds its whole length.
+                    val window = prefix?.let {
+                        tileBudget.windowFor(it, -1L, chargeExtra = false)
+                    }
+                    val windowBytes = if (window != null &&
+                        retainedPrefixBytes + window[1] <= prefixBudgetBytes
+                    ) {
+                        ByteArrayOutputStream()
+                    } else {
+                        null
+                    }
                     if (size > maxEntryBytes) {
                         throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
                     }
@@ -543,6 +596,15 @@ internal suspend fun scanZipEntries(
                         currentCoroutineContext().ensureActive()
                         val read = zin.read(scratch)
                         if (read <= 0) break
+                        if (windowBytes != null && window != null) {
+                            val from = maxOf(size, window[0].toLong())
+                            val to = minOf(size + read, window[0].toLong() + window[1])
+                            if (to > from) {
+                                windowBytes.write(
+                                    scratch, (from - size).toInt(), (to - from).toInt(),
+                                )
+                            }
+                        }
                         size += read
                         if (size > maxEntryBytes) {
                             throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
@@ -552,8 +614,13 @@ internal suspend fun scanZipEntries(
                         }
                         totalDecompressed += read
                     }
+                    val banner = windowBytes?.toByteArray()?.takeIf { it.isNotEmpty() }
+                    if (banner != null) retainedPrefixBytes += banner.size
                     out.add(
-                        ArchiveEntryInfo(name, size, out.size, prefix, kind = ArchiveKind.Zip),
+                        ArchiveEntryInfo(
+                            name, size, out.size, prefix, banner,
+                            kind = ArchiveKind.Zip,
+                        ),
                     )
                 } else {
                     // A directory's payload (a trailing-slash entry
@@ -782,10 +849,12 @@ internal suspend fun scanSeekableZipEntries(
     maxEntries: Int = MAX_ARCHIVE_ENTRIES,
     prefixBudgetBytes: Int = MAX_RETAINED_PREFIX_BYTES,
     maxEntryBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
+    tileBudget: TileCaptureBudget = TileCaptureBudget(proxy = false),
 ): List<ArchiveEntryInfo> {
     val out = mutableListOf<ArchiveEntryInfo>()
     var retainedPrefixBytes = 0
     var headersSeen = 0
+    var measuredFirstRead = false
     val entries = zip.entries()
     while (entries.hasMoreElements()) {
         val entry = entries.nextElement()
@@ -810,8 +879,21 @@ internal suspend fun scanSeekableZipEntries(
         val keepBytes = keepBytesFor(name)
         val prefix = try {
             if (keepBytes > 0 && retainedPrefixBytes + keepBytes <= prefixBudgetBytes) {
+                // The scan's first retained-prefix read on a proxy
+                // fd is its latency measure: past the limit, one
+                // round trip costs that much and a banner capture
+                // needs dozens, so no capture in this scan is cheap
+                // enough to buy.
+                val started = System.nanoTime()
                 zip.getInputStream(entry).use { readPrefixBytes(it, keepBytes) }
                     .also { retainedPrefixBytes += it.size }
+                    .also {
+                        if (tileBudget.proxy && !measuredFirstRead) {
+                            measuredFirstRead = true
+                            val ms = (System.nanoTime() - started) / 1_000_000L
+                            if (ms > TILE_FIRST_READ_LIMIT_MS) tileBudget.refuseAll()
+                        }
+                    }
             } else {
                 // No retained prefix (nothing asked for, or the
                 // budget is spent): no read at all -- an encrypted
@@ -828,8 +910,38 @@ internal suspend fun scanSeekableZipEntries(
         } catch (_: Throwable) {
             null
         }
+        // The tile banner window: a second read of this entry's
+        // stream to its banner (the seekable scan's one extra read,
+        // budgeted in tileBudget), kept only while the retained
+        // budget holds it whole. A capture failure keeps the entry
+        // with its prefix, exactly like a failed prefix read above.
+        val banner = if (prefix != null && name.isNdsRomName() &&
+            retainedPrefixBytes + NDS_BANNER_BYTES <= prefixBudgetBytes
+        ) {
+            val window = tileBudget.windowFor(prefix, entry.size)
+            if (window == null) {
+                null
+            } else {
+                val started = System.nanoTime()
+                val captured = try {
+                    zip.getInputStream(entry).use { stream ->
+                        readBannerWindow(stream, window[0], window[1])
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                tileBudget.noteCaptureTime(
+                    (System.nanoTime() - started) / 1_000_000L,
+                )
+                captured?.also { retainedPrefixBytes += it.size }
+            }
+        } else {
+            null
+        }
         out += ArchiveEntryInfo(
-            name, entry.size, index, prefix, kind = ArchiveKind.Zip,
+            name, entry.size, index, prefix, banner, kind = ArchiveKind.Zip,
         )
     }
     return out
@@ -845,9 +957,10 @@ internal suspend fun scanSeekableZipEntries(
 internal suspend fun scanSeekableZip(
     zip: ZipFile,
     fallbackBase: String,
+    tileBudget: TileCaptureBudget = TileCaptureBudget(proxy = false),
 ): List<ArchiveEntryInfo>? {
     return try {
-        scanSeekableZipEntries(zip, fallbackBase)
+        scanSeekableZipEntries(zip, fallbackBase, tileBudget = tileBudget)
     } catch (e: ZipScanRefusal) {
         throw e
     } catch (e: ZipException) {
@@ -903,11 +1016,14 @@ internal suspend fun scanZipArchive(
     if (stagedFile != null) {
         val seekable = sessionSeekableZip(session, uri) {
             openZipFileOrRefuse(stagedFile)?.let { raw ->
-                SeekableZip(raw, null, nonDirectoryZipEntries(raw))
+                SeekableZip(raw, null, nonDirectoryZipEntries(raw), proxy = false)
             }
         }
         if (seekable != null) {
-            val scanned = scanSeekableZip(seekable.zipFile, fallbackBase)
+            val scanned = scanSeekableZip(
+                seekable.zipFile, fallbackBase,
+                tileBudget = TileCaptureBudget(proxy = seekable.proxy),
+            )
             if (scanned != null) {
                 return ArchiveScan.Entries(scanned)
             }
@@ -923,7 +1039,10 @@ internal suspend fun scanZipArchive(
     }
     val seekable = sessionSeekableZip(session, uri) { openSeekableZip(ctx, uri) }
     if (seekable != null) {
-        val scanned = scanSeekableZip(seekable.zipFile, fallbackBase)
+        val scanned = scanSeekableZip(
+            seekable.zipFile, fallbackBase,
+            tileBudget = TileCaptureBudget(proxy = seekable.proxy),
+        )
         if (scanned != null) return ArchiveScan.Entries(scanned)
         session.evictSeekableZip(uri)
     }
@@ -1113,7 +1232,7 @@ internal suspend fun extractZipEntryToTemp(
         if (stagedFile != null) {
             sessionSeekableZip(session, zipUri) {
                 openZipFileOrRefuse(stagedFile)?.let { raw ->
-                    SeekableZip(raw, null, nonDirectoryZipEntries(raw))
+                    SeekableZip(raw, null, nonDirectoryZipEntries(raw), proxy = false)
                 }
             }
         } else {
