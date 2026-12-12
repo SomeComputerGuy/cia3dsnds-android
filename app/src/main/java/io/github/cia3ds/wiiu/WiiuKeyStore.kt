@@ -335,7 +335,10 @@ class WiiuKeyStore internal constructor(
     // as a cached empty snapshot with loadError still set, until
     // the next successful persist replaces it.
     private fun keysLocked(): List<WiiuKey> {
-        cachedKeys?.let { return it }
+        cachedKeys?.let {
+            retryLoad = false
+            return it
+        }
         if (loadFailureCached && !retryLoad) return emptyList()
         retryLoad = false
         val loaded = readKeysLocked()
@@ -387,7 +390,7 @@ class WiiuKeyStore internal constructor(
     // Callers hold the mutex (or are building a snapshot for it).
     private fun decodedOf(rows: List<WiiuKey>): List<DecodedKey> =
         rows.mapNotNull { row ->
-            val bytes = row.key.toKeyBytesOrNull() ?: return@mapNotNull null
+            val bytes = row.key.hexToBytesOrNull(KEY_BYTES) ?: return@mapNotNull null
             val titleId = row.titleId?.let { stored ->
                 stored.toULongOrNull(16)?.toLong()
             } ?: 0L
@@ -430,7 +433,7 @@ class WiiuKeyStore internal constructor(
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
             val hex = obj.optString("key").lowercase()
-            if (hex.length != 32 || hex.any { it !in HEX }) continue
+            if (!hex.isHexOfLength(32)) continue
             val titleId = obj.optString("titleId").lowercase()
             val productCode = obj.optString("productCode").ifEmpty { null }
             rows += WiiuKey(
@@ -438,7 +441,7 @@ class WiiuKeyStore internal constructor(
                 label = obj.optString("label"),
                 source = obj.optString("source"),
                 addedAt = obj.optLong("addedAt"),
-                titleId = if (titleId.length == 16 && titleId.all { it in HEX }) titleId else null,
+                titleId = if (titleId.isHexOfLength(16)) titleId else null,
                 productCode = productCode,
                 role = when (obj.optString("role")) {
                     KeyRole.Disc.jsonName -> KeyRole.Disc
@@ -505,23 +508,10 @@ class WiiuKeyStore internal constructor(
         _revision.value += 1
     }
 
-    private fun String.toKeyBytesOrNull(): ByteArray? {
-        if (length != 32) return null
-        val out = ByteArray(KEY_BYTES)
-        for (i in 0 until KEY_BYTES) {
-            val hi = HEX.indexOf(this[2 * i].lowercaseChar())
-            val lo = HEX.indexOf(this[2 * i + 1].lowercaseChar())
-            if (hi < 0 || lo < 0) return null
-            out[i] = ((hi shl 4) or lo).toByte()
-        }
-        return out
-    }
-
     companion object {
         private const val DIR_NAME = "wiiu"
         private const val KEYS_FILE = "keys.json"
         private const val KEY_BYTES = 16
-        private const val HEX = "0123456789abcdef"
 
         @Volatile
         private var instance: WiiuKeyStore? = null

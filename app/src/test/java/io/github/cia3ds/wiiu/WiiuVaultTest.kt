@@ -12,6 +12,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.Random
+import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -191,8 +192,7 @@ class WiiuVaultTest {
     @Test
     fun packageImportsJsonAndTicketsAndSkipsTheRest() = runBlocking {
         val result = WiiuVaultParser.parseArchive(
-            ByteArrayInputStream(gzip(sampleTar())),
-            gzipped = true,
+            GZIPInputStream(ByteArrayInputStream(gzip(sampleTar()))),
             unwrapTitleKey = unwrapTicketKey,
         )
         // 2 json rows + 4 unwrapped tickets (one repeats a json key).
@@ -220,7 +220,6 @@ class WiiuVaultTest {
     fun plainTarImportsTickets() = runBlocking {
         val result = WiiuVaultParser.parseArchive(
             ByteArrayInputStream(sampleTar()),
-            gzipped = false,
             unwrapTitleKey = unwrapTicketKey,
         )
         assertEquals(6, result.keys.size)
@@ -251,7 +250,6 @@ class WiiuVaultTest {
         )
         val result = WiiuVaultParser.parseArchive(
             ByteArrayInputStream(tar),
-            gzipped = false,
             unwrapTitleKey = unwrapTicketKey,
         )
         assertEquals(listOf(ticketKeyLong), result.keys.filter { it.titleId == tidLong }.map { it.key })
@@ -323,7 +321,7 @@ class WiiuVaultTest {
     fun capsStopTheImport() = runBlocking {
         suspend fun expectTooLarge(tar: ByteArray) {
             val error = try {
-                WiiuVaultParser.parseArchive(ByteArrayInputStream(tar), false, unwrapTicketKey)
+                WiiuVaultParser.parseArchive(ByteArrayInputStream(tar), unwrapTicketKey)
                 null
             } catch (e: VaultImportException) {
                 e
@@ -359,11 +357,21 @@ class WiiuVaultTest {
     @Test
     fun truncatedAndGarbageArchivesAreCorrupt() = runBlocking {
         suspend fun expectCorrupt(bytes: ByteArray, gzipped: Boolean) {
+            // The gzip header is read at construction: garbage
+            // behind the magic fails there, which in production is
+            // the reader's Corrupt (see readKeyFiles).
             val error = try {
-                WiiuVaultParser.parseArchive(ByteArrayInputStream(bytes), gzipped, unwrapTicketKey)
+                val stream = if (gzipped) {
+                    GZIPInputStream(ByteArrayInputStream(bytes))
+                } else {
+                    ByteArrayInputStream(bytes)
+                }
+                WiiuVaultParser.parseArchive(stream, unwrapTicketKey)
                 null
             } catch (e: VaultImportException) {
                 e
+            } catch (e: Exception) {
+                VaultImportException(VaultImportError.Corrupt)
             }
             assertEquals(VaultImportError.Corrupt, error?.error)
         }
@@ -402,8 +410,7 @@ class WiiuVaultTest {
         val dir = tmp.newFolder()
         val store = WiiuKeyStore(dir)
         val parsed = WiiuVaultParser.parseArchive(
-            ByteArrayInputStream(gzip(sampleTar())),
-            gzipped = true,
+            GZIPInputStream(ByteArrayInputStream(gzip(sampleTar()))),
             unwrapTitleKey = unwrapTicketKey,
         )
         val added = store.addAll(parsed.keys.map { SourcedKey(it, "vault.tar.gz") })

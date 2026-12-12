@@ -1,6 +1,10 @@
 package io.github.cia3ds.wiiu
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -9,6 +13,8 @@ import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.net.URI
 import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
@@ -27,9 +33,11 @@ class KeyDownloadTest {
         private val code: Int,
         private val body: ByteArray = ByteArray(0),
         private val location: String? = null,
+        private val bodyStream: InputStream? = null,
     ) : HttpsURLConnection(url) {
 
         val requestHeaders = LinkedHashMap<String, String>()
+        var onDisconnect: () -> Unit = {}
 
         override fun setRequestProperty(key: String, value: String) {
             requestHeaders[key] = value
@@ -40,9 +48,12 @@ class KeyDownloadTest {
         override fun getHeaderField(name: String): String? =
             if (name.equals("Location", ignoreCase = true)) location else null
 
-        override fun getInputStream(): InputStream = ByteArrayInputStream(body)
+        override fun getInputStream(): InputStream =
+            bodyStream ?: ByteArrayInputStream(body)
 
-        override fun disconnect() = Unit
+        override fun disconnect() {
+            onDisconnect()
+        }
 
         override fun usingProxy(): Boolean = false
 
@@ -89,7 +100,10 @@ class KeyDownloadTest {
             },
         )
         assertFalse(opened)
-        assertEquals("only https URLs can be used", result.exceptionOrNull()?.message)
+        assertEquals(
+            DownloadErrorKind.NotHttps,
+            (result.exceptionOrNull() as DownloadException).kind,
+        )
     }
 
     @Test
@@ -151,7 +165,10 @@ class KeyDownloadTest {
             UrlAuth.Bearer("secret-token"),
             opener(seen, first),
         )
-        assertEquals("only https URLs can be used", result.exceptionOrNull()?.message)
+        assertEquals(
+            DownloadErrorKind.NotHttps,
+            (result.exceptionOrNull() as DownloadException).kind,
+        )
         // Refused before any second connection: credentials never
         // had the chance to travel to the http URL.
         assertEquals(1, seen.size)
@@ -192,13 +209,13 @@ class KeyDownloadTest {
             opener(mutableListOf(), big),
         )
         assertEquals(
-            "response is larger than 1 MiB",
-            result.exceptionOrNull()?.message,
+            DownloadErrorKind.TooLarge,
+            (result.exceptionOrNull() as DownloadException).kind,
         )
     }
 
     @Test
-    fun httpErrorMessageNamesTheCodeNotTheUrlOrToken() = runBlocking {
+    fun httpErrorKindCarriesTheCodeNotTheUrlOrToken() = runBlocking {
         val missing = FakeConnection(
             URL("https://first.test/keys.txt?token=secret-token"),
             code = 404,
@@ -208,10 +225,57 @@ class KeyDownloadTest {
             UrlAuth.Bearer("secret-token"),
             opener(mutableListOf(), missing),
         )
-        val message = result.exceptionOrNull()?.message.orEmpty()
-        assertEquals("download failed (HTTP 404)", message)
-        assertFalse(message.contains("secret-token"))
-        assertFalse(message.contains("first.test"))
+        val error = result.exceptionOrNull() as DownloadException
+        assertEquals(DownloadErrorKind.Http, error.kind)
+        assertEquals(404, error.httpCode)
+        assertFalse(error.message.orEmpty().contains("secret-token"))
+        assertFalse(error.message.orEmpty().contains("first.test"))
+    }
+
+    // Cancelling must disconnect the connection: cancelling the
+    // coroutine alone cannot interrupt a blocking read, so a
+    // trickling server would hold it open indefinitely. The fake
+    // body blocks until disconnect() releases it (10 s failsafe).
+    @Test
+    fun cancellationDisconnectsTheConnection() = runBlocking {
+        val latch = CountDownLatch(1)
+        var disconnected = false
+        val trickling = object : InputStream() {
+            override fun read(): Int = read(ByteArray(1), 0, 1)
+
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                latch.await(10, TimeUnit.SECONDS)
+                return -1
+            }
+        }
+        val fake = FakeConnection(
+            URL("https://first.test/keys.txt"),
+            code = 200,
+            bodyStream = trickling,
+        )
+        fake.onDisconnect = {
+            disconnected = true
+            latch.countDown()
+        }
+        val job = async {
+            downloadKeyText(
+                "https://first.test/keys.txt",
+                UrlAuth.None,
+                opener(mutableListOf(), fake),
+            )
+        }
+        delay(300)
+        job.cancel()
+        withTimeout(10_000) {
+            val cancelled = try {
+                job.await()
+                false
+            } catch (e: CancellationException) {
+                true
+            }
+            assertTrue(cancelled)
+        }
+        assertTrue(disconnected)
     }
 
     @Test
