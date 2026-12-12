@@ -55,7 +55,9 @@ struct SniffedMetadata {
     bool valid = false;
     // DSiWare (TWL) CIA: is_twl_title_id on the TMD title id. Its
     // single content is an SRL, not an NCCH, so callers handle it
-    // through the NDS path.
+    // through the NDS path. A Simple CIA never sets it, whatever
+    // the id (ctrtool's exception; fill_title_fields settles it
+    // once, for every reader).
     bool is_twl_cia = false;
     std::string content0_sha256;  // lowercase hex of TMD content 0's hash;
                                   // only sniff_cia_twl_fd fills it

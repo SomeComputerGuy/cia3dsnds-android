@@ -234,9 +234,12 @@ bool read_cia_records(int fd, uint64_t base, uint64_t length,
 }
 
 /* The title fields both CIA readers report from the layout: the
- * TWL test on the title id, the formatted title id and version. */
+ * TWL test on the title id, the formatted title id and version.
+ * The TWL test skips a Simple CIA here, once for every reader:
+ * ctrtool forces mIsTwlTitle=false for a Simple CIA
+ * (CiaProcess.cpp:381-394) whatever the program id says. */
 void fill_title_fields(const CiaTmdLayout &tmd, SniffedMetadata &out) {
-    out.is_twl_cia = is_twl_title_id(tmd.title_id);
+    out.is_twl_cia = !tmd.simple && is_twl_title_id(tmd.title_id);
     format_title_id(tmd.title_id, out.title_id);
     /* A Simple CIA has no TMD, so its never-set layout version must
      * not be formatted as a real "0": shown to makerom's -ver gate
@@ -350,13 +353,12 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
          * never a fabricated "0", which makerom's -ver gate would
          * take as a real version). Mirrors
          * sniff_ncch: decrypted iff NoCrypto (0x04), seed iff
-         * SeededAesKeyY (0x20). ctrtool forces mIsTwlTitle=false for
-         * a Simple CIA (CiaProcess.cpp:381-394) whatever the program
-         * id says, so the TWL flag is cleared again after
-         * fill_title_fields set it from the title id. */
+         * SeededAesKeyY (0x20). fill_title_fields leaves
+         * is_twl_cia false for a simple layout (ctrtool's Simple-CIA
+         * exception, settled there for every reader), so the
+         * decrypted/seed verdicts below are the whole answer. */
         out.container = "cia";
         fill_title_fields(tmd, out);
-        out.is_twl_cia = false;
         if (want_needs_seed) {
             out.needs_seed = (tmd.simple_ncch_flags & 0x20) ? 1 : 0;
         }
@@ -780,11 +782,10 @@ bool sniff_cia_twl_fd(int fd, SniffedMetadata &out) {
     }
 
     fill_title_fields(tmd, out);
-    /* A Simple CIA is never a TWL title to ctrtool
-     * (CiaProcess.cpp:394 sets mIsTwlTitle=false), and it carries no
-     * content records -- the content0 hash read below is a
-     * TMD-record read that a simple layout has no table for. */
-    if (tmd.simple) out.is_twl_cia = false;
+    /* A Simple CIA carries no content records -- the content0 hash
+     * read below is a TMD-record read that a simple layout has no
+     * table for (and fill_title_fields already leaves is_twl_cia
+     * false for one). */
     out.valid = true;
     if (out.is_twl_cia && tmd.num_contents > 0 && !tmd.simple) {
         /* One bulk read of the record table for content 0's hash --

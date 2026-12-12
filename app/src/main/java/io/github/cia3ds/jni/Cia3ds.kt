@@ -63,7 +63,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
         sniffCancel: NativeSniffCancelCallback,
     ): NdsInfoResult?
 
-    private external fun nativeCiaProfile(inFd: Int): CiaProfileResult?
+    private external fun nativeCiaProfile(
+        inFd: Int,
+        sniffCancel: NativeSniffCancelCallback,
+    ): CiaProfileResult?
 
     private external fun nativeIsTwlCia(prefix: ByteArray): Int
 
@@ -452,13 +455,17 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // the native call failed): callers then fall through to the
     // engine, whose own sniff settles the same question. A TWL
     // CIA settles null here too -- it is an NDS-family input, and
-    // the NDS sniff decides for it. Cancellation propagates as a
-    // plain coroutine check before the call: nativeCiaProfile
-    // never reads the job cancel flag (g_cancel), so there is no
-    // stale flag to clear and no nativeJobMutex to take for it --
-    // and it takes no native process lock either: a pure pread
-    // sniff touching none of the shared job state (see
-    // cancel_flag.h).
+    // the NDS sniff decides for it. Cancellation propagates through
+    // the per-call token into the native walk -- a crafted
+    // all-clear CIA answers null at the first poll after the
+    // caller stops instead of pread-ing every content header --
+    // and as a plain coroutine check before and after the call:
+    // nativeCiaProfile never reads the job cancel flag (g_cancel),
+    // so there is no stale flag to clear and no nativeJobMutex to
+    // take for it -- and it takes no native process lock either: a
+    // pure pread sniff touching none of the shared job state (see
+    // cancel_flag.h). The token polls this call's job, never
+    // g_cancel, so a cancelled profile cannot poison a queued job.
     suspend fun ciaProfile(input: Uri): CiaProfile? = withContext(Dispatchers.IO) {
         try {
             currentCoroutineContext().ensureActive()
@@ -468,12 +475,18 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     return@withContext null
                 }
             pfd.use { pfd ->
-                val r = nativeCiaProfile(pfd.fd) ?: return@use null
+                // The profile's own token polls the caller job,
+                // never g_cancel (the ndsInfo/preview pattern).
+                val callerJob = currentCoroutineContext().job
+                val sniffCancel =
+                    NativeSniffCancelCallback { callerJob.isCancelled }
+                val r = nativeCiaProfile(pfd.fd, sniffCancel)
                 currentCoroutineContext().ensureActive()
+                val profile = r ?: return@use null
                 CiaProfile(
-                    kind = TitleKind.fromNative(r.kind),
-                    alreadyDecrypted = r.alreadyDecrypted,
-                    isNcsd = r.isNcsd,
+                    kind = TitleKind.fromNative(profile.kind),
+                    alreadyDecrypted = profile.alreadyDecrypted,
+                    isNcsd = profile.isNcsd,
                 )
             }
         } catch (t: CancellationException) {
@@ -1116,8 +1129,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // ndsInfo shape: explicit failure, never folded into the
     // settled verdict). Cancellation propagates: the per-call sniff
     // token below carries this call's job cancellation into the
-    // native icon run, and the isCancelled recheck after it throws
-    // instead of returning a preview for a caller already gone.
+    // native sniff walk and icon run, and the isCancelled recheck
+    // after it throws instead of returning a preview for a caller
+    // already gone.
     suspend fun preview(input: Uri): GamePreview? = withContext(Dispatchers.IO) {
         try {
             ensureSeedDb()
@@ -1133,8 +1147,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 // The job collecting this preview: its cancellation
                 // is what the seed callback below polls between CDN
                 // attempts (see decrypt's callback for the same
-                // wiring) and what the sniff token polls for the
-                // native icon run.
+                // wiring) and what the sniff token polls during the
+                // native sniff walk and icon run.
                 val callerJob = currentCoroutineContext().job
                 val fetcher = SeedFetcher(appCtx)
                 val scb = NativeSeedFetcherCallback { tid ->
@@ -1151,18 +1165,18 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     }
                 }
                 // The preview's own token polls the caller job,
-                // never g_cancel (the ndsInfo pattern): a cancelled
-                // preview skips its icon run without poisoning a
-                // job queued behind it, and a stale g_cancel cannot
-                // skip this preview's icon run either.
+                // never g_cancel (the ndsInfo pattern): it bounds
+                // the sniff walk and skips the icon run without
+                // poisoning a job queued behind it, and a stale
+                // g_cancel cannot skip this preview either.
                 val sniffCancel = NativeSniffCancelCallback { callerJob.isCancelled }
                 val r = nativePreview(
                     it.fd, seedDbFile().absolutePath, tmpDir, scb, sniffCancel,
                 )
-                    ?: return@use null
                 if (callerJob.isCancelled) {
                     throw CancellationException()
                 }
+                r ?: return@use null
                 val icon = r.iconRgba?.takeIf { bytes -> bytes.size == 48 * 48 * 4 }?.let { bytes ->
                     Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888).apply {
                         copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
