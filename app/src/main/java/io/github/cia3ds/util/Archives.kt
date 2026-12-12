@@ -5,6 +5,8 @@ package io.github.cia3ds.util
 import android.content.Context
 import android.net.Uri
 import android.os.StatFs
+import android.system.ErrnoException
+import android.system.OsConstants
 import android.util.Log
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.ArchiveStatus
@@ -1110,11 +1112,18 @@ internal suspend fun stageArchiveToCache(
     }
 }
 
-// Whether this failure is the cache volume filling up (ENOSPC from
-// a write): the errno text at any depth of the cause chain, since
-// providers and streams wrap it differently.
-private fun isNoSpaceError(t: Throwable): Boolean =
+// Whether this failure is a volume filling up (ENOSPC): an
+// ErrnoException carrying ENOSPC at any depth of the cause chain,
+// or the ENOSPC / "No space left" message text at any depth (case
+// insensitive -- providers and streams wrap and word it
+// differently). The one helper beside this file so every caller
+// (archive staging here, pack staging in service/PackJob) reads
+// the same failure the same way instead of drifting apart.
+internal fun isNoSpaceError(t: Throwable): Boolean =
     generateSequence(t as Throwable?) { it.cause }.any { cause ->
+        if (cause is ErrnoException && cause.errno == OsConstants.ENOSPC) {
+            return@any true
+        }
         val message = cause.message ?: return@any false
         message.contains("ENOSPC", ignoreCase = true) ||
             message.contains("No space left", ignoreCase = true)
