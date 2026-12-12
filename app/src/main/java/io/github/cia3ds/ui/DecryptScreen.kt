@@ -121,6 +121,7 @@ import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.CancelReason
 import io.github.cia3ds.service.DecryptionService
 import io.github.cia3ds.service.MultiPickEntryInfo
+import io.github.cia3ds.service.PackJobMode
 import io.github.cia3ds.service.PackState
 import io.github.cia3ds.service.buildBatchItemsForDirect
 import io.github.cia3ds.service.buildBatchItemsForArchive
@@ -399,6 +400,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // time across both tabs, and the service refuses either start
     // while the other runs regardless.
     var packRunning by mutableStateOf(false)
+    // The running pack job's stopping mark and mode (PackState.
+    // Running.stopping/mode), mirrored beside packRunning: while
+    // stopping the pill shows "Stopping…" with no tap, and the
+    // stop dialog titles a pack job for what it is (creating vs
+    // unpacking), as the Pack tab's own dialog does.
+    var packStopping by mutableStateOf(false)
+    var runningPackMode by mutableStateOf<PackJobMode?>(null)
     var runningBatch by mutableStateOf<BatchState.Running?>(null)
     var finishedBatchResults by mutableStateOf<List<BatchResult>?>(null)
     var batchCancelled by mutableStateOf(false)
@@ -1255,10 +1263,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     if (size >= 0L) existingNameSizes += name to size
                 }
             }
+            // Capped like the archive skipped-names line, so a
+            // huge duplicate pick cannot flood the log (or the
+            // panel) with one unbounded line.
+            val duplicateNamesText = archiveSkippedNamesText(duplicateNames) { extra ->
+                appContext.resources.getQuantityString(
+                    R.plurals.archive_skipped_more, extra, extra,
+                )
+            }
             if (fresh.isEmpty()) {
                 appendLogLine(
                     appContext.getString(
-                        R.string.already_in_list, duplicateNames.joinToString(", "),
+                        R.string.already_in_list, duplicateNamesText,
                     ),
                     scrollToEnd = true,
                 )
@@ -1275,7 +1291,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             if (duplicateNames.isNotEmpty()) {
                 appendLogLine(
                     appContext.getString(
-                        R.string.already_in_list, duplicateNames.joinToString(", "),
+                        R.string.already_in_list, duplicateNamesText,
                     ),
                     scrollToEnd = true,
                 )
@@ -1501,7 +1517,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             }
             else -> emptyList()
         }
-        val totalBytes = spaceCandidates.sumOf { it.size }
+        // Saturating sum (the PackJob space-charge twin): a forged
+        // provider size can at most read as an enormous total in
+        // the low-space log line, never wrap into a small or
+        // negative one. (The space gate itself charges per-item
+        // peaks below, not this total.)
+        val totalBytes = spaceCandidates.fold(0L) { acc, cand ->
+            try {
+                Math.addExact(acc, cand.size)
+            } catch (_: ArithmeticException) {
+                Long.MAX_VALUE
+            }
+        }
         val fromArchive = inputMode == InputMode.Archive
         val stagedArchiveBytes = if (fromArchive) pendingArchiveStageBytes() else 0L
         // Format snapshot at the tap, as in onSingleOutputPicked.
@@ -1586,16 +1613,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     // The pick-time archive settle scan. Runs in viewModelScope, so
     // it survives activity recreation with the rest of this state;
-    // the finally always clears archiveScanning for its own
-    // generation, so a cancelled scan cannot leave the spinner (and
-    // canStart's gate) stuck on. A refused scan lands in
-    // archiveScanRefusal for the tile to report; a scan that throws
-    // instead reports Unreadable the same way.
+    // the finally clears archiveScanning only while this scan is
+    // still the registered archiveScanJob, so a cancelled scan
+    // cannot clear the flag a same-generation retry set -- nor
+    // leave the spinner (and canStart's gate) stuck on. A refused
+    // scan lands in archiveScanRefusal for the tile to report; a
+    // scan that throws instead reports Unreadable the same way.
     fun startArchiveScan(uri: Uri, archiveName: String?) {
         val scanGeneration = inputGeneration
         archiveScanning = true
         val session = archiveSessionOrCreate()
-        archiveScanJob = viewModelScope.launch {
+        var scanJob: Job? = null
+        scanJob = viewModelScope.launch {
             try {
                 val scan = withContext(Dispatchers.IO) {
                     // Orphaned archive temps from a process death
@@ -1653,11 +1682,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     archiveScanRefusal = ArchiveScan.Refused(ArchiveRefusal.Unreadable)
                 }
             } finally {
-                if (inputGeneration == scanGeneration) {
+                if (inputGeneration == scanGeneration && archiveScanJob === scanJob) {
                     archiveScanning = false
                 }
             }
         }
+        archiveScanJob = scanJob
     }
 
     // The pick-time multi-pick settle scan: the direct-file twin of
@@ -1895,7 +1925,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // cancels the retry too, and a relaunch replaces it.
         archiveScanJob?.cancel()
         val session = archiveSessionOrCreate()
-        archiveScanJob = viewModelScope.launch {
+        var retryJob: Job? = null
+        retryJob = viewModelScope.launch {
             try {
                 val settled = withContext(Dispatchers.IO) {
                     settleArchiveEntryVerdictDetailed(appContext, archiveUri, pickedArchiveName, entry, session)
@@ -1925,11 +1956,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             } catch (t: Throwable) {
                 Log.e(TAG, "archive entry re-settle failed", t)
             } finally {
-                if (inputGeneration == retryGeneration) {
+                if (inputGeneration == retryGeneration && archiveScanJob === retryJob) {
                     archiveScanning = false
                 }
             }
         }
+        archiveScanJob = retryJob
     }
 
     fun startBatch(
@@ -3164,9 +3196,22 @@ fun DecryptScreen(state: DecryptUiState, onBundleIncoming: () -> Unit = {}) {
     }
 
     if (showStopDialog && inputSwitchDisabled) {
+        // A pack job tapped here titles the dialog for the bundle
+        // job it would stop (creating vs unpacking, as the Pack
+        // tab's own dialog does), never "Stop decrypting?" over a
+        // non-decrypt job.
+        val stopTitleRes = if (state.packRunning) {
+            if (state.runningPackMode == PackJobMode.Unpack) {
+                R.string.unpack_stop_title
+            } else {
+                R.string.pack_stop_title
+            }
+        } else {
+            R.string.stop_decrypting_title
+        }
         AlertDialog(
             onDismissRequest = { showStopDialog = false },
-            title = { Text(stringResource(R.string.stop_decrypting_title)) },
+            title = { Text(stringResource(stopTitleRes)) },
             confirmButton = {
                 TextButton(onClick = {
                     showStopDialog = false
@@ -3287,6 +3332,14 @@ fun DecryptScreen(state: DecryptUiState, onBundleIncoming: () -> Unit = {}) {
         val bundle = withContext(Dispatchers.IO) {
             runCatchingCancellable { isIncomingBundle(ctx, uri) }.getOrDefault(false)
         }
+        // The probe suspended: a pick or job started meanwhile
+        // owns the input now, and consuming this delivery would
+        // overwrite it. Leave it pending (without a verdict) for
+        // the gate above when the job ends, exactly as a delivery
+        // that arrives already locked.
+        if (state.inputLocked) {
+            return@LaunchedEffect
+        }
         if (bundle) {
             incomingUriState.value = incoming.copy(isBundle = true)
             onBundleIncoming()
@@ -3299,25 +3352,34 @@ fun DecryptScreen(state: DecryptUiState, onBundleIncoming: () -> Unit = {}) {
     }
 }
 
-// Only a log seen under this tab's Running state may be caught
-// up: a held Done/Cancelled must never adopt the other tab's job
-// log (the service holds its one BatchLog per job and its
-// terminal state indefinitely, so a Pack job's log can be the
-// current one while this tab's Done is still held), so the final
-// catch-up requires the very instance already mirrored while
-// the job ran here.
+// Only this tab's own job log may be caught up: a held
+// Done/Cancelled must never adopt the other tab's job log (the
+// service holds its one BatchLog per job and its terminal state
+// indefinitely, so a Pack job's log can be the current one while
+// this tab's Done is still held). At a terminal state the log
+// qualifies by kind and ownership -- a Decrypt job's log (never a
+// pack job's, tagged on the BatchLog at creation) for the job
+// kind this state launched (singleJob/batchJob, set by the launch
+// paths) -- or by being the very instance already mirrored while
+// the job ran here. Ownership, not having-seen-Running, is what
+// admits a job whose Running pass the StateFlow conflated away
+// (an instant-fail job, or a tab switch in its first frames):
+// its whole log would otherwise be dropped here while the
+// terminal branches below apply its outcome.
 internal fun mayCatchUpDecryptLog(
     bs: BatchState?,
     isBatchJob: Boolean,
     jobLog: BatchLog?,
     mirroredBatchLog: BatchLog?,
     mirroredSingleLog: BatchLog?,
+    ownsBatchJob: Boolean,
+    ownsSingleJob: Boolean,
 ): Boolean {
-    if (jobLog == null) return false
+    if (jobLog == null || jobLog.isPackJob) return false
     return when {
         bs is BatchState.Running -> true
-        isBatchJob -> jobLog === mirroredBatchLog
-        else -> jobLog === mirroredSingleLog
+        isBatchJob -> jobLog === mirroredBatchLog || ownsBatchJob
+        else -> jobLog === mirroredSingleLog || ownsSingleJob
     }
 }
 
@@ -3352,7 +3414,10 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
     // delivery from being consumed here while it runs.
     val ps = service?.packState?.collectAsState()?.value
     LaunchedEffect(ps) {
-        state.packRunning = ps is PackState.Running
+        val running = ps as? PackState.Running
+        state.packRunning = running != null
+        state.packStopping = running?.stopping == true
+        state.runningPackMode = running?.mode
     }
     val jobLog = service?.batchLog?.collectAsState()?.value
     val logVersion = jobLog?.version?.collectAsState()?.value ?: 0
@@ -3379,12 +3444,13 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
         // Catch the log mirrors up first (cursor reads, a no-op
         // when already current), so terminal branches below see
         // every line -- including ones emitted between the last
-        // Running pass and this Done/Cancelled. Gated to a log
-        // seen under Running (mayCatchUpDecryptLog): a held
+        // Running pass and this Done/Cancelled. Gated to this
+        // tab's own job log (mayCatchUpDecryptLog): a held
         // terminal must not pull the other tab's job log in.
         if (mayCatchUpDecryptLog(
                 bs, isBatchJob, jobLog,
                 state.mirroredBatchLog, state.mirroredSingleLog,
+                state.batchJob, state.singleJob,
             )
         ) {
             if (isBatchJob) {
@@ -3569,7 +3635,12 @@ private fun JobActionBar(
 ) {
     val bs = state.runningBatch
     val scheme = MaterialTheme.colorScheme
-    val stopLabel = stringResource(R.string.stop_decrypting)
+    // A pack job's pill labels its stop for the bundle job, as
+    // the Pack tab's pill does (stop_action); a decrypt job's
+    // keeps its own name.
+    val stopLabel = stringResource(
+        if (state.packRunning) R.string.stop_action else R.string.stop_decrypting,
+    )
     val tapToStop = stringResource(R.string.tap_to_stop)
     val pill: ProgressPillState = when {
         // A stopped job whose native call is still returning is
@@ -3615,6 +3686,16 @@ private fun JobActionBar(
         // finished and start pills below. Tap-to-stop goes
         // through the same dialog, whose confirm cancels the
         // service job -- bundle job included.
+        // A pack job already stopping (Stop tapped on either
+        // tab): say so without a tap, exactly as the stopping
+        // decrypt pill above and the Pack tab's pill do -- a
+        // second tap would only re-open the stop dialog over a
+        // job already settling.
+        state.packRunning && state.packStopping -> ProgressPillState(
+            fill = 0f,
+            fillColor = scheme.primary,
+            label = stringResource(R.string.progress_stopping),
+        )
         state.packRunning -> ProgressPillState(
             fill = 0f,
             fillColor = scheme.primary,

@@ -62,18 +62,20 @@ fun ProgressPill(state: ProgressPillState, modifier: Modifier = Modifier) {
         state.isButton -> scheme.onSurface.copy(alpha = 0.38f)
         else -> scheme.onSurface
     }
-    // minimumInteractiveComponentSize outermost: the pill visual
-    // stays 40dp (the height below, centred in the reserved
-    // area) while the layout -- and with it the touch target,
-    // the pill being the bottom bar's only start/stop affordance
-    // -- reserves the 48dp minimum.
+    // clickable outside minimumInteractiveComponentSize: that
+    // modifier only raises the layout to 48dp and centres its
+    // child in it (the child is measured with the original
+    // constraints), so a clickable inside it keeps a 40dp hit
+    // area and 40dp accessibility bounds. With the clickable
+    // wrapping it, its own bounds are the raised 48dp while the
+    // 40dp visual (the height below) stays centred -- the pill
+    // being the bottom bar's only start/stop affordance. The
+    // clip sits outside the clickable so the ripple stays
+    // clipped to the pill shape.
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .minimumInteractiveComponentSize()
-            .height(40.dp)
             .clip(RoundedCornerShape(percent = 50))
-            .background(track)
             .then(
                 if (state.onClick != null) {
                     Modifier.clickable(
@@ -84,7 +86,10 @@ fun ProgressPill(state: ProgressPillState, modifier: Modifier = Modifier) {
                 } else {
                     Modifier
                 }
-            ),
+            )
+            .minimumInteractiveComponentSize()
+            .height(40.dp)
+            .background(track),
     ) {
         if (!state.isButton) {
             Box(

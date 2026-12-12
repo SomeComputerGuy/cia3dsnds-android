@@ -69,6 +69,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.cia3ds.R
 import io.github.cia3ds.prefs.rememberOutputTemplateState
 import io.github.cia3ds.util.LogStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
@@ -89,6 +90,12 @@ val LocalOutputTemplate = compositionLocalOf<MutableState<String>> {
     error("LocalOutputTemplate not provided")
 }
 
+// Saved-state keys for a VIEW delivery still awaiting its tab
+// (see onSaveInstanceState): the uri, and the bundle verdict a
+// tab's probe settled (absent while unprobed).
+private const val KEY_PENDING_INCOMING_URI = "pendingIncomingUri"
+private const val KEY_PENDING_INCOMING_IS_BUNDLE = "pendingIncomingIsBundle"
+
 class MainActivity : ComponentActivity() {
 
     private var incomingUriState: MutableState<IncomingFile?>? = null
@@ -97,21 +104,53 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // Only a fresh create consumes the VIEW intent: on
-        // recreation (rotation, font/locale change) the same intent
-        // is re-delivered, and replaying it would reload the file it
-        // first opened over whatever the user has since picked.
-        // Later opens arrive through onNewIntent.
-        val initial = if (savedInstanceState == null) extractUri(intent) else null
+        // A delivery still pending at save time is restored, so a
+        // recreation (rotation, font/locale change) or process
+        // death while it awaits its tab (a job running, a
+        // sub-screen shown) does not silently drop it. Otherwise
+        // only a fresh create consumes the VIEW intent: on
+        // recreation the same intent is re-delivered, and replaying
+        // a consumed one would reload the file it first opened over
+        // whatever the user has since picked. Later opens arrive
+        // through onNewIntent.
+        val restored = savedInstanceState?.let { state ->
+            state.getString(KEY_PENDING_INCOMING_URI)?.let { pendingUri ->
+                IncomingFile(
+                    Uri.parse(pendingUri),
+                    if (state.containsKey(KEY_PENDING_INCOMING_IS_BUNDLE)) {
+                        state.getBoolean(KEY_PENDING_INCOMING_IS_BUNDLE)
+                    } else {
+                        null
+                    },
+                )
+            }
+        }
+        val initial = restored?.uri
+            ?: if (savedInstanceState == null) extractUri(intent) else null
         // Created here, before setContent, and reused by the
         // composition below: assigning it inside the composition
         // left onNewIntent with nowhere to put a VIEW uri that
         // arrived before the first composition ran, and the uri
         // was silently dropped.
-        val incoming = mutableStateOf(initial?.let { IncomingFile(it) })
+        val incoming = mutableStateOf(restored ?: initial?.let { IncomingFile(it) })
         incomingUriState = incoming
         setContent {
             Cia3dsApp(incoming)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // Persist a delivery no tab has consumed yet, so the
+        // recreation restore in onCreate can hand it back instead
+        // of dropping the open. A consumed delivery reads null
+        // here and saves nothing -- the fresh-create rule above
+        // then keeps the re-delivered intent from replaying it.
+        incomingUriState?.value?.let { pending ->
+            outState.putString(KEY_PENDING_INCOMING_URI, pending.uri.toString())
+            pending.isBundle?.let { isBundle ->
+                outState.putBoolean(KEY_PENDING_INCOMING_IS_BUNDLE, isBundle)
+            }
         }
     }
 
@@ -119,7 +158,13 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         extractUri(intent)?.let { uri ->
-            incomingUriState?.value = IncomingFile(uri)
+            // Never overwrite a delivery still awaiting its tab:
+            // the tabs clear the state only when they consume it,
+            // so a second open while one is pending waits for the
+            // first to land rather than replacing it unseen.
+            if (incomingUriState?.value == null) {
+                incomingUriState?.value = IncomingFile(uri)
+            }
         }
     }
 
@@ -310,64 +355,68 @@ private fun LogDropdownMenu(
             onClick = {
                 onDismissRequest()
                 scope.launch {
-                    // NonCancellable: this scope dies with the
-                    // composition (navigating to Settings/About),
-                    // and a cancel landing at the read's suspension
-                    // point must not suppress the copy itself or
-                    // the failure toast below it.
-                    val text = withContext(NonCancellable + Dispatchers.IO) {
-                        // Read under LogStream's own lock, the one
-                        // its writers hold (@Synchronized append,
-                        // start's truncate): reading outside it
-                        // races a starting job's in-place truncate
-                        // of current.log -- the copy could get the
-                        // new job's header spliced in, or short-read
-                        // and fail spuriously.
-                        synchronized(LogStream) {
-                            val f = LogStream.readableFile(ctx)
-                            f?.let {
-                                runCatching {
-                                    java.io.RandomAccessFile(it, "r").use { raf ->
-                                        val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
-                                        raf.seek(start)
-                                        val buf = ByteArray((raf.length() - start).toInt())
-                                        raf.readFully(buf)
-                                        // A tail cut lands at an
-                                        // arbitrary byte: start at
-                                        // the next line boundary so
-                                        // the paste never begins
-                                        // mid-line (or mid-UTF-8
-                                        // character), and mark the
-                                        // truncation for whoever
-                                        // reads the pasted log.
-                                        val tailStart = if (start > 0) {
-                                            val nl = buf.indexOf('\n'.code.toByte())
-                                            if (nl >= 0) nl + 1 else buf.size
-                                        } else {
-                                            0
+                    // NonCancellable read: this scope dies with
+                    // the composition (navigating to
+                    // Settings/About), and a cancel landing at
+                    // the read's suspension point must not
+                    // suppress the copy itself. A cancellation
+                    // that still surfaces from the read is
+                    // caught as null below, so the outcome is
+                    // reported as a failed copy in the
+                    // NonCancellable block instead of vanishing
+                    // with the cancelled scope.
+                    val text = try {
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            // Read under LogStream's own lock, the one
+                            // its writers hold (@Synchronized append,
+                            // start's truncate): reading outside it
+                            // races a starting job's in-place truncate
+                            // of current.log -- the copy could get the
+                            // new job's header spliced in, or short-read
+                            // and fail spuriously.
+                            synchronized(LogStream) {
+                                val f = LogStream.readableFile(ctx)
+                                f?.let {
+                                    runCatching {
+                                        java.io.RandomAccessFile(it, "r").use { raf ->
+                                            val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
+                                            raf.seek(start)
+                                            val buf = ByteArray((raf.length() - start).toInt())
+                                            raf.readFully(buf)
+                                            // A tail cut lands at an
+                                            // arbitrary byte: start at
+                                            // the next line boundary so
+                                            // the paste never begins
+                                            // mid-line (or mid-UTF-8
+                                            // character), and mark the
+                                            // truncation for whoever
+                                            // reads the pasted log.
+                                            val tailStart = if (start > 0) {
+                                                val nl = buf.indexOf('\n'.code.toByte())
+                                                if (nl >= 0) nl + 1 else buf.size
+                                            } else {
+                                                0
+                                            }
+                                            val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
+                                            if (start > 0) {
+                                                ctx.getString(R.string.log_copy_truncated) + "\n" + tail
+                                            } else {
+                                                tail
+                                            }
                                         }
-                                        val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
-                                        if (start > 0) {
-                                            ctx.getString(R.string.log_copy_truncated) + "\n" + tail
-                                        } else {
-                                            tail
-                                        }
-                                    }
-                                }.getOrNull()
+                                    }.getOrNull()
+                                }
                             }
                         }
+                    } catch (_: CancellationException) {
+                        null
                     }
-                    val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
-                    val copied = text != null && clipboard != null && runCatching {
-                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
-                    }.isSuccess
-                    // NonCancellable, as the read above: the scope
-                    // may already be cancelled by navigation, and
-                    // the failure must still be reported.
-                    if (!copied) {
-                        withContext(NonCancellable) {
-                            showLogError(R.string.log_copy_failed)
-                        }
+                    withContext(NonCancellable) {
+                        val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
+                        val copied = text != null && clipboard != null && runCatching {
+                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
+                        }.isSuccess
+                        if (!copied) showLogError(R.string.log_copy_failed)
                     }
                 }
             },

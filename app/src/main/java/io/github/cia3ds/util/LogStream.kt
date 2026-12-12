@@ -161,8 +161,16 @@ object LogStream {
             rotateOnceLocked(ctx)
             runCatching { writer?.flush(); writer?.close() }
             val f = file(ctx)
+            // Rotation still outstanding (it failed, or was
+            // skipped under a live writer) and current.log still
+            // holds the unrotated previous log: truncating it
+            // here would destroy the very log the retry means to
+            // save aside. Append this job under it instead; the
+            // retry on a later start rotates the whole file
+            // aside intact.
+            val keepUnrotated = !rotated && f.exists() && f.length() > 0L
             runCatching { f.parentFile?.mkdirs() }
-            val opened = runCatching { PrintWriter(FileWriter(f, false), false) }
+            val opened = runCatching { PrintWriter(FileWriter(f, keepUnrotated), false) }
             writer = opened.getOrNull()
             val openFailure = opened.exceptionOrNull()
             if (openFailure != null) {
@@ -217,9 +225,19 @@ object LogStream {
     @Synchronized
     fun append(line: String) {
         val w = writer ?: return
-        runCatching {
+        // PrintWriter swallows IO errors: checkError() is the
+        // only signal that a line (ENOSPC, a dead writer) never
+        // reached the file, so a failed write is logged instead
+        // of vanishing silently while the UI log looks complete.
+        val failure = runCatching {
             w.println(oneLine(line))
             w.flush()
+            if (w.checkError()) {
+                error("log writer in error state")
+            }
+        }.exceptionOrNull()
+        if (failure != null) {
+            Log.e(TAG, "ERR: could not append log line to the log file", failure)
         }
     }
 
@@ -291,18 +309,36 @@ object LogStream {
     private fun writeUiLine(ctx: Context, line: String) {
         val w = writer
         if (w != null) {
-            runCatching {
+            // checkError(): PrintWriter swallows IO errors, so
+            // without it a failed line (ENOSPC, a dead writer)
+            // vanishes from the saved log silently (see append).
+            val failure = runCatching {
                 w.println(oneLine(line))
                 w.flush()
+                if (w.checkError()) {
+                    error("log writer in error state")
+                }
+            }.exceptionOrNull()
+            if (failure != null) {
+                Log.e(TAG, "ERR: could not append log line to the log file", failure)
             }
             return
         }
-        runCatching {
+        val failure = runCatching {
             // No readable log yet: append to the current file,
             // creating it as the log a later line is saved from.
             val f = readableFile(ctx) ?: file(ctx)
             f.parentFile?.mkdirs()
-            PrintWriter(FileWriter(f, true)).use { it.println(oneLine(line)) }
+            PrintWriter(FileWriter(f, true)).use {
+                it.println(oneLine(line))
+                it.flush()
+                if (it.checkError()) {
+                    error("log writer in error state")
+                }
+            }
+        }.exceptionOrNull()
+        if (failure != null) {
+            Log.e(TAG, "ERR: could not append log line to the log file", failure)
         }
     }
 

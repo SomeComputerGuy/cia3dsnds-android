@@ -1425,7 +1425,7 @@ class DecryptionService : Service() {
             val msg = getString(R.string.error_service_start_failed)
             val failure = DecryptResult.Failure(msg)
             val header = SessionInfo.header()
-            val batchLog = BatchLog(header)
+            val batchLog = BatchLog(header, isPackJob = true)
             batchLog.finish(
                 listOf(BatchResult(request.displayName, failure)),
                 packSummaryLine(request, request.displayName),
@@ -1553,7 +1553,7 @@ class DecryptionService : Service() {
             android.util.Log.e(TAG, "Cia3ds.get failed", t)
             val failure = DecryptResult.Failure(t.message ?: "load failed")
             val header = SessionInfo.header()
-            val batchLog = BatchLog(header)
+            val batchLog = BatchLog(header, isPackJob = true)
             batchLog.append("ERR: failed to load native engine: ${t.message}")
             val summary = batchLog.finish(
                 listOf(BatchResult(request.displayName, failure)),
@@ -1595,7 +1595,7 @@ class DecryptionService : Service() {
         packTmpRoot.listFiles()?.forEach { runCatching { it.delete() } }
 
         val header = SessionInfo.header()
-        val batchLog = BatchLog(header)
+        val batchLog = BatchLog(header, isPackJob = true)
         _batchLog.value = batchLog
         LogStream.start(this@DecryptionService, header)
         val startLine = if (request.mode == PackJobMode.Pack) {
