@@ -85,6 +85,13 @@ struct ArchiveScanOutcome {
     uint64_t neededBytes = 0;         /* DICT_TOO_LARGE: 0 = unknown */
     uint64_t limitBytes = 0;
     std::vector<ArchiveEntryInfo> entries;  /* empty unless status == OK */
+    /* Names of the entries the scan did not count -- hardlinks and
+     * symlink/other non-regular, non-directory entries -- in
+     * header order, each cut to its leaf's last 255 bytes (the
+     * same term the name budget below keeps). Empty unless
+     * status == OK; the caller names these as skipped instead of
+     * the archive quietly holding fewer files than it lists. */
+    std::vector<std::string> droppedNames;
 };
 
 struct ArchiveExtractOutcome {

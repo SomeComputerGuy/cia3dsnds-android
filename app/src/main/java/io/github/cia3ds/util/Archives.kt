@@ -155,9 +155,10 @@ enum class ArchiveRefusal {
 // did -- the cache-side space charge for a batch item built from
 // these entries), or the one refusal that stopped the scan. A
 // settled scan also carries the names it dropped as unsupported
-// (see scanSettledArchive), so the pick can say what it skipped
-// instead of quietly counting fewer files than the archive holds;
-// a raw reader scan leaves that list empty.
+// (see scanSettledArchive) beside any names its reader already
+// skipped (the native scan's hardlink/symlink names), so the pick
+// can say what it skipped instead of quietly counting fewer files
+// than the archive holds; a raw reader scan leaves that list empty.
 sealed interface ArchiveScan {
     data class Entries(
         val entries: List<ArchiveEntryInfo>,
@@ -812,13 +813,15 @@ suspend fun scanSettledArchive(
                 out,
                 stagedArchiveBytes = scan.stagedArchiveBytes,
                 // The entries this settle dropped by name, in
-                // scan order: carried so the tile and the log
-                // can name what was skipped (the count alone
-                // would read as if the archive held fewer
-                // files than it does).
+                // scan order, beside any names the reader itself
+                // already skipped (the native scan's hardlink /
+                // symlink / non-regular names, in header order):
+                // carried so the tile and the log can name what
+                // was skipped (the count alone would read as if
+                // the archive held fewer files than it does).
                 skippedEntryNames = scan.entries
                     .filterNot { it.name.isSupportedInputName() }
-                    .map { it.name },
+                    .map { it.name } + scan.skippedEntryNames,
             )
         }
     }
@@ -954,6 +957,26 @@ class StagedArchiveSession {
     // as every caller here already is.
     private val seekableZipByUri = ConcurrentHashMap<String, SeekableZip>()
 
+    // Uris whose seekable zip could not be opened, or was evicted
+    // when its scan fell back to streaming (see evictSeekableZip):
+    // streaming-only for the rest of this pick/job, so no later
+    // extract re-opens the descriptor to relearn the same verdict
+    // -- or, after an eviction, re-caches the central-directory
+    // reader the fallback exists to keep extracts off (the scan
+    // indexed local-header order; a re-cached reader would extract
+    // in directory order under those indexes).
+    private val streamingOnlyByUri = ConcurrentHashMap.newKeySet<String>()
+
+    // Whether this uri is streaming-only (see streamingOnlyByUri):
+    // the seekable opener is not worth re-running for it.
+    internal fun isStreamingOnly(uri: Uri): Boolean =
+        uri.toString() in streamingOnlyByUri
+
+    // Records this uri streaming-only (see streamingOnlyByUri).
+    internal fun recordStreamingOnly(uri: Uri) {
+        streamingOnlyByUri.add(uri.toString())
+    }
+
     // The held seekable zip for this uri, null when none is open.
     internal fun cachedSeekableZip(uri: Uri): SeekableZip? =
         seekableZipByUri[uri.toString()]
@@ -986,7 +1009,11 @@ class StagedArchiveSession {
     // Drops (and closes) this uri's held seekable zip: the scan
     // that opened it fell back to the streaming order, so extracts
     // must stream too instead of indexing the central directory.
+    // The uri is recorded streaming-only with the eviction, so a
+    // later extract consults that record instead of re-opening
+    // (and re-caching) the reader this eviction just dropped.
     internal fun evictSeekableZip(uri: Uri) {
+        recordStreamingOnly(uri)
         seekableZipByUri.remove(uri.toString())?.let { held ->
             runCatching { held.close() }
         }
@@ -1186,6 +1213,7 @@ class StagedArchiveSession {
                 headByUri.clear()
                 zipSnapshot = seekableZipByUri.values.toList()
                 seekableZipByUri.clear()
+                streamingOnlyByUri.clear()
             }
         }
         snapshot.forEach { staging ->
@@ -1287,7 +1315,12 @@ internal suspend fun copyArchiveStage(
 // report no size, so the reported-size check alone would let
 // the copy fill the volume --
 // and a copy that does not fit refuses NotEnoughSpace instead of
-// reading as a generic unreadable archive. The cap is checked
+// reading as a generic unreadable archive. An unmeasured free
+// space (freeBytes null) refuses the same way before the input is
+// opened -- the streamable gate above never stages unmeasured,
+// and the mandatory 7z stage must not either: with no measured
+// cap the copy would stop only at ENOSPC, filling the volume
+// first. The cap is checked
 // before each chunk is written (a chunk crossing it would fail
 // ENOSPC inside the write instead, copyArchiveStage), and an
 // ENOSPC write anyway (the volume shrank after the measurement)
@@ -1302,11 +1335,15 @@ internal suspend fun stageArchiveToCache(
     val tmpRoot = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME)
     tmpRoot.mkdirs()
     val freeAtStart = freeBytes
-    if (reportedSize > 0 && freeAtStart != null && freeAtStart < reportedSize) {
+    if (freeAtStart == null) {
+        Log.w(TAG, "archive staging refused: free space in cache cannot be measured")
+        return ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
+    }
+    if (reportedSize > 0 && freeAtStart < reportedSize) {
         Log.w(TAG, "archive staging refused: needs $reportedSize bytes, $freeAtStart free in cache")
         return ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
     }
-    val capBytes = freeAtStart ?: Long.MAX_VALUE
+    val capBytes = freeAtStart
     val stage = File(tmpRoot, UUID.randomUUID().toString() + ".stage")
     return try {
         val input = ctx.contentResolver.openInputStream(uri)

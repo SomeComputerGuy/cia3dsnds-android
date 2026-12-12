@@ -100,16 +100,27 @@ internal fun nonDirectoryZipEntries(zip: ZipFile): List<ZipEntry> {
 // The session-held seekable zip for uri, opening (and holding) one
 // through opener when the session holds none yet: the one ZipFile
 // a pick's scan and extracts share. Null when opener could not
-// open one (the caller falls back to streaming, as before) or the
-// session is already closed (opener's reader closed with null).
-// A ZipScanRefusal from opener propagates as the open's own did.
+// open one (the caller falls back to streaming, as before), when
+// the session already recorded this uri streaming-only (an opener
+// failure, or an eviction -- see StagedArchiveSession, whose
+// record is consulted here instead of re-running opener to relearn
+// it), or the session is already closed (opener's reader closed
+// with null). A failed opener records the uri streaming-only, so a
+// pipe-hosted zip pays the failed open once per pick, not once
+// per entry. A ZipScanRefusal from opener propagates as the
+// open's own did (streaming would only rediscover it), and is not
+// recorded: the refusal stands either way.
 private fun sessionSeekableZip(
     session: StagedArchiveSession,
     uri: Uri,
     opener: () -> SeekableZip?,
 ): SeekableZip? {
     session.cachedSeekableZip(uri)?.let { return it }
-    val fresh = opener() ?: return null
+    if (session.isStreamingOnly(uri)) return null
+    val fresh = opener() ?: run {
+        session.recordStreamingOnly(uri)
+        return null
+    }
     return session.cacheSeekableZip(uri, fresh)
 }
 
@@ -173,11 +184,36 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
                         // ZIP64 end record (total entries uint64
                         // at +32), which can sit before the tail
                         // window -- read it by seek, not from tail.
+                        // The locator itself can sit before the
+                        // window too (a comment past ~64 KiB pushes
+                        // it out): read it by seek there as well,
+                        // or a crafted long comment would disarm
+                        // this count exactly when it matters.
                         val locator = eocd - 20
-                        if (locator < 0 || !signatureAt(tail, locator, 0x06, 0x07)) {
+                        val recordOffset = if (locator >= 0) {
+                            if (!signatureAt(tail, locator, 0x06, 0x07)) {
+                                null
+                            } else {
+                                u64(tail, locator + 8)
+                            }
+                        } else {
+                            val at = start + eocd - 20
+                            if (at < 0) {
+                                null
+                            } else {
+                                raf.seek(at)
+                                val bytes = ByteArray(20)
+                                raf.readFully(bytes)
+                                if (!signatureAt(bytes, 0, 0x06, 0x07)) {
+                                    null
+                                } else {
+                                    u64(bytes, 8)
+                                }
+                            }
+                        }
+                        if (recordOffset == null) {
                             null
                         } else {
-                            val recordOffset = u64(tail, locator + 8)
                             if (recordOffset > Long.MAX_VALUE.toULong()) {
                                 null
                             } else {
@@ -659,8 +695,10 @@ internal suspend fun scanSeekableZip(
 // entry extraction, and extracts index the very enumeration the
 // scan indexed. When the seekable scan cannot be read and the
 // scan falls back to streaming (local-header order), the held
-// reader is evicted instead, so extracts stream in the scan's
-// order rather than indexing the directory order.
+// reader is evicted instead (and the uri recorded streaming-only,
+// so extracts consult that record instead of re-opening it), so
+// extracts stream in the scan's order rather than indexing the
+// directory order.
 internal suspend fun scanZipArchive(
     ctx: Context,
     uri: Uri,

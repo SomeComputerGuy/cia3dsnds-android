@@ -15,8 +15,11 @@
  * methods become CANCELLED/IO_ERROR and are cleared, so the call
  * site sees a result, never a stray throw. A C++ exception out of
  * the core (a bad_alloc from its entry vectors or name copies on a
- * crafted archive) is caught the same way: an exception escaping
- * a JNI entry point aborts the process. A null callback (the
+ * crafted archive) is caught the same way, marshalling included:
+ * the whole entry runs under catch(...) and settles as an
+ * IO_ERROR result (null only if even that fails, which Kotlin
+ * maps to Unreadable), so an exception escaping a JNI entry point
+ * never aborts the process. A null callback (the
  * Kotlin declarations are non-null, but JNI can be reached without
  * Kotlin) answers IO_ERROR without touching the archive. */
 
@@ -262,35 +265,40 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
         jfieldID fNames = env->GetFieldID(common.cls, "names", "[[B");
         jfieldID fPrefixes = env->GetFieldID(common.cls, "prefixes", "[[B");
         jfieldID fSizes = env->GetFieldID(common.cls, "sizes", "[J");
+        jfieldID fDropped = env->GetFieldID(common.cls, "droppedNames", "[[B");
         jclass byteArrayCls = env->FindClass("[B");
         jsize count = (jsize)outcome.entries.size();
+        jsize droppedCount = (jsize)outcome.droppedNames.size();
         jobjectArray names = nullptr;
         jobjectArray prefixes = nullptr;
         jlongArray sizes = nullptr;
+        jobjectArray dropped = nullptr;
         if (fNames != nullptr && fPrefixes != nullptr && fSizes != nullptr &&
-            byteArrayCls != nullptr) {
+            fDropped != nullptr && byteArrayCls != nullptr) {
             names = env->NewObjectArray(count, byteArrayCls, nullptr);
             prefixes = env->NewObjectArray(count, byteArrayCls, nullptr);
             sizes = env->NewLongArray(count);
+            dropped = env->NewObjectArray(droppedCount, byteArrayCls, nullptr);
         }
         if (fNames == nullptr || fPrefixes == nullptr || fSizes == nullptr ||
-            byteArrayCls == nullptr || names == nullptr ||
-            prefixes == nullptr || sizes == nullptr) {
+            fDropped == nullptr || byteArrayCls == nullptr ||
+            names == nullptr || prefixes == nullptr || sizes == nullptr ||
+            dropped == nullptr) {
             if (env->ExceptionCheck()) env->ExceptionClear();
             if (names != nullptr) env->DeleteLocalRef(names);
             if (prefixes != nullptr) env->DeleteLocalRef(prefixes);
             if (sizes != nullptr) env->DeleteLocalRef(sizes);
+            if (dropped != nullptr) env->DeleteLocalRef(dropped);
             if (byteArrayCls != nullptr) env->DeleteLocalRef(byteArrayCls);
             env->DeleteLocalRef(result);
             finish_common_result(env, common);
             return nullptr;
         }
-        std::vector<jlong> sizeValues;
-        sizeValues.reserve(outcome.entries.size());
         /* All-or-nothing, like the array bailout above: any
          * per-element allocation or Set* failure deletes the
          * arrays and the result instead of leaving a null hole
-         * (or a pending exception) in an OK result. */
+         * (or a pending exception) in an OK result. Sizes are set
+         * per element (no C++ scratch vector to allocate here). */
         bool filled = true;
         for (size_t i = 0; i < outcome.entries.size() && filled; i++) {
             const ArchiveEntryInfo &entry = outcome.entries[i];
@@ -301,19 +309,25 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
                 filled = put_bytes(env, prefixes, (jsize)i,
                                    entry.prefix.data(), entry.prefix.size());
             }
-            if (filled) sizeValues.push_back((jlong)entry.size);
-        }
-        if (filled && count > 0) {
-            env->SetLongArrayRegion(sizes, 0, count, sizeValues.data());
-            if (env->ExceptionCheck()) {
-                env->ExceptionClear();
-                filled = false;
+            if (filled) {
+                jlong value = (jlong)entry.size;
+                env->SetLongArrayRegion(sizes, (jsize)i, 1, &value);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    filled = false;
+                }
             }
+        }
+        for (size_t i = 0; i < outcome.droppedNames.size() && filled; i++) {
+            const std::string &name = outcome.droppedNames[i];
+            filled = put_bytes(env, dropped, (jsize)i,
+                               (const uint8_t *)name.data(), name.size());
         }
         if (filled) {
             env->SetObjectField(result, fNames, names);
             env->SetObjectField(result, fPrefixes, prefixes);
             env->SetObjectField(result, fSizes, sizes);
+            env->SetObjectField(result, fDropped, dropped);
             if (env->ExceptionCheck()) {
                 env->ExceptionClear();
                 filled = false;
@@ -322,6 +336,7 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
         env->DeleteLocalRef(names);
         env->DeleteLocalRef(prefixes);
         env->DeleteLocalRef(sizes);
+        env->DeleteLocalRef(dropped);
         env->DeleteLocalRef(byteArrayCls);
         if (!filled) {
             env->DeleteLocalRef(result);
@@ -345,6 +360,23 @@ jobject make_extract_result(JNIEnv *env,
     jobject result = common.result;
     finish_common_result(env, common);
     return result;
+}
+
+/* The IO_ERROR result a marshalling failure (a null result above,
+ * or a bad_alloc it threw) settles as instead: the entry below
+ * builds it under its own catch(...) and answers null only if
+ * even this fails, which the Kotlin side maps to Unreadable the
+ * same way (the bundle lister's shape). */
+jobject make_scan_io_error(JNIEnv *env) {
+    ArchiveScanOutcome outcome;
+    outcome.status = ArchiveStatus::IO_ERROR;
+    return make_scan_result(env, outcome);
+}
+
+jobject make_extract_io_error(JNIEnv *env) {
+    ArchiveExtractOutcome outcome;
+    outcome.status = ArchiveStatus::IO_ERROR;
+    return make_extract_result(env, outcome);
 }
 
 /* A Kotlin limit crosses as a positive jlong; anything else (a
@@ -374,22 +406,40 @@ Java_io_github_cia3ds_jni_ArchiveNative_nativeScan(
     limits.maxRetainedPrefixBytes = limit_or_zero(maxRetainedPrefixBytes);
     limits.maxRetainedNameBytes = limit_or_zero(maxRetainedNameBytes);
     ArchiveScanOutcome outcome;
-    if (resolve_callbacks(env, callback, cb)) {
-        try {
-            outcome = archive_scan_fd((int)fd, cb, limits);
-        } catch (...) {
+    /* The whole entry -- core and marshalling alike -- runs under
+     * catch(...): marshalling allocates too (message copies, the
+     * result arrays' elements), and a bad_alloc escaping here
+     * would abort the process exactly as one from the core would.
+     * A marshalling failure settles as an IO_ERROR result (null
+     * only if even that cannot be built; Kotlin maps null to
+     * Unreadable). */
+    try {
+        if (resolve_callbacks(env, callback, cb)) {
+            try {
+                outcome = archive_scan_fd((int)fd, cb, limits);
+            } catch (...) {
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                outcome = ArchiveScanOutcome();
+                outcome.status = ArchiveStatus::IO_ERROR;
+            }
+            if (apply_callback_failure(cb, outcome.status, outcome.message)) {
+                outcome.entries.clear();
+            }
+        } else {
             if (env->ExceptionCheck()) env->ExceptionClear();
-            outcome = ArchiveScanOutcome();
             outcome.status = ArchiveStatus::IO_ERROR;
         }
-        if (apply_callback_failure(cb, outcome.status, outcome.message)) {
-            outcome.entries.clear();
-        }
-    } else {
+        jobject result = make_scan_result(env, outcome);
+        if (result != nullptr) return result;
+    } catch (...) {
         if (env->ExceptionCheck()) env->ExceptionClear();
-        outcome.status = ArchiveStatus::IO_ERROR;
     }
-    return make_scan_result(env, outcome);
+    try {
+        return make_scan_io_error(env);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
 }
 
 extern "C" JNIEXPORT jobject JNICALL
@@ -404,22 +454,36 @@ Java_io_github_cia3ds_jni_ArchiveNative_nativeExtract(
     limits.maxRetainedPrefixBytes = 0;
     limits.maxRetainedNameBytes = 0;
     ArchiveExtractOutcome outcome;
-    if (resolve_callbacks(env, callback, cb)) {
-        try {
-            /* maxBytes crosses signed: < 0 extracts whole, >= 0
-             * caps the copy at that bounded head. */
-            outcome = archive_extract_fd(
-                (int)fd, (int)entryIndex, (int64_t)expectedSize, (int)outFd, cb,
-                limits, (int64_t)maxBytes);
-        } catch (...) {
+    /* Whole entry under catch(...), as nativeScan: marshalling is
+     * inside the cover, a failure settling as IO_ERROR (or null,
+     * mapped to Unreadable in Kotlin, if even that fails). */
+    try {
+        if (resolve_callbacks(env, callback, cb)) {
+            try {
+                /* maxBytes crosses signed: < 0 extracts whole, >= 0
+                 * caps the copy at that bounded head. */
+                outcome = archive_extract_fd(
+                    (int)fd, (int)entryIndex, (int64_t)expectedSize, (int)outFd, cb,
+                    limits, (int64_t)maxBytes);
+            } catch (...) {
+                if (env->ExceptionCheck()) env->ExceptionClear();
+                outcome = ArchiveExtractOutcome();
+                outcome.status = ArchiveStatus::IO_ERROR;
+            }
+            apply_callback_failure(cb, outcome.status, outcome.message);
+        } else {
             if (env->ExceptionCheck()) env->ExceptionClear();
-            outcome = ArchiveExtractOutcome();
             outcome.status = ArchiveStatus::IO_ERROR;
         }
-        apply_callback_failure(cb, outcome.status, outcome.message);
-    } else {
+        jobject result = make_extract_result(env, outcome);
+        if (result != nullptr) return result;
+    } catch (...) {
         if (env->ExceptionCheck()) env->ExceptionClear();
-        outcome.status = ArchiveStatus::IO_ERROR;
     }
-    return make_extract_result(env, outcome);
+    try {
+        return make_extract_io_error(env);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
 }
