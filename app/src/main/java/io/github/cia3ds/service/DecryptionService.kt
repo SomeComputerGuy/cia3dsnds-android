@@ -239,6 +239,44 @@ class DecryptionService : Service() {
         LogStream.appendUiLine(this, line)
     }
 
+    // Log ownership by job identity, process-wide (the companion
+    // fields below): onDestroy cancels this scope but cannot join
+    // a job unwinding its native call, and a recreated service
+    // instance starts fresh with null job fields, so a new job
+    // can claim the log while the old job is still unwinding.
+    // The old job's late LogStream.stop() would then close the
+    // new job's writer (its appends dropping silently), and a
+    // late start would truncate the new job's log. Each accepted
+    // job claims a token at start (claimJobLog, replacing any
+    // previous owner), and its start/stop calls go through the
+    // guarded helpers: a call whose token is no longer the owner
+    // is skipped. The check and the LogStream call run under
+    // jobLogLock together, so a claim cannot land between them.
+    // (Appends are unguarded: they carry no job identity, and the
+    // cancelled job's own closing lines are the only splices
+    // left -- the new job's lines are no longer lost.)
+    private fun claimJobLog(): Any {
+        val token = Any()
+        synchronized(jobLogLock) { jobLogOwner = token }
+        return token
+    }
+
+    private fun startJobLog(header: List<String>, token: Any?) {
+        synchronized(jobLogLock) {
+            if (token == null || jobLogOwner === token) {
+                LogStream.start(this, header)
+            }
+        }
+    }
+
+    private fun stopJobLog(token: Any?) {
+        synchronized(jobLogLock) {
+            if (token == null || jobLogOwner === token) {
+                LogStream.stop()
+            }
+        }
+    }
+
     // One job model: every decrypt is a list of items here -- a
     // batch is many archive entries, a single decrypt (file or
     // single archive entry) is a one-item list -- so every job runs in this
@@ -294,6 +332,10 @@ class DecryptionService : Service() {
                 }
             }
         }
+        // This job's log token (claimJobLog): claimed below once
+        // the start is accepted, read by settleDone (defined next)
+        // and by the job body's own start/stop calls.
+        var batchLogToken: Any? = null
         // The one job-settle tail, used by the finished path, the
         // unexpected-failure catch, the engine-load failure and
         // the StartFailed refusal below: finish the BatchLog
@@ -326,7 +368,7 @@ class DecryptionService : Service() {
             )
             if (writeLogFile) {
                 summary.forEach { LogStream.append(it) }
-                LogStream.stop()
+                stopJobLog(batchLogToken)
             }
             _batchLog.value = batchLog
             _state.value = BatchState.Done(results, format, ndsFormat, isBatch)
@@ -379,6 +421,10 @@ class DecryptionService : Service() {
         // under the job that is still stopping.
         stopping = false
         cancelReason = CancelReason.User
+        // Claim the log for this job (see claimJobLog): from here
+        // a previous job's late stop can no longer close this
+        // job's writer, nor its late start truncate this log.
+        batchLogToken = claimJobLog()
         // Hold the CPU for the job: a foreground service alone does
         // not stop the device suspending with the screen off, which
         // would freeze a long batch mid-item. Released when the job
@@ -448,7 +494,7 @@ class DecryptionService : Service() {
                 // pre-created output (a deferred batch item
                 // created nothing yet, so there is none).
                 items.forEach { deleteOutput(it) }
-                LogStream.start(this@DecryptionService, header)
+                startJobLog(header, batchLogToken)
                 LogStream.append(errLine)
                 settleDone(batchLog, failedResults)
                 // The job ends here without running: its staged
@@ -493,7 +539,7 @@ class DecryptionService : Service() {
             val header = SessionInfo.header()
             val batchLog = BatchLog(header)
             _batchLog.value = batchLog
-            LogStream.start(this@DecryptionService, header)
+            startJobLog(header, batchLogToken)
             LogStream.append("== batch start: ${items.size} item(s) ==")
             // The job's one staged archive copy (stagedSession,
             // above): a pipe-backed archive is staged once for
@@ -1348,7 +1394,7 @@ class DecryptionService : Service() {
                 }
                 batchLog.append("== batch cancelled ==")
                 LogStream.append("== batch cancelled ==")
-                LogStream.stop()
+                stopJobLog(batchLogToken)
                 _state.value = BatchState.Cancelled(
                     items.size, isBatch, cancelReason, results.toList(),
                 )
@@ -1398,7 +1444,7 @@ class DecryptionService : Service() {
                     }
                     batchLog.append("== batch cancelled ==")
                     LogStream.append("== batch cancelled ==")
-                    LogStream.stop()
+                    stopJobLog(batchLogToken)
                     _state.value = BatchState.Cancelled(
                         items.size, isBatch, cancelReason, results.toList(),
                     )
@@ -1568,9 +1614,12 @@ class DecryptionService : Service() {
         stopping = false
         cancelReason = CancelReason.User
         val lock = acquireWakeLock("pack")
+        // Claim the log for this job (see claimJobLog), on the same
+        // terms as startBatch.
+        val packLogToken = claimJobLog()
         _packState.value = PackState.Running(0, "", request.mode)
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            runPackJob(request, coroutineContext[Job]!!)
+            runPackJob(request, coroutineContext[Job]!!, packLogToken)
         }
         packJob = job
         job.invokeOnCompletion {
@@ -1663,7 +1712,11 @@ class DecryptionService : Service() {
     // the partial entry goes). Temps are job-owned from the moment
     // their File exists, before the step that fills them returns,
     // and every exit deletes them in the finally below.
-    private suspend fun runPackJob(request: PackJobRequest, thisJob: Job) {
+    private suspend fun runPackJob(
+        request: PackJobRequest,
+        thisJob: Job,
+        logToken: Any,
+    ) {
         // The parts' staged archive sessions (each archive-entry
         // part's pick session, handed to this job with the request
         // like a decrypt job's): this job owns them from here and
@@ -1697,10 +1750,10 @@ class DecryptionService : Service() {
                 alreadyDecryptedWord = ::alreadyDecryptedWord,
                 cancelledWord = ::cancelledWord,
             )
-            LogStream.start(this@DecryptionService, header)
+            startJobLog(header, logToken)
             LogStream.append("ERR: failed to load native engine: ${t.message}")
             summary.forEach { LogStream.append(it) }
-            LogStream.stop()
+            stopJobLog(logToken)
             if (request.mode == PackJobMode.Pack) {
                 request.output?.let { deleteDocument(it) }
             }
@@ -1741,7 +1794,7 @@ class DecryptionService : Service() {
         val header = SessionInfo.header()
         val batchLog = BatchLog(header, isPackJob = true)
         _batchLog.value = batchLog
-        LogStream.start(this@DecryptionService, header)
+        startJobLog(header, logToken)
         val startLine = if (request.mode == PackJobMode.Pack) {
             "== bundle start: ${request.displayName} =="
         } else {
@@ -1897,7 +1950,7 @@ class DecryptionService : Service() {
             // (deleteTempChecked reports through LogStream.append,
             // a no-op once stop() below has closed the writer.)
             temps.forEach { deleteTempChecked(it) }
-            LogStream.stop()
+            stopJobLog(logToken)
             _packState.value = PackState.Cancelled(request.mode, cancelReason)
             stopForegroundCompat()
         }
@@ -1956,7 +2009,7 @@ class DecryptionService : Service() {
             // after stop(), so the finally's sweep alone sent
             // that failure to the panel but never the saved log.
             temps.forEach { deleteTempChecked(it) }
-            LogStream.stop()
+            stopJobLog(logToken)
             _packState.value = PackState.Done(
                 result, request.mode, request.displayName,
                 completedUnpackNames.size,
@@ -1988,7 +2041,7 @@ class DecryptionService : Service() {
             // before stopping the log writer, so a refused temp
             // delete reaches the saved log, not only the panel.
             temps.forEach { deleteTempChecked(it) }
-            LogStream.stop()
+            stopJobLog(logToken)
             _packState.value = PackState.Done(
                 DecryptResult.Success, request.mode, outputLabel,
                 if (request.mode == PackJobMode.Unpack) {
@@ -3467,6 +3520,13 @@ class DecryptionService : Service() {
     }
 
     companion object {
+        // The current log-owning job's token (see claimJobLog):
+        // companion state on purpose, so the claim survives a
+        // service recreation -- the old instance's unwinding job
+        // and the new instance's job share this one owner slot.
+        private val jobLogLock = Any()
+        private var jobLogOwner: Any? = null
+
         private const val NOTIF_ID = 0xC1A
         private const val NOTIF_DONE_ID = 0xC1B
         const val ACTION_CANCEL = "io.github.cia3ds.action.CANCEL_JOB"
@@ -3592,6 +3652,14 @@ data class BatchItem(
     // other item: a reused folder is the user's own, and a
     // dispatched job's folder holds its outputs.
     val createdDirUri: Uri? = null,
+    // The grouped-folder adoption sequence of the prep that built
+    // this item (see BatchPrep's adoption registry): the caller's
+    // abandonment cleanup takes the created folder back only
+    // while this prep is still the folder's latest adopter, so a
+    // cancelled prep's late delete cannot unlink a folder a newer
+    // prep has adopted and reserved live names into. 0 on an item
+    // built outside prep (no adoption recorded).
+    val groupedFolderSeq: Long = 0L,
 )
 
 sealed interface BatchSource {
