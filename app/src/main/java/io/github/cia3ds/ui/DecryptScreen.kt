@@ -15,6 +15,7 @@ import android.provider.DocumentsContract
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -67,6 +68,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
@@ -124,6 +128,8 @@ import io.github.cia3ds.util.PickFileKind
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.ArchiveEntryInfo
+import io.github.cia3ds.util.ArchiveEntryTile
+import io.github.cia3ds.util.buildArchiveEntryTile
 import io.github.cia3ds.util.ArchiveIconKind
 import io.github.cia3ds.util.ArchiveRefusal
 import io.github.cia3ds.util.StagedArchiveSession
@@ -137,6 +143,7 @@ import io.github.cia3ds.util.formatBytes
 import io.github.cia3ds.util.inputNeedsStaging
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isNdsRomName
+import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.multiPickSplit
 import io.github.cia3ds.util.readArchiveHeadBytes
 import io.github.cia3ds.util.resolveSpaceVolumes
@@ -1851,12 +1858,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 }
                 if (inputGeneration != retryGeneration) return@launch
                 val verdict = settled.verdict
+                // The re-settle sniffed the extracted entry, so the
+                // tile rebuilds from that verdict (its info when it
+                // carries one) over the placeholder it held.
+                val tile = withContext(Dispatchers.IO) {
+                    buildArchiveEntryTile(appContext, entry, verdict)
+                }
                 archiveEntries = listOf(
                     ArchiveEntryInfo(
                         entry.name,
                         entry.size,
                         entry.index,
                         prefix = if (verdict == NdsVerdict.Unknown) entry.prefix else null,
+                        tile = tile,
                         verdict = verdict,
                         kind = entry.kind,
                     )
@@ -2562,6 +2576,13 @@ fun DecryptScreen(state: DecryptUiState) {
             // (and the one full sniff it runs) for the job itself.
             val info = (state.ndsVerdict as? NdsVerdict.Nds)?.info
                 ?: (archiveEntries.singleOrNull()?.verdict as? NdsVerdict.Nds)?.info
+                // A single-entry archive whose scan captured the
+                // banner shows that card from its tile info too (the
+                // verdict stays info-less: the tile info is display
+                // only). Header-only tiles fall through to the
+                // archive card + tile below.
+                ?: (archiveEntries.singleOrNull()?.tile as? ArchiveEntryTile.Nds)
+                    ?.info?.takeIf { it.bannerTitle.isNotBlank() || it.icon != null }
             // The loaded input's tile takes the pick button's place;
             // its X unloads the input and brings the button back.
             val clear = ClearAction(onClick = clearInput, enabled = !inputSwitchDisabled)
@@ -2607,6 +2628,26 @@ fun DecryptScreen(state: DecryptUiState) {
                     clear = clear,
                 )
                 MetadataLine(metadata)
+                // One tile per game inside, grouped under the
+                // archive like the multi-pick groups: the 3DS
+                // entries first, then the NDS ones, unsettled last.
+                // A refused or still-scanning archive has no tiles
+                // (its header card above says why / that it scans).
+                if (!archiveScanning && archiveScanRefusal == null) {
+                    val archiveKind = archiveIconKindOf(pickedArchiveName)
+                    val tileEntries = archiveEntries.filter {
+                        it.verdict == NdsVerdict.NotNds
+                    } + archiveEntries.filter {
+                        it.verdict is NdsVerdict.Nds
+                    } + archiveEntries.filter {
+                        it.verdict == NdsVerdict.Unknown
+                    }
+                    tileEntries.forEach { entry ->
+                        key(entry.index) {
+                            ArchiveEntryTileCard(entry, pickedArchiveName, archiveKind)
+                        }
+                    }
+                }
             } else if (inputMode == InputMode.MultiPick) {
                 // Every picked file gets its own tile, grouped by
                 // family like the single-file screen: the 3DS
@@ -3579,6 +3620,11 @@ private fun PreviewCard(
     // A plain game tile passes neither.
     archiveIcon: ArchiveIconKind? = null,
     archiveBadge: Boolean = false,
+    // The placeholder cartridge for a tile whose game bytes were
+    // not read (true = 3DS, false = NDS): drawn in the icon slot
+    // when there is no game icon and no format icon, with the
+    // archive badge on it like a game icon's.
+    placeholderIsThreeDs: Boolean? = null,
 ) {
     // Wrapped once per distinct bitmap: asImageBitmap() per
     // recomposition would re-wrap every tile icon on each tick.
@@ -3603,7 +3649,9 @@ private fun PreviewCard(
                 // card is text-only without a banner icon. An archive
                 // tile's format icon takes the same slot at the same
                 // size, scanning or settled.
-                if (icon != null || reserveIconSlot || archiveIcon != null) {
+                if (icon != null || reserveIconSlot || archiveIcon != null
+                    || placeholderIsThreeDs != null
+                ) {
                     Box(
                         modifier = Modifier
                             .size(48.dp)
@@ -3628,6 +3676,21 @@ private fun PreviewCard(
                                         .align(Alignment.BottomEnd)
                                         .size(22.dp),
                                 )
+                            }
+                        } else if (placeholderIsThreeDs != null) {
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                PlaceholderGameIcon(
+                                    threeDs = placeholderIsThreeDs,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                if (archiveBadge && archiveIcon != null) {
+                                    ArchiveFormatIcon(
+                                        archiveIcon,
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .size(22.dp),
+                                    )
+                                }
                             }
                         } else if (archiveIcon != null) {
                             ArchiveFormatIcon(
@@ -3759,6 +3822,124 @@ private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifi
     }
 }
 
+// The placeholder cartridge for a tile whose game bytes were not
+// read: the blue (#0F78B4, the file-icon set's colour) card with its
+// dark contacts and a white 3DS/NDS label, drawn here so the shape
+// is one composable to swap. Sized to the slot like
+// ArchiveFormatIcon (the icon's own 72:96 shape centred in the box).
+@Composable
+private fun PlaceholderGameIcon(threeDs: Boolean, modifier: Modifier = Modifier) {
+    Box(modifier, contentAlignment = Alignment.Center) {
+        BoxWithConstraints(Modifier.aspectRatio(72f / 96f).fillMaxHeight()) {
+            Canvas(Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                drawRoundRect(
+                    color = Color(0xFF0F78B4),
+                    cornerRadius = CornerRadius(w * 0.10f, h * 0.075f),
+                )
+                val slotColor = Color(0xFF3A4046)
+                val slotW = w * 0.10f
+                val slotH = h * 0.17f
+                val slotTop = h * 0.16f
+                for (i in 0..2) {
+                    val slotX = w * (0.24f + i * 0.21f) - slotW / 2f
+                    drawRoundRect(
+                        color = slotColor,
+                        topLeft = Offset(slotX, slotTop),
+                        size = Size(slotW, slotH),
+                        cornerRadius = CornerRadius(slotW / 2f, slotW / 2f),
+                    )
+                }
+            }
+            Text(
+                text = if (threeDs) "3DS" else "NDS",
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = with(LocalDensity.current) { (maxHeight * 0.15f).toSp() },
+                maxLines = 1,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = maxHeight * 0.14f),
+            )
+        }
+    }
+}
+
+// One game inside a picked archive, under its archive card: the
+// same cards plain files get (the banner card for a captured
+// banner, with the archive's badge), a header-only or 3DS-prefix
+// tile on the placeholder cartridge with the real text the scan
+// read, and the file-list placeholder for an entry no capture read.
+// No X: archive entries are removed by removing the archive (the
+// header card's X).
+@Composable
+private fun ArchiveEntryTileCard(
+    entry: ArchiveEntryInfo,
+    archiveName: String?,
+    archiveKind: ArchiveIconKind,
+) {
+    val fileName = entry.name.substringAfterLast('/')
+        .substringAfterLast('\\')
+    when (val tile = entry.tile) {
+        is ArchiveEntryTile.Nds -> {
+            val info = tile.info
+            if (info.bannerTitle.isNotBlank() || info.icon != null) {
+                NdsPreviewCard(info, clear = null, archiveIcon = archiveKind)
+            } else {
+                PreviewCard(
+                    title = info.title.takeIf { it.isNotBlank() } ?: fileName,
+                    subtitle = buildList {
+                        info.gamecode.takeIf { it.isNotBlank() }?.let { add(it) }
+                        info.maker.takeIf { it.isNotBlank() }?.let { add(it) }
+                    }.joinToString("  ·  "),
+                    icon = null,
+                    archiveIcon = archiveKind,
+                    archiveBadge = true,
+                    placeholderIsThreeDs = false,
+                    clear = null,
+                )
+            }
+        }
+        is ArchiveEntryTile.ThreeDs -> {
+            val preview = tile.preview
+            PreviewCard(
+                title = fileName,
+                subtitle = titleSubtitleParts(
+                    preview.kind,
+                    preview.version,
+                    preview.titleId.takeIf { it.isNotBlank() },
+                ).joinToString("  ·  "),
+                icon = null,
+                archiveIcon = archiveKind,
+                archiveBadge = true,
+                placeholderIsThreeDs = true,
+                clear = null,
+            )
+        }
+        else -> {
+            val threeDs = when (entry.verdict) {
+                is NdsVerdict.Nds -> false
+                NdsVerdict.NotNds -> true
+                NdsVerdict.Unknown ->
+                    entry.name.isCiaName() || entry.name.isThreeDsRomName()
+            }
+            PreviewCard(
+                title = fileName,
+                subtitle = stringResource(
+                    R.string.archive_tile_not_checked,
+                    archiveName ?: "archive",
+                ),
+                icon = null,
+                archiveIcon = archiveKind,
+                archiveBadge = true,
+                placeholderIsThreeDs = threeDs,
+                clear = null,
+            )
+        }
+    }
+}
+
 @Composable
 private fun GamePreviewCard(
     preview: GamePreview?,
@@ -3792,7 +3973,7 @@ private fun GamePreviewCard(
 @Composable
 private fun NdsPreviewCard(
     info: NdsInfo,
-    clear: ClearAction,
+    clear: ClearAction?,
     // Set only for a single-entry archive's card: the archive's
     // format badge on the banner icon (or the format icon itself
     // when the ROM carried no banner). A direct file passes none.
