@@ -4352,7 +4352,13 @@ archive_mstring_copy_mbs_len_l(struct archive_mstring *aes,
 	 * for any non-ASCII name: 7z and RAR4-Unicode names arrive as
 	 * UTF-16, tar pax/RAR4 hdrcharset names as UTF-8. The built-in
 	 * UTF-16/UTF-8 -> UTF-8 converter needs no iconv and no locale,
-	 * and keeping its result makes the conversion a success here. */
+	 * and keeping its result makes the conversion a success here.
+	 * cia3ds: the UTF-8 form is built without normalization: this
+	 * direct call ignores SCONV_NORMALIZATION_C/D (normalization
+	 * lives in the wchar-stage converters this path bypasses), so
+	 * a conversion that asked for normalization keeps the input's
+	 * form where an iconv build would normalize it. See
+	 * LOCAL-PATCHES.md. */
 	if (sc != NULL &&
 	    (sc->flag & (SCONV_FROM_UTF16 | SCONV_FROM_UTF8)) != 0) {
 		struct archive_string_conv to_utf8 = *sc;

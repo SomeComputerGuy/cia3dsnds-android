@@ -371,6 +371,11 @@ struct _7zip {
 	unsigned char		*sub_stream_buff[3];
 	size_t			 sub_stream_size[3];
 	size_t			 sub_stream_bytes_remaining[3];
+	/* cia3ds: BCJ2 sub-stream bytes retained in sub_stream_buff,
+	 * subtracted from the memory limit available to a decoder that
+	 * is live alongside them, so retained buffers plus a decoder
+	 * dictionary cannot each reach the full limit at once. */
+	uint64_t		 cia3ds_reserved_bytes;
 	unsigned char		*tmp_stream_buff;
 	size_t			 tmp_stream_buff_size;
 	size_t			 tmp_stream_bytes_avail;
@@ -1554,12 +1559,19 @@ init_decompression(struct archive_read *a, struct _7zip *zip,
 		/* cia3ds: clamp the dictionary to this folder's unpack
 		 * size (a decoder never looks back further than the
 		 * output it produced), then refuse what is still over
-		 * the app memory limit. */
+		 * the app memory limit. Bytes already retained for BCJ2
+		 * sub-streams (zip->cia3ds_reserved_bytes, live while this
+		 * decoder runs) come off the limit first, so retained
+		 * buffers plus this dictionary stay within it together. */
 		{
 			lzma_options_lzma *opt =
 			    (lzma_options_lzma *)ff->options;
 			uint64_t limit = cia3ds_archive_memlimit_bytes();
 			uint64_t cap = 4096;
+			if (zip->cia3ds_reserved_bytes < limit)
+				limit -= zip->cia3ds_reserved_bytes;
+			else
+				limit = 0;
 			if (opt != NULL) {
 				if (zip->folder_outbytes_remaining > 4096)
 					cap = (uint64_t)
@@ -1700,14 +1712,22 @@ init_decompression(struct archive_read *a, struct _7zip *zip,
 			    "Malformed PPMd parameter");
 			return (ARCHIVE_FAILED);
 		}
-		/* cia3ds: refuse a PPMd model over the app memory limit. */
-		if (msize > cia3ds_archive_memlimit_bytes()) {
-			archive_set_error(&a->archive, ARCHIVE_ERRNO_MISC,
-			    "cia3ds-dict-too-large:%llu",
-			    (unsigned long long)msize);
-			return (ARCHIVE_FAILED);
-		}
-		__archive_ppmd7_functions.Ppmd7_Construct(&zip->ppmd7_context);
+		/* cia3ds: refuse a PPMd model over the app memory limit,
+		 * less any BCJ2 sub-stream bytes retained alongside it. */
+		{
+			uint64_t limit = cia3ds_archive_memlimit_bytes();
+			if (zip->cia3ds_reserved_bytes < limit)
+				limit -= zip->cia3ds_reserved_bytes;
+			else
+				limit = 0;
+			if ((uint64_t)msize > limit) {
+				archive_set_error(&a->archive, ARCHIVE_ERRNO_MISC,
+				    "cia3ds-dict-too-large:%llu",
+				    (unsigned long long)msize);
+				return (ARCHIVE_FAILED);
+			}
+			}
+			__archive_ppmd7_functions.Ppmd7_Construct(&zip->ppmd7_context);
 		r = __archive_ppmd7_functions.Ppmd7_Alloc(
 			&zip->ppmd7_context, msize);
 		if (r == 0) {
@@ -4011,6 +4031,9 @@ setup_decode_folder(struct archive_read *a, struct _7z_folder *folder,
 		free(zip->sub_stream_buff[i]);
 		zip->sub_stream_buff[i] = NULL;
 	}
+	/* cia3ds: the retained BCJ2 buffers are gone, so no bytes are
+	 * reserved against the limit for this folder. */
+	zip->cia3ds_reserved_bytes = 0;
 
 	/*
 	 * Check coder types before modifying any stream-reader state, so that
@@ -4194,6 +4217,10 @@ setup_decode_folder(struct archive_read *a, struct _7z_folder *folder,
 			else
 				zip->folder_outbytes_remaining = sunpack[i];
 
+			/* cia3ds: buffers from earlier sub-streams are
+			 * live while this sub-stream's decoder runs, so
+			 * reserve them against its dictionary limit. */
+			zip->cia3ds_reserved_bytes = bcj2_buffer_bytes;
 			r = init_decompression(a, zip, coder, NULL);
 			if (r != ARCHIVE_OK) {
 				free(b[0]); free(b[1]); free(b[2]);
@@ -4267,6 +4294,10 @@ setup_decode_folder(struct archive_read *a, struct _7z_folder *folder,
 			zip->sub_stream_size[i] = s[idx[i]];
 			zip->sub_stream_bytes_remaining[i] = s[idx[i]];
 		}
+		/* cia3ds: all three buffers stay live in
+		 * zip->sub_stream_buff while the main decoder runs
+		 * below, so reserve their bytes against its limit. */
+		zip->cia3ds_reserved_bytes = bcj2_buffer_bytes;
 
 		/* Allocate memory used for decoded main stream bytes. */
 		if (zip->tmp_stream_buff == NULL) {
