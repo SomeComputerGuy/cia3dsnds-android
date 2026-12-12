@@ -669,15 +669,21 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // following is switched on and the panel scrolls to the new
     // last line (on return, if it is not composed just now).
     fun appendLogLine(line: String, scrollToEnd: Boolean = false) {
+        // Escaped at this choke point: a picked or entry name carrying
+        // CR/LF would otherwise forge extra visual panel lines (and
+        // lines in the saved log), exactly as BatchLog.panelLine
+        // guards the service-fed lines. The escaped text is also
+        // what reaches the saved log, so panel and file agree.
+        val safeLine = panelLine(line)
         val inBatchView = (batchJob || runningBatch?.isBatch == true) &&
             batchLogLines.isNotEmpty()
         if (inBatchView) {
-            batchLogLines += line
+            batchLogLines += safeLine
         } else {
-            logLines += line
+            logLines += safeLine
             mirroredLogSize += 1
         }
-        LogStream.appendUiLine(appContext, line)
+        LogStream.appendUiLine(appContext, safeLine)
         if (scrollToEnd) {
             logFollowing.value = true
         }
@@ -1086,16 +1092,31 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // than discarded (the Pack twin's rule: a refused delete
     // strands the empty output the same way a thrown one does).
     private fun deleteOutputAsync(uri: Uri) {
-        viewModelScope.launch {
-            val result = withContext(NonCancellable + Dispatchers.IO) {
-                runCatching { DocumentFile.fromSingleUri(appContext, uri)?.delete() }
-            }
-            result.exceptionOrNull()?.let {
-                Log.e(TAG, "decrypt output delete failed", it)
-            }
-            if (result.getOrNull() == false) {
-                Log.e(TAG, "decrypt output delete refused")
-            }
+        viewModelScope.launch { deleteOutputNow(uri) }
+    }
+
+    // The checked delete deleteOutputAsync launches, suspending so
+    // a caller already inside a coroutine can run it inline: the
+    // single-output space check's finally must use this form, not
+    // the launched one -- the case that finally exists for is this
+    // ViewModel cleared during the IO check, which cancels
+    // viewModelScope, so a child launched into it is born cancelled
+    // and never runs (the NonCancellable inside cannot save a body
+    // that never starts). Inline under NonCancellable here, the
+    // delete runs in the unwinding check coroutine itself. Any
+    // outcome other than a deleted document (a throw, a refusal,
+    // or no document for the uri at all) is logged, never
+    // discarded.
+    private suspend fun deleteOutputNow(uri: Uri) {
+        val result = withContext(NonCancellable + Dispatchers.IO) {
+            runCatching { DocumentFile.fromSingleUri(appContext, uri)?.delete() }
+        }
+        val failure = result.exceptionOrNull()
+        if (failure != null) {
+            Log.e(TAG, "decrypt output delete failed for $uri", failure)
+        }
+        if (failure == null && result.getOrNull() != true) {
+            Log.e(TAG, "decrypt output delete refused for $uri")
         }
     }
 
@@ -1444,13 +1465,24 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             if (!singlePreviewFetched) {
-                val preview = withContext(Dispatchers.IO) {
+                // The runCatching result rides along: a settled
+                // not-a-3DS answer is a success carrying null and
+                // marks the preview fetched, but a failed fetch
+                // (the exception fold below) must not -- marking it
+                // fetched would skip the preview fetch forever for
+                // this selection, where leaving it unfetched lets
+                // the failed-sniff retry fetch it again.
+                val result = withContext(Dispatchers.IO) {
                     runCatchingCancellable { Cia3ds.get(appContext).preview(uri) }
-                        .getOrNull()
                 }
                 if (inputGeneration != sniffGeneration) return@launch
-                gamePreview = preview
-                singlePreviewFetched = true
+                result.exceptionOrNull()?.let {
+                    Log.e(TAG, "single preview failed", it)
+                }
+                if (result.isSuccess) {
+                    gamePreview = result.getOrNull()
+                    singlePreviewFetched = true
+                }
             }
             previewLoading = false
         }
@@ -1540,8 +1572,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 if (inputGeneration != pickGeneration) {
                     // Superseded while the check ran: the picker
                     // already created this output and no job will
-                    // write it -- take it back.
-                    deleteOutputAsync(outUri)
+                    // write it -- take it back inline (see
+                    // deleteOutputNow: a launch into a just-cleared
+                    // ViewModel scope would never run).
+                    deleteOutputNow(outUri)
                     tookBack = true
                     return@launch
                 }
@@ -1559,7 +1593,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 produced = true
             } finally {
                 if (!produced && !tookBack) {
-                    deleteOutputAsync(outUri)
+                    // Inline, not deleteOutputAsync's launch: the
+                    // cleared-ViewModel case above cancels
+                    // viewModelScope, so a launched child would be
+                    // born cancelled and the empty output would
+                    // strand (see deleteOutputNow).
+                    deleteOutputNow(outUri)
                 }
             }
         }.invokeOnCompletion {
@@ -1900,15 +1939,23 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             var previewJob: Job? = null
             previewJob = viewModelScope.launch {
                 try {
-                    val preview = multiPickPreviewSemaphore.withPermit {
+                    val result = multiPickPreviewSemaphore.withPermit {
                         runCatchingCancellable { Cia3ds.get(appCtx).preview(entry.uri) }
-                            .getOrNull()
                     }
+                    result.exceptionOrNull()?.let {
+                        Log.e(TAG, "multi-pick preview failed", it)
+                    }
+                    // Cached only on success (a settled null counts):
+                    // a failed fetch cached under the uri would read
+                    // as fetched forever (the pending filter and the
+                    // removal carry-over both key on the map), where
+                    // leaving it uncached lets the next load refetch.
                     if (inputGeneration == loadGeneration &&
                         multiPickPreviewJobs[entry.uri] === previewJob &&
-                        entry.uri !in multiPickPreviews
+                        entry.uri !in multiPickPreviews &&
+                        result.isSuccess
                     ) {
-                        multiPickPreviews[entry.uri] = preview
+                        multiPickPreviews[entry.uri] = result.getOrNull()
                     }
                 } catch (t: CancellationException) {
                     throw t
@@ -2064,6 +2111,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         treeUri: Uri,
         capturedFormatOverride: OutputFormat? = null,
         capturedNdsFormatOverride: NdsOutputFormat? = null,
+        ignoreLowSpace: Boolean = false,
     ) {
         // One batch entry point for both batch inputs: an archive (its
         // entries) and a multi-pick (its direct files). Each prep
@@ -2245,7 +2293,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 // composition and unbound it). The composable
                 // consumes the event with its current service
                 // (dispatchPreparedBatch).
-                pendingStart = PendingStart.PreparedBatch(items, capturedFormat, capturedNdsFormat)
+                pendingStart = PendingStart.PreparedBatch(
+                    items, capturedFormat, capturedNdsFormat, ignoreLowSpace,
+                )
             } catch (t: CancellationException) {
                 if (inputGeneration == prepareGeneration) {
                     appendLogLine(appContext.getString(R.string.single_cancelled), scrollToEnd = true)
@@ -2286,6 +2336,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         items: List<BatchItem>,
         format: OutputFormat,
         ndsFormat: NdsOutputFormat,
+        ignoreLowSpace: Boolean = false,
     ) {
         if (!DecryptionService.launch(appContext)) {
             appendLogLine(
@@ -2300,6 +2351,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
         when (val startResult = service.startBatch(
             items, format, ndsFormat, isBatch = true,
+            ignoreLowSpace = ignoreLowSpace,
         )) {
             BatchStart.Started -> {
                 // As at the single dispatch: the job took the
@@ -2512,9 +2564,13 @@ fun DecryptScreen(
         uri: Uri,
         format: OutputFormat? = null,
         ndsFormat: NdsOutputFormat? = null,
+        ignoreLowSpace: Boolean = false,
     ) {
         requestNotificationsIfNeeded()
-        state.startBatch(service, outputTemplateState.value, uri, format, ndsFormat)
+        state.startBatch(
+            service, outputTemplateState.value, uri, format, ndsFormat,
+            ignoreLowSpace,
+        )
     }
 
     // Only forwards the picked tree Uri: the space preflight runs
@@ -2558,11 +2614,14 @@ fun DecryptScreen(
                 requestNotificationsIfNeeded()
                 state.startBatch(
                     boundService, pending.template, pending.tree,
-                    pending.format, pending.ndsFormat,
+                    pending.format, pending.ndsFormat, pending.ignoreLowSpace,
                 )
             }
             is PendingStart.PreparedBatch ->
-                state.dispatchPreparedBatch(boundService, pending.items, pending.format, pending.ndsFormat)
+                state.dispatchPreparedBatch(
+                    boundService, pending.items, pending.format, pending.ndsFormat,
+                    pending.ignoreLowSpace,
+                )
         }
     }
 
@@ -3417,18 +3476,24 @@ fun DecryptScreen(
                     pendingLowSpace = null
                     state.checkingSpace = false
                     when (w) {
-                        // Continue is honoured for a single job:
-                        // the warning already told the user, and
-                        // the service skips its own identical space
-                        // refusal for this dispatch
-                        // (ignoreLowSpace) instead of failing it.
+                        // Continue is honoured for a single job and
+                        // for a batch alike: the warning already told
+                        // the user, and the service skips its own
+                        // identical space refusal for this dispatch
+                        // (ignoreLowSpace) instead of failing it. The
+                        // batch arm carries the flag through prep to
+                        // the dispatch (startBatchAfterTreePicked ->
+                        // PreparedBatch -> dispatchPreparedBatch).
                         is PendingSpaceWarning.Single ->
                             startSingleAfterOutputPicked(
                                 w.output, w.inputBytes, w.format, w.ndsFormat,
                                 ignoreLowSpace = true,
                             )
                         is PendingSpaceWarning.Batch ->
-                            startBatchAfterTreePicked(w.tree, w.format, w.ndsFormat)
+                            startBatchAfterTreePicked(
+                                w.tree, w.format, w.ndsFormat,
+                                ignoreLowSpace = true,
+                            )
                         null -> {}
                     }
                 }) { Text(stringResource(R.string.space_low_continue)) }
@@ -4507,6 +4572,43 @@ private fun DecryptMetadata.subtitleText(alreadyDecryptedLabel: String): String 
         addAll(titleSubtitleParts(kind, version, titleId))
     }.joinToString("  ·  ")
 
+// The UI panel lines' escape, applied at the two append choke
+// points (DecryptUiState.appendLogLine here, PackUiState's
+// appendPackLogLine in PackScreen.kt -- the same package): every
+// line those store is made safe to print as one panel line. A
+// display name carrying CR/LF (a provider or archive-entry name)
+// would otherwise forge extra visual panel lines, and other
+// control characters (ESC among them) would ride along verbatim.
+// CR and LF are escaped (backslash-r / backslash-n, two
+// characters) so the name still reads as written, on this one
+// line; every other control character -- the C0 set, DEL, the C1
+// set, the U+2028/U+2029 line and paragraph separators, and the
+// bidi embedding/override controls that reorder a displayed
+// line -- becomes '?'. Tab stays: it cannot forge a line, and
+// columnar engine output uses it. The service-fed lines flowing
+// through the mirrors were already escaped at their BatchLog
+// store (BatchLog.panelLine, its twin for that store), so panel
+// and saved log agree line for line.
+internal fun panelLine(line: String): String {
+    if (line.none { isPanelControl(it) }) return line
+    return buildString(line.length) {
+        for (c in line) {
+            when {
+                c == '\r' -> append("\\r")
+                c == '\n' -> append("\\n")
+                c == '\t' -> append(c)
+                isPanelControl(c) -> append('?')
+                else -> append(c)
+            }
+        }
+    }
+}
+
+private fun isPanelControl(c: Char): Boolean =
+    c.code < 0x20 || c.code == 0x7F || c.code in 0x80..0x9F ||
+        c.code == 0x2028 || c.code == 0x2029 ||
+        c.code in 0x202A..0x202E || c.code in 0x2066..0x2069
+
 // runCatching for async callers: a CancellationException from the block
 // propagates instead of being swallowed, so a superseded launch/effect
 // stops instead of writing its stale result into state.
@@ -4643,11 +4745,13 @@ sealed interface PendingStart {
         val tree: Uri,
         val format: OutputFormat,
         val ndsFormat: NdsOutputFormat,
+        val ignoreLowSpace: Boolean = false,
     ) : PendingStart
     data class PreparedBatch(
         val items: List<BatchItem>,
         val format: OutputFormat,
         val ndsFormat: NdsOutputFormat,
+        val ignoreLowSpace: Boolean = false,
     ) : PendingStart
 }
 

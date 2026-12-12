@@ -120,8 +120,8 @@ class PackUiLogicTest {
 
     @Test
     fun packLogCatchUpGating() {
-        val seen = log()
-        val foreign = log()
+        val seen = BatchLog(listOf("header"), isPackJob = true)
+        val foreign = BatchLog(listOf("header"), isPackJob = true)
         val running = PackState.Running(1, "", PackJobMode.Pack)
         val done = PackState.Done(
             DecryptResult.Success, PackJobMode.Pack, "out.bcci",
@@ -133,6 +133,14 @@ class PackUiLogicTest {
             mayCatchUpPackLog(PackState.Cancelled(PackJobMode.Pack), foreign, seen),
         )
         assertFalse(mayCatchUpPackLog(running, null, seen))
+        // A Decrypt job's (untagged) log never qualifies, even
+        // under a pack Running state or by identity: startPackJob
+        // publishes Running before the lazy body creates its
+        // tagged log, so the previous Decrypt log can be sitting
+        // in the slot then.
+        val decryptLog = log()
+        assertFalse(mayCatchUpPackLog(running, decryptLog, seen))
+        assertFalse(mayCatchUpPackLog(done, decryptLog, decryptLog))
     }
 
     @Test

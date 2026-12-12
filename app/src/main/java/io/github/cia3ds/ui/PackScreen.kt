@@ -411,8 +411,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // outcome additionally stays in the bottom bar as before.
     // A repeat of the line already last is not appended twice.
     fun appendPackLogLine(line: String) {
-        if (packLogLines.lastOrNull() == line) return
-        packLogLines += line
+        // Escaped at this choke point, like the Decrypt twin's
+        // appendLogLine: a name carrying CR/LF must not forge extra
+        // visual panel lines (see panelLine in DecryptScreen.kt).
+        val safeLine = panelLine(line)
+        if (packLogLines.lastOrNull() == safeLine) return
+        packLogLines += safeLine
     }
 
     // The picker already created this output; a superseded or
@@ -1579,12 +1583,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // owns the service (this tab's own still
                 // stopping, or a decrypt job the cross-tab gate
                 // let start while a start here waited off-tab),
-                // so say so in this panel and mirror the failure
-                // exactly as a failed start does -- the service's
-                // still-stopping line lands in the running job's
-                // log, not this one.
+                // so say so in this panel. A refusal is not a
+                // started job: it must not land as a finished
+                // Failure the action bar shows as a dead "Failed"
+                // pill with no retry for this selection -- leave
+                // lastPackResult null (the Decrypt Busy twins'
+                // rule) so the Pack/Unpack button stays armed.
                 val msg = appContext.getString(R.string.error_service_busy)
-                lastPackResult = DecryptResult.Failure(msg)
+                lastPackResult = null
                 lastPackMode = request.mode
                 appendPackLogLine(
                     appContext.getString(R.string.error_generic, msg),
@@ -1593,7 +1599,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             }
             BatchStart.StartFailed -> {
                 val msg = appContext.getString(R.string.error_service_start_failed)
-                lastPackResult = DecryptResult.Failure(msg)
+                // As Busy above (and the Decrypt StartFailed twin):
+                // a start refusal leaves the result null, never a
+                // dead Failed pill over this selection.
+                lastPackResult = null
                 lastPackMode = request.mode
                 // No service log line covers a refusal to start:
                 // the wording goes into the log itself (once),
@@ -1608,7 +1617,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
 
     fun onServiceLaunchFailed(request: PackJobRequest) {
         val msg = appContext.getString(R.string.error_service_start_failed)
-        lastPackResult = DecryptResult.Failure(msg)
+        // As Dispatch's StartFailed/Busy arms above: a refusal to
+        // start leaves the result null, never a dead Failed pill.
+        lastPackResult = null
         lastPackMode = request.mode
         appendPackLogLine(appContext.getString(R.string.error_generic, msg))
         request.output?.let { deleteOutputAsync(it) }
@@ -2616,17 +2627,21 @@ private fun PackActionBar(
 // a job this state launched or adopted while running -- a
 // finished job must not resurrect onto a fresh pick. The log
 // catch-up is gated tighter still (mayCatchUpPackLog): only a
-// log seen under this tab's Running state, or that very instance
-// again for the final Done catch-up, so a held pack terminal
-// never adopts a Decrypt job's log (the service's one BatchLog
-// is replaced per job). Also mirrors the Decrypt job's running
-// flag, disabling this tab's inputs while a decrypt runs.
+// pack-tagged log (BatchLog.isPackJob -- the Decrypt twin's
+// exclusion, mirrored) seen under this tab's Running state, or
+// that very instance again for the final Done catch-up, so a
+// held pack terminal never adopts a Decrypt job's log (the
+// service's one BatchLog is replaced per job, and a Running
+// state can publish before the lazy pack job creates its tagged
+// log, leaving the previous Decrypt log in the slot). Also
+// mirrors the Decrypt job's running flag, disabling this tab's
+// inputs while a decrypt runs.
 internal fun mayCatchUpPackLog(
     ps: PackState?,
     jobLog: BatchLog?,
     mirroredPackLog: BatchLog?,
 ): Boolean {
-    if (jobLog == null) return false
+    if (jobLog == null || !jobLog.isPackJob) return false
     return ps is PackState.Running || jobLog === mirroredPackLog
 }
 @Composable

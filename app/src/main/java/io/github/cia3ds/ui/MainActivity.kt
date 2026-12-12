@@ -49,6 +49,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -69,9 +70,12 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.cia3ds.R
 import io.github.cia3ds.prefs.rememberOutputTemplateState
 import io.github.cia3ds.util.LogStream
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -112,11 +116,16 @@ private const val TAG = "cia3ds-main"
 // delivery: a third open while one is already queued replaces
 // the queued one (newest open wins that slot). All writes stay
 // on the main thread (onNewIntent and the consuming effects), as
-// with the plain state this replaces.
+// with the plain state this replaces. The slot compares by
+// reference, not structurally: consuming promotes the queued
+// delivery in the same write, and a queued delivery equal to the
+// one just consumed (the same file opened twice while it waited)
+// must still publish, or the tab effect keyed on the value never
+// re-runs and the second delivery strands in the slot unseen.
 private class QueuedIncomingState(initial: IncomingFile?) :
     MutableState<IncomingFile?> {
 
-    private val pending = mutableStateOf(initial)
+    private val pending = mutableStateOf(initial, referentialEqualityPolicy())
 
     var queued: IncomingFile? = null
 
@@ -680,6 +689,15 @@ internal fun MainTabTopBar(
     // onSaveLog instead.
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    // The save-log take-back's scope, deliberately not tied to
+    // this composition: the cleanup hangs off the save job's
+    // completion (see the launcher below), which can fire after
+    // this composition has left -- a scope cancelled with the
+    // composition would be born cancelled there and strand the
+    // empty document. Nothing cancels it; each cleanup launched
+    // into it runs to completion and the scope is dropped with
+    // the composition.
+    val cleanupScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
     fun showLogError(resId: Int) {
         Toast.makeText(ctx, ctx.getString(resId), Toast.LENGTH_LONG).show()
     }
@@ -687,8 +705,12 @@ internal fun MainTabTopBar(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
         if (uri != null) {
+            // Flips only once the copy has settled, on the IO
+            // thread; the completion handler reads it from
+            // whichever thread settles the job.
+            val saved = AtomicBoolean(false)
             scope.launch(Dispatchers.IO) {
-                val saved = runCatching {
+                val savedOk = runCatching {
                     // Snapshot the log to a cache temp under
                     // LogStream's own lock, the one its writers
                     // hold (@Synchronized append, start's
@@ -734,16 +756,33 @@ internal fun MainTabTopBar(
                         }
                     }
                 }.isSuccess
-                if (!saved) {
+                saved.set(savedOk)
+                if (!savedOk) {
                     // NonCancellable: this scope dies with the
                     // composition (navigating to Settings/About),
                     // and a cancel landing here must not suppress
-                    // the empty-document take-back or the failure
-                    // toast. The take-back is checked like every
-                    // other created-document delete: a refused
-                    // delete() would leave the empty .txt behind
-                    // looking like a saved log, silently.
-                    withContext(NonCancellable + Dispatchers.IO) {
+                    // the failure toast. The empty-document
+                    // take-back itself hangs off the job's
+                    // completion below, not this body: a cancel
+                    // before the body even starts (leaving the
+                    // composition between the picker return and
+                    // the IO dispatch) never reaches here, and a
+                    // take-back registered only inside the body
+                    // would strand the empty .txt.
+                    withContext(NonCancellable + Dispatchers.Main) {
+                        showLogError(R.string.log_save_failed)
+                    }
+                }
+            }.invokeOnCompletion {
+                if (!saved.get()) {
+                    // Checked, like every other created-document
+                    // take-back: a refused delete() would leave
+                    // the empty .txt behind looking like a saved
+                    // log, silently. Runs on the cleanup scope
+                    // (never cancelled with this composition), so
+                    // it lands even when the body above never
+                    // started or was cancelled mid-copy.
+                    cleanupScope.launch {
                         val deleted = runCatching {
                             DocumentFile.fromSingleUri(ctx, uri)?.delete()
                         }.getOrNull() == true
@@ -753,9 +792,6 @@ internal fun MainTabTopBar(
                                 "could not delete empty saved-log document $uri",
                             )
                         }
-                    }
-                    withContext(NonCancellable + Dispatchers.Main) {
-                        showLogError(R.string.log_save_failed)
                     }
                 }
             }
