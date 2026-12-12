@@ -1221,6 +1221,10 @@ class DecryptionService : Service() {
                     if (r is DecryptResult.Cancelled) throw CancellationException()
                     ensureActive()
                 }
+                // A Stop in the gap after the loop's last
+                // ensureActive settles as cancelled (the catch
+                // below), not as Done.
+                ensureActive()
                 settleDone(batchLog, results.toList())
             } catch (e: CancellationException) {
                 // collect only returns (by throwing) once the
@@ -1550,6 +1554,17 @@ class DecryptionService : Service() {
         val engine = try {
             Cia3ds.get(this@DecryptionService)
         } catch (t: Throwable) {
+            if (!thisJob.isActive) {
+                // A Stop that landed during the load settles as
+                // cancelled, not as this load failure: throwing
+                // here leaves the still-Running state and this
+                // job (packJob still holds it -- this path runs
+                // before the try/finally below) to the completion
+                // backstop in startPackJob, which publishes
+                // Cancelled, takes back the pack output document
+                // and closes the staged sessions.
+                throw CancellationException()
+            }
             android.util.Log.e(TAG, "Cia3ds.get failed", t)
             val failure = DecryptResult.Failure(t.message ?: "load failed")
             val header = SessionInfo.header()
@@ -1685,10 +1700,63 @@ class DecryptionService : Service() {
             }
         }
 
+        // The cancelled publish, shared by the job's
+        // CancellationException catch below and the settle
+        // guards: pack deletes the partial bundle document,
+        // unpack only the entry being written (finished files
+        // stay and the log lists them), and the item section
+        // ends first so the kept-files and cancelled lines land
+        // in the log's uncapped tail, never counted dropped
+        // inside a section at its cap (the panel then matches
+        // the saved log).
+        fun publishCancelled() {
+            if (request.mode == PackJobMode.Pack) {
+                // Close the held output fd before deleting its
+                // document, as settleFailure does: a provider may
+                // refuse deleting a document still open.
+                closeBundleOut()
+                request.output?.let { deleteDocument(it) }
+            } else {
+                currentUnpackUri?.let { deleteDocument(it) }
+            }
+            batchLog.closeSections()
+            if (request.mode == PackJobMode.Unpack) {
+                logKeptFiles()
+            }
+            val line = if (request.mode == PackJobMode.Pack) {
+                "== bundle cancelled =="
+            } else {
+                "== unpack cancelled =="
+            }
+            batchLog.append(line)
+            LogStream.append(line)
+            LogStream.stop()
+            _packState.value = PackState.Cancelled(request.mode)
+            stopForegroundCompat()
+        }
+
         var settled = false
         fun settleFailure(result: DecryptResult) {
             if (settled) return
             settled = true
+            if (!thisJob.isActive) {
+                // A Stop that landed during the work above must
+                // settle as cancelled, not as this failure:
+                // publishing Done here would overwrite the
+                // cancelled outcome, and settled=true would then
+                // block the cancel catch from correcting it.
+                // Publishing the cancelled outcome here -- where
+                // every caller returns right after settling --
+                // settles it on every path; throwing
+                // CancellationException instead would escape the
+                // catch(Throwable) call below past the job's
+                // CancellationException catch (sibling catches do
+                // not catch each other's throws), and the finally
+                // would clear packJob before the completion
+                // backstop could settle the still-Running state.
+                publishCancelled()
+                return
+            }
             if (request.mode == PackJobMode.Pack) {
                 // Close the held output fd before deleting its
                 // document: the job finally closes it only later,
@@ -1727,6 +1795,15 @@ class DecryptionService : Service() {
         fun settleSuccess(outputLabel: String) {
             if (settled) return
             settled = true
+            if (!thisJob.isActive) {
+                // The settleFailure twin above: a Stop in the
+                // gap before this publish settles the job as
+                // cancelled (partial output taken back by
+                // publishCancelled), not as a success the user
+                // just asked to stop.
+                publishCancelled()
+                return
+            }
             val summary = batchLog.finish(
                 listOf(BatchResult(request.displayName, DecryptResult.Success)),
                 packSummaryLine(request, outputLabel),
@@ -1784,12 +1861,6 @@ class DecryptionService : Service() {
                         android.util.Log.e(TAG, err)
                         addLog("ERR: $err")
                         LogStream.append("ERR: $err")
-                        // A Stop that landed during the volume
-                        // resolution above must settle as cancelled
-                        // (this catch), not as a space failure:
-                        // settleFailure publishes Done without the
-                        // isActive guard publishPack has.
-                        currentCoroutineContext().ensureActive()
                         settleFailure(
                             DecryptResult.Failure(
                                 getString(
@@ -2768,38 +2839,10 @@ class DecryptionService : Service() {
             }
         } catch (e: CancellationException) {
             // Pack: the partial bundle document goes. Unpack: only
-            // the entry being written goes; finished files stay
-            // and the log lists them.
-            if (request.mode == PackJobMode.Pack) {
-                // Close the held output fd before deleting its
-                // document, as settleFailure does: a provider may
-                // refuse deleting a document still open.
-                closeBundleOut()
-                request.output?.let { deleteDocument(it) }
-            } else {
-                currentUnpackUri?.let { deleteDocument(it) }
-            }
-            // End the item section first, as on the decrypt
-            // job's cancel path: the kept-files and cancelled
-            // lines below are job-level lines, so they land in
-            // the log's uncapped tail after the section's
-            // dropped-counter line, never counted dropped inside
-            // a section that is at its cap (the panel then matches
-            // the saved log).
-            batchLog.closeSections()
-            if (request.mode == PackJobMode.Unpack) {
-                logKeptFiles()
-            }
-            val line = if (request.mode == PackJobMode.Pack) {
-                "== bundle cancelled =="
-            } else {
-                "== unpack cancelled =="
-            }
-            batchLog.append(line)
-            LogStream.append(line)
-            LogStream.stop()
-            _packState.value = PackState.Cancelled(request.mode)
-            stopForegroundCompat()
+            // the entry being written goes; finished files stay and
+            // the log lists them (publishCancelled, shared with
+            // the settle guards above).
+            publishCancelled()
             throw e
         } catch (t: Throwable) {
             android.util.Log.e(TAG, "bundle job stopped unexpectedly", t)
