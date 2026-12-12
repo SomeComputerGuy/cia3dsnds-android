@@ -400,13 +400,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // time across both tabs, and the service refuses either start
     // while the other runs regardless.
     var packRunning by mutableStateOf(false)
-    // The running pack job's stopping mark and mode (PackState.
-    // Running.stopping/mode), mirrored beside packRunning: while
-    // stopping the pill shows "Stopping…" with no tap, and the
-    // stop dialog titles a pack job for what it is (creating vs
-    // unpacking), as the Pack tab's own dialog does.
+    // The running pack job's whole Running payload (stopping,
+    // mode, percent, status), mirrored beside packRunning exactly
+    // as the Pack tab's PackMirror forwards it: while stopping
+    // the pill shows "Stopping…" with no tap, the running pill
+    // fills and labels itself from percent/status like the Pack
+    // tab's, and the stop dialog titles a pack job for what it
+    // is (creating vs unpacking), as the Pack tab's own dialog
+    // does.
     var packStopping by mutableStateOf(false)
     var runningPackMode by mutableStateOf<PackJobMode?>(null)
+    var packPercent by mutableStateOf(0)
+    var packStatus by mutableStateOf("")
     var runningBatch by mutableStateOf<BatchState.Running?>(null)
     var finishedBatchResults by mutableStateOf<List<BatchResult>?>(null)
     var batchCancelled by mutableStateOf(false)
@@ -448,6 +453,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     val inputLocked: Boolean
         get() = isRunning || jobRunning || preparingBatch || checkingSpace ||
             additionalAccepting || packRunning
+    // True while a start this tab produced is still unlaunched:
+    // batch prep running, a space preflight in flight (its
+    // PendingStart/PendingSpaceWarning unconsumed keeps
+    // checkingSpace set), or the PendingStart waiting for the
+    // composable effect that consumes it -- which does not run
+    // while this tab is off-screen, so the start can wait there
+    // across a tab switch. The Pack tab's gate reads this (via
+    // MainActivity) so its own start is not offered -- and then
+    // refused Busy and dropped -- while this start waits; the
+    // Pack twin (PackUiState.preStartBusy) gates this tab the
+    // same way.
+    val preStartBusy: Boolean
+        get() = preparingBatch || checkingSpace || pendingStart != null
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     // A start the space preflight cleared (or a batch prep that
     // finished) while this coroutine could not call the
@@ -1008,11 +1026,21 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 requestedFormat = format
             }
             BatchStart.Busy -> {
-                // No user-facing message: a stopping job stays
-                // Running(stopping=true) until its collect returns,
-                // so this guard is a safety net that leaves only
-                // its own log line in the service.
+                // Another job already owns the service (this
+                // tab's own still stopping, or a Pack job the
+                // cross-tab gate let start while a start here
+                // waited off-tab): say so in this panel, exactly
+                // as a failed start does -- the service's own
+                // still-stopping line lands in the running job's
+                // log, not this one.
                 lastResult = null
+                appendLogLine(
+                    "ERR: " + appContext.getString(
+                        R.string.error_could_not_start,
+                        appContext.getString(R.string.error_service_busy),
+                    ),
+                    scrollToEnd = true,
+                )
                 deleteOutputAsync(outUri)
             }
             BatchStart.StartFailed -> {
@@ -2194,11 +2222,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 logFollowing.value = true
             }
             BatchStart.Busy -> {
-                // No user-facing message, as at the single
-                // dispatch: the service safety net's own log line
-                // is the only trace, and a stopping job stays
-                // Running(stopping=true) until its collect returns.
+                // As at the single dispatch: another job already
+                // owns the service, so say so in this panel --
+                // the service's still-stopping line lands in the
+                // running job's log, not this one.
                 deleteOutputsAsync(items)
+                appendLogLine(
+                    "ERR: " + appContext.getString(
+                        R.string.error_could_not_start,
+                        appContext.getString(R.string.error_service_busy),
+                    ),
+                    scrollToEnd = true,
+                )
             }
             BatchStart.StartFailed -> {
                 deleteOutputsAsync(items)
@@ -2216,7 +2251,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun DecryptScreen(state: DecryptUiState, onBundleIncoming: () -> Unit = {}) {
+fun DecryptScreen(
+    state: DecryptUiState,
+    packPreStartBusy: Boolean,
+    onBundleIncoming: () -> Unit = {},
+) {
     val ctx = LocalContext.current
     val service = rememberBoundService(ctx)
     val outputTemplateState = LocalOutputTemplate.current
@@ -2264,8 +2303,12 @@ fun DecryptScreen(state: DecryptUiState, onBundleIncoming: () -> Unit = {}) {
     // input cannot change: the pickers are disabled on this
     // predicate, the start pill gates on the gather too (canStart),
     // and an incoming VIEW intent waits pending on it (see the
-    // effect at the bottom of this composable).
-    val inputSwitchDisabled = state.inputLocked
+    // effect at the bottom of this composable). The Pack tab's
+    // pre-start phase (packPreStartBusy, its unchecked space check
+    // or unconsumed PendingStart) locks the same way, so a start
+    // here cannot take the one service job out from under a pack
+    // start waiting off-tab.
+    val inputSwitchDisabled = state.inputLocked || packPreStartBusy
 
     var pendingLowSpace by state::pendingLowSpace
 
@@ -3411,13 +3454,23 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
     val bs = service?.state?.collectAsState()?.value
     // The Pack tab's job mirror twin: a running pack job disables
     // Decrypt inputs (inputLocked) and stops an incoming
-    // delivery from being consumed here while it runs.
+    // delivery from being consumed here while it runs. The whole
+    // Running payload forwards, exactly as PackMirror does --
+    // percent always, status only when the job publishes a
+    // non-empty one (a job's empty-status ticks must not blank
+    // the last wording), cleared when no pack job runs.
     val ps = service?.packState?.collectAsState()?.value
     LaunchedEffect(ps) {
         val running = ps as? PackState.Running
         state.packRunning = running != null
         state.packStopping = running?.stopping == true
         state.runningPackMode = running?.mode
+        state.packPercent = running?.percent ?: 0
+        if (running == null) {
+            state.packStatus = ""
+        } else if (running.status.isNotEmpty()) {
+            state.packStatus = running.status
+        }
     }
     val jobLog = service?.batchLog?.collectAsState()?.value
     val logVersion = jobLog?.version?.collectAsState()?.value ?: 0
@@ -3690,16 +3743,20 @@ private fun JobActionBar(
         // tab): say so without a tap, exactly as the stopping
         // decrypt pill above and the Pack tab's pill do -- a
         // second tap would only re-open the stop dialog over a
-        // job already settling.
+        // job already settling. Both pack pills fill and label
+        // from the mirrored percent/status, as the Pack tab's
+        // do.
         state.packRunning && state.packStopping -> ProgressPillState(
-            fill = 0f,
+            fill = state.packPercent / 100f,
             fillColor = scheme.primary,
             label = stringResource(R.string.progress_stopping),
         )
         state.packRunning -> ProgressPillState(
-            fill = 0f,
+            fill = state.packPercent / 100f,
             fillColor = scheme.primary,
-            label = stringResource(R.string.pack_running),
+            label = state.packStatus.takeIf { it.isNotEmpty() }
+                ?.let { stringResource(R.string.progress_percent_status, state.packPercent, it) }
+                ?: stringResource(R.string.progress_percent, state.packPercent),
             trailingHint = tapToStop,
             onClick = onStopTap,
             onClickLabel = stopLabel,

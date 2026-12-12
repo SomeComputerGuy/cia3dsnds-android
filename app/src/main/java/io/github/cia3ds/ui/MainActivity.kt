@@ -246,7 +246,7 @@ fun Cia3dsApp(incomingUri: MutableState<IncomingFile?>) {
                                 packState,
                                 // The Decrypt tab's pre-start phase
                                 // also holds the mutual one-job gate.
-                                decryptState.preparingBatch,
+                                decryptState.preStartBusy,
                                 // A non-bundle VIEW delivery on
                                 // the Pack tab switches to Decrypt
                                 // (the inverse of Q3); PackScreen
@@ -257,6 +257,9 @@ fun Cia3dsApp(incomingUri: MutableState<IncomingFile?>) {
                         } else {
                             DecryptScreen(
                                 decryptState,
+                                // The Pack tab's pre-start phase
+                                // likewise holds the gate here.
+                                packState.preStartBusy,
                                 // A bundle VIEW delivery switches to
                                 // the Pack tab (Q3); DecryptScreen
                                 // leaves it pending for PackScreen.

@@ -340,6 +340,17 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // in-flight check.
     var checkingSpace by mutableStateOf(false)
     var pendingStart by mutableStateOf<PackPendingStart?>(null)
+    // True while a start this tab produced is still unlaunched:
+    // its space preflight in flight (an unconsumed pending
+    // start/warning keeps checkingSpace set) or the pending
+    // start waiting for the composable effect that consumes
+    // it -- which does not run while this tab is off-screen.
+    // The Decrypt tab's gate reads this (via MainActivity) so
+    // its own start is not offered -- and then refused Busy
+    // and dropped -- while this start waits; the Decrypt twin
+    // (DecryptUiState.preStartBusy) gates this tab the same way.
+    val preStartBusy: Boolean
+        get() = checkingSpace || pendingStart != null
 
     fun matchOutcome(): MatchOutcome = matchParts(
         baseSlot.part?.toMatchPart(),
@@ -1506,11 +1517,20 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 resetPackLog()
             }
             BatchStart.Busy -> {
-                // As on the Decrypt tab: a stopping job stays
-                // Running until its collect returns, so this
-                // guard is a safety net that leaves only its own
-                // log line in the service; take back the output
-                // the picker created and mirror nothing.
+                // As on the Decrypt tab: another job already
+                // owns the service (this tab's own still
+                // stopping, or a decrypt job the cross-tab gate
+                // let start while a start here waited off-tab),
+                // so say so in this panel and mirror the failure
+                // exactly as a failed start does -- the service's
+                // still-stopping line lands in the running job's
+                // log, not this one.
+                val msg = appContext.getString(R.string.error_service_busy)
+                lastPackResult = DecryptResult.Failure(msg)
+                lastPackMode = request.mode
+                appendPackLogLine(
+                    appContext.getString(R.string.error_generic, msg),
+                )
                 request.output?.let { deleteOutputAsync(it) }
             }
             BatchStart.StartFailed -> {
@@ -1552,7 +1572,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
 @Composable
 fun PackScreen(
     state: PackUiState,
-    decryptPreparingBatch: Boolean,
+    decryptPreStartBusy: Boolean,
     onNonBundleIncoming: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
@@ -1562,12 +1582,13 @@ fun PackScreen(
     PackMirror(service, state)
 
     // One engine job at a time across both tabs: while either
-    // runs (or the Decrypt tab is still preparing its batch,
-    // before any service job exists), this tab's pickers and
-    // clears are disabled (the service's Busy refusal is the
-    // backstop).
+    // runs (or the Decrypt tab still has a start unlaunched --
+    // prep running, a space check in flight, or a cleared start
+    // waiting unconsumed off-tab), this tab's pickers and clears
+    // are disabled (the service's Busy refusal is the backstop,
+    // and its branches here and on the Decrypt tab log it).
     val inputSwitchDisabled = state.packRunning || state.decryptRunning ||
-        decryptPreparingBatch
+        decryptPreStartBusy
 
     // Several files at once, like the Decrypt tab's picker: each
     // is resolved in pick order and sorted into its slot.
