@@ -791,7 +791,9 @@ class DecryptionService : Service() {
                                 uri
                             }
                             ?: run {
-                                val err = "could not create output file for ${item.displayName}"
+                                val err = getString(
+                                    R.string.error_create_output, item.displayName,
+                                )
                                 android.util.Log.e(TAG, err)
                                 addLog("ERR: $err")
                                 LogStream.append("ERR: $err")
@@ -1114,7 +1116,9 @@ class DecryptionService : Service() {
                                 LogStream.append(line)
                                 publish()
                             }
-                            return result ?: DecryptResult.Failure("engine finished without a result")
+                            return result ?: DecryptResult.Failure(
+                                getString(R.string.error_engine_no_result)
+                            )
                         }
                         // runCatching for the engine call: a
                         // CancellationException propagates so a cancelled
@@ -1141,7 +1145,9 @@ class DecryptionService : Service() {
                         return if (preSniffLow != null) {
                             lowSpaceFailure(preSniffLow.needed, preSniffLow.available)
                         } else if (sniffResult is NdsSniffResult.Failed) {
-                            val err = "NDS sniff failed: ${sniffResult.reason}"
+                            val err = getString(
+                                R.string.error_nds_sniff_failed, sniffResult.reason,
+                            )
                             addLog("ERR: $err")
                             LogStream.append("ERR: $err")
                             publish()
@@ -1250,8 +1256,9 @@ class DecryptionService : Service() {
                             if (actualName == null || actualName == partName) {
                                 partOutputNames.remove(index)
                             } else {
-                                val err =
-                                    "renamed output is $actualName, not $partName"
+                                val err = getString(
+                                    R.string.error_renamed_name, actualName, partName,
+                                )
                                 android.util.Log.e(TAG, err)
                                 addLog("ERR: $err")
                                 LogStream.append("ERR: $err")
@@ -1259,7 +1266,9 @@ class DecryptionService : Service() {
                                 r = DecryptResult.Failure(err)
                             }
                         } else {
-                            val err = "could not rename completed output to $partName"
+                            val err = getString(
+                                R.string.error_rename_output, partName,
+                            )
                             android.util.Log.e(TAG, err)
                             addLog("ERR: $err")
                             LogStream.append("ERR: $err")
@@ -1719,7 +1728,15 @@ class DecryptionService : Service() {
             this@DecryptionService,
             jobSessions.flatMap { it.stagedFiles() }.toSet(),
         )
-        packTmpRoot.listFiles()?.forEach { runCatching { it.delete() } }
+        packTmpRoot.listFiles()?.forEach { file ->
+            // Checked, like the archive sweep beside it: a refused
+            // delete strands the stale pack temp silently otherwise.
+            if (runCatching { file.delete() }.getOrDefault(false) != true) {
+                android.util.Log.e(
+                    TAG, "could not delete stale pack temp ${file.name}",
+                )
+            }
+        }
 
         val header = SessionInfo.header()
         val batchLog = BatchLog(header, isPackJob = true)
@@ -1759,7 +1776,9 @@ class DecryptionService : Service() {
                 }
             }
             return (result
-                ?: DecryptResult.Failure("engine finished without a result")) to metadata
+                ?: DecryptResult.Failure(
+                    getString(R.string.error_engine_no_result),
+                )) to metadata
         }
 
         val temps = mutableListOf<File>()
@@ -2203,10 +2222,7 @@ class DecryptionService : Service() {
                         is DecryptResult.AlreadyDecrypted -> {
                             settleFailure(
                                 DecryptResult.Failure(
-                                    getString(
-                                        R.string.error_generic,
-                                        "bundle creation produced no output",
-                                    )
+                                    getString(R.string.pack_error_no_output)
                                 )
                             )
                             false
@@ -2431,7 +2447,7 @@ class DecryptionService : Service() {
                                             part.displayName,
                                         )
                                     } else {
-                                        getString(R.string.error_generic, "could not stage ${part.displayName}")
+                                        getString(R.string.pack_error_stage, part.displayName)
                                     }
                                 )
                             )
@@ -2441,7 +2457,7 @@ class DecryptionService : Service() {
                         if (stagedSize < 0L) {
                             settleFailure(
                                 DecryptResult.Failure(
-                                    getString(R.string.error_generic, "could not stage ${part.displayName}")
+                                    getString(R.string.pack_error_stage, part.displayName)
                                 )
                             )
                             return false
@@ -2504,7 +2520,7 @@ class DecryptionService : Service() {
                         if (format == null) {
                             settleFailure(
                                 DecryptResult.Failure(
-                                    getString(R.string.error_generic, "no decrypt format for ${part.displayName}")
+                                    getString(R.string.pack_error_no_decrypt_format, part.displayName)
                                 )
                             )
                             return
@@ -2527,7 +2543,7 @@ class DecryptionService : Service() {
                             if (headerOffset == null) {
                                 settleFailure(
                                     DecryptResult.Failure(
-                                        getString(R.string.error_generic, "could not position bundle output")
+                                        getString(R.string.pack_error_position_output)
                                     )
                                 )
                                 return
@@ -2544,7 +2560,7 @@ class DecryptionService : Service() {
                             if (!positioned) {
                                 settleFailure(
                                     DecryptResult.Failure(
-                                        getString(R.string.error_generic, "could not position bundle output")
+                                        getString(R.string.pack_error_position_output)
                                     )
                                 )
                                 return
@@ -2589,7 +2605,7 @@ class DecryptionService : Service() {
                                     if (end == null || end < headerOffset + 512) {
                                         settleFailure(
                                             DecryptResult.Failure(
-                                                getString(R.string.error_generic, "could not read bundle position")
+                                                getString(R.string.pack_error_read_position)
                                             )
                                         )
                                         return
@@ -2629,7 +2645,7 @@ class DecryptionService : Service() {
                                     if (!rewound) {
                                         settleFailure(
                                             DecryptResult.Failure(
-                                                getString(R.string.error_generic, "could not position bundle output")
+                                                getString(R.string.pack_error_position_output)
                                             )
                                         )
                                         return
@@ -2665,7 +2681,7 @@ class DecryptionService : Service() {
                                         // out of the finish blocks.
                                         settleFailure(
                                             DecryptResult.Failure(
-                                                getString(R.string.error_generic, "could not read bundle position")
+                                                getString(R.string.pack_error_read_position)
                                             )
                                         )
                                         return
@@ -2676,7 +2692,7 @@ class DecryptionService : Service() {
                                     if (!entryTruncated) {
                                         settleFailure(
                                             DecryptResult.Failure(
-                                                getString(R.string.error_generic, "could not truncate bundle output")
+                                                getString(R.string.pack_error_truncate_output)
                                             )
                                         )
                                         return
@@ -2858,7 +2874,7 @@ class DecryptionService : Service() {
                     is DecryptResult.Failure -> settleFailure(writeResult)
                     is DecryptResult.AlreadyDecrypted -> settleFailure(
                         DecryptResult.Failure(
-                            getString(R.string.error_generic, "bundle creation produced no output")
+                            getString(R.string.pack_error_no_output)
                         )
                     )
                 }
@@ -3049,7 +3065,7 @@ class DecryptionService : Service() {
                         is DecryptResult.AlreadyDecrypted -> {
                             settleFailure(
                                 DecryptResult.Failure(
-                                    getString(R.string.error_generic, "unpack produced no file")
+                                    getString(R.string.pack_error_unpack_no_file)
                                 )
                             )
                             return

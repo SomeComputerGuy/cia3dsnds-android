@@ -348,7 +348,20 @@ class BatchLog(
             }
         }
         take(headLines, 0)
-        for (section in sections) {
+        // Sections stand in cursor order (each titleAbsStart is
+        // assigned after every earlier section's lines), so the
+        // slice starts at the last section begun at or before
+        // fromAbs, found by binary search: sections before it end
+        // at or before fromAbs, so their title and body slices are
+        // empty. A catch-up read must not walk every section under
+        // the lock to skip segments it copies none of -- the
+        // writer's victim cursor made appends amortised O(1), and
+        // the reader twin keeps the same shape.
+        var sectionIndex = sections.binarySearchBy(fromAbs) { it.titleAbsStart }
+        if (sectionIndex < 0) sectionIndex = -sectionIndex - 2
+        if (sectionIndex < 0) sectionIndex = 0
+        for (i in sectionIndex until sections.size) {
+            val section = sections[i]
             take(section.titleLines, section.titleAbsStart)
             // The body's stored lines at and after fromAbs: the
             // stored-index mapping handles an evicted body (its

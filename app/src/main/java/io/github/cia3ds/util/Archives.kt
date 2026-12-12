@@ -1621,11 +1621,19 @@ internal fun sweepArchiveTmpDir(ctx: Context, spare: Set<File> = emptySet()) {
         val tmpRoot = File(ctx.cacheDir, dirName)
         tmpRoot.listFiles()?.forEach { file ->
             if (file.absolutePath !in sparedPaths) {
-                runCatching { file.delete() }
+                // Checked: a refused delete strands the stale
+                // temp silently otherwise.
+                if (runCatching { file.delete() }.getOrDefault(false) != true) {
+                    Log.w(TAG, "could not delete stale archive temp ${file.name}")
+                }
             }
         }
         if (dirName == LEGACY_ARCHIVE_TMP_DIR_NAME) {
-            runCatching { tmpRoot.delete() }
+            if (runCatching { tmpRoot.delete() }.getOrDefault(false) != true &&
+                tmpRoot.exists()
+            ) {
+                Log.w(TAG, "could not delete legacy archive temp dir ${tmpRoot.name}")
+            }
         }
     }
 }

@@ -146,6 +146,11 @@
     <string name="service_still_stopping">The previous job is still stopping.</string>
     <string name="error_batch_prepare_failed">batch preparation failed</string>
     <string name="error_already_decrypted">Already decrypted, nothing to do.</string>
+    <string name="error_create_output">Could not create the output file for %1$s.</string>
+    <string name="error_rename_output">Could not rename the completed output to %1$s.</string>
+    <string name="error_renamed_name">Renamed output is %1$s, not %2$s.</string>
+    <string name="error_engine_no_result">Engine finished without a result.</string>
+    <string name="error_nds_sniff_failed">NDS sniff failed: %1$s.</string>
     <string name="already_decrypted">Already decrypted</string>
     <string name="already_decrypted_converted">Already decrypted; converted to .%1$s.</string>
 
@@ -274,6 +279,13 @@
     <string name="pack_error_open_input">Could not open the bundle input file.</string>
     <string name="pack_error_bundle_not_regular">Can\'t unpack this bundle from here. Pick the bundle file itself.</string>
     <string name="pack_error_stage_no_space">Not enough free space to stage %1$s. Free space or choose another source, then try again.</string>
+    <string name="pack_error_stage">Could not stage %1$s.</string>
+    <string name="pack_error_no_output">Bundle creation produced no output.</string>
+    <string name="pack_error_unpack_no_file">Unpack produced no file.</string>
+    <string name="pack_error_no_decrypt_format">No decrypt format for %1$s.</string>
+    <string name="pack_error_position_output">Could not position the bundle output.</string>
+    <string name="pack_error_read_position">Could not read the bundle output position.</string>
+    <string name="pack_error_truncate_output">Could not truncate the bundle output.</string>
     <plurals name="pack_unpack_cancelled_kept">
         <item quantity="one">Cancelled — %1$d finished file kept</item>
         <item quantity="other">Cancelled — %1$d finished files kept</item>

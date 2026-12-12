@@ -1681,6 +1681,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 var peakCacheBytes = 0L
                 var peakDestBytes = 0L
                 for (cand in spaceCandidates) {
+                    // Blocking provider probes with no suspension
+                    // point of their own: bail between candidates
+                    // once this check is cancelled (the ViewModel
+                    // cleared on Back/finish), instead of probing
+                    // every remaining candidate's fd.
+                    currentCoroutineContext().ensureActive()
                     // A candidate the settled verdict (and, for a
                     // multi-pick direct file, its cached tile
                     // preview) already decides is an
