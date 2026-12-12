@@ -36,3 +36,9 @@
 # (nativeListBundle: FindClass + no-arg ctor + GetFieldID), so its
 # name, ctor and fields must survive.
 -keep class io.github.cia3ds.jni.Cia3ds$BundleListResult { *; }
+
+# ThemePref is persisted by enum name (SharedPreferences) and read
+# back with valueOf, across releases: its constant names must
+# survive shrinking, or a name stored by one release resets the
+# theme to System in the next.
+-keepclassmembers enum io.github.cia3ds.ui.ThemePref { *; }
