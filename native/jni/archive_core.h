@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 /* Pure C++ archive core (no JNI): scan and extract through
@@ -50,6 +51,19 @@ struct ArchiveCallbacks {
     /* Leading bytes to keep for the entry being scanned (0 = none).
      * Called once per regular-file entry during a scan. */
     virtual int prefixBytesFor(const std::string &name) = 0;
+    /* One extra byte window to keep from the entry being scanned,
+     * asked once its retained prefix is in hand (the prefix is often
+     * what locates the window): {offset, length} into the entry's
+     * uncompressed bytes, or a non-positive offset for none. The
+     * window is collected while the scan reads the entry anyway --
+     * no second decompression -- and counts against the same
+     * aggregate retention budget as the prefixes. The default keeps
+     * none, so callers that never draw tiles need not answer. */
+    virtual std::pair<int64_t, int64_t> tileWindowFor(
+            const std::string &name, const std::vector<uint8_t> &prefix) {
+        (void)name; (void)prefix;
+        return {-1, 0};
+    }
     /* Polled about every 1 MiB of input read, once per header and
      * once per chunk the loops read; bytesDone is the compressed
      * input bytes served so far (bytes a seek passes over are not
@@ -64,6 +78,11 @@ struct ArchiveEntryInfo {
                                          when the entry itself is) */
     bool hasPrefix = false;           /* false when none kept (not asked,
                                          the full ask exceeds the remaining
+                                         aggregate budget) */
+    std::vector<uint8_t> tileWindow;  /* kept window bytes (short only
+                                         when the entry itself is) */
+    bool hasTileWindow = false;       /* false when none kept (not asked,
+                                         or the ask exceeds the remaining
                                          aggregate budget) */
 };
 

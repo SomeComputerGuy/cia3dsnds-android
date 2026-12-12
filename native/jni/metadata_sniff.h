@@ -61,3 +61,13 @@ bool sniff_cia_twl_fd(int fd, SniffedMetadata &out);
  * the TMD title id (bit 47, as in sniff_cia) are read, so `len` may be
  * far smaller than the whole CIA. */
 int sniff_cia_twl_prefix(const uint8_t *data, size_t len);
+
+/* Tile fields from a CIA/NCSD prefix buffer (the leading bytes an
+ * archive scan retains, CIA_PREFIX_BYTES): the TMD title id/version
+ * (CIA) or the NCSD header title id at 0x108, through the same layout
+ * walk sniff_cia_twl_prefix uses. Display only: already_decrypted
+ * stays false and needs_seed unknown, because the content walk that
+ * judges them reads past any retained prefix -- the fd sniff
+ * (sniff_metadata_from_fd) decides those. Returns true when the
+ * layout parsed (out.valid set, is_twl_cia settled for a CIA). */
+bool sniff_tile_prefix(const uint8_t *data, size_t len, SniffedMetadata &out);

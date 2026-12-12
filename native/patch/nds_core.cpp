@@ -212,6 +212,27 @@ bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len) {
     return unitcode == 0 || unitcode == 2 || unitcode == 3;
 }
 
+bool nds_info_from_header_banner(const uint8_t *hdr, size_t hdr_len,
+                                 const uint8_t *banner, size_t banner_len,
+                                 NdsInfo &out) {
+    out = NdsInfo{};
+    if (!nds_looks_like_rom_header(hdr, hdr_len)) return false;
+    /* The same first-0x160 field fills as nds_sniff_fd, minus its
+     * file-size and area passes (see nds_core.h: display only). */
+    uint32_t unitcode = hdr[0x12];
+    out.unitcode = unitcode;
+    out.family = unitcode == 0 ? "nds" : unitcode == 2 ? "dsi-enhanced" : "dsi-only";
+    out.title = ascii_field(hdr + 0x00, 12, true);
+    out.gamecode = ascii_field(hdr + 0x0C, 4, false);
+    out.maker = ascii_field(hdr + 0x10, 2, false);
+    if (banner != nullptr && banner_len > 0) {
+        out.banner_title = banner_title(banner, banner_len);
+        out.has_banner_icon = banner_icon_decode(banner, banner_len,
+                                                 out.banner_icon);
+    }
+    return true;
+}
+
 /* wants gates the two optional passes below: a caller that will
  * not read a field (a process entry: no banner consumer, and no
  * modcrypt consumer without the modcrypt op) skips its read and the

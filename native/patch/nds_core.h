@@ -120,6 +120,21 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants);
  * 0x160 bytes; shorter input is false. */
 bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len);
 
+/* Display-only tile info from a ROM's retained header bytes plus its
+ * banner window (the 0x440 bytes at the header's banner offset, or
+ * null/empty when no banner was captured): fills the same header and
+ * banner fields nds_sniff_fd fills (family, title, gamecode, maker,
+ * banner_title, banner icon) from the two buffers alone, so an
+ * archive scan can build a per-entry tile from the bytes it already
+ * kept. The area fields are NOT judged -- secure stays at its NONE
+ * default and modcrypt at UNCHECKED -- so callers must never feed
+ * this info to a process decision (ops, already-decrypted): the full
+ * sniff of the extracted ROM decides those. Returns false when the
+ * header bytes fail nds_looks_like_rom_header. */
+bool nds_info_from_header_banner(const uint8_t *hdr, size_t hdr_len,
+                                 const uint8_t *banner, size_t banner_len,
+                                 NdsInfo &out);
+
 /* The "key=value" lines nativeNdsInfo returns, '\n'-separated. */
 std::string nds_format_info(const NdsInfo &info);
 

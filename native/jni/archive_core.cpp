@@ -600,6 +600,16 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
         if (wantKept > 0 || (counting && rawFormat)) {
             info.prefix.reserve(std::min<size_t>(wantKept, 1 << 20));
             uint64_t counted = 0;
+            /* The tile window, asked once the retained prefix is in
+             * hand (the prefix locates it) and collected from the
+             * chunks this loop reads anyway: winOff < 0 until asked
+             * or refused, winEnd the exclusive entry offset to read
+             * to. A window whose length busts the remaining aggregate
+             * budget (prefix bytes already held included) is refused
+             * whole, like a prefix ask. */
+            bool askedWindow = false;
+            int64_t winOff = -1;
+            uint64_t winEnd = 0;
             for (;;) {
                 la_ssize_t n = archive_read_data(
                     opened.a, chunk.data(), chunk.size());
@@ -608,6 +618,7 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                 if (!poller.poll()) {
                     out.status = ArchiveStatus::CANCELLED; return out;
                 }
+                uint64_t chunkStart = counted;
                 counted += (uint64_t)n;
                 if (counted > limits.maxEntryBytes) {
                     out.status = ArchiveStatus::ENTRY_TOO_LARGE; return out;
@@ -618,12 +629,44 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                     const uint8_t *base = (const uint8_t *)chunk.data();
                     info.prefix.insert(info.prefix.end(), base, base + take);
                 }
-                if (!counting && info.prefix.size() >= wantKept)
+                if (!askedWindow && wantKept > 0
+                    && info.prefix.size() >= wantKept) {
+                    askedWindow = true;
+                    auto win = cb.tileWindowFor(info.name, info.prefix);
+                    uint64_t remaining = limits.maxRetainedPrefixBytes
+                        > retainedPrefixBytes ? limits.maxRetainedPrefixBytes
+                            - retainedPrefixBytes : 0;
+                    remaining = remaining > info.prefix.size()
+                        ? remaining - info.prefix.size() : 0;
+                    if (win.first >= 0 && win.second > 0
+                        && (uint64_t)win.second <= remaining
+                        && (uint64_t)win.first
+                            <= UINT64_MAX - (uint64_t)win.second) {
+                        winOff = win.first;
+                        winEnd = (uint64_t)win.first + (uint64_t)win.second;
+                        info.hasTileWindow = true;
+                        info.tileWindow.reserve(
+                            std::min<uint64_t>((uint64_t)win.second,
+                                               1 << 20));
+                    }
+                }
+                if (winOff >= 0 && counted > (uint64_t)winOff
+                    && chunkStart < winEnd) {
+                    uint64_t from = std::max<uint64_t>(chunkStart,
+                                                       (uint64_t)winOff);
+                    uint64_t to = std::min<uint64_t>(counted, winEnd);
+                    const uint8_t *base = (const uint8_t *)chunk.data()
+                        + (from - chunkStart);
+                    info.tileWindow.insert(info.tileWindow.end(), base,
+                                           base + (to - from));
+                }
+                if (!counting && info.prefix.size() >= wantKept
+                    && (winOff < 0 || counted >= winEnd))
                     break;
             }
             if (counting) declared = (int64_t)counted;
         }
-        retainedPrefixBytes += info.prefix.size();
+        retainedPrefixBytes += info.prefix.size() + info.tileWindow.size();
         info.size = declared;
         entries.push_back(std::move(info));
     }

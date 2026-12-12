@@ -427,3 +427,35 @@ int sniff_cia_twl_prefix(const uint8_t *data, size_t len) {
     // Same test as sniff_cia: TWL titles carry bit 47 of the title id.
     return is_twl_title_id(tmd.title_id) ? 1 : 0;
 }
+
+bool sniff_tile_prefix(const uint8_t *data, size_t len, SniffedMetadata &out) {
+    out = SniffedMetadata{};
+    if (!data) return false;
+    auto buf_read = [&](uint8_t *dst, size_t n, uint64_t off) {
+        if (off > len || n > len - off) return false;
+        memcpy(dst, data + (size_t)off, n);
+        return true;
+    };
+    CiaTmdLayout tmd;
+    if (read_cia_tmd_layout(buf_read, tmd)) {
+        fill_title_fields(tmd, out);
+        out.valid = true;
+        return true;
+    }
+    /* NCSD: the header sits at 0x100 with the title id little-endian
+     * at its +0x08 (sniff_ncsd reads the same fields from the fd).
+     * No TMD, so no title version -- left empty, as there. */
+    if (len >= 0x200 && data[0x100] == 'N' && data[0x101] == 'C'
+        && data[0x102] == 'S' && data[0x103] == 'D') {
+        uint64_t title_id_le = 0;
+        for (int i = 0; i < 8; ++i) {
+            title_id_le |= (uint64_t)data[0x108 + i] << (i * 8);
+        }
+        out.is_3ds = true;
+        format_title_id(title_id_le, out.title_id);
+        out.valid = true;
+        return true;
+    }
+    out = SniffedMetadata{};
+    return false;
+}
