@@ -6,9 +6,14 @@ import io.github.cia3ds.jni.WiiuKeySource
 import io.github.cia3ds.jni.WiiuOp
 import io.github.cia3ds.jni.WiiuProbeState
 import io.github.cia3ds.prefs.applyTemplate
+import io.github.cia3ds.ui.InputMode
+import io.github.cia3ds.ui.WiiuFailureKind
 import io.github.cia3ds.ui.WiiuProbeFailure
 import io.github.cia3ds.ui.wiiuCandidatesFingerprint
+import io.github.cia3ds.ui.wiiuFailureKindOf
 import io.github.cia3ds.ui.wiiuProbeFailureFor
+import io.github.cia3ds.ui.wiiuSettleKeyIndependent
+import io.github.cia3ds.ui.wiiuUnsupportedMarkOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -185,6 +190,155 @@ class WiiuFlowTest {
 
         // No state line at all: no info, as before.
         assertEquals(null, WiiuInfo.fromNative("container=wud"))
+    }
+
+    @Test
+    fun wiiuFailureKindDerivation() {
+        val disc = "game.wud"
+        // A failed disc probe is the Disc kind; a failed or
+        // no-title folder settle is the Folder kind.
+        assertEquals(
+            WiiuFailureKind.Disc,
+            wiiuFailureKindOf(
+                InputMode.SingleFile, disc, null,
+                WiiuProbeFailure.Engine, null,
+            ),
+        )
+        assertEquals(
+            WiiuFailureKind.Folder,
+            wiiuFailureKindOf(
+                InputMode.WiiuFolder, null, null,
+                WiiuProbeFailure.Engine, null,
+            ),
+        )
+        assertEquals(
+            WiiuFailureKind.Folder,
+            wiiuFailureKindOf(
+                InputMode.WiiuFolder, null, null, null, "Not a Wii U title folder",
+            ),
+        )
+        // Settled, pending and non-Wii U inputs derive nothing.
+        val ready = WiiuInfo(container = WiiuContainer.Wud, state = WiiuProbeState.Ready)
+        assertEquals(
+            null,
+            wiiuFailureKindOf(
+                InputMode.SingleFile, disc, ready, null, null,
+            ),
+        )
+        assertEquals(
+            null,
+            wiiuFailureKindOf(InputMode.SingleFile, disc, null, null, null),
+        )
+        assertEquals(
+            null,
+            wiiuFailureKindOf(
+                InputMode.SingleFile, "game.cia", null,
+                WiiuProbeFailure.Engine, null,
+            ),
+        )
+    }
+
+    @Test
+    fun wiiuUnsupportedMarkDerivation() {
+        // NotDisc always marks; a folder settle with no probe
+        // failure marks; an unreadable/corrupt disc and a
+        // settled info do not.
+        assertTrue(
+            wiiuUnsupportedMarkOf(
+                InputMode.SingleFile, null, WiiuProbeFailure.NotDisc,
+            ),
+        )
+        assertTrue(
+            wiiuUnsupportedMarkOf(InputMode.WiiuFolder, null, null),
+        )
+        assertFalse(
+            wiiuUnsupportedMarkOf(
+                InputMode.SingleFile, null, WiiuProbeFailure.Engine,
+            ),
+        )
+        assertFalse(
+            wiiuUnsupportedMarkOf(
+                InputMode.SingleFile, null, WiiuProbeFailure.Corrupt,
+            ),
+        )
+        assertFalse(
+            wiiuUnsupportedMarkOf(
+                InputMode.WiiuFolder, null, WiiuProbeFailure.Engine,
+            ),
+        )
+        assertFalse(
+            wiiuUnsupportedMarkOf(
+                InputMode.WiiuFolder,
+                WiiuInfo(container = WiiuContainer.Folder, state = WiiuProbeState.Ready),
+                null,
+            ),
+        )
+    }
+
+    @Test
+    fun wiiuKeyIndependentSettlesSkipReprobe() {
+        val installed = WiiuInfo(
+            container = WiiuContainer.Folder, state = WiiuProbeState.Ready,
+        )
+        // A settled installed folder needs no keys.
+        assertTrue(
+            wiiuSettleKeyIndependent(
+                InputMode.WiiuFolder, installed, null, null,
+                WiiuFolderKind.Installed,
+            ),
+        )
+        // An installed folder still pending or failed: its kind
+        // is known and it needs no keys either way.
+        assertTrue(
+            wiiuSettleKeyIndependent(
+                InputMode.WiiuFolder, null, WiiuProbeFailure.Engine, null,
+                WiiuFolderKind.Installed,
+            ),
+        )
+        // Structural verdicts no key change can alter.
+        assertTrue(
+            wiiuSettleKeyIndependent(
+                InputMode.SingleFile, null, WiiuProbeFailure.NotDisc, null, null,
+            ),
+        )
+        assertTrue(
+            wiiuSettleKeyIndependent(
+                InputMode.WiiuFolder, null, WiiuProbeFailure.Corrupt, null,
+                WiiuFolderKind.Nus,
+            ),
+        )
+        // A folder that settled as no title.
+        assertTrue(
+            wiiuSettleKeyIndependent(
+                InputMode.WiiuFolder, null, null, "Not a Wii U title folder", null,
+            ),
+        )
+        // Key-dependent settles still re-probe: a disc awaiting
+        // keys, an engine failure, a NUS folder awaiting a title
+        // key, a pending probe with no settle yet.
+        val noKey = WiiuInfo(
+            container = WiiuContainer.Wud, state = WiiuProbeState.NoDiscKey,
+        )
+        assertFalse(
+            wiiuSettleKeyIndependent(
+                InputMode.SingleFile, noKey, null, null, null,
+            ),
+        )
+        assertFalse(
+            wiiuSettleKeyIndependent(
+                InputMode.SingleFile, null, WiiuProbeFailure.Engine, null, null,
+            ),
+        )
+        assertFalse(
+            wiiuSettleKeyIndependent(
+                InputMode.WiiuFolder, null, null, null, WiiuFolderKind.Nus,
+            ),
+        )
+        assertFalse(
+            wiiuSettleKeyIndependent(
+                InputMode.SingleFile, null, null, null, null,
+            ),
+        )
     }
 
     @Test
