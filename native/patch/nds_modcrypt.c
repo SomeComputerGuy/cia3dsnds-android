@@ -410,7 +410,16 @@ static int binary_digest_matches(int fd, const uint8_t *header,
  * (the stored form when use_stored, the decrypted form otherwise)
  * spans every byte of area. At most two binaries are checked, so the
  * union test is a short sweep: repeatedly extend the covered prefix
- * with any matching binary that starts at or before it. */
+ * with any matching binary that starts at or before it. The last
+ * bytes of an area need no binary of their own when they are the
+ * trailing padding of the final AES block: a modcrypt area size is
+ * the binary size rounded up to a multiple of 16 (GBATEK, "DSi
+ * Cartridge Header": usually min(4000h,ARM9iSize+Fh AND not Fh)), so
+ * a retail area can end up to 15 bytes past its binary, inside the
+ * block the binary's last bytes already vouched for. That padding
+ * counts as covered when the area size is a multiple of 16 and the
+ * covered prefix reaches into the final block; a whole extra block
+ * (16 or more uncovered bytes) or an interior gap still fails. */
 static int area_spanned(int use_stored, const struct NdsModcryptArea *area,
                         const uint32_t region_offs[2],
                         const uint32_t region_sizes[2],
@@ -429,7 +438,12 @@ static int area_spanned(int use_stored, const struct NdsModcryptArea *area,
         if (best == covered) break;
         covered = best;
     }
-    return covered >= end;
+    if (covered >= end) return 1;
+    /* end - covered < 16 means the covered prefix reaches into the
+     * area's final 16-byte block (and, area->size being a nonzero
+     * multiple of 16 here, at least one byte of that block is
+     * covered): the uncovered tail is that block's padding only. */
+    return area->size % 16 == 0 && end - covered < 16;
 }
 
 int nds_modcrypt_detect_state(int fd, const uint8_t *header,
@@ -550,13 +564,14 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
 
     /* Coverage is spanning, not overlap: an area is covered for a
      * form only when the binaries that matched that form together
-     * span every byte of it (areas may run past the binaries into
-     * data no digest vouches for), and a checked binary overlapping
-     * the area but matching neither form contests it -- its bytes in
-     * the overlap are neither the stored nor the decrypted form, so
-     * no other binary's match vouches for them. Either failure
-     * reports UNKNOWN rather than letting one binary's verdict ride
-     * over bytes it never vouched for. */
+     * span it (areas may run past the binaries into data no digest
+     * vouches for, beyond the final AES block's padding -- see
+     * area_spanned), and a checked binary overlapping the area but
+     * matching neither form contests it -- its bytes in the overlap
+     * are neither the stored nor the decrypted form, so no other
+     * binary's match vouches for them. Either failure reports
+     * UNKNOWN rather than letting one binary's verdict ride over
+     * bytes it never vouched for. */
     int all_stored = 1;
     int all_decrypted = 1;
     int contested = 0;

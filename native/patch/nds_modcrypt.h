@@ -75,12 +75,18 @@ enum NdsModcryptState {
  * and decrypted forms are then identical), or one whose digests
  * match neither form gives no evidence. A DECRYPTED or ENCRYPTED
  * verdict requires evidence covering every nonzero area: each such
- * area must be spanned byte for byte by the union of the binaries
- * whose digest matched that form, and no checked binary overlapping
- * it may have matched neither form (such an overlap contests the
- * area), so an area the matched binaries do not fully span reports
- * UNKNOWN rather than riding on another binary's verdict. progress,
- * when non-NULL, is called with a percentage 0..100 across the examined binaries
+ * area must be spanned by the union of the binaries whose digest
+ * matched that form, and no checked binary overlapping it may have
+ * matched neither form (such an overlap contests the area), so an
+ * area the matched binaries do not fully span reports UNKNOWN
+ * rather than riding on another binary's verdict. The one
+ * exception is the trailing padding of an area's final AES block:
+ * an area size is the binary size rounded up to a multiple of 16
+ * (GBATEK, "DSi Cartridge Header"), so when the area size is a
+ * multiple of 16 and the matched binaries reach into that final
+ * block, the fewer-than-16 bytes past their end count as covered
+ * even though no digest covers them. progress, when non-NULL, is
+ * called with a percentage 0..100 across the examined binaries
  * and may return nonzero to abort. Returns 0 with *state_out set
  * (UNKNOWN when the digests match neither form, or the evidence
  * does not cover every nonzero area), ECANCELED when progress
