@@ -130,18 +130,31 @@ private fun sessionSeekableZip(
     return session.cacheSeekableZip(uri, fresh)
 }
 
-// The total-entries field of file's end-of-central-directory
-// record (PK\x05\x06, uint16 at +10; the ZIP64 locator/record pair
-// when that field is the 0xFFFF sentinel), or null when no such
-// record can be read: the last-resort tail scan walks back from
-// EOF over the longest possible comment (22 + 65535 bytes) for the
-// signature whose record ends exactly at EOF. The count is the
-// one archiver-declared figure a reader can refuse on before
-// paying for the directory: ZipFile's constructor materializes
-// the whole central directory, so a crafted zip naming millions
-// of entries forces that allocation before any entry cap in the
-// scans (which walk the directory afterwards) can refuse
-// TooManyEntries. A count past Long.MAX_VALUE saturates there.
+// The entry count file's central directory physically holds, or
+// the total-entries field of its end-of-central-directory record
+// (PK\x05\x06, uint16 at +10; the ZIP64 locator/record pair when
+// that field is the 0xFFFF sentinel) when no physical walk can
+// settle it, or null when no such record can be read: the
+// last-resort tail scan walks back from EOF over the longest
+// possible comment (22 + 65535 bytes) for the signature whose
+// record ends exactly at EOF. The count is the figure a reader
+// can refuse on before paying for the directory: ZipFile's
+// constructor materializes the whole central directory from the
+// physical headers it finds there, so a crafted zip declaring
+// five entries over a directory physically holding millions
+// forces that allocation before any entry cap in the scans
+// (which walk the directory afterwards) can refuse
+// TooManyEntries. The declared total therefore stays only a
+// fast path (past the cap it refuses without walking); when it
+// is under the cap, the physical CEN headers between the
+// directory start and its end are counted (46-byte header plus
+// name/extra/comment lengths each) and that count stands
+// instead, past the cap included. A walk that cannot run clean
+// (no readable directory geometry, a signature mismatch, the
+// walk running past the directory size or the file) falls back
+// to the declared total: ZipFile's own constructor then fails
+// on the same damage and the caller streams instead. A count
+// past Long.MAX_VALUE saturates there.
 internal fun zipCentralDirectoryEntryCount(file: File): Long? {
     fun u16(bytes: ByteArray, at: Int): Int =
         (bytes[at].toInt() and 0xFF) or ((bytes[at + 1].toInt() and 0xFF) shl 8)
@@ -152,10 +165,92 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
         }
         return value
     }
+    fun u32(bytes: ByteArray, at: Int): Long {
+        var value = 0L
+        for (i in 3 downTo 0) {
+            value = (value shl 8) or (bytes[at + i].toInt() and 0xFF).toLong()
+        }
+        return value
+    }
     fun signatureAt(bytes: ByteArray, at: Int, third: Int, fourth: Int): Boolean =
         at + 3 < bytes.size &&
             bytes[at] == 0x50.toByte() && bytes[at + 1] == 0x4B.toByte() &&
             bytes[at + 2] == third.toByte() && bytes[at + 3] == fourth.toByte()
+    // The physical CEN headers in [cdStart, cdStart + cdSize):
+    // each is a 46-byte header (PK\x01\x02, name/extra/comment
+    // lengths at +28/+30/+32) followed by those variable bytes,
+    // walked through a small fill buffer so a directory of
+    // millions counts without materializing it -- the very
+    // allocation this count exists to refuse before ZipFile
+    // pays it. The count returns as soon as it passes
+    // MAX_ARCHIVE_ENTRIES (the caller refuses there; the exact
+    // total past it does not matter), and null when the walk
+    // cannot run clean: a signature mismatch, a header running
+    // past the directory size, or the file ending mid-directory.
+    fun physicalCentralDirectoryCount(
+        raf: RandomAccessFile,
+        cdStart: Long,
+        cdSize: Long,
+    ): Long? {
+        raf.seek(cdStart)
+        val buf = ByteArray(64 * 1024)
+        var bufLen = 0
+        var bufIdx = 0
+        fun nextByte(): Int {
+            if (bufIdx >= bufLen) {
+                bufLen = raf.read(buf)
+                bufIdx = 0
+                if (bufLen < 0) return -1
+            }
+            return buf[bufIdx++].toInt() and 0xFF
+        }
+        fun skipFully(bytes: Long): Boolean {
+            var remain = bytes
+            while (remain > 0) {
+                when {
+                    bufIdx < bufLen -> {
+                        val take = minOf(remain, (bufLen - bufIdx).toLong())
+                        bufIdx += take.toInt()
+                        remain -= take
+                    }
+                    remain >= buf.size -> {
+                        // Nothing buffered: jump the file pointer
+                        // past the window instead of reading to skip.
+                        raf.seek(raf.filePointer + remain)
+                        remain = 0
+                    }
+                    else -> {
+                        bufLen = raf.read(buf)
+                        bufIdx = 0
+                        if (bufLen < 0) return false
+                    }
+                }
+            }
+            return true
+        }
+        var consumed = 0L
+        var count = 0L
+        val header = ByteArray(46)
+        while (consumed < cdSize) {
+            for (i in header.indices) {
+                val b = nextByte()
+                if (b < 0) return null
+                header[i] = b.toByte()
+            }
+            if (!(header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() &&
+                    header[2] == 0x01.toByte() && header[3] == 0x02.toByte())
+            ) {
+                return null
+            }
+            val entryBytes = 46L + u16(header, 28) + u16(header, 30) + u16(header, 32)
+            consumed += entryBytes
+            if (consumed > cdSize) return null
+            count += 1
+            if (count > MAX_ARCHIVE_ENTRIES) return count
+            if (!skipFully(entryBytes - 46)) return null
+        }
+        return if (consumed == cdSize) count else null
+    }
     return try {
         RandomAccessFile(file, "r").use { raf ->
             val length = raf.length()
@@ -181,14 +276,22 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
                 if (eocd < 0) {
                     null
                 } else {
+                    val eocdAbs = start + eocd
+                    var declaredTotal: Long? = null
+                    var cdSize = u32(tail, eocd + 12)
+                    var cdOffset = u32(tail, eocd + 16)
+                    var cdEnd = eocdAbs
                     val total = u16(tail, eocd + 10)
-                    if (total != 0xFFFF) {
-                        total.toLong()
+                    val zip64 = total == 0xFFFF || cdSize == 0xFFFFFFFFL ||
+                        cdOffset == 0xFFFFFFFFL
+                    if (!zip64) {
+                        declaredTotal = total.toLong()
                     } else {
                         // ZIP64: the locator (20 bytes) sits right
                         // before the end record and points at the
-                        // ZIP64 end record (total entries uint64
-                        // at +32), which can sit before the tail
+                        // ZIP64 end record (total entries, directory
+                        // size and directory offset uint64 at
+                        // +32/+40/+48), which can sit before the tail
                         // window -- read it by seek, not from tail.
                         // The locator itself can sit before the
                         // window too (a comment past ~64 KiB pushes
@@ -217,27 +320,71 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
                                 }
                             }
                         }
-                        if (recordOffset == null) {
-                            null
-                        } else {
-                            if (recordOffset > Long.MAX_VALUE.toULong()) {
-                                null
-                            } else {
-                                raf.seek(recordOffset.toLong())
-                                val record = ByteArray(56)
-                                raf.readFully(record)
-                                if (!signatureAt(record, 0, 0x06, 0x06)) {
-                                    null
-                                } else {
-                                    val zip64Total = u64(record, 32)
+                        if (recordOffset != null &&
+                            recordOffset <= Long.MAX_VALUE.toULong()
+                        ) {
+                            raf.seek(recordOffset.toLong())
+                            val record = ByteArray(56)
+                            raf.readFully(record)
+                            if (signatureAt(record, 0, 0x06, 0x06)) {
+                                val zip64Total = u64(record, 32)
+                                declaredTotal =
                                     if (zip64Total > Long.MAX_VALUE.toULong()) {
                                         Long.MAX_VALUE
                                     } else {
                                         zip64Total.toLong()
                                     }
+                                val size64 = u64(record, 40)
+                                val offset64 = u64(record, 48)
+                                if (size64 <= Long.MAX_VALUE.toULong() &&
+                                    offset64 <= Long.MAX_VALUE.toULong()
+                                ) {
+                                    cdSize = size64.toLong()
+                                    cdOffset = offset64.toLong()
+                                    cdEnd = recordOffset.toLong()
+                                } else {
+                                    // Directory geometry past a
+                                    // long: no walk can anchor on it.
+                                    cdSize = -1L
                                 }
                             }
                         }
+                    }
+                    // The declared total holds only until the
+                    // physical directory can be walked: past the
+                    // cap it refuses as-is (the fast path), under
+                    // it the CEN headers actually present are
+                    // counted, so a directory declaring few
+                    // entries cannot materialize millions in
+                    // ZipFile's constructor. The walk anchors
+                    // where ZipFile reads the directory: ending
+                    // at the ZIP64 end record when there is one,
+                    // else at the end record, with the declared
+                    // offset as the fallback anchor (a prepended
+                    // stub shifts the first). A directory that
+                    // cannot fit the file, or a walk that cannot
+                    // run clean from either anchor, leaves the
+                    // declared total standing.
+                    if (declaredTotal != null &&
+                        declaredTotal > MAX_ARCHIVE_ENTRIES
+                    ) {
+                        declaredTotal
+                    } else if (cdSize <= 0L || cdSize > length) {
+                        declaredTotal
+                    } else {
+                        val starts = listOf(cdEnd - cdSize, cdOffset).distinct()
+                            .filter { it >= 0 && it <= length - cdSize }
+                        var physical: Long? = null
+                        for (cdStart in starts) {
+                            val walked = physicalCentralDirectoryCount(
+                                raf, cdStart, cdSize,
+                            )
+                            if (walked != null) {
+                                physical = walked
+                                break
+                            }
+                        }
+                        physical ?: declaredTotal
                     }
                 }
             }
@@ -256,13 +403,17 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
 // entries before it. This is
 // the one ZipFile-open path both the staged and seekable production
 // opens (and the unit tests) go through. Before the constructor
-// materializes the whole central directory, the end record's
-// declared total is refused past MAX_ARCHIVE_ENTRIES (the scans'
-// own cap): a crafted directory naming millions of entries would
-// otherwise allocate it all before TooManyEntries could refuse.
+// materializes the whole central directory, the entry count the
+// end record settles (declared total as the fast path, the
+// physical CEN walk past it -- see
+// zipCentralDirectoryEntryCount) is refused past
+// MAX_ARCHIVE_ENTRIES (the scans' own cap): a crafted directory
+// physically holding millions of entries, whatever its declared
+// total says, would otherwise allocate it all before
+// TooManyEntries could refuse.
 internal fun openZipFileOrRefuse(file: File): ZipFile? {
-    val declared = zipCentralDirectoryEntryCount(file)
-    if (declared != null && declared > MAX_ARCHIVE_ENTRIES) {
+    val entryCount = zipCentralDirectoryEntryCount(file)
+    if (entryCount != null && entryCount > MAX_ARCHIVE_ENTRIES) {
         throw ZipScanRefusal(ArchiveRefusal.TooManyEntries)
     }
     return try {
