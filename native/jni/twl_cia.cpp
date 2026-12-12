@@ -81,11 +81,11 @@ int twl_cia_extract_srl(const std::string &cia_path,
     }
     sink.emitBlock(captured);
     sink.emit("twl: [ctrtool --contents exit=" + std::to_string(rc) + "]");
+    if (cancelled_now()) return 13;
     if (rc != 0) {
         sink.emit("ERR: ctrtool could not extract the title from this DSiWare CIA.");
         return 24;
     }
-    if (cancelled_now()) return 13;
 
     /* ctrtool writes "<prefix>.<index:04x>.<content id:08x>" files next
      * to the prefix. A TWL CIA carries one content (the SRL at index
