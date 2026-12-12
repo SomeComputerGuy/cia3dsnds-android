@@ -69,6 +69,11 @@ data class KeyMatch(
 
 data class AddResult(val added: Int, val alreadyStored: Int)
 
+// One parsed key with the source it was imported from, for batches
+// spanning several picked files. The parsed key holds a secret; its
+// toString() already prints only a prefix of it.
+data class SourcedKey(val parsed: ParsedKey, val source: String)
+
 data class ConsoleFileInfo(val size: Int, val importedAt: Long)
 
 sealed interface ConsoleImportResult {
@@ -172,6 +177,12 @@ class WiiuKeyStore internal constructor(
     // label, so the row is identifiable in the key browser). The
     // whole batch is one file write and one revision bump.
     suspend fun add(parsed: List<ParsedKey>, source: String): AddResult =
+        addAll(parsed.map { SourcedKey(it, source) })
+
+    // add() for a batch spanning several picked files, each key
+    // keeping its own file as its source: still one file write and
+    // one revision bump for the whole import.
+    suspend fun addAll(items: List<SourcedKey>): AddResult =
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 val rows = keysLocked().toMutableList()
@@ -182,7 +193,8 @@ class WiiuKeyStore internal constructor(
                 var added = 0
                 var alreadyStored = 0
                 var changed = false
-                for (candidate in parsed) {
+                for (item in items) {
+                    val candidate = item.parsed
                     val hex = candidate.key.lowercase()
                     val index = indexByKey[hex]
                     if (index != null) {
@@ -210,7 +222,7 @@ class WiiuKeyStore internal constructor(
                         rows += WiiuKey(
                             key = hex,
                             label = candidate.label.ifEmpty { candidate.productCode.orEmpty() },
-                            source = source,
+                            source = item.source,
                             addedAt = System.currentTimeMillis(),
                             titleId = candidate.titleId?.lowercase(),
                             productCode = candidate.productCode,
@@ -393,6 +405,25 @@ class WiiuKeyStore internal constructor(
                 origins += KeyOrigin.Db(entry.key)
             }
             KeyCandidates(keys, titleIds.toLongArray(), origins)
+        }
+    }
+
+    // The Wii U common key for unwrapping tickets: otp.bin's when
+    // stored, else the first database row a probe recorded as the
+    // common key. Handed out as a copy (the cached bytes stay the
+    // store's); the caller wipes it after use. Null when neither
+    // source has one.
+    suspend fun commonKey(): ByteArray? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val rows = keysLocked()
+            otpCommonKeyLocked()?.let { return@withLock it.copyOf() }
+            val decodedByKey = cachedDecoded.orEmpty().associateBy { it.key }
+            for (row in rows) {
+                if (row.role == KeyRole.Common) {
+                    decodedByKey[row.key]?.let { return@withLock it.bytes.copyOf() }
+                }
+            }
+            null
         }
     }
 

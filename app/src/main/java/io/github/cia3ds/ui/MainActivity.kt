@@ -64,10 +64,16 @@ import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.wiiu.ConsoleFile
 import io.github.cia3ds.wiiu.ConsoleImportResult
 import io.github.cia3ds.wiiu.ParseResult
+import io.github.cia3ds.wiiu.SourcedKey
 import io.github.cia3ds.wiiu.StreamTooLargeException
 import io.github.cia3ds.wiiu.UrlAuth
+import io.github.cia3ds.wiiu.VaultImportError
+import io.github.cia3ds.wiiu.VaultImportException
+import io.github.cia3ds.wiiu.VaultKind
+import io.github.cia3ds.wiiu.VaultParseResult
 import io.github.cia3ds.wiiu.WiiuKeyParser
 import io.github.cia3ds.wiiu.WiiuKeyStore
+import io.github.cia3ds.wiiu.WiiuVaultParser
 import io.github.cia3ds.wiiu.downloadKeyText
 import io.github.cia3ds.wiiu.readBytesCapped
 import kotlinx.coroutines.CancellationException
@@ -77,6 +83,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.PushbackInputStream
 
 val LocalIncomingUri = compositionLocalOf<MutableState<Uri?>> {
     error("LocalIncomingUri not provided")
@@ -249,33 +256,79 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun importKeyFile(uri: Uri) {
+    // Every picked file is read and parsed before anything is
+    // stored: a file past a vault cap, a damaged archive, an
+    // otp.bin lookalike or a read failure stops the whole batch
+    // with nothing stored, so a multi-select never lands half of
+    // itself. The common key a ticket needs is fetched once as a
+    // copy and wiped when the batch is read.
+    fun importKeyFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         viewModelScope.launch {
-            val read = withContext(Dispatchers.IO) { readKeyFile(appContext, uri) }
-            val bytes = read.bytes
-            when {
-                read.tooLarge -> showMessage(
+            val commonKey = try {
+                withContext(Dispatchers.IO) { store.commonKey() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showMessage(appContext.getString(R.string.wiiu_store_failed), isError = true)
+                return@launch
+            }
+            val read = try {
+                withContext(Dispatchers.IO) {
+                    readKeyFiles(appContext, uris, commonKey)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                KeyFilesRead.ReadFailed
+            } finally {
+                commonKey?.fill(0)
+            }
+            when (read) {
+                is KeyFilesRead.Success -> {
+                    val result = try {
+                        store.addAll(read.items)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        showMessage(
+                            appContext.getString(R.string.wiiu_store_failed),
+                            isError = true,
+                        )
+                        return@launch
+                    }
+                    showMessage(
+                        formatAddResult(
+                            appContext,
+                            added = result.added,
+                            alreadyStored = result.alreadyStored,
+                            ignoredLines = read.ignoredLines,
+                            ignoredEntries = read.ignoredEntries,
+                            skippedPersonalized = read.skippedPersonalized,
+                            skippedNeedsCommonKey = read.skippedNeedsCommonKey,
+                        ),
+                    )
+                }
+                KeyFilesRead.TextTooLarge -> showMessage(
                     appContext.getString(R.string.wiiu_key_file_too_large),
                     isError = true,
                 )
-                bytes == null -> showMessage(
+                KeyFilesRead.TooLarge -> showMessage(
+                    appContext.getString(R.string.wiiu_import_too_large),
+                    isError = true,
+                )
+                KeyFilesRead.Corrupt -> showMessage(
+                    appContext.getString(R.string.wiiu_vault_unreadable),
+                    isError = true,
+                )
+                KeyFilesRead.LooksLikeOtp -> showMessage(
+                    appContext.getString(R.string.wiiu_looks_like_otp),
+                    isError = true,
+                )
+                KeyFilesRead.ReadFailed -> showMessage(
                     appContext.getString(R.string.wiiu_key_file_read_failed),
                     isError = true,
                 )
-                else -> {
-                    val name = withContext(Dispatchers.IO) { displayName(appContext, uri) }
-                    val parsed = withContext(Dispatchers.IO) {
-                        WiiuKeyParser.parseFile(bytes, name)
-                    }
-                    if (parsed.looksLikeOtp) {
-                        showMessage(
-                            appContext.getString(R.string.wiiu_looks_like_otp),
-                            isError = true,
-                        )
-                    } else {
-                        addParsedKeys(parsed, name)
-                    }
-                }
             }
         }
     }
@@ -404,19 +457,26 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
             showMessage(appContext.getString(R.string.wiiu_store_failed), isError = true)
             return
         }
-        showMessage(formatAddResult(appContext, parsed, result.added, result.alreadyStored))
+        showMessage(
+            formatAddResult(
+                appContext,
+                added = result.added,
+                alreadyStored = result.alreadyStored,
+                ignoredLines = parsed.ignoredLines,
+            ),
+        )
     }
 }
 
 private fun formatAddResult(
     ctx: Context,
-    parsed: ParseResult,
     added: Int,
     alreadyStored: Int,
+    ignoredLines: Int = 0,
+    ignoredEntries: Int = 0,
+    skippedPersonalized: Int = 0,
+    skippedNeedsCommonKey: Int = 0,
 ): String {
-    if (added == 0 && alreadyStored == 0 && parsed.ignoredLines == 0) {
-        return ctx.getString(R.string.wiiu_no_keys_found)
-    }
     val parts = ArrayList<String>()
     if (added > 0) {
         parts += ctx.resources.getQuantityString(R.plurals.wiiu_result_added, added, added)
@@ -424,35 +484,178 @@ private fun formatAddResult(
     if (alreadyStored > 0) {
         parts += ctx.resources.getQuantityString(R.plurals.wiiu_result_stored, alreadyStored, alreadyStored)
     }
-    if (parsed.ignoredLines > 0) {
+    if (ignoredLines > 0) {
         parts += ctx.resources.getQuantityString(
             R.plurals.wiiu_result_ignored,
-            parsed.ignoredLines,
-            parsed.ignoredLines,
+            ignoredLines,
+            ignoredLines,
         )
+    }
+    if (ignoredEntries > 0) {
+        parts += ctx.resources.getQuantityString(
+            R.plurals.wiiu_result_ignored_entries,
+            ignoredEntries,
+            ignoredEntries,
+        )
+    }
+    if (skippedPersonalized > 0) {
+        parts += ctx.resources.getQuantityString(
+            R.plurals.wiiu_result_skipped_personalized,
+            skippedPersonalized,
+            skippedPersonalized,
+        )
+    }
+    if (skippedNeedsCommonKey > 0) {
+        parts += ctx.resources.getQuantityString(
+            R.plurals.wiiu_result_skipped_needs_common,
+            skippedNeedsCommonKey,
+            skippedNeedsCommonKey,
+        )
+    }
+    if (parts.isEmpty()) {
+        return ctx.getString(R.string.wiiu_no_keys_found)
     }
     return parts.joinToString(", ")
 }
 
-private data class KeyFileRead(val bytes: ByteArray?, val tooLarge: Boolean)
+private sealed interface KeyFilesRead {
+    data class Success(
+        val items: List<SourcedKey>,
+        val ignoredLines: Int,
+        val ignoredEntries: Int,
+        val skippedPersonalized: Int,
+        val skippedNeedsCommonKey: Int,
+    ) : KeyFilesRead
+
+    // A text key file past the 1 MiB cap (its own long-standing
+    // message), and a vault source past one of its caps.
+    data object TextTooLarge : KeyFilesRead
+    data object TooLarge : KeyFilesRead
+    data object Corrupt : KeyFilesRead
+    data object LooksLikeOtp : KeyFilesRead
+    data object ReadFailed : KeyFilesRead
+}
 
 private const val MAX_KEY_FILE_BYTES = 1024 * 1024
 
-private fun readKeyFile(ctx: Context, uri: Uri): KeyFileRead {
-    try {
-        val input = ctx.contentResolver.openInputStream(uri) ?: return KeyFileRead(null, false)
-        input.use { stream ->
-            return try {
-                KeyFileRead(stream.readBytesCapped(MAX_KEY_FILE_BYTES), tooLarge = false)
-            } catch (e: StreamTooLargeException) {
-                KeyFileRead(null, tooLarge = true)
-            }
-        }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        return KeyFileRead(null, tooLarge = false)
+// Reads every picked file by content: the first 512 bytes of each
+// are peeked and pushed back, then the file is treated as a vault
+// package (gzip or plain tar), a loose json, one ticket, or -
+// anything else - exactly as before (text keys under the 1 MiB cap,
+// a 16-byte binary key, the otp.bin lookalike). Vault results merge
+// into the same batch; the first failure ends the read and the
+// caller stores nothing.
+private fun readKeyFiles(
+    ctx: Context,
+    uris: List<Uri>,
+    commonKey: ByteArray?,
+): KeyFilesRead {
+    val items = ArrayList<SourcedKey>()
+    var ignoredLines = 0
+    var ignoredEntries = 0
+    var skippedPersonalized = 0
+    var skippedNeedsCommonKey = 0
+
+    fun merge(result: VaultParseResult, source: String) {
+        result.keys.mapTo(items) { SourcedKey(it, source) }
+        ignoredEntries += result.ignoredEntries
+        skippedPersonalized += result.skippedPersonalized
+        skippedNeedsCommonKey += result.skippedNeedsCommonKey
     }
+
+    for (uri in uris) {
+        val name = displayName(ctx, uri)
+        val raw = try {
+            ctx.contentResolver.openInputStream(uri)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return KeyFilesRead.ReadFailed
+        } ?: return KeyFilesRead.ReadFailed
+        val failure = raw.use { stream ->
+            val peek = PushbackInputStream(stream, 512)
+            val header = ByteArray(512)
+            var read = 0
+            try {
+                while (read < header.size) {
+                    val n = peek.read(header, read, header.size - read)
+                    if (n < 0) break
+                    read += n
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return@use KeyFilesRead.ReadFailed
+            }
+            peek.unread(header, 0, read)
+            try {
+                when (WiiuVaultParser.sniff(header, read)) {
+                    VaultKind.GzipTar ->
+                        merge(WiiuVaultParser.parseArchive(peek, gzipped = true, commonKey), name)
+                    VaultKind.Tar ->
+                        merge(WiiuVaultParser.parseArchive(peek, gzipped = false, commonKey), name)
+                    VaultKind.Json -> {
+                        val bytes = try {
+                            peek.readBytesCapped(WiiuVaultParser.MAX_JSON_BYTES)
+                        } catch (e: StreamTooLargeException) {
+                            return@use KeyFilesRead.TooLarge
+                        }
+                        try {
+                            merge(
+                                WiiuVaultParser.parseJson(bytes.toString(Charsets.UTF_8)),
+                                name,
+                            )
+                        } finally {
+                            bytes.fill(0)
+                        }
+                    }
+                    VaultKind.Ticket -> {
+                        val bytes = try {
+                            peek.readBytesCapped(WiiuVaultParser.MAX_TICKET_BYTES)
+                        } catch (e: StreamTooLargeException) {
+                            return@use KeyFilesRead.TooLarge
+                        }
+                        try {
+                            merge(WiiuVaultParser.parseTicket(bytes, commonKey), name)
+                        } finally {
+                            bytes.fill(0)
+                        }
+                    }
+                    null -> {
+                        val bytes = try {
+                            peek.readBytesCapped(MAX_KEY_FILE_BYTES)
+                        } catch (e: StreamTooLargeException) {
+                            return@use KeyFilesRead.TextTooLarge
+                        }
+                        val parsed = WiiuKeyParser.parseFile(bytes, name)
+                        if (parsed.looksLikeOtp) {
+                            return@use KeyFilesRead.LooksLikeOtp
+                        }
+                        ignoredLines += parsed.ignoredLines
+                        parsed.keys.mapTo(items) { SourcedKey(it, name) }
+                    }
+                }
+            } catch (e: VaultImportException) {
+                return@use when (e.error) {
+                    VaultImportError.TooLarge -> KeyFilesRead.TooLarge
+                    VaultImportError.Corrupt -> KeyFilesRead.Corrupt
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return@use KeyFilesRead.ReadFailed
+            }
+            null
+        }
+        if (failure != null) return failure
+    }
+    return KeyFilesRead.Success(
+        items = items,
+        ignoredLines = ignoredLines,
+        ignoredEntries = ignoredEntries,
+        skippedPersonalized = skippedPersonalized,
+        skippedNeedsCommonKey = skippedNeedsCommonKey,
+    )
 }
 
 private fun displayName(ctx: Context, uri: Uri): String {
