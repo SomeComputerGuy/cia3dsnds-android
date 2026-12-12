@@ -37,6 +37,10 @@ u64 u64GetRand(void);
 //Char IO
 bool AssertFile(char *filename);
 u64 GetFileSize64(char *filename);
+/* cia3ds: true when both paths exist and name the same file (device
+ * and inode), used to refuse a streaming build whose output aliases
+ * one of its content inputs. */
+bool SameFile(const char *a, const char *b);
 int makedir(const char* dir);
 int TruncateFile64(char *filename, u64 filelen);
 
