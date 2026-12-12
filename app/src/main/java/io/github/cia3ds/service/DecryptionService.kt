@@ -1720,7 +1720,8 @@ class DecryptionService : Service() {
         val packTmpRoot = cacheDir.resolve("cia3ds-pack-tmp").apply { mkdirs() }
         // Sweep both temp dirs: everything present is stale here
         // (startPackJob's guards mean no job is active, and
-        // pick-time temps delete themselves in their own finally),
+        // pick-time temps delete themselves in their own finally
+        // -- a live one is registered and spared below),
         // except this job's own staged archive copies (the parts'
         // sessions above, closed in the finally below): the sweep
         // spares a job's live stage exactly as the batch job's does.
@@ -1729,6 +1730,11 @@ class DecryptionService : Service() {
             jobSessions.flatMap { it.stagedFiles() }.toSet(),
         )
         packTmpRoot.listFiles()?.forEach { file ->
+            // A live pick's staged head temp (registered in
+            // LivePackPickTemps) is spared: this job starting on
+            // one tab must not sweep the head a pick resolving on
+            // the other tab is still previewing from it.
+            if (file.absoluteFile in LivePackPickTemps.liveFiles()) return@forEach
             // Checked, like the archive sweep beside it: a refused
             // delete strands the stale pack temp silently otherwise.
             if (runCatching { file.delete() }.getOrDefault(false) != true) {
@@ -2637,7 +2643,9 @@ class DecryptionService : Service() {
                                     // placeholder, and let the
                                     // append write the real header
                                     // there instead.
-                                    totalWeight -= decryptSlice
+                                    totalWeight = saturatingAdd(
+                                        totalWeight, -decryptSlice,
+                                    )
                                     lastPercent = -1
                                     val rewound = runCatching {
                                         bundleFdSeekTo(outPfd, headerOffset)
@@ -2792,7 +2800,9 @@ class DecryptionService : Service() {
                                     // delta shape, so neither numerator
                                     // nor denominator carries the phantom
                                     // slice into the write phase.
-                                    totalWeight -= decryptSlice
+                                    totalWeight = saturatingAdd(
+                                        totalWeight, -decryptSlice,
+                                    )
                                     lastPercent = -1
                                     // Already decrypted and the format
                                     // asked for is its own: stream the
@@ -2823,6 +2833,13 @@ class DecryptionService : Service() {
                         }
                     } else {
                         if (!stageIfUnknownSize()) return
+                        // Recheck at the resolved size before the
+                        // append writes it, like the decrypt
+                        // branch's pre-write recheck: an unknown-size
+                        // part charged 0 at preflight must refuse
+                        // cleanly here instead of filling the
+                        // destination mid-entry.
+                        if (!recheckRemainingSpace(resolvedSize)) return
                         if (!appendEntry(
                                 resolvedPartSource(),
                                 part.entryName,

@@ -702,11 +702,20 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 // Close the tracked stream on cancellation: the
                 // read loop below has no poll of its own, so a
                 // stalled SAF pipe would wedge it past Stop. The
+                // close hangs off a bare child job of this
+                // coroutine's job, never the job itself: a
+                // completion handler on the job itself fires only
+                // once that job completes -- after the blocked
+                // read it is meant to break -- while the child is
+                // cancelled (and completes) the moment its parent
+                // is, which is what breaks the read. The
                 // IOException the close breaks the read with is
                 // re-checked in the catch below, so a cancel
                 // still surfaces as CancellationException.
-                val cancelClose = currentCoroutineContext()[Job]
-                    ?.invokeOnCompletion { runCatching { ins.close() } }
+                val cancelJob = currentCoroutineContext()[Job]?.let { Job(it) }
+                val cancelClose = cancelJob?.invokeOnCompletion {
+                    runCatching { ins.close() }
+                }
                 try {
                     ins.use { ins ->
                         while (read < prefix.size) {
@@ -717,6 +726,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     }
                 } finally {
                     cancelClose?.dispose()
+                    cancelJob?.cancel()
                 }
                 read == prefix.size && nativeIsBundlePrefix(prefix)
             } catch (t: CancellationException) {

@@ -175,12 +175,13 @@ inline bool bundle_valid_entry_name(const std::string &name) {
 }
 
 inline bool bundle_write_zero_pad(int out_fd, uint64_t pad,
-                                  CopyOutcome &out) {
+                                  CopyOutcome &out,
+                                  const CopyOptions &opts) {
     static const uint8_t zeros[512] = {};
     while (pad > 0) {
         size_t chunk = (size_t)std::min<uint64_t>(pad, sizeof(zeros));
         if (!copy_file_detail::write_all(out_fd, (const char *)zeros,
-                                         chunk, out)) {
+                                         chunk, out, opts)) {
             return false;
         }
         pad -= chunk;
@@ -208,11 +209,12 @@ inline bool bundle_cancelled_now(const CopyOptions &opts,
 /* The zero pad after an entry of `size` data bytes (false only on an
  * overflowing size or a write failure). */
 inline bool bundle_write_entry_pad(int out_fd, uint64_t size,
-                                   CopyOutcome &out) {
+                                   CopyOutcome &out,
+                                   const CopyOptions &opts) {
     uint64_t padded = 0;
     if (!bundle_roundup512_checked(size, padded)) return false;
     uint64_t pad = padded - size;
-    return pad == 0 || bundle_write_zero_pad(out_fd, pad, out);
+    return pad == 0 || bundle_write_zero_pad(out_fd, pad, out, opts);
 }
 
 /* One entry from memory (the metadata entry): header, data, zero
@@ -226,16 +228,16 @@ inline bool bundle_write_memory_entry(int out_fd, const std::string &name,
     uint8_t hdr[512];
     if (!bundle_build_header(name, size, hdr)) return false;
     if (!copy_file_detail::write_all(out_fd, (const char *)hdr, 512,
-                                     out)) {
+                                     out, opts)) {
         return false;
     }
     bundle_post_progress(opts, out);
     if (size > 0
         && !copy_file_detail::write_all(out_fd, (const char *)data,
-                                        (size_t)size, out)) {
+                                        (size_t)size, out, opts)) {
         return false;
     }
-    if (!bundle_write_entry_pad(out_fd, size, out)) return false;
+    if (!bundle_write_entry_pad(out_fd, size, out, opts)) return false;
     bundle_post_progress(opts, out);
     return true;
 }
@@ -252,7 +254,7 @@ inline bool bundle_write_fd_entry(int out_fd, int in_fd,
     uint8_t hdr[512];
     if (!bundle_build_header(name, size, hdr)) return false;
     if (!copy_file_detail::write_all(out_fd, (const char *)hdr, 512,
-                                     out)) {
+                                     out, opts)) {
         return false;
     }
     bundle_post_progress(opts, out);
@@ -262,7 +264,7 @@ inline bool bundle_write_fd_entry(int out_fd, int in_fd,
         return false;
     }
     bundle_post_progress(opts, out);
-    if (!bundle_write_entry_pad(out_fd, size, out)) return false;
+    if (!bundle_write_entry_pad(out_fd, size, out, opts)) return false;
     bundle_post_progress(opts, out);
     return true;
 }
@@ -511,7 +513,9 @@ struct BundleWriteEntry {
  * each entry streamed from its fd with copy_loop (which fails
  * unless exactly `size` bytes arrive -- a 0-byte entry writes no
  * data), the zero padding, and two zero end blocks. Cancel is
- * polled between chunks by copy_loop and between entries here.
+ * polled inside every write (header, data, pad, finish -- the
+ * pipe-backed ones through copy_file.h's poll slices) and between
+ * entries here.
  * out.total must be preset to bundle_archive_size(sizes,
  * metadata_size); out.copied accumulates header+data+pad bytes so
  * progress is exact. opts.flush is the caller's business (the JNI
@@ -571,7 +575,7 @@ inline int bundle_write_fd(int out_fd, const uint8_t *metadata,
     }
     static const uint8_t zeros[1024] = {};
     if (!copy_file_detail::write_all(out_fd, (const char *)zeros,
-                                     sizeof(zeros), out)) {
+                                     sizeof(zeros), out, opts)) {
         return fail_copy();
     }
     bundle_detail::bundle_post_progress(opts, out);
@@ -655,7 +659,7 @@ inline int bundle_write_placeholder_header(int out_fd, CopyOutcome &out,
     if (bundle_detail::bundle_cancelled_now(opts, out)) {
         return BUNDLE_CANCELLED;
     }
-    if (!bundle_detail::bundle_write_zero_pad(out_fd, 512, out)) {
+    if (!bundle_detail::bundle_write_zero_pad(out_fd, 512, out, opts)) {
         return out.cancelled ? BUNDLE_CANCELLED : BUNDLE_IO_ERROR;
     }
     return BUNDLE_OK;
@@ -704,7 +708,7 @@ inline int bundle_write_entry_pad_fd(int out_fd, uint64_t size,
     if (bundle_detail::bundle_cancelled_now(opts, out)) {
         return BUNDLE_CANCELLED;
     }
-    if (!bundle_detail::bundle_write_entry_pad(out_fd, size, out)) {
+    if (!bundle_detail::bundle_write_entry_pad(out_fd, size, out, opts)) {
         return out.cancelled ? BUNDLE_CANCELLED : BUNDLE_IO_ERROR;
     }
     bundle_detail::bundle_post_progress(opts, out);
@@ -720,7 +724,7 @@ inline int bundle_finish_fd(int out_fd, CopyOutcome &out,
     }
     static const uint8_t zeros[1024] = {};
     if (!copy_file_detail::write_all(out_fd, (const char *)zeros,
-                                     sizeof(zeros), out)) {
+                                     sizeof(zeros), out, opts)) {
         return out.cancelled ? BUNDLE_CANCELLED : BUNDLE_IO_ERROR;
     }
     bundle_detail::bundle_post_progress(opts, out);
