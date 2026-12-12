@@ -119,6 +119,7 @@ import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.isWiiuImageName
+import io.github.cia3ds.util.isWiiuProbeInput
 import io.github.cia3ds.util.multiPickSplit
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.scanSettledZip
@@ -144,6 +145,44 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 
 enum class InputMode { None, SingleFile, Zip, MultiPick, WiiuFolder }
+
+// Why a Wii U probe settled without an info the card can show:
+// the engine or provider could not read the input (Engine), the
+// probe settled the disc but its structure failed (Corrupt), or
+// the input is not a Wii U image at all (NotDisc). The card and
+// the pill name each in one short line; the probe's detail stays
+// in the log.
+enum class WiiuProbeFailure { Engine, Corrupt, NotDisc }
+
+// The failure a settled probe info carries, or null when it
+// settled a usable disc or folder.
+internal fun wiiuProbeFailureFor(info: WiiuInfo): WiiuProbeFailure? = when {
+    !info.isWiiu -> WiiuProbeFailure.NotDisc
+    info.state == WiiuProbeState.Corrupt -> WiiuProbeFailure.Corrupt
+    else -> null
+}
+
+// A fingerprint of the candidate keys/title IDs a probe ran with:
+// a key-store revision bump that leaves this unchanged (the
+// probe's own match recording, a label-only edit) cannot change
+// a probe outcome, so the revision watch skips its re-probe; one
+// that changes it (a key added, deleted or re-titled) re-probes.
+// Pure over the candidate lists, so it is unit-tested; never
+// logged (the lists hold key material).
+internal fun wiiuCandidatesFingerprint(dbKeys: List<String>, titleIds: LongArray): Long {
+    var hash = 1469598103934665603L
+    fun mix(value: Long) {
+        hash = hash xor value
+        hash *= 1099511628211L
+    }
+    mix(dbKeys.size.toLong())
+    dbKeys.forEach { key ->
+        key.forEach { mix(it.code.toLong()) }
+        mix(0L)
+    }
+    titleIds.forEach { mix(it) }
+    return hash
+}
 
 // One file a multi-pick did not take as a batch item, listed as
 // skipped in the tile's file list: a .zip (never expanded inside a
@@ -204,13 +243,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var wiiuFormat by mutableStateOf(WiiuOp.Wua)
     // The settled Wii U probe for the current single file (a .wud/
     // .wux pick): null until a probe settles one, and again when a
-    // probe fails, finds no Wii U image, or reports the disc corrupt
-    // -- those land in wiiuProbeFailed and show the same unsettled/
-    // failed treatment as a failed NDS sniff (verdict stays Unknown,
-    // the retry re-probes). Never carries key material: indices into
-    // the key store's candidates only.
+    // probe fails (see wiiuProbeFailure -- those show the same
+    // unsettled/failed treatment as a failed NDS sniff: verdict
+    // stays Unknown, the retry re-probes). Never carries key
+    // material: indices into the key store's candidates only.
     var wiiuInfo by mutableStateOf<WiiuInfo?>(null)
-    var wiiuProbeFailed by mutableStateOf(false)
+    var wiiuProbeFailure by mutableStateOf<WiiuProbeFailure?>(null)
+    // The settled probe's disc icon, decoded off the main thread
+    // when the probe settled (see probeWiiuAndApply): the card
+    // shows it as-is and never decodes in composition.
+    var wiiuIcon by mutableStateOf<Bitmap?>(null)
     // "Still no matching key" after a tap on the greyed Wii U run
     // button re-probed without a match (see onWiiuBlockedTap).
     var wiiuKeyFeedback by mutableStateOf<String?>(null)
@@ -241,12 +283,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     private var wiiuProbeJob: Job? = null
     private var wiiuProbePending = false
     private var wiiuSettledCallback: ((WiiuInfo?) -> Unit)? = null
-    // The key-store revision the current probe's own match recording
-    // is expected to produce (set just before recording, cleared
-    // when the recording bumped nothing): the revision watch ignores
-    // exactly that bump, so a probe never re-probes itself for
-    // publishing its own matches.
-    private var wiiuOwnRecordRevision = -1L
+    // The fingerprint of the candidates the latest probe ran with
+    // (see wiiuCandidatesFingerprint): the revision watch
+    // re-probes only when a store change actually moved it, which
+    // is what tells the probe's own match recording (same keys,
+    // same title IDs) apart from a genuine key change without
+    // predicting the revision the recording will produce.
+    private var probedCandidatesHash: Long? = null
     // The 3DS format the current/last job was launched with:
     // completion rendering (the format-fallback warning) reads
     // this, never the live chip above. The launched NDS format
@@ -344,9 +387,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         wiiuProbeJob = null
         wiiuProbePending = false
         wiiuSettledCallback = null
-        wiiuOwnRecordRevision = -1L
+        probedCandidatesHash = null
         wiiuInfo = null
-        wiiuProbeFailed = false
+        wiiuProbeFailure = null
+        wiiuIcon = null
         wiiuKeyFeedback = null
         wiiuFormat = WiiuOp.Wua
         zipSkippedWiiuNames = emptyList()
@@ -439,7 +483,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // wiiuChargedDestBytes), the same charge the service applies.
     fun wiiuOutputBytesEstimate(): Long {
         val info = wiiuInfo ?: return 0L
-        val estimate = wiiuSpaceDestBytes(wiiuFormat, info.dataBytes, info.imageSize)
+        val estimate = wiiuSpaceDestBytes(
+            wiiuFormat, info.dataBytes, info.imageSize,
+            info.titles.sumOf { it.fileCount },
+        )
         val fallbackSize = if (inputMode == InputMode.WiiuFolder) {
             wiiuFolderSize
         } else {
@@ -538,7 +585,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             InputMode.WiiuFolder -> {
                 val treeUri = wiiuFolderUri ?: return
                 BatchItem(
-                    source = BatchSource.Direct(treeUri),
+                    // A picked title folder is its own source kind:
+                    // the service rebuilds the title from the tree
+                    // at run time (files stream through the folder
+                    // access, never carried as bytes) and writes
+                    // WUA only. The kind is the pick-time detection.
+                    source = BatchSource.Folder(treeUri, wiiuFolderKind),
                     output = outUri,
                     displayName = wiiuFolderName ?: "folder",
                     // The listed folder size the space preflight
@@ -546,14 +598,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // when the probe reported no estimate.
                     inputSizeBytes = inputBytes,
                     verdict = ndsVerdict,
-                    // A picked title folder converts to WUA only:
-                    // the service re-reads the tree and the key
-                    // candidates at run time (keys never ride on
-                    // the item), exactly as for a disc image.
-                    wiiuOp = WiiuOp.Wua,
                     wiiuOutputBytes = wiiuOutputBytesEstimate(),
-                    wiiuFolderUri = treeUri,
-                    wiiuFolderKind = wiiuFolderKind,
                 )
             }
             InputMode.MultiPick -> return
@@ -725,25 +770,23 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // storeNdsSniff), so the retry re-sniffs; its preview, if one
     // was fetched, is kept. Generation-guarded like the scans.
     fun startSingleSniff() {
+        // A Wii U image or a picked title folder gets the Wii U
+        // probe instead of the NDS sniff and the 3DS preview (its
+        // own card, row and run button), plus the key-store
+        // revision watch that re-probes it when the stored keys
+        // change. This dispatch comes before the single-file-uri
+        // guard below: a folder input never sets singleFileUri, so
+        // guarded on it the folder probe (and its retry) would be
+        // unreachable. The failed-probe retry is this same entry
+        // point.
+        if (isWiiuProbeInput(singleFileName, inputMode == InputMode.WiiuFolder)) {
+            if (singleFileUri == null && wiiuFolderUri == null) return
+            ensureWiiuRevisionWatch()
+            startWiiuProbe()
+            return
+        }
         val uri = singleFileUri ?: return
         val sniffGeneration = inputGeneration
-        // A Wii U image gets the Wii U probe instead of the NDS
-        // sniff and the 3DS preview (its own card, row and run
-        // button), plus the key-store revision watch that re-probes
-        // it when the stored keys change.
-        if (singleFileName?.isWiiuImageName() == true) {
-            ensureWiiuRevisionWatch()
-            startWiiuProbe()
-            return
-        }
-        // A picked title folder probes the same way (the probe
-        // re-detects and rebuilds its title), so the failed-probe
-        // retry is this same entry point.
-        if (inputMode == InputMode.WiiuFolder) {
-            ensureWiiuRevisionWatch()
-            startWiiuProbe()
-            return
-        }
         val carriedVerdict = ndsVerdict
         if (carriedVerdict is NdsVerdict.Nds) {
             previewLoading = false
@@ -783,20 +826,27 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     // One Wii U probe of the current single file, applied to the
     // state: returns the settled info, or null when the probe
-    // failed, found no Wii U image, or reported the disc corrupt
-    // (those set wiiuProbeFailed and clear wiiuInfo, so the screen
-    // shows the failed/unsettled treatment and the retry re-probes).
-    // Generation-guarded like the sniff: a result landing after an
-    // input change is dropped. The settled info is published first,
-    // then its matched keys are recorded in one batched store call
-    // (see recordWiiuMatches): the card shows the match at once, and
-    // the recording's revision bump is the probe's own (the watch
-    // ignores exactly that revision -- see wiiuOwnRecordRevision).
-    // The store and the probe each switch to IO themselves; this
+    // failed to settle one (those set wiiuProbeFailure -- Engine,
+    // Corrupt or NotDisc -- and clear wiiuInfo, so the screen
+    // shows the failed/unsettled treatment and the retry
+    // re-probes). Generation-guarded like the sniff: a result
+    // landing after an input change is dropped. The settled info
+    // is published first (its icon decoded on IO beside it), then
+    // its matched keys are recorded in one batched store call
+    // (see recordWiiuMatches): the card shows the match at once,
+    // and the recording's revision bump cannot re-probe this
+    // probe because the candidate fingerprint it ran with is
+    // unchanged by recording (see wiiuCandidatesFingerprint). The
+    // store and the probe each switch to IO themselves; this
     // runs in viewModelScope. CancellationException propagates.
     private suspend fun probeWiiuAndApply(generation: Int): WiiuInfo? {
         val store = WiiuKeyStore.get(appContext)
         val candidates = store.candidates()
+        if (inputGeneration == generation) {
+            probedCandidatesHash = wiiuCandidatesFingerprint(
+                candidates.dbKeys, candidates.titleIds,
+            )
+        }
         val probe: WiiuProbe = if (inputMode == InputMode.WiiuFolder) {
             // A picked title folder: detect and build its title
             // on IO (one root listing per probe, so a folder
@@ -828,7 +878,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         },
                     )
                     wiiuInfo = null
-                    wiiuProbeFailed = false
+                    wiiuProbeFailure = null
+                    wiiuIcon = null
                     wiiuKeyFeedback = null
                     return null
                 }
@@ -843,29 +894,35 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             is WiiuProbe.Failed -> {
                 Log.e(TAG, "ERR: Wii U probe failed: ${probe.reason}")
                 wiiuInfo = null
-                wiiuProbeFailed = true
+                wiiuProbeFailure = WiiuProbeFailure.Engine
+                wiiuIcon = null
                 wiiuKeyFeedback = null
                 null
             }
             is WiiuProbe.Parsed -> {
                 val info = probe.info
-                if (!info.isWiiu || info.state == WiiuProbeState.Corrupt) {
-                    Log.e(TAG, "ERR: Wii U probe did not settle a disc: state=${info.state}")
+                val failure = wiiuProbeFailureFor(info)
+                if (failure != null) {
+                    Log.e(TAG, "ERR: Wii U probe did not settle a disc: state=${info.state} failure=$failure")
                     wiiuInfo = null
-                    wiiuProbeFailed = true
+                    wiiuProbeFailure = failure
+                    wiiuIcon = null
                     wiiuKeyFeedback = null
                     null
                 } else {
+                    // The disc icon decodes here, on IO, from the
+                    // settled probe -- never in composition on the
+                    // main thread (see wiiuIcon).
+                    val icon = info.iconBytes?.let { bytes ->
+                        withContext(Dispatchers.IO) { decodeWiiuIcon(bytes) }
+                    }
+                    if (inputGeneration != generation) return null
                     wiiuInfo = info
-                    wiiuProbeFailed = false
+                    wiiuProbeFailure = null
+                    wiiuIcon = icon
                     if (info.ready) wiiuKeyFeedback = null
                     if (inputGeneration != generation) return null
-                    val revisionBeforeRecord = store.revision.value
-                    wiiuOwnRecordRevision = revisionBeforeRecord + 1
                     recordWiiuMatches(store, candidates, info)
-                    if (store.revision.value == revisionBeforeRecord) {
-                        wiiuOwnRecordRevision = -1L
-                    }
                     info
                 }
             }
@@ -910,7 +967,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         if (inputGeneration == probeGeneration) {
                             Log.e(TAG, "ERR: Wii U probe failed", t)
                             wiiuInfo = null
-                            wiiuProbeFailed = true
+                            wiiuProbeFailure = WiiuProbeFailure.Engine
+                            wiiuIcon = null
                             wiiuKeyFeedback = null
                         }
                         null
@@ -986,32 +1044,50 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Re-probe the current Wii U single whenever the key store
-    // changes (keys added or removed): a disc that
-    // could not decrypt a moment ago may match now, without the user
-    // re-picking it. The probe's own match recording bumps the
-    // revision too; that one bump is ignored here (see
-    // wiiuOwnRecordRevision), and a bump landing while a probe runs
-    // coalesces into that probe's pending re-probe instead of
-    // cancelling it (see startWiiuProbe). Collected in the
-    // ViewModel while a Wii U file is selected; resetForNewInput
-    // cancels it on every input change, and each probe is
-    // generation-guarded like the sniff. The first collected value
-    // is the revision at watch start (StateFlow replays it) and is
-    // not a change.
+    // Re-probe the current Wii U single whenever the stored keys
+    // actually change (keys added, deleted or re-titled): a disc
+    // that could not decrypt a moment ago may match now, without
+    // the user re-picking it. A bump that leaves the candidate
+    // fingerprint unchanged -- the probe's own match recording,
+    // a label-only edit -- cannot change a probe outcome and is
+    // skipped (see wiiuCandidatesFingerprint), as is any bump
+    // while a settled installed folder is showing: it needs no
+    // keys at all, so no key change can change its result. A
+    // bump landing while a probe runs coalesces into that
+    // probe's pending re-probe instead of cancelling it (see
+    // startWiiuProbe). Collected in the ViewModel while a Wii U
+    // file is selected; resetForNewInput cancels it on every
+    // input change, and each probe is generation-guarded like
+    // the sniff. The first collected value is the revision at
+    // watch start (StateFlow replays it) and is not a change.
     private fun ensureWiiuRevisionWatch() {
         if (wiiuRevisionJob?.isActive == true) return
         val watchGeneration = inputGeneration
         val store = WiiuKeyStore.get(appContext)
         wiiuRevisionJob = viewModelScope.launch {
             var first = true
-            store.revision.collect { revision ->
+            store.revision.collect {
                 if (first) {
                     first = false
                     return@collect
                 }
                 if (inputGeneration != watchGeneration) return@collect
-                if (revision == wiiuOwnRecordRevision) return@collect
+                if (inputMode == InputMode.WiiuFolder &&
+                    wiiuInfo?.container == WiiuContainer.Folder
+                ) {
+                    return@collect
+                }
+                val hash = try {
+                    val candidates = store.candidates()
+                    wiiuCandidatesFingerprint(candidates.dbKeys, candidates.titleIds)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Log.e(TAG, "ERR: Wii U candidate fingerprint failed", t)
+                    null
+                }
+                if (inputGeneration != watchGeneration) return@collect
+                if (hash != null && hash == probedCandidatesHash) return@collect
                 startWiiuProbe()
             }
         }
@@ -1876,15 +1952,15 @@ fun DecryptScreen(state: DecryptUiState) {
         // sense (its verdict stays Unknown), but it is not an NDS
         // question: its card already carries the Wii U failure line,
         // and below the card it gets only the retry re-probe.
-        val wiiuProbeFailedSingle = inputMode == InputMode.SingleFile &&
+        val wiiuFailureSingle = inputMode == InputMode.SingleFile &&
             singleFileName?.isWiiuImageName() == true &&
-            state.wiiuProbeFailed && state.wiiuInfo == null
+            state.wiiuProbeFailure != null && state.wiiuInfo == null
         // The folder twin: a folder probe that failed to settle,
         // or a folder that settled as no title, gets the same
         // retry-only treatment under its card.
         val wiiuFolderFailedSingle = inputMode == InputMode.WiiuFolder &&
             state.wiiuInfo == null &&
-            (state.wiiuProbeFailed || wiiuFolderError != null)
+            (state.wiiuProbeFailure != null || wiiuFolderError != null)
         val singleDetecting = singleUnsettled && (previewLoading || zipScanning)
         // A settled Wii U single: its own card and row, neither the
         // 3DS nor the NDS one (its verdict stays Unknown -- it is
@@ -2009,7 +2085,8 @@ fun DecryptScreen(state: DecryptUiState) {
             ) {
                 WiiuPreviewCard(
                     info = state.wiiuInfo,
-                    failed = state.wiiuProbeFailed || wiiuFolderError != null,
+                    failure = state.wiiuProbeFailure,
+                    icon = state.wiiuIcon,
                     fileName = if (inputMode == InputMode.WiiuFolder) {
                         wiiuFolderName ?: "?"
                     } else {
@@ -2213,7 +2290,7 @@ fun DecryptScreen(state: DecryptUiState) {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    } else if (wiiuProbeFailedSingle || wiiuFolderFailedSingle) {
+                    } else if (wiiuFailureSingle || wiiuFolderFailedSingle) {
                         // The Wii U card above already carries the
                         // failure line; only the retry is missing.
                         TextButton(
@@ -2500,7 +2577,13 @@ fun DecryptScreen(state: DecryptUiState) {
                         wiiuFolderFailedSingle -> wiiuFolderError
                             ?: stringResource(R.string.wiiu_folder_probe_failed)
                         singleDetecting -> stringResource(R.string.nds_format_detecting)
-                        wiiuProbeFailedSingle -> stringResource(R.string.wiiu_probe_failed)
+                        wiiuFailureSingle -> when (state.wiiuProbeFailure) {
+                            WiiuProbeFailure.Corrupt ->
+                                stringResource(R.string.wiiu_disc_corrupt)
+                            WiiuProbeFailure.NotDisc ->
+                                stringResource(R.string.wiiu_not_supported)
+                            else -> stringResource(R.string.wiiu_probe_failed)
+                        }
                         singleUnsettled -> stringResource(R.string.nds_format_unsettled)
                         else -> actionLabel
                     },
@@ -2924,23 +3007,31 @@ private fun wiiuBlockDetail(info: WiiuInfo): List<String> = when {
 }
 
 // The Wii U twin of the preview cards: the same surface-variant
-// card and 48dp icon slot (the disc icon when the probe could
-// read one, a disc icon when it could not, a red X when the file
-// is not a Wii U image at all), the title name or product code as
-// its heading, one subtitle line, one fact line, and the short
-// key-status line whose ? explains a missing key. A failed probe
-// keeps the file name and the short unsupported line; the retry
-// below the card is that failure's too.
+// card and 48dp icon slot (the disc icon the probe decoded, a
+// disc icon when it could not, a red X when the input is not a
+// Wii U image or folder at all), the title name or product code
+// as its heading, one subtitle line, one fact line, and the
+// short key-status line whose ? explains a missing key. A failed
+// probe keeps the file name and its own short failure line (see
+// failure/failedMessage); the retry below the card is that
+// failure's too.
 @Composable
 private fun WiiuPreviewCard(
     info: WiiuInfo?,
-    failed: Boolean,
+    failure: WiiuProbeFailure?,
+    icon: Bitmap?,
     fileName: String,
     clear: ClearAction,
     selectedOp: WiiuOp,
     failedMessage: String? = null,
 ) {
-    val icon = remember(info?.iconBytes) { info?.iconBytes?.let { decodeWiiuIcon(it) } }
+    // The red X is the not-supported mark: an unreadable or
+    // corrupt disc keeps the disc icon, while a folder that is
+    // no title (failedMessage with no probe failure) is
+    // unsupported too.
+    val showUnsupportedMark = info == null &&
+        (failure == WiiuProbeFailure.NotDisc ||
+            (failure == null && failedMessage != null))
     var showKeysHelp by remember { mutableStateOf(false) }
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -2965,14 +3056,14 @@ private fun WiiuPreviewCard(
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize(),
                     )
-                } else if (failed && info == null) {
+                } else if (showUnsupportedMark) {
                     Icon(
                         imageVector = Icons.Filled.Cancel,
                         contentDescription = stringResource(R.string.unsupported_file),
                         tint = MaterialTheme.colorScheme.error,
                         modifier = Modifier.fillMaxSize(),
                     )
-                } else if (info != null) {
+                } else if (info != null || failure != null) {
                     Icon(
                         painter = painterResource(R.drawable.ic_wiiu_disc),
                         contentDescription = null,
@@ -2996,10 +3087,15 @@ private fun WiiuPreviewCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (info == null) {
-                    if (failed) {
+                    if (failure != null || failedMessage != null) {
                         Text(
-                            text = failedMessage
-                                ?: stringResource(R.string.wiiu_not_supported),
+                            text = failedMessage ?: when (failure) {
+                                WiiuProbeFailure.Corrupt ->
+                                    stringResource(R.string.wiiu_disc_corrupt)
+                                WiiuProbeFailure.NotDisc ->
+                                    stringResource(R.string.wiiu_not_supported)
+                                else -> stringResource(R.string.wiiu_probe_failed)
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
@@ -3126,10 +3222,11 @@ private fun WiiuPreviewCard(
 
 // Decode a meta/iconTex.tga (128x128 32-bit uncompressed true-color
 // on a real disc) defensively: a type-2 TGA at 24 or 32 bpp, sized
-// exactly to its header, or null -- the card simply shows no icon
-// for anything else. Pixel rows follow the descriptor's origin bit
-// (bit 5 set: top row first; TGA's default bottom-first rows are
-// flipped here).
+// exactly to its header, at most 128x128 (nothing larger is a real
+// icon), or null -- the card simply shows no icon for anything
+// else. Pixel rows follow the descriptor's origin bit (bit 5 set:
+// top row first; TGA's default bottom-first rows are flipped
+// here). Runs on the probe's IO thread, never in composition.
 private fun decodeWiiuIcon(bytes: ByteArray): Bitmap? {
     if (bytes.size < 18) return null
     fun u16le(off: Int) =
@@ -3142,7 +3239,11 @@ private fun decodeWiiuIcon(bytes: ByteArray): Bitmap? {
     val depth = bytes[16].toInt() and 0xFF
     val descriptor = bytes[17].toInt() and 0xFF
     if (colorMapType != 0 || imageType != 2) return null
-    if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return null
+    if (width <= 0 || height <= 0 ||
+        width > WIIU_ICON_MAX_EDGE || height > WIIU_ICON_MAX_EDGE
+    ) {
+        return null
+    }
     if (depth != 24 && depth != 32) return null
     val bytesPerPixel = depth / 8
     val pixelBytes = width * height * bytesPerPixel
@@ -3172,6 +3273,10 @@ private fun decodeWiiuIcon(bytes: ByteArray): Bitmap? {
 
 // The X on a loaded input's tile.
 private class ClearAction(val onClick: () -> Unit, val enabled: Boolean)
+
+// The largest icon edge the disc format carries (iconTex.tga is
+// 128x128 on a real disc): anything bigger is not an icon.
+private const val WIIU_ICON_MAX_EDGE = 128
 
 @Composable
 private fun FormatFallbackWarning(requested: OutputFormat, metadata: DecryptMetadata) {

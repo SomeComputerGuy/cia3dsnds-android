@@ -82,17 +82,23 @@ sealed interface WiiuFolderPrep {
     data object Failed : WiiuFolderPrep
 }
 
-private data class TreeChild(val name: String, val id: String, val isDir: Boolean, val size: Long)
+// One direct child of a directory in a picked tree: its name, its
+// document id, whether it is a directory, and its listed size
+// (-1 when the provider reports none).
+data class WiiuTreeChild(val name: String, val id: String, val isDir: Boolean, val size: Long)
 
 // One directory of a picked tree, listed with a single
 // DocumentsContract child query (RESEARCH.md 10.3 -- never
 // DocumentFile.listFiles, which queries per property). Null when
-// the query itself fails, empty when the directory is empty.
-private fun treeChildren(
+// the query itself fails, empty when the directory is empty. The
+// one child listing for picked Wii U title-folder trees (the
+// folder access in jni/Cia3ds.kt lists through its own copy; see
+// harness/wiiu-r1f-flow/REPORT.md for the change that unifies it).
+fun listWiiuTreeChildren(
     ctx: Context,
     treeUri: Uri,
     parentId: String,
-): List<TreeChild>? {
+): List<WiiuTreeChild>? {
     val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
     val projection = arrayOf(
         DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -107,14 +113,14 @@ private fun treeChildren(
                 val nameCol = cursor.getColumnIndexOrThrow(projection[1])
                 val mimeCol = cursor.getColumnIndexOrThrow(projection[2])
                 val sizeCol = cursor.getColumnIndexOrThrow(projection[3])
-                val out = mutableListOf<TreeChild>()
+                val out = mutableListOf<WiiuTreeChild>()
                 while (cursor.moveToNext()) {
                     val name = cursor.getString(nameCol) ?: continue
                     val id = cursor.getString(idCol) ?: continue
                     val isDir =
                         cursor.getString(mimeCol) == DocumentsContract.Document.MIME_TYPE_DIR
                     val size = if (cursor.isNull(sizeCol)) -1L else cursor.getLong(sizeCol)
-                    out += TreeChild(name, id, isDir, size)
+                    out += WiiuTreeChild(name, id, isDir, size)
                 }
                 out
             } ?: null
@@ -162,7 +168,7 @@ private fun buildWiiuFolderTitleFromListing(
     ctx: Context,
     treeUri: Uri,
     kind: WiiuFolderKind,
-    root: List<TreeChild>,
+    root: List<WiiuTreeChild>,
 ): WiiuFolderPrep.Title? {
     val access = WiiuTreeFolderAccess(ctx.applicationContext, treeUri)
     return when (kind) {
@@ -196,9 +202,16 @@ private fun buildWiiuFolderTitleFromListing(
     }
 }
 
+// How many child directories the not-a-title path lists while
+// looking for the parent-of-titles case: the verdict must stay
+// cheap on the error path (one provider query per subfolder of a
+// wrongly picked downloads root would be hundreds).
+private const val WIIU_FOLDER_PARENT_SCAN_CAP = 16
+
 // Detect and build the title for a picked tree folder (one
-// root listing, plus one listing per child directory only when
-// the folder itself is no title). Call on an IO thread.
+// root listing, plus at most WIIU_FOLDER_PARENT_SCAN_CAP child
+// listings only when the folder itself is no title). Call on an
+// IO thread.
 fun prepareWiiuFolder(ctx: Context, treeUri: Uri): WiiuFolderPrep {
     val appCtx = ctx.applicationContext
     val rootId = try {
@@ -207,7 +220,7 @@ fun prepareWiiuFolder(ctx: Context, treeUri: Uri): WiiuFolderPrep {
         if (t is CancellationException) throw t
         return WiiuFolderPrep.Failed
     }
-    val root = treeChildren(appCtx, treeUri, rootId) ?: return WiiuFolderPrep.Failed
+    val root = listWiiuTreeChildren(appCtx, treeUri, rootId) ?: return WiiuFolderPrep.Failed
     val children = root.map { WiiuFolderChild(it.name, it.isDir) }
     return when (val shape = wiiuFolderShape(children)) {
         WiiuFolderDetection.Nus -> buildWiiuFolderTitleFromListing(
@@ -218,11 +231,12 @@ fun prepareWiiuFolder(ctx: Context, treeUri: Uri): WiiuFolderPrep {
         ) ?: WiiuFolderPrep.Failed
         else -> {
             // No title shape of its own: look one level down for
-            // the parent-of-titles case before calling it nothing.
+            // the parent-of-titles case before calling it nothing,
+            // within the scan cap above (a parent whose title
+            // folders sit past the cap reports as not a title).
             val subListings = mutableMapOf<String, List<WiiuFolderChild>>()
-            for (child in root) {
-                if (!child.isDir) continue
-                val listing = treeChildren(appCtx, treeUri, child.id) ?: continue
+            for (child in root.filter { it.isDir }.take(WIIU_FOLDER_PARENT_SCAN_CAP)) {
+                val listing = listWiiuTreeChildren(appCtx, treeUri, child.id) ?: continue
                 subListings[child.name] =
                     listing.map { WiiuFolderChild(it.name, it.isDir) }
                 // One nested title is enough for the verdict, and
@@ -251,7 +265,7 @@ fun buildWiiuFolderTitle(ctx: Context, treeUri: Uri, kind: WiiuFolderKind): Wiiu
         if (t is CancellationException) throw t
         return null
     }
-    val root = treeChildren(appCtx, treeUri, rootId) ?: return null
+    val root = listWiiuTreeChildren(appCtx, treeUri, rootId) ?: return null
     return buildWiiuFolderTitleFromListing(appCtx, treeUri, kind, root)?.title
 }
 

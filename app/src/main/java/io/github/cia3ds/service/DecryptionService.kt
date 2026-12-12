@@ -501,6 +501,11 @@ class DecryptionService : Service() {
                     suspend fun runItem(): DecryptResult {
                         val inputUri: Uri = when (val src = item.source) {
                             is BatchSource.Direct -> src.uri
+                            // A folder item returns in its branch
+                            // below before any file input is read;
+                            // the tree Uri only stands in here so
+                            // the when stays exhaustive.
+                            is BatchSource.Folder -> src.treeUri
                             is BatchSource.ZipEntry -> {
                                 // Charge the full zip peak (the
                                 // extracted temp in cache included,
@@ -579,8 +584,8 @@ class DecryptionService : Service() {
                         // space charge is the estimated output
                         // alone, as for a disc (the estimate rode
                         // in on the item from the UI's probe).
-                        val wiiuFolderUri = item.wiiuFolderUri
-                        if (wiiuFolderUri != null) {
+                        val folderSource = item.source as? BatchSource.Folder
+                        if (folderSource != null) {
                             val destBytes = wiiuChargedDestBytes(
                                 item.wiiuOutputBytes, item.inputSizeBytes,
                             )
@@ -590,13 +595,13 @@ class DecryptionService : Service() {
                             }
                             logSpaceOutcome(space)
                             return try {
-                                val kind = item.wiiuFolderKind
+                                val kind = folderSource.kind
                                     ?: return DecryptResult.Failure(
                                         getString(R.string.wiiu_folder_not_title),
                                     )
                                 val title = withContext(Dispatchers.IO) {
                                     buildWiiuFolderTitle(
-                                        this@DecryptionService, wiiuFolderUri, kind,
+                                        this@DecryptionService, folderSource.treeUri, kind,
                                     )
                                 } ?: return DecryptResult.Failure(
                                     getString(R.string.wiiu_folder_not_title),
@@ -1114,29 +1119,30 @@ data class BatchItem(
     // displayName, which is only a human-readable label.
     val isCia: Boolean = false,
     val isThreeDsRom: Boolean = false,
-    // The Wii U job for a single Wii U image item, null for every
-    // 3DS/NDS item: the service dispatches on it instead of the
-    // sniff verdict, reads the key candidates from the Wii U key
-    // store at run time and hands them to the native engine, which
-    // matches the disc and title keys itself. Key values are never
-    // stored here (or logged): only the op and the estimated output
-    // size the space preflight charges (wiiuSpaceDestBytes at the
-    // UI's probe), 0 when no probe estimated one.
+    // The Wii U job for a single disc-image item, null for every
+    // 3DS/NDS item and for a title-folder item (its source says
+    // folder, which needs no op): the service dispatches on it
+    // instead of the sniff verdict, reads the key candidates from
+    // the Wii U key store at run time and hands them to the native
+    // engine, which matches the disc and title keys itself. Key
+    // values are never stored here (or logged): only the op and
+    // the estimated output size the space preflight charges
+    // (wiiuSpaceDestBytes at the UI's probe), 0 when no probe
+    // estimated one.
     val wiiuOp: WiiuOp? = null,
     val wiiuOutputBytes: Long = 0L,
-    // A picked Wii U title folder job, null for every file item:
-    // the folder's tree Uri and the kind detected at pick time.
-    // The service rebuilds the title from the tree at run time
-    // (files stream through the folder access, never carried
-    // here as bytes) and writes WUA only; for such an item
-    // wiiuOp is Wua and source.uri is the tree Uri itself.
-    val wiiuFolderUri: Uri? = null,
-    val wiiuFolderKind: WiiuFolderKind? = null,
 )
 
 sealed interface BatchSource {
     data class Direct(val uri: Uri) : BatchSource
     data class ZipEntry(val zipUri: Uri, val entryName: String, val entryIndex: Int) : BatchSource
+
+    // A picked Wii U title folder: its tree Uri and the kind
+    // detected at pick time (null when no detection settled).
+    // The service rebuilds the title from the tree at run time
+    // and writes WUA only -- the folder source carries the whole
+    // job, no op field rides beside it.
+    data class Folder(val treeUri: Uri, val kind: WiiuFolderKind?) : BatchSource
 }
 
 data class BatchResult(

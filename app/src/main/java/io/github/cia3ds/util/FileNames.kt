@@ -35,6 +35,13 @@ fun String.isWiiuImageName(): Boolean {
     return lower.endsWith(".wud") || lower.endsWith(".wux")
 }
 
+// Whether a single input settles through the Wii U probe instead of
+// the NDS sniff: a Wii U disc image by name, or a picked title
+// folder (which never carries a single-file name or Uri, so this
+// dispatch must come before any single-file guard).
+fun isWiiuProbeInput(fileName: String?, isFolderInput: Boolean): Boolean =
+    isFolderInput || fileName?.isWiiuImageName() == true
+
 // Every file name the single-file picker and incoming intents accept.
 fun String.isSupportedInputName(): Boolean {
     val lower = substringAfterLast('/').lowercase(Locale.ROOT)
