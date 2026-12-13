@@ -92,6 +92,16 @@ struct FdFlagsGuard {
 
 inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out,
                       const CopyOptions &opts = {}) {
+    FdFlagsGuard flags_guard;
+    if (opts.cancelled) {
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0 && (flags & O_NONBLOCK) == 0
+            && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+            flags_guard.fd = fd;
+            flags_guard.flags = flags;
+            flags_guard.active = true;
+        }
+    }
     size_t written = 0;
     while (written < size) {
         if (opts.cancelled
@@ -112,7 +122,11 @@ inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out,
 
 inline bool flush_dest(int fd, CopyOutcome &out) {
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return true;
+    while (fstat(fd, &st) != 0) {
+        if (errno == EINTR) continue;
+        return true;
+    }
+    if (!S_ISREG(st.st_mode)) return true;
     while (fdatasync(fd) != 0) {
         if (errno == EINTR) continue;
         if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS) return true;
@@ -128,6 +142,16 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
                       bool use_pread, uint64_t range_start) {
     constexpr size_t kBuf = 256 * 1024;
     std::unique_ptr<char[]> buf(new char[kBuf]);
+    FdFlagsGuard flags_guard;
+    if (opts.cancelled) {
+        int flags = fcntl(in_fd, F_GETFL, 0);
+        if (flags >= 0 && (flags & O_NONBLOCK) == 0
+            && fcntl(in_fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+            flags_guard.fd = in_fd;
+            flags_guard.flags = flags;
+            flags_guard.active = true;
+        }
+    }
     const uint64_t start_copied = out.copied;
     for (;;) {
         if (opts.cancelled && opts.cancelled()) {
@@ -193,6 +217,7 @@ inline int open_dest(const std::string &path, CopyOutcome &out) {
 
 inline bool close_dest_checked(int dest, bool ok, CopyOutcome &out) {
     if (close(dest) == 0) return ok;
+    if (errno == EINTR) return ok;
     if (ok) {
         out.error = errno;
         out.phase = CopyPhase::Flush;
