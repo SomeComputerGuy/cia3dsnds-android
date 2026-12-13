@@ -147,8 +147,13 @@ WiiuReadStatus WudImage::readAt(uint64_t offset, uint8_t *buf, size_t len) {
         uint32_t within = (uint32_t)(cur % sectorSize_);
         if (sectorIdx >= index_.size()) return WiiuReadStatus::Corrupt;
         uint32_t physIdx = index_[sectorIdx];
-        if (physIdx >= storedSectors) return WiiuReadStatus::Corrupt;
         size_t chunk = std::min<size_t>(len - done, sectorSize_ - within);
+        if (physIdx == 0xFFFFFFFFu) {
+            std::memset(buf + done, 0, chunk);
+            done += chunk;
+            continue;
+        }
+        if (physIdx >= storedSectors) return WiiuReadStatus::Corrupt;
         uint64_t phys = sectorArrayOffset_ + (uint64_t)physIdx * sectorSize_ + within;
         if (phys + chunk > fileSize_) return WiiuReadStatus::Corrupt;
         WiiuReadStatus rc = preadExact(phys, buf + done, chunk);
