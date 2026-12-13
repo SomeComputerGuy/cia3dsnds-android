@@ -647,7 +647,22 @@ suspend fun buildBatchItemsForArchive(
                 val stillLatest = synchronized(groupedFolderLock) {
                     groupedFolderIntents[intentKey] == groupedIntentSeq
                 }
-                if (!stillLatest && attempts >= 3 && createdHere == null) {
+                // A folder created here that already carries another
+                // prep's adoption record is that prep's folder in
+                // everything but how this prep got it (a provider
+                // whose createDirectory returned the existing folder
+                // instead of uniquifying, or a winner that adopted
+                // this prep's just-created exact-name folder in the
+                // gap): the forced claim below would mint over that
+                // record exactly as on the found folder, so it takes
+                // the same split.
+                val createdHereAdopted = createdHere != null &&
+                    synchronized(groupedFolderLock) {
+                        groupedFolderKey(dir.uri) in groupedFolderAdoption
+                    }
+                if (!stillLatest && attempts >= 3 &&
+                    (createdHere == null || createdHereAdopted)
+                ) {
                     // The forced third-attempt claim below must not
                     // adopt-claim this found folder while superseded:
                     // the adopting claim mints a new highest sequence
