@@ -524,14 +524,16 @@ CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
     bool title_key_ok = false;
     uint8_t title_key[16] = {0};
     /* The claimed extent published below (SniffedMetadata::
-     * claimed_size): content_off plus the included contents'
-     * declared sizes, summed from the bulk-read record table in
-     * the block below, saturating; 0 stays "unavailable" when that
-     * table could not be read. Summing the table itself -- not
-     * tracking the verdict walk's content_pos -- keeps the extent
-     * complete when the walk stops early once its verdict settles
-     * (the settlement and overflow breaks below), where
-     * content_pos would publish a partial subtotal. */
+     * claimed_size): content_off plus the end of the last included
+     * content at the layout's aligned offset (the verdict walk's
+     * content_off + align_up(before, 16) + size per content),
+     * summed from the bulk-read record table in the block below,
+     * saturating; 0 stays "unavailable" when that table could not
+     * be read. Summing the table itself -- not tracking the verdict
+     * walk's content_pos -- keeps the extent complete when the
+     * walk stops early once its verdict settles (the settlement
+     * and overflow breaks below), where content_pos would publish
+     * a partial subtotal. */
     uint64_t claimed_end = 0;
     {
         /* The record table is read in one bulk pread (read_cia_records);
@@ -544,24 +546,34 @@ CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
         if (!records_ok) any_encrypted = true;
         /* The claimed extent, summed in memory from the record
          * table just bulk-read (the verdict walk below may break
-         * early): every included content's declared size, the
-         * bitarray filtering the walk applies, saturating on
-         * overflow. Independent of any header read, so a walk
-         * that settled early still publishes the complete extent;
-         * a failed table read leaves the 0 above. */
+         * early): the last included content's end at the walk's
+         * offset, content_off + align_up(cumulative-before, 16) +
+         * size -- not the plain size sum, which understates the
+         * true end by the padding before the last content whenever
+         * the sizes before it are not 16-aligned, letting a file
+         * truncated inside that last content pass the claimed-size
+         * gate as complete. Zero-size contents are skipped, as the
+         * walk skips them. Independent of any header read, so a
+         * walk that settled early still publishes the complete
+         * extent; a failed table read leaves the 0 above. */
         if (records_ok) {
             uint64_t claimed_total = 0;
+            uint64_t claimed_pos = 0;
             bool claimed_overflow = false;
             for (uint32_t i = 0; i < num_contents; ++i) {
                 const uint8_t *cmd = records.data() + (size_t)i * 48;
                 uint16_t index = rd_u16_be(cmd + 0x04);
                 if ((tmd.content_bitarray[index / 8] & (1u << (7 - (index % 8)))) == 0) continue;
                 uint64_t size = rd_u64_be(cmd + 0x08);
+                if (size == 0) continue;
                 if (!claimed_overflow) {
-                    if (size > UINT64_MAX - claimed_total) {
+                    if (claimed_pos > UINT64_MAX - 15
+                        || align_up(claimed_pos, 16) > UINT64_MAX - size
+                        || size > UINT64_MAX - claimed_pos) {
                         claimed_overflow = true;
                     } else {
-                        claimed_total += size;
+                        claimed_total = align_up(claimed_pos, 16) + size;
+                        claimed_pos += size;
                     }
                 }
             }
@@ -1000,31 +1012,50 @@ const char *kind_to_suffix(CiaKind k) {
     }
 }
 
-bool sniff_cia_twl_fd(int fd, SniffedMetadata &out) {
+bool sniff_cia_twl_fd(int fd, SniffedMetadata &out,
+                      const std::function<bool()> *cancelled) {
+    /* With a cancel token the probe's preads run poll-sliced over
+     * a non-blocking source for its duration (the
+     * sniff_metadata_at_offset shape, flags restored on exit):
+     * the only caller holds the job's token here, on the process
+     * path under g_process_mutex and on the lock-free info path
+     * alike, and a plain blocking pread parked Stop past that
+     * token on a stalled provider. Without one the plain blocking
+     * pread_bounded keeps its old behaviour. */
+    SniffFdFlagsGuard flags_guard;
+    if (cancelled) flags_guard.arm(fd);
     auto fd_read = [&](uint8_t *dst, size_t n, uint64_t off) {
-        return pread_full(fd, dst, n, off);
+        return pread_bounded_polled(fd, dst, n, 0, UINT64_MAX, off,
+                                    cancelled);
     };
     CiaTmdLayout tmd;
     if (read_cia_tmd_layout(fd_read, tmd) != CiaTmdLayoutStatus::Ok) {
         return false;
     }
 
-    fill_title_fields(tmd, out);
+    /* Fill a local result and publish it only once the probe has
+     * settled, so a token that fires during the record read still
+     * settles false with out untouched, like a failed layout read
+     * above (the sniff_cia shape). */
+    SniffedMetadata result;
+    fill_title_fields(tmd, result);
     /* A Simple CIA carries no content records -- the content0 hash
      * read below is a TMD-record read that a simple layout has no
      * table for (and fill_title_fields already leaves is_twl_cia
      * false for one). */
-    out.valid = true;
-    if (out.is_twl_cia && tmd.num_contents > 0 && !tmd.simple) {
+    result.valid = true;
+    if (result.is_twl_cia && tmd.num_contents > 0 && !tmd.simple) {
         /* One bulk read of the record table for content 0's hash --
          * the only record read the TWL verdict needs (the TMD hash
          * gate in twl_cia refuses extraction when it stays empty). */
         std::vector<uint8_t> records;
-        if (read_cia_records(fd, 0, UINT64_MAX, tmd, records, nullptr)) {
+        if (read_cia_records(fd, 0, UINT64_MAX, tmd, records, cancelled)) {
             select_content0_sha256(records.data(), tmd.num_contents,
-                                   out.content0_sha256);
+                                   result.content0_sha256);
         }
     }
+    if (cancelled && (*cancelled)()) return false;
+    out = result;
     return true;
 }
 

@@ -210,6 +210,50 @@ bool partition_is_update_cfa(const uint8_t *hdr) {
     return content_type == 1 || content_type == 5;
 }
 
+/* Poll-sliced pread_full for the carve's header reads, under the
+ * copy options' cancel token: the partition-body copies below run
+ * through copy_loop poll-sliced under opts.cancelled, and a plain
+ * blocking pread for the NCSD/NCCH headers between them parked
+ * Stop the same way on a stalled provider fd (the input here is
+ * the reopened /proc/self/fd path on the direct-fd path). With a
+ * token the fd runs non-blocking for the read (flags restored on
+ * exit, copy_loop's guard shape) behind wait_ready's 100 ms
+ * slices; without one the plain blocking pread_full keeps its old
+ * behaviour. False on cancel, a poll error, or a failed/short
+ * read -- the caller settles the carve as failed either way and
+ * re-checks its own token when it maps the outcome, and a failure
+ * that is not a copy failure leaves CopyOutcome untouched there. */
+bool pread_full_polled(int fd, void *dst, size_t n, uint64_t off,
+                       const CopyOptions &opts) {
+    if (!opts.cancelled) return pread_full(fd, dst, n, off);
+    copy_file_detail::FdFlagsGuard flags_guard;
+    {
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0 && (flags & O_NONBLOCK) == 0
+            && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+            flags_guard.fd = fd;
+            flags_guard.flags = flags;
+            flags_guard.active = true;
+        }
+    }
+    uint8_t *p = (uint8_t *)dst;
+    size_t got = 0;
+    while (got < n) {
+        if (opts.cancelled()) return false;
+        CopyOutcome wait_out;
+        if (!copy_file_detail::wait_ready(fd, POLLIN, opts, wait_out,
+                                          CopyPhase::Read)) {
+            return false;
+        }
+        ssize_t r = pread(fd, p + got, n - got, (off_t)(off + got));
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+
 /* copy_out, when given, receives the failing partition copy's
  * CopyOutcome (phase/error/copied/total of that one copy) so the
  * caller can name the real cause -- a full cache, a refused file
@@ -229,7 +273,8 @@ bool carve_ncsd_partitions(const std::string &input_path,
     if (fd < 0) return false;
     uint8_t hdr[0x100];
     NcsdHeader ncsd;
-    if (!pread_full(fd, hdr, sizeof(hdr), 0x100) || !parse_ncsd_header(hdr, ncsd)) {
+    if (!pread_full_polled(fd, hdr, sizeof(hdr), 0x100, opts)
+        || !parse_ncsd_header(hdr, ncsd)) {
         close(fd);
         return false;
     }
@@ -262,7 +307,16 @@ bool carve_ncsd_partitions(const std::string &input_path,
          * it invalid (not an update CFA, and the region pass reads
          * the carved file again). */
         uint8_t ncch_hdr[0x200];
-        bool ncch_hdr_ok = pread_full(fd, ncch_hdr, sizeof(ncch_hdr), (off_t)off);
+        bool ncch_hdr_ok = pread_full_polled(fd, ncch_hdr,
+                                             sizeof(ncch_hdr), off, opts);
+        /* A cancel that fired inside that read ends the carve
+         * here, before the doomed partition copy below opens its
+         * destination; the caller maps the token to its cancelled
+         * outcome. */
+        if (!ncch_hdr_ok && opts.cancelled && opts.cancelled()) {
+            failed = true;
+            break;
+        }
         /* System-update CFAs belong to the NCSD layout, not to a CIA:
          * makerom's own CCI->CIA conversion drops them (cia.c
          * IsUpdateCfa test), but its -i path does not, so a CIA-bound
