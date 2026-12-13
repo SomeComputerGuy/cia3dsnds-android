@@ -3588,14 +3588,7 @@ class DecryptionService : Service() {
                             settleFailure(result)
                             return
                         }
-                        is DecryptResult.AlreadyDecrypted -> {
-                            settleFailure(
-                                DecryptResult.Failure(
-                                    getString(R.string.pack_error_unpack_no_file)
-                                )
-                            )
-                            return
-                        }
+                        else -> Unit
                     }
                 }
                 settleSuccess(request.displayName)
@@ -3627,7 +3620,7 @@ class DecryptionService : Service() {
         }
     }
 
-    private fun deleteDocument(uri: Uri, logToken: Any?): Boolean {
+    private fun deleteDocument(uri: Uri, logToken: Any?) {
         val result = runCatching {
             DocumentFile.fromSingleUri(this, uri)?.delete()
         }
@@ -3645,7 +3638,6 @@ class DecryptionService : Service() {
                 LogStream.appendUiLine(this, "ERR: could not delete document $uri")
             }
         }
-        return result.getOrNull() == true
     }
 
     private fun deleteOutput(item: BatchItem, createdUri: Uri? = null, logToken: Any?) {
@@ -3667,7 +3659,7 @@ class DecryptionService : Service() {
         if (documentSupportsRename(part.uri)) {
             return part.uri to true
         }
-        if (!deleteDocument(part.uri, logToken)) return null
+        deleteDocument(part.uri, logToken)
         val direct = dir.createFile("application/octet-stream", finalName) ?: return null
         val actualName = runCatching { direct.name }.getOrNull()
         if (actualName != null && actualName != finalName) {
