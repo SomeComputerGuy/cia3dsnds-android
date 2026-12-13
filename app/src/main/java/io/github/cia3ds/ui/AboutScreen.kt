@@ -25,7 +25,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -50,24 +49,10 @@ fun AboutScreen() {
     val ctx = LocalContext.current
     val engineVersion = Cia3ds.version()
     var fullLicenseShown by rememberSaveable { mutableStateOf(false) }
-    // The full texts are generated assets (see app/build.gradle.kts:
-    // COPYING and LICENSE from the repo root, the archive libraries'
-    // LICENSE-* assets beside them), read off the composition thread
-    // the first time the section is shown and cached in a remember
-    // for as long as this screen is composed: hiding and showing
-    // the section again neither re-reads the assets nor flashes
-    // empty boxes while a reload runs (the boxes render only once
-    // the list is non-null, below). A null text in the loaded list
-    // after loading means the asset could not be read; the section
-    // then shows a fallback instead of silently omitting it. The
-    // one licenses list below drives both this load and the boxes.
     var licenseTexts by remember { mutableStateOf<List<String?>?>(null) }
     LaunchedEffect(fullLicenseShown) {
         if (!fullLicenseShown || licenseTexts != null) return@LaunchedEffect
         licenseTexts = withContext(Dispatchers.IO) {
-            // Trimmed here, once, when the load lands -- never in
-            // composition, where every recomposition would re-trim
-            // the full COPYING text on the main thread.
             licenseAssets.map { (_, asset) -> readLicenseAsset(ctx, asset)?.trim() }
         }
     }
@@ -84,13 +69,6 @@ fun AboutScreen() {
             modifier = Modifier.fillMaxWidth(),
             elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         ) {
-            // The logo beside the text only where the text keeps
-            // a readable width: the 144dp logo plus its spacer
-            // take 164dp of the card, so below a 360dp card inner
-            // width the text column would be squeezed under
-            // ~196dp (a handful of characters per line on a
-            // narrow phone) and the logo stacks above the text
-            // at full width instead.
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -179,26 +157,14 @@ fun AboutScreen() {
                     )
                 }
                 if (fullLicenseShown) {
-                    // Null list: still loading -- render no boxes
-                    // yet, rather than every box empty while the
-                    // assets read. Loaded list with a null entry:
-                    // that asset could not be read.
                     val texts = licenseTexts
                     if (texts != null) {
                         val loadFailed = stringResource(R.string.about_license_load_failed)
-                        // Each license gets its own height-capped
-                        // scrolling box (see LicenseBox): the full texts
-                        // are tens of KB, and in the page's own scroll
-                        // column they would stretch the page by their
-                        // full height and lose the reader's place. Only
-                        // the capped viewport is shown at once.
                         licenseAssets.zip(texts).forEach { (license, text) ->
-                            key(license.first) {
-                                LicenseBox(
-                                    labelRes = license.first,
-                                    text = text ?: loadFailed,
-                                )
-                            }
+                            LicenseBox(
+                                labelRes = license.first,
+                                text = text ?: loadFailed,
+                            )
                         }
                     }
                 }
@@ -255,20 +221,6 @@ fun AboutScreen() {
     }
 }
 
-// Every licence text shown in the expanded section, as (label,
-// asset name) pairs in display order: the app's own GPL and MIT
-// texts first, then the vendored third-party texts compiled into
-// libcia3ds.so (generated assets, see app/build.gradle.kts).
-// mbedTLS's full Apache text is shown below; ndstool's and libblz's
-// GPL text is the COPYING shown above. The archive decoder libraries
-// (libarchive, liblzma, zstd, bzip2) ride this same list: their
-// LICENSE-* assets are generated beside the Project_CTR ones, and
-// the file-icon-vectors MIT text (the archive tile icons) with them,
-// and microtar's MIT text (LICENSE-microtar, a plain asset: the
-// bundle tar core ports microtar functions rather than vendoring
-// the library, so there is no vendored file to generate it from).
-// The one list drives both the asset load and the boxes, so adding a
-// licence is adding one line here.
 private val licenseAssets = listOf(
     R.string.about_license_gpl to "COPYING",
     R.string.about_license_mit to "LICENSE",
@@ -287,9 +239,6 @@ private val licenseAssets = listOf(
     R.string.about_license_microtar to "LICENSE-microtar",
 )
 
-// One license's label and its height-capped scrolling box. The
-// scroll state is rememberScrollState(), like the page's own, so
-// each box keeps its place across configuration changes.
 @Composable
 private fun LicenseBox(labelRes: Int, text: String) {
     val scroll = rememberScrollState()
@@ -312,8 +261,6 @@ private fun LicenseBox(labelRes: Int, text: String) {
     }
 }
 
-// Null when the asset cannot be read, so the caller can say so instead
-// of showing nothing. Call off the main thread.
 private fun readLicenseAsset(ctx: Context, name: String): String? =
     runCatching {
         ctx.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText() }
