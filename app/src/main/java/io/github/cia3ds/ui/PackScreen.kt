@@ -1544,7 +1544,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 wiiuArchiveRelPath(it.name, prefix) != null
             }
             val zipOffsets = wiiuZipOffsetsFor(
-                appContext, uri, session, entries,
+                appContext, uri, session, entries, name,
             )
             val storedRels = if (zipOffsets != null) {
                 entries.filter { it.stored }.mapNotNullTo(HashSet()) {

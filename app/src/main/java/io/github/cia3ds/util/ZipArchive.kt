@@ -191,7 +191,10 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
 
 internal data class ZipStoredEntry(val offset: Long?, val size: Long, val crc: Long)
 
-internal fun zipStoredDataOffsets(zip: File): Map<String, ZipStoredEntry>? {
+internal fun zipStoredDataOffsets(
+    zip: File,
+    fallbackBase: String = "archive",
+): Map<String, ZipStoredEntry>? {
     fun u16(b: ByteArray, at: Int): Int =
         (b[at].toInt() and 0xFF) or ((b[at + 1].toInt() and 0xFF) shl 8)
     fun u32(b: ByteArray, at: Int): Long {
@@ -320,7 +323,9 @@ internal fun zipStoredDataOffsets(zip: File): Map<String, ZipStoredEntry>? {
                 val isDirectory = nameLen > 0 &&
                     nameBytes[nameLen - 1] == '/'.code.toByte()
                 if (!isDirectory) {
-                    val name = String(nameBytes, Charsets.UTF_8)
+                    val name = sanitizeArchiveEntryPath(
+                        String(nameBytes, Charsets.UTF_8), fallbackBase,
+                    )
                     if (out.containsKey(name)) return null
                     val uncomp32 = u32(central, 24)
                     val comp32 = u32(central, 20)

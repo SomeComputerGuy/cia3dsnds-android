@@ -550,10 +550,12 @@ internal suspend fun wiiuZipEntryOffsets(
     ctx: Context,
     uri: Uri,
     session: StagedArchiveSession,
+    archiveName: String? = null,
 ): Map<String, ZipStoredEntry>? = withContext(Dispatchers.IO) {
+    val fallbackBase = archiveGroupedBaseName(archiveName ?: "archive")
     val staged = session.stagedFileFor(uri)
     if (staged != null) {
-        zipStoredDataOffsets(staged)?.takeIf {
+        zipStoredDataOffsets(staged, fallbackBase)?.takeIf {
             zipStoredEntriesCrcMatch(staged, it)
         }
     } else {
@@ -563,7 +565,7 @@ internal suspend fun wiiuZipEntryOffsets(
                 ?: return@withContext null
             pfd = opened
             val file = File("/proc/self/fd/${opened.fd}")
-            zipStoredDataOffsets(file)?.takeIf {
+            zipStoredDataOffsets(file, fallbackBase)?.takeIf {
                 zipStoredEntriesCrcMatch(file, it)
             }
         } catch (e: CancellationException) {
@@ -581,9 +583,10 @@ internal suspend fun wiiuZipOffsetsFor(
     uri: Uri,
     session: StagedArchiveSession,
     entries: List<ArchiveEntryInfo>,
+    archiveName: String? = null,
 ): Map<String, ZipStoredEntry>? {
     if (entries.firstOrNull()?.kind != ArchiveKind.Zip) return null
-    val offsets = wiiuZipEntryOffsets(ctx, uri, session) ?: return null
+    val offsets = wiiuZipEntryOffsets(ctx, uri, session, archiveName) ?: return null
     if (offsets.values.none { it.offset != null }) return null
     val seen = HashSet<String>()
     for (entry in entries) {

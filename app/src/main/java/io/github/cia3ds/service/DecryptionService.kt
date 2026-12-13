@@ -1462,6 +1462,7 @@ class DecryptionService : Service() {
                     stagedDirs += dir
                     val zipOffsets = wiiuZipOffsetsFor(
                         this@DecryptionService, archiveUri, session, entries,
+                        archiveName,
                     )
                     if (zipOffsets != null) {
                         val compressedRels = entries
