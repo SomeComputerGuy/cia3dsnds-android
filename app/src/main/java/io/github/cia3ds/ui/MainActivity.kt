@@ -260,6 +260,48 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // Whether this process already reconciled the persisted
+        // grants it inherited (see reconcilePersistedGrants):
+        // set only by a successful listing, so a failed query
+        // retries at the next create.
+        private var persistedGrantsReconciled = false
+
+        // Releases this app's persisted read grants that no share
+        // counted in this process accounts for, once per process
+        // (called from the first onCreate, after that create's own
+        // deliveries are counted). Process death drops the count
+        // map with the process while the system grants survive,
+        // and a consumed delivery's share -- transferred to an
+        // installed pick, saved nowhere (see onSaveInstanceState)
+        // -- has no record left to release it through: one quota
+        // slot leaked per VIEW-open-then-process-death. The next
+        // process counts only the shares still live (a restored
+        // pending delivery re-took or adopted its share above, a
+        // fresh delivery its own), so every other persisted read
+        // grant of this app is an orphan and goes. A uri a pending
+        // delivery and a consumed share shared keeps its grant
+        // under the pending share's count: the system grant is
+        // one per uri, and the pending delivery's later opens
+        // still need it. This app takes persistable grants only
+        // in takePersistableIfOffered, so nothing else's grant is
+        // in the list.
+        private fun reconcilePersistedGrants(resolver: ContentResolver) {
+            if (persistedGrantsReconciled) return
+            val persisted = runCatching { resolver.persistedUriPermissions }
+                .getOrNull() ?: return
+            persistedGrantsReconciled = true
+            for (permission in persisted) {
+                if (permission.isReadPermission &&
+                    permission.uri !in heldPersistableGrants
+                ) {
+                    runCatching {
+                        resolver.releasePersistableUriPermission(
+                            permission.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -344,6 +386,11 @@ class MainActivity : ComponentActivity() {
             }
             revalidateRestoredDeliveries(heldRestoredDeliveries)
         }
+        // Orphaned persisted grants from a dead predecessor
+        // process (a consumed delivery's share above all) go
+        // here, once per process, after this create counted its
+        // own deliveries -- see reconcilePersistedGrants.
+        reconcilePersistedGrants(contentResolver)
         setContent {
             Cia3dsApp(incoming)
         }
@@ -361,7 +408,10 @@ class MainActivity : ComponentActivity() {
         // re-taken). A consumed delivery reads in none of these:
         // its share moved to the installed pick, which no save
         // carries -- the fresh-create rule above then keeps the
-        // re-delivered intent from replaying it.
+        // re-delivered intent from replaying it. After process
+        // death that share is an orphan only the next process
+        // can see (its in-memory count died with the old one):
+        // reconcilePersistedGrants releases it there.
         val live = listOfNotNull(
             incomingUriState?.value,
             queuedIncomingState?.queued,
