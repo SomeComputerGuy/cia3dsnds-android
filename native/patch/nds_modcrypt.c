@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "mbedtls/aes.h"
@@ -119,12 +120,14 @@ int nds_modcrypt_areas(const uint8_t *header, struct NdsModcryptArea areas[2]) {
 }
 
 int nds_modcrypt_areas_sane(const struct NdsModcryptArea areas[2],
-                            uint64_t file_size, int secure_present) {
-    /* The header (0x0000..0x4000) and, when present, the secure area
-     * (0x4000..0x8000) are never rewritten by a modcrypt pass. The two
-     * areas may overlap each other (GBATEK, "Modcrypt (AES-CTR)"):
-     * applying one then the other XORs their shared bytes with both
-     * keystreams, which is the defined transform. */
+                            uint64_t file_size) {
+    /* The header (0x0000..0x4000) and the secure area (0x4000..0x8000)
+     * are never rewritten by a modcrypt pass; the secure range is
+     * refused whether or not this header claims a secure area (see
+     * the header file). The two areas may overlap each other
+     * (GBATEK, "Modcrypt (AES-CTR)"): applying one then the other XORs
+     * their shared bytes with both keystreams, which is the defined
+     * transform. */
     const uint64_t secure_begin = SECURE_AREA_OFFSET;
     const uint64_t secure_end = secure_begin + SECURE_AREA_SIZE;
     for (int i = 0; i < 2; i++) {
@@ -132,7 +135,7 @@ int nds_modcrypt_areas_sane(const struct NdsModcryptArea areas[2],
         const uint64_t begin = areas[i].offset;
         const uint64_t end = begin + areas[i].size;
         if (begin < SECURE_AREA_OFFSET || end > file_size) return 0;
-        if (secure_present && begin < secure_end && secure_begin < end) {
+        if (begin < secure_end && secure_begin < end) {
             return 0;
         }
     }
@@ -215,7 +218,10 @@ static int modcrypt_xor_segment(mbedtls_aes_context *aes,
  * pread answers EAGAIN and loops back to the slices. The progress
  * token is checked on every poll iteration, ready or not, so a
  * provider that polls ready while pread answers EAGAIN settles as
- * cancelled within one iteration instead of spinning past Stop.
+ * cancelled within one iteration instead of spinning past Stop; the
+ * EAGAIN retry also sleeps briefly, so a provider that polls ready
+ * at once yet keeps answering EAGAIN is waited on, not busy-spun
+ * (the token check still runs on the next poll iteration).
  * percent is the caller's chunk-top percentage, repeated while the
  * chunk is in flight. Returns 0, ECANCELED when progress requested
  * an abort, or -1 on a read failure (errno preserved; 0 on an EOF
@@ -273,7 +279,14 @@ static int pread_full_polled(int fd, uint8_t *buf, size_t want,
         do {
             n = pread(fd, buf + got, want - got, (off_t)(pos + got));
         } while (n < 0 && errno == EINTR);
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            /* Poll said ready at once, so looping straight back
+             * would re-poll and re-read in a busy-spin; sleep
+             * briefly, then let the poll loop re-check the token. */
+            struct timespec pause = {0, 10 * 1000 * 1000};
+            (void)nanosleep(&pause, NULL);
+            continue;
+        }
         if (n <= 0) {
             if (n == 0) errno = 0;  /* EOF short read: no errno to report */
             rc = -1;
