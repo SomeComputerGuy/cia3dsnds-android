@@ -428,19 +428,27 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // drops its result, not its work).
     private var archiveScanJob: Job? = null
     var archiveGrouped by mutableStateOf(false)
+    // While this state's single job runs in the service: set at
+    // launch for the immediate pill, then derived by ServiceMirror
+    // fresh on every pass (never carried across one -- see there).
     var isRunning by mutableStateOf(false)
     var runningJob by mutableStateOf<Job?>(null)
     // True while this state's single-file fields should mirror a
     // job running in the foreground service (set at launch or when
     // a running job is adopted after relaunch, cleared by
-    // resetRuntime): a finished job the service still holds must
-    // not resurrect onto a newly picked input.
+    // resetRuntime and by the mirror's Idle arm -- a fresh bind
+    // whose instance holds no terminal state of ours): a finished
+    // job the service still holds must not resurrect onto a newly
+    // picked input.
     var singleJob by mutableStateOf(false)
     // True while this state's batch view should show a batch job
     // the service holds (set at batch launch or when a held batch
     // state is adopted after relaunch, cleared by resetRuntime):
     // a finished batch the service still holds must not show on a
-    // newly picked input. The batch twin of singleJob.
+    // newly picked input. The batch twin of singleJob, with one
+    // difference: the mirror's Idle arm does not clear it, because
+    // it also carries the finished batch's display (log view and
+    // summary) across the finished service's destruction.
     var batchJob by mutableStateOf(false)
     // Service-job mirrors written only by the mirror effect in
     // ServiceMirror: while a job runs, the state flow's running
@@ -4301,6 +4309,15 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
     LaunchedEffect(bs, jobLog, logVersion) {
         state.jobRunning = bs is BatchState.Running
         state.runningBatch = bs as? BatchState.Running
+        // isRunning mirrors the same way, derived fresh on every
+        // pass: a single job that finished while this tab was
+        // off-screen stopSelf'd its service, so the returning bind
+        // replays only Idle, and a carried-over true would keep
+        // inputLocked set (pickers, Clear, Start) until process
+        // death. Deriving it here also covers the terminal arms'
+        // ownership-guard early returns below, which therefore
+        // never have to clear it on their way out.
+        state.isRunning = bs is BatchState.Running && !bs.isBatch
         // Settled = this pass replayed a bound service's state
         // (bs non-null): the incoming-intent effect waits for it
         // before consuming against this state (see DecryptScreen).
@@ -4455,7 +4472,18 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                     state.singleOutcomeLoggedFor = outcomeKey
                 }
             }
-            BatchState.Idle -> {}
+            BatchState.Idle -> {
+                // A fresh bind's Idle (the finished job's service was
+                // destroyed while this tab was away; see the ownership
+                // note above): this instance holds no terminal state
+                // of ours to mirror, so the single-job ownership ends
+                // with it. The mirrored log and result stay for
+                // display, and a job launched or adopted from here
+                // sets singleJob again. batchJob deliberately stays
+                // set across it: it is also the finished batch's
+                // display flag, kept across the service's destruction.
+                state.singleJob = false
+            }
         }
     }
 }

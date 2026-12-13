@@ -3319,7 +3319,20 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
                 state.lastUnpackedCount = keptCount
                 state.packStatus = ""
             }
-            PackState.Idle, null -> {
+            PackState.Idle -> {
+                state.packRunning = false
+                state.packStopping = false
+                // A fresh bind's Idle (a finished job's service was
+                // destroyed while this tab was away): this instance
+                // holds no terminal state of ours to mirror, so the
+                // ownership flag ends with it, exactly as the Decrypt
+                // mirror's singleJob does on BatchState.Idle. The
+                // mirrored result stays for display until the next
+                // pick resets it, and a job launched or adopted from
+                // here sets packLaunched again.
+                state.packLaunched = false
+            }
+            null -> {
                 state.packRunning = false
                 state.packStopping = false
             }
