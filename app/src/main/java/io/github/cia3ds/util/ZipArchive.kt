@@ -75,14 +75,8 @@ internal fun nonDirectoryZipEntries(zip: ZipFile): List<ZipEntry> {
 }
 
 private fun seekableZipOf(zip: ZipFile, pfd: ParcelFileDescriptor?): SeekableZip {
-    try {
-        val proxy = pfd != null && classifyPickFd(pfd) == PickFdKind.Proxy
-        return SeekableZip(zip, pfd, nonDirectoryZipEntries(zip), proxy)
-    } catch (t: Throwable) {
-        runCatching { zip.close() }
-        if (pfd != null) runCatching { pfd.close() }
-        throw t
-    }
+    val proxy = pfd != null && classifyPickFd(pfd) == PickFdKind.Proxy
+    return SeekableZip(zip, pfd, nonDirectoryZipEntries(zip), proxy)
 }
 
 private suspend fun sessionSeekableZip(
@@ -92,17 +86,9 @@ private suspend fun sessionSeekableZip(
 ): SeekableZip? {
     session.cachedSeekableZip(uri)?.let { return it }
     if (session.isStreamingOnly(uri)) return null
-    currentCoroutineContext().ensureActive()
     val fresh = opener() ?: run {
-        currentCoroutineContext().ensureActive()
         session.recordStreamingOnly(uri)
         return null
-    }
-    try {
-        currentCoroutineContext().ensureActive()
-    } catch (e: CancellationException) {
-        runCatching { fresh.close() }
-        throw e
     }
     return session.cacheSeekableZip(uri, fresh)
 }
@@ -199,8 +185,6 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
             }
         }
     } catch (e: ZipScanRefusal) {
-        // The sane-geometry walk failure above (Damaged): a
-        // settled refusal, never folded into the null count.
         throw e
     } catch (_: Throwable) {
         null
