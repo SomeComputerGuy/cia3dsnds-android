@@ -664,6 +664,7 @@ suspend fun buildBatchItemsForArchive(
                         null
                     }
                     val folderModifiedMs = groupedFolderLastModified(dir)
+                    val folderName = groupedFolderName(dir)
                     val claimed = synchronized(groupedFolderLock) {
                         val claim = claimGroupedFolderLocked(
                             ctx, dir.uri, createdHere = createdHere != null,
@@ -675,7 +676,13 @@ suspend fun buildBatchItemsForArchive(
                                 folderNonEmptyAtClaim
                             },
                             adopt = true,
-                            intentKey = intentKey,
+                            intentKey = if (groupedFolderAdoptableByIntent(
+                                    folderName, archiveBaseName,
+                                )) {
+                                intentKey
+                            } else {
+                                null
+                            },
                         )
                         if (groupedFolderIntents[intentKey] == groupedIntentSeq) {
                             groupedFolderIntents.remove(intentKey)
@@ -750,12 +757,19 @@ suspend fun buildBatchItemsForArchive(
                     // nothing: the retry simply re-lists.
                     createdHere?.let { created ->
                         val createdModifiedMs = groupedFolderLastModified(created)
+                        val createdName = groupedFolderName(created)
                         synchronized(groupedFolderLock) {
                             claimGroupedFolderLocked(
                                 ctx, created.uri, createdHere = true,
                                 seq = groupedIntentSeq,
                                 folderModifiedMs = createdModifiedMs,
-                                intentKey = intentKey,
+                                intentKey = if (groupedFolderAdoptableByIntent(
+                                        createdName, archiveBaseName,
+                                    )) {
+                                    intentKey
+                                } else {
+                                    null
+                                },
                             )
                         }
                         deleteCreatedGroupedFolder(ctx, created, groupedIntentSeq)
@@ -901,11 +915,18 @@ suspend fun buildBatchItemsForArchive(
         }
         createdDir?.takeIf { it !== appCreatedDir }?.let { dir ->
             val createdModifiedMs = groupedFolderLastModified(dir)
+            val dirName = groupedFolderName(dir)
             synchronized(groupedFolderLock) {
                 claimGroupedFolderLocked(
                     ctx, dir.uri, createdHere = true, seq = groupedIntentSeq,
                     folderModifiedMs = createdModifiedMs,
-                    intentKey = groupedIntentKey,
+                    intentKey = if (groupedFolderAdoptableByIntent(
+                            dirName, archiveBaseName,
+                        )) {
+                        groupedIntentKey
+                    } else {
+                        null
+                    },
                 )
             }
             deleteCreatedGroupedFolder(ctx, dir, groupedIntentSeq)
@@ -1093,9 +1114,11 @@ suspend fun buildBatchItemsForDirect(
 // (the resolution retries onto a uniquified sibling: its
 // listing skips a marked folder outright) and the delete itself
 // honours a live resolution intent for the folder name (the key
-// the record carries), so claim and check-and-delete never
-// interleave: the delete either lands before the claim (the
-// resolution then finds no folder and creates its own) or after
+// the record carries, stamped only on a folder that intent could
+// adopt -- see groupedFolderAdoptableByIntent), so claim and
+// check-and-delete never interleave: the delete either lands
+// before the claim (the resolution then finds no folder and
+// creates its own) or after
 // it (the delete sees a newer adopter, a live intent, or the
 // tombstone -- and skips, or the claim retries). A sequence
 // of 0 (an item built
@@ -1149,7 +1172,11 @@ private var nextGroupedFolderSeq = 0L
 // intent key (output folder + grouped name) this folder was
 // claimed under: the guarded delete reads the live intent for
 // that key, so a prep still resolving this folder name blocks a
-// take-back even before it claims.
+// take-back even before it claims. Stamped only when the folder
+// is one that intent could adopt (groupedFolderAdoptableByIntent:
+// its name is the exact grouped base name) -- a uniquified
+// sibling's registration carries null instead, so a live intent
+// never blocks taking back a folder it can never adopt.
 private data class GroupedFolderOrigin(
     val latestSeq: Long,
     val appCreated: Boolean,
@@ -1182,6 +1209,22 @@ internal fun adoptedFolderKeepsAppCreated(
         existingCreatedModifiedMs != 0L &&
         folderModifiedMs == existingCreatedModifiedMs
 
+// Whether a folder claimed under a resolution intent may still be
+// adopted by a prep resolving that intent: the resolution listing
+// matches the exact grouped base name only (findGroupedFolderChild),
+// so a provider-uniquified sibling ("Games (1)") can never be adopted
+// by it -- a live intent for the base name must not block taking that
+// sibling back, or one empty folder strands per both-preps-created
+// race. A folder whose name the provider did not report reads
+// adoptable: blocking its delete is the safe side (the take-back
+// strands at worst; deleting under a resolver strands its reserved
+// names). Pure, so the stamping rule is unit-testable.
+internal fun groupedFolderAdoptableByIntent(
+    folderName: String?,
+    archiveBaseName: String,
+): Boolean =
+    folderName == null || folderName.equals(archiveBaseName, ignoreCase = true)
+
 // Caller holds groupedFolderLock and passes the prep's intent
 // sequence (minted when the intent was recorded, before the
 // resolution IO). An adopting claim (adopt) mints its adopter
@@ -1211,6 +1254,10 @@ internal fun adoptedFolderKeepsAppCreated(
 // so the refusal is the found-folder case in practice.)
 // Returns the effective adopter sequence and the folder's
 // app-created origin, or null when the folder is being deleted.
+// The caller stamps intentKey only when the folder is one that
+// intent could adopt (groupedFolderAdoptableByIntent -- a
+// uniquified sibling's registration carries null, so its guarded
+// take-back is never blocked by that live intent.
 private fun claimGroupedFolderLocked(
     ctx: Context,
     uri: Uri,
@@ -1276,6 +1323,19 @@ private fun groupedFolderLastModified(dir: DocumentFile): Long =
         0L
     }
 
+// The display name a grouped-folder claim stamps adoptability from
+// (groupedFolderAdoptableByIntent): the folder's own name, null when
+// the provider reports none or the query fails (an unknown name reads
+// adoptable there). A CancellationException rethrows, as
+// groupedFolderLastModified does.
+private fun groupedFolderName(dir: DocumentFile): String? =
+    try {
+        dir.name
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        null
+    }
+
 // Whether the grouped folder holds anything at claim time, in
 // the guarded delete's own shape (the one-query listing, its
 // fallback on a listing that cannot query): null when neither
@@ -1303,7 +1363,11 @@ private enum class GroupedFolderDelete { Deleted, Adopted, NotEmpty, Failed }
 // name (the live intent the adoption record carries is another
 // prep's: it may claim this very folder once its IO lands, so
 // unlinking under it would strand its reserved names). The
-// deleter's own live intent (seq itself) never blocks.
+// deleter's own live intent (seq itself) never blocks. The
+// record carries that key only for a folder the intent could
+// adopt (groupedFolderAdoptableByIntent), so taking back a
+// uniquified sibling the deleter created is never blocked by a
+// live intent it can never be adopted under.
 private fun groupedFolderDeleteBlockedLocked(key: String, seq: Long): Boolean {
     if (key in groupedFolderDeleting) return true
     if (seq <= 0) return false
