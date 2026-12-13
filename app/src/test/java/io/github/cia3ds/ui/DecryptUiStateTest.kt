@@ -243,6 +243,22 @@ class DecryptUiStateTest {
         assertTrue(failed.canClearFiles)
         failed.multiPickScanning = true
         assertFalse(failed.canClearFiles)
+
+        // The trash's clear itself recovers the failed state: it
+        // lands back on the pick button with the flag dropped.
+        failed.multiPickScanning = false
+        failed.clearAllFiles()
+        assertEquals(InputMode.None, failed.inputMode)
+        assertFalse(failed.multiPickScanFailed)
+        assertFalse(failed.hasFilesAdded)
+        assertFalse(failed.canClearFiles)
+
+        // The failed-scan term is mode-gated: the flag alone, with
+        // no multi-pick showing, never counts as files added.
+        val stale = DecryptUiState(Application())
+        stale.multiPickScanFailed = true
+        assertFalse(stale.hasFilesAdded)
+        assertFalse(stale.canClearFiles)
     }
 
     @Test
