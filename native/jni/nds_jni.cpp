@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdarg>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -403,6 +405,29 @@ jobject make_failed_nds_info_result(JNIEnv *env) {
     return make_nds_info_result(env, "", nullptr, false, true);
 }
 
+/* Takes g_process_mutex in short try_lock slices, polling cancelled
+ * between slices (and once more after acquiring, for a fire that
+ * landed in the acquiring slice), so a pick sniff queued behind a
+ * running job settles promptly when its token fires instead of
+ * waiting out the job and then running its slow leg for nobody.
+ * Returns false -- lock not held -- when cancelled fires; the
+ * caller returns a failed info result then, never the
+ * settled-not-NDS null. cancelled may be null. Job entry points do
+ * not use this: queueing behind earlier jobs is their design. */
+bool lock_process_mutex_polling(const std::function<bool()> &cancelled,
+                                std::unique_lock<std::mutex> &lock) {
+    lock = std::unique_lock<std::mutex>(g_process_mutex, std::defer_lock);
+    while (!lock.try_lock()) {
+        if (cancelled && cancelled()) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (cancelled && cancelled()) {
+        lock.unlock();
+        return false;
+    }
+    return true;
+}
+
 /* The plain-ROM info tail, shared by the lock-free regular-fd path
  * and the staged pipe path in nativeNdsInfo. NotRom is the settled
  * not-a-ROM verdict and gets null; a truncated ROM still reports
@@ -472,7 +497,10 @@ static jobject nds_info_impl(
      * a service Stop sets, OR this call's own sniff token
      * (jSniffCancel: the sniff's own token polls the caller job's
      * cancellation, never g_cancel) -- through the staging copy and the
-     * extraction checks, so cancelling the pick/sniff coroutine
+     * extraction checks, and while taking the lock itself (in short
+     * try_lock slices, so a token fired while queued behind a running
+     * job settles the sniff instead of starting its slow leg), so
+     * cancelling the pick/sniff coroutine
      * (picking another file, dismissing a scan, Stop during batch
      * prep) aborts a sniff already inside native. The sniff token is
      * per-call: setting the job flag from the
@@ -503,7 +531,10 @@ static jobject nds_info_impl(
             (int)inFd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER,
             cancelled);
         if (in.kind == InputKind::Twl) {
-            std::lock_guard<std::mutex> lock(g_process_mutex);
+            std::unique_lock<std::mutex> lock;
+            if (!lock_process_mutex_polling(cancelled, lock)) {
+                return make_failed_nds_info_result(env);
+            }
             std::string tmp_dir;
             if (!jstring_to_string(env, jTmpDir, tmp_dir)) {
                 return make_failed_nds_info_result(env);
@@ -513,6 +544,7 @@ static jobject nds_info_impl(
             if (!prepare_work_dir(tmp_dir, work)) {
                 return make_failed_nds_info_result(env);
             }
+            if (cancelled()) return make_failed_nds_info_result(env);
             std::string srl_path;
             int rc = extract_twl_srl((int)inFd, "", work, in.meta,
                                      NullSink{}, std::function<void(int)>(),
@@ -536,10 +568,11 @@ static jobject nds_info_impl(
      * the staged file. The prefix read runs lock-free, before the
      * mutex is taken: it touches only this call's fd and cancel
      * token (like the regular-fd sniff above), so a pick sniff
-     * neither queues behind a running job for its whole duration
-     * nor parks in lock acquisition past its token. The mutex is
-     * taken only once the prefix settles as staging-worthy, for
-     * the shared work-dir staging/extraction below. */
+     * settles its prefix without queueing behind a running job.
+     * The mutex is taken only once the prefix settles as
+     * staging-worthy (in cancel-polled slices, so a token fired
+     * while queued settles the sniff there), for the shared
+     * work-dir staging/extraction below. */
     std::vector<uint8_t> prefix;
     bool at_eof = false;
     int prc = read_fd_prefix((int)inFd, 64 * 1024, cancelled, prefix,
@@ -547,7 +580,10 @@ static jobject nds_info_impl(
     if (prc != 0) return make_failed_nds_info_result(env);
     if (!prefix_might_be_nds(prefix, at_eof)) return nullptr;
     {
-        std::lock_guard<std::mutex> lock(g_process_mutex);
+        std::unique_lock<std::mutex> lock;
+        if (!lock_process_mutex_polling(cancelled, lock)) {
+            return make_failed_nds_info_result(env);
+        }
         std::string tmp_dir;
         if (!jstring_to_string(env, jTmpDir, tmp_dir)) {
             return make_failed_nds_info_result(env);
@@ -573,6 +609,7 @@ static jobject nds_info_impl(
             staged_fd.fd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER,
             cancelled);
         if (in.kind == InputKind::Twl) {
+            if (cancelled()) return make_failed_nds_info_result(env);
             std::string srl_path;
             int rc = extract_twl_srl(staged_fd.fd, staged_path,
                                      work, in.meta, NullSink{},
