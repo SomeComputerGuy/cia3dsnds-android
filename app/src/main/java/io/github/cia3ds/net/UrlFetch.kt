@@ -89,6 +89,7 @@ internal suspend fun fetchUrlStream(
     } catch (e: UrlFetchException) {
         registration?.dispose()
         closer?.cancel()
+        currentCoroutineContext().ensureActive()
         return Result.failure(e)
     }
     val raw = try {
