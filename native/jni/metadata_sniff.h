@@ -100,9 +100,11 @@ struct SniffedMetadata {
     // above.
     uint64_t content_size = 0;
     /* The byte extent the container's own headers claim, from the
-     * container base: a CIA's content_off plus its included
-     * contents' declared sizes (a Simple CIA's content section
-     * likewise), an NCSD's farthest partition end, a bare NCCH's
+     * container base: a CIA's last included content's end at the
+     * layout's 16-byte-aligned offsets (content_off plus the
+     * aligned offset of the cumulative size before it plus its
+     * declared size; a Simple CIA's content section likewise), an
+     * NCSD's farthest partition end, a bare NCCH's
      * content_size. The complete claim or 0, never a partial walk's
      * subtotal: 0 when unavailable (a CIA whose content-record
      * table could not be read, an NCSD header that does not parse,
@@ -159,8 +161,13 @@ bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
  * fd is a CIA; out.valid set, is_twl_cia settled), false otherwise
  * (not a CIA, or a truncated one -- out then untouched). Only a
  * settled TWL CIA also fills content0_sha256, from one bulk read of
- * the content records; a non-TWL CIA leaves it empty. */
-bool sniff_cia_twl_fd(int fd, SniffedMetadata &out);
+ * the content records; a non-TWL CIA leaves it empty. cancelled,
+ * when given, runs the probe's preads poll-sliced over a
+ * non-blocking source (the sniff_metadata_at_offset shape) so a
+ * stalled provider cannot park the read past Stop; a token that
+ * fires settles false with out untouched, like a failed layout read. */
+bool sniff_cia_twl_fd(int fd, SniffedMetadata &out,
+                      const std::function<bool()> *cancelled = nullptr);
 
 /* TWL test on the leading bytes of a CIA (header, cert chain, ticket,
  * TMD): 1 = DSiWare (TWL) CIA, 0 = CIA but not TWL, -1 = the bytes do

@@ -170,8 +170,9 @@ SniffedInput sniff_input_fd(int fd, int wants,
      * TWL CIA) without sniff_cia's record/NCCH walk: this side never
      * reads already_decrypted, and preview runs the full sniff for
      * the callers that do. */
-    bool is_twl = sniff_cia_twl_fd(fd, in.meta) && in.meta.valid &&
-                  in.meta.is_twl_cia;
+    bool is_twl = sniff_cia_twl_fd(fd, in.meta,
+                                   cancelled ? &cancelled : nullptr) &&
+                  in.meta.valid && in.meta.is_twl_cia;
     int sniff_rc = is_twl ? 0 : nds_sniff_fd(fd, in.info, wants, cancelled,
                                              progress);
     in.kind = classify_sniff(is_twl, sniff_rc, in.info);
