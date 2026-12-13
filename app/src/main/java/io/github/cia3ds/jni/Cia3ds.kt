@@ -709,17 +709,24 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // included, nothing staged) and asks nativeIsBundlePrefix
     // whether they parse as a tar header that is not the end
     // record. Whether the whole archive then lists cleanly is
-    // the Pack pick's one full list to settle. A probe that
-    // cannot be read reads as not a bundle, keeping the
-    // caller's old behaviour for everything it cannot settle.
+    // the Pack pick's one full list to settle. True and false are
+    // settled verdicts; null settles nothing (the input could not
+    // be opened or read, the failure logged): a transient provider
+    // error must not read as a settled not-a-bundle, or a renamed
+    // bundle under a ROM name refuses as that ROM and a VIEW bundle
+    // forwards to Decrypt as a non-bundle -- callers fall through
+    // to their preview/archive routing on null instead.
     // CancellationException propagates.
-    suspend fun isBundlePrefix(input: Uri): Boolean =
+    suspend fun isBundlePrefix(input: Uri): Boolean? =
         withContext(Dispatchers.IO) {
             try {
                 val prefix = ByteArray(512)
                 var read = 0
                 val ins = appCtx.contentResolver.openInputStream(input)
-                    ?: return@withContext false
+                if (ins == null) {
+                    Log.e("Cia3ds", "bundle prefix probe: cannot open input")
+                    return@withContext null
+                }
                 // Close the tracked stream on cancellation: the
                 // read loop below has no poll of its own, so a
                 // stalled SAF pipe would wedge it past Stop. The
@@ -754,7 +761,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 throw t
             } catch (t: Throwable) {
                 currentCoroutineContext().ensureActive()
-                false
+                Log.e("Cia3ds", "bundle prefix probe failed", t)
+                null
             }
         }
 

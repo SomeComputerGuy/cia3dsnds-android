@@ -1148,17 +1148,23 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // the archive-name route, any preview or any name
         // refusal: a probed bundle pays one probe + its one
         // list, not a scan by the suffix's reader over tar
-        // bytes. A false verdict here has already settled
-        // bundle-ness, so nothing below lists again, and a real
-        // NDS ROM probes false and gets the name refusal just
-        // below. (Archive picks pay the same 512-byte read ROM
+        // bytes. A settled false here has settled bundle-ness,
+        // so nothing below lists again, and a real NDS ROM
+        // probes false and gets the name refusal just below.
+        // A probe that could not settle (null, the failure
+        // logged in the probe) settles nothing either way: the
+        // name refusal is skipped with it, and the preview/NDS
+        // sniff below settles the part by content instead.
+        // (Archive picks pay the same 512-byte read ROM
         // picks already paid.)
         val prefix = runCatchingCancellable {
             engine.isBundlePrefix(uri)
-        }.getOrDefault(false)
-        if (prefix) return resolveBundleIo(uri, name, size)
+        }.getOrNull()
+        if (prefix == true) return resolveBundleIo(uri, name, size)
         if (name.isArchiveName()) return resolveArchiveIo(uri, name)
-        if (name.isNdsRomName()) return refused(R.string.pack_refuse_nds)
+        if (prefix == false && name.isNdsRomName()) {
+            return refused(R.string.pack_refuse_nds)
+        }
 
         // One preview sniff settles the part: its native side runs
         // the container sniff and carries container/ncchVersion/
@@ -2126,7 +2132,7 @@ fun PackScreen(
             null -> {}
         }
         val bundle = withContext(Dispatchers.IO) {
-            runCatchingCancellable { isIncomingBundle(ctx, uri) }.getOrDefault(false)
+            runCatchingCancellable { isIncomingBundle(ctx, uri) }.getOrNull()
         }
         // The probe suspended: a job (either tab's) may have
         // started meanwhile, or a start on either tab may be
@@ -2139,6 +2145,14 @@ fun PackScreen(
         if (!state.serviceMirrorSettled || state.packRunning
             || state.decryptRunning || state.preStartBusy
             || decryptPreStartBusy) {
+            return@LaunchedEffect
+        }
+        // An unsettled probe (null: the read failed, logged in
+        // the probe) settles nothing either way: leave the
+        // delivery pending without a verdict -- no stamp, no tab
+        // switch -- instead of forwarding a bundle to Decrypt as
+        // a settled non-bundle on a transient provider error.
+        if (bundle == null) {
             return@LaunchedEffect
         }
         if (!bundle) {

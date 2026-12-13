@@ -3972,7 +3972,7 @@ fun DecryptScreen(
             null -> {}
         }
         val bundle = withContext(Dispatchers.IO) {
-            runCatchingCancellable { isIncomingBundle(ctx, uri) }.getOrDefault(false)
+            runCatchingCancellable { isIncomingBundle(ctx, uri) }.getOrNull()
         }
         // The probe suspended: a pick or job started meanwhile
         // owns the input now, and consuming this delivery would
@@ -3980,6 +3980,14 @@ fun DecryptScreen(
         // the gate above when the job ends, exactly as a delivery
         // that arrives already locked.
         if (state.inputLocked) {
+            return@LaunchedEffect
+        }
+        // An unsettled probe (null: the read failed, logged in the
+        // probe) settles nothing either way: leave the delivery
+        // pending without a verdict for the gate above, instead
+        // of consuming a bundle as this tab's settled non-bundle
+        // on a transient provider error.
+        if (bundle == null) {
             return@LaunchedEffect
         }
         if (bundle) {
@@ -5147,14 +5155,15 @@ private suspend fun sniffDirectNds(ctx: Context, uri: Uri): NdsSniffResult =
 // settled by its first 512-byte tar header alone (a ROM/container
 // file's first block does not parse as one), so the probe never
 // lists or sniffs-enriches the whole archive the Pack pick then
-// lists exactly once. A failed probe reads as not a bundle, so
-// the Decrypt path below keeps its old behaviour for everything
-// this cannot settle.
-internal suspend fun isIncomingBundle(ctx: Context, uri: Uri): Boolean {
+// lists exactly once. A failed probe settles nothing (null,
+// logged in the probe): the caller leaves the delivery pending
+// without a verdict instead of consuming it as this tab's
+// settled non-bundle on a transient provider error.
+internal suspend fun isIncomingBundle(ctx: Context, uri: Uri): Boolean? {
     val name = DocumentFile.fromSingleUri(ctx, uri)?.name ?: uri.lastPathSegment
     if (name != null && name.isBundleName()) return true
     return runCatchingCancellable { Cia3ds.get(ctx).isBundlePrefix(uri) }
-        .getOrDefault(false)
+        .getOrNull()
 }
 
 sealed interface PendingSpaceWarning {
