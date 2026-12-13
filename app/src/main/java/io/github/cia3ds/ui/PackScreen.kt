@@ -1855,6 +1855,25 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private fun landSpaceCheck(
+        check: SpaceCheckResult,
+        request: PackJobRequest,
+        pending: PackPendingStart,
+    ) {
+        if (check is SpaceCheckResult.Low) {
+            Log.e(
+                TAG,
+                "space preflight failed: neededBytes=${check.needed} " +
+                    "availableBytes=${check.available}",
+            )
+            pendingLowSpace = PackPendingSpace(
+                request, check.available, check.needed,
+            )
+        } else {
+            pendingStart = pending
+        }
+    }
+
     fun onPackOutputPicked(outUri: Uri) {
         if (checkingSpace) {
             deleteOutputAsync(outUri)
@@ -1868,8 +1887,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         }
         checkingSpace = true
         viewModelScope.launch {
-            var produced = false
-            var tookBack = false
+            var settled = false
             try {
                 val check = withContext(Dispatchers.IO) {
                     val engineStagedParts = mutableSetOf<PackPartRequest>()
@@ -1891,24 +1909,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 }
                 if (selectionGeneration != checkGeneration) {
                     deleteOutput(outUri)
-                    tookBack = true
+                    settled = true
                     return@launch
                 }
-                if (check is SpaceCheckResult.Low) {
-                    Log.e(
-                        TAG,
-                        "space preflight failed: neededBytes=${check.needed} " +
-                            "availableBytes=${check.available}",
-                    )
-                    pendingLowSpace = PackPendingSpace(
-                        request, check.available, check.needed,
-                    )
-                } else {
-                    pendingStart = PackPendingStart.Pack(request)
-                }
-                produced = true
+                landSpaceCheck(check, request, PackPendingStart.Pack(request))
+                settled = true
             } finally {
-                if (!produced && !tookBack) {
+                if (!settled) {
                     deleteOutput(outUri)
                 }
             }
@@ -1938,18 +1945,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     .checkFreeSpace(cacheBytes, destBytes)
             }
             if (selectionGeneration != checkGeneration) return@launch
-            if (check is SpaceCheckResult.Low) {
-                Log.e(
-                    TAG,
-                    "space preflight failed: neededBytes=${check.needed} " +
-                        "availableBytes=${check.available}",
-                )
-                pendingLowSpace = PackPendingSpace(
-                    request, check.available, check.needed,
-                )
-            } else {
-                pendingStart = PackPendingStart.Unpack(request)
-            }
+            landSpaceCheck(check, request, PackPendingStart.Unpack(request))
         }.invokeOnCompletion {
             if (selectionGeneration == checkGeneration &&
                 pendingStart == null && pendingLowSpace == null
@@ -1976,6 +1972,15 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun onStartRefused(request: PackJobRequest, msgRes: Int) {
+        val msg = appContext.getString(msgRes)
+        lastPackResult = null
+        packCancelReason = null
+        lastPackMode = request.mode
+        appendPackLogLine(appContext.getString(R.string.error_could_not_start, msg))
+        request.output?.let { deleteOutputAsync(it) }
+    }
+
     fun startWithService(service: DecryptionService, request: PackJobRequest) {
         when (val startResult = service.startPackJob(request)) {
             BatchStart.Started -> {
@@ -1998,31 +2003,20 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 resetPackLog()
             }
             BatchStart.Busy, BatchStart.StartFailed -> {
-                val msg = appContext.getString(
+                onStartRefused(
+                    request,
                     if (startResult == BatchStart.Busy) {
                         R.string.error_service_busy
                     } else {
                         R.string.error_service_start_failed
                     },
                 )
-                lastPackResult = null
-                packCancelReason = null
-                lastPackMode = request.mode
-                appendPackLogLine(
-                    appContext.getString(R.string.error_could_not_start, msg),
-                )
-                request.output?.let { deleteOutputAsync(it) }
             }
         }
     }
 
     fun onServiceLaunchFailed(request: PackJobRequest) {
-        val msg = appContext.getString(R.string.error_service_start_failed)
-        lastPackResult = null
-        packCancelReason = null
-        lastPackMode = request.mode
-        appendPackLogLine(appContext.getString(R.string.error_could_not_start, msg))
-        request.output?.let { deleteOutputAsync(it) }
+        onStartRefused(request, R.string.error_service_start_failed)
     }
 
     companion object {
