@@ -204,6 +204,15 @@ struct FolderAccessAdapter {
     jmethodID filePath = nullptr;
     jmethodID fileSize = nullptr;
 
+    FolderAccessAdapter() = default;
+    FolderAccessAdapter(const FolderAccessAdapter &) = delete;
+    FolderAccessAdapter &operator=(const FolderAccessAdapter &) = delete;
+    FolderAccessAdapter(FolderAccessAdapter &&) = delete;
+    FolderAccessAdapter &operator=(FolderAccessAdapter &&) = delete;
+    ~FolderAccessAdapter() {
+        if (env && access) env->DeleteGlobalRef(access);
+    }
+
     bool usable() const {
         return access && openContent && openFile && fileCount && filePath &&
                fileSize;
@@ -286,8 +295,13 @@ struct FolderAccessAdapter {
 bool initFolderAdapter(JNIEnv *env, jobject access,
                        FolderAccessAdapter &adapter) {
     adapter.env = env;
-    adapter.access = access;
+    adapter.access = nullptr;
     if (!access) return false;
+    adapter.access = env->NewGlobalRef(access);
+    if (!adapter.access) {
+        clearJniException(env);
+        return false;
+    }
     jclass cls = env->GetObjectClass(access);
     if (!cls) {
         clearJniException(env);
