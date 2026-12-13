@@ -149,6 +149,11 @@ import io.github.cia3ds.util.wiiuArchiveStageFailure
 import io.github.cia3ds.util.wiiuTmdContentIds
 import io.github.cia3ds.util.wiiuWuaIdentityMismatch
 import io.github.cia3ds.util.wiiuArchiveTitle
+import io.github.cia3ds.util.TreeFileRead
+import io.github.cia3ds.util.WIIU_INSTALLED_ICON_CAP
+import io.github.cia3ds.util.WIIU_INSTALLED_META_CAP
+import io.github.cia3ds.util.WiiuInstalledProbe
+import io.github.cia3ds.util.wiiuInstalledProbeFromReads
 import io.github.cia3ds.util.WiiuPickStaging
 import io.github.cia3ds.util.wiiuPickStaging
 import io.github.cia3ds.wiiu.WiiuKeyStore
@@ -1467,6 +1472,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 return refused(R.string.pack_wiiu_refuse_corrupt)
             }
             is WiiuArchiveTitle.Title -> found.prefix
+            is WiiuArchiveTitle.Installed -> {
+                return resolveWiiuInstalledArchiveIo(
+                    uri, name, session, entries, found.prefix,
+                )
+            }
         }
         var handedOff = false
         var stagedDir: File? = null
@@ -1655,6 +1665,110 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             )
         } finally {
             stagedDir?.let { runCatching { it.deleteRecursively() } }
+            if (!handedOff) session.close()
+        }
+    }
+
+    private suspend fun resolveWiiuInstalledArchiveIo(
+        uri: Uri,
+        name: String,
+        session: StagedArchiveSession,
+        entries: List<io.github.cia3ds.util.ArchiveEntryInfo>,
+        prefix: String,
+    ): PickOutcome {
+        var handedOff = false
+        try {
+            val under = entries.filter {
+                wiiuArchiveRelPath(it.name, prefix) != null
+            }
+            suspend fun readIdentity(
+                rel: String,
+                capBytes: Int,
+            ): TreeFileRead? {
+                val entry = under.firstOrNull { entry ->
+                    wiiuArchiveRelPath(entry.name, prefix)
+                        ?.equals(rel, ignoreCase = true) == true
+                } ?: return null
+                if (entry.size > capBytes) return TreeFileRead.TooLarge
+                return when (val extracted = extractArchiveEntryToTemp(
+                    appContext, uri, name, entry.index, entry.name,
+                    entrySize = entry.size, kind = entry.kind,
+                    session = session,
+                )) {
+                    is ArchiveExtract.Extracted -> {
+                        try {
+                            if (extracted.file.length() > capBytes) {
+                                TreeFileRead.TooLarge
+                            } else {
+                                TreeFileRead.Ok(extracted.file.readBytes())
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            TreeFileRead.Unreadable
+                        } finally {
+                            session.dropTempFile(extracted.file)
+                        }
+                    }
+                    is ArchiveExtract.Refused -> TreeFileRead.Unreadable
+                }
+            }
+            val probe = wiiuInstalledProbeFromReads(
+                readIdentity("code/app.xml", WIIU_INSTALLED_META_CAP),
+                readIdentity("meta/meta.xml", WIIU_INSTALLED_META_CAP),
+                readIdentity("meta/iconTex.tga", WIIU_INSTALLED_ICON_CAP),
+            )
+            val info = when (probe) {
+                WiiuInstalledProbe.Failed ->
+                    return refused(R.string.wiiu_folder_probe_failed)
+                is WiiuInstalledProbe.Settled -> probe.info
+            }
+            if (info.state != WiiuProbeState.Ready || info.titles.isEmpty()) {
+                return refused(R.string.pack_wiiu_refuse_corrupt)
+            }
+            val probed = info.titles.first()
+            val plainEntries = under.filter { entry ->
+                val first = wiiuArchiveRelPath(entry.name, prefix)
+                    ?.split('/')?.firstOrNull()?.lowercase(Locale.ROOT)
+                first == "code" || first == "content" || first == "meta"
+            }
+            val staged = under.sumOf { it.size.coerceAtLeast(0L) }
+            val dataBytes = plainEntries.sumOf { it.size.coerceAtLeast(0L) }
+            handedOff = true
+            return PickOutcome.Part(
+                wiiuPartInfo(
+                    source = BatchSource.Direct(uri),
+                    displayName = name,
+                    sizeBytes = if (dataBytes > 0) dataBytes else staged,
+                    titleId = probed.titleId,
+                    version = probed.version,
+                    container = info.container.name.lowercase(Locale.ROOT),
+                    alreadyDecrypted = true,
+                    gameName = probed.name.ifBlank { probed.shortName },
+                    kind = WiiuPackSourceKind.ArchivedFolder,
+                    uri = uri,
+                    treeUri = null,
+                    folderKind = WiiuFolderKind.Installed,
+                    archivePrefix = prefix,
+                    stagedBytes = staged,
+                    dataBytes = dataBytes,
+                    fileCount = plainEntries.size,
+                    inputSizeBytes = staged,
+                    session = session,
+                ),
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            return refused(
+                if (isNoSpaceError(t)) {
+                    R.string.pack_error_stage_no_space
+                } else {
+                    R.string.pack_wiiu_refuse_corrupt
+                },
+                name,
+            )
+        } finally {
             if (!handedOff) session.close()
         }
     }

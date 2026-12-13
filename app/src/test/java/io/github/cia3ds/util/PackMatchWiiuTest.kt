@@ -177,6 +177,40 @@ class PackMatchWiiuTest {
     }
 
     @Test
+    fun archiveInstalledTitleDetectedByShape() {
+        assertEquals(
+            WiiuArchiveTitle.Installed("Dump"),
+            wiiuArchiveTitle(
+                listOf(
+                    "Dump/code/app.xml", "Dump/meta/meta.xml",
+                    "Dump/content/00000000.app",
+                ),
+            ),
+        )
+        assertEquals(
+            WiiuArchiveTitle.Installed(""),
+            wiiuArchiveTitle(listOf("meta/meta.xml", "code/app.xml")),
+        )
+        assertEquals(
+            WiiuArchiveTitle.None,
+            wiiuArchiveTitle(listOf("meta/meta.xml")),
+        )
+        assertEquals(
+            WiiuArchiveTitle.None,
+            wiiuArchiveTitle(listOf("code/app.xml", "content/x")),
+        )
+        assertEquals(
+            WiiuArchiveTitle.MultiTitle,
+            wiiuArchiveTitle(
+                listOf(
+                    "a/meta/meta.xml", "a/code/app.xml",
+                    "b/meta/meta.xml", "b/content/x",
+                ),
+            ),
+        )
+    }
+
+    @Test
     fun archiveTitleMultiAndDuplicateRefused() {
         assertEquals(
             WiiuArchiveTitle.MultiTitle,
