@@ -439,7 +439,14 @@ struct NcchRegions {
     char hdr_hex_100[33];
 };
 
-bool read_ncch_regions(const Partition &part, NcchRegions &out) {
+/* How a partition read settled: Ok (NCCH regions read), NotNcch
+ * (no NCCH magic at +0x100 -- a manual/data content, which passes
+ * through the region pass unmodified, exactly as the marking stage
+ * passes it: ncch_flags.c's magic gate), or Bad (an NCCH whose
+ * header or regions could not be read/validated). */
+enum class NcchRegionsResult { Ok, NotNcch, Bad };
+
+NcchRegionsResult read_ncch_regions(const Partition &part, NcchRegions &out) {
     /* The carve already read this partition's first 0x200 bytes for
      * the update-CFA test and stored them on the Partition; reuse
      * them instead of reading the carved file a second time. */
@@ -447,11 +454,17 @@ bool read_ncch_regions(const Partition &part, NcchRegions &out) {
     const uint8_t *hdr = part.ncch_header;
     if (!part.ncch_header_valid) {
         FILE *f = fopen(part.path.c_str(), "rb");
-        if (!f) return false;
+        if (!f) return NcchRegionsResult::Bad;
         size_t got = fread(hdr_storage, 1, sizeof(hdr_storage), f);
         fclose(f);
-        if (got != sizeof(hdr_storage)) return false;
+        if (got < 0x100 + 4
+            || memcmp(hdr_storage + 0x100, "NCCH", 4) != 0) {
+            return NcchRegionsResult::NotNcch;
+        }
+        if (got != sizeof(hdr_storage)) return NcchRegionsResult::Bad;
         hdr = hdr_storage;
+    } else if (memcmp(hdr + 0x100, "NCCH", 4) != 0) {
+        return NcchRegionsResult::NotNcch;
     }
     auto rd_u32 = [&](size_t off) -> uint32_t {
         return rd_u32_le(hdr + off);
@@ -496,14 +509,14 @@ bool read_ncch_regions(const Partition &part, NcchRegions &out) {
         block_unit = 1;
     } else {
         uint8_t exponent = hdr[0x18E];
-        if (exponent > 24) return false;
+        if (exponent > 24) return NcchRegionsResult::Bad;
         block_unit = (uint64_t)0x200ULL << exponent;
     }
     if ((uint64_t)exefs_blk_off > UINT64_MAX / block_unit
         || (uint64_t)exefs_blk_size > UINT64_MAX / block_unit
         || (uint64_t)romfs_blk_off > UINT64_MAX / block_unit
         || (uint64_t)romfs_blk_size > UINT64_MAX / block_unit) {
-        return false;
+        return NcchRegionsResult::Bad;
     }
     out.exefs_off  = (uint64_t)exefs_blk_off * block_unit;
     out.exefs_size = (uint64_t)exefs_blk_size * block_unit;
@@ -524,18 +537,18 @@ bool read_ncch_regions(const Partition &part, NcchRegions &out) {
      * after 0x200. */
     {
         struct stat part_st;
-        if (stat(part.path.c_str(), &part_st) != 0 || part_st.st_size < 0) return false;
+        if (stat(part.path.c_str(), &part_st) != 0 || part_st.st_size < 0) return NcchRegionsResult::Bad;
         const uint64_t part_size = (uint64_t)part_st.st_size;
         const uint64_t offs[3] = {out.exhdr_off, out.exefs_off, out.romfs_off};
         const uint64_t sizes[3] = {out.exhdr_size, out.exefs_size, out.romfs_size};
         for (int i = 0; i < 3; ++i) {
-            if (sizes[i] > 0 && offs[i] < 0x200) return false;
-            if (sizes[i] > 0 && (offs[i] > part_size || sizes[i] > part_size - offs[i])) return false;
+            if (sizes[i] > 0 && offs[i] < 0x200) return NcchRegionsResult::Bad;
+            if (sizes[i] > 0 && (offs[i] > part_size || sizes[i] > part_size - offs[i])) return NcchRegionsResult::Bad;
         }
         for (int i = 0; i < 3; ++i) {
             for (int j = i + 1; j < 3; ++j) {
                 if (sizes[i] == 0 || sizes[j] == 0) continue;
-                if (offs[i] < offs[j] + sizes[j] && offs[j] < offs[i] + sizes[i]) return false;
+                if (offs[i] < offs[j] + sizes[j] && offs[j] < offs[i] + sizes[i]) return NcchRegionsResult::Bad;
             }
         }
     }
@@ -545,7 +558,7 @@ bool read_ncch_regions(const Partition &part, NcchRegions &out) {
     }
     out.hdr_hex_0[32] = '\0';
     out.hdr_hex_100[32] = '\0';
-    return true;
+    return NcchRegionsResult::Ok;
 }
 
 bool list_extracted_partitions(const std::string &dir_path,
@@ -1182,7 +1195,15 @@ jint decrypt_cia_impl(
         if (converted_already_decrypted) continue;
         if (bail_if_cancelled()) return 13;
         NcchRegions reg;
-        if (!read_ncch_regions(p, reg)) {
+        NcchRegionsResult regions = read_ncch_regions(p, reg);
+        if (regions == NcchRegionsResult::NotNcch) {
+            /* A manual/data content carries no NCCH header: it
+             * passes through the region pass unmodified (the
+             * marking stage below passes it the same way). */
+            sink.emitf("partition slot=%d is not an NCCH; leaving it as extracted", p.slot);
+            continue;
+        }
+        if (regions != NcchRegionsResult::Ok) {
             sink.emitf("ERR: cannot read NCCH header from %s", p.path.c_str());
             emit_region_help();
             return 9;
