@@ -101,6 +101,7 @@
     <string name="nds_format_detecting">Detecting file type…</string>
     <string name="nds_format_unsettled">Could not tell whether this file is 3DS or NDS, so decrypting is not available.</string>
     <string name="nds_format_retry">Retry</string>
+    <string name="preview_unsettled">Could not read the preview of this file, so its tile is showing without one.</string>
     <string name="batch_done_summary">Done: %1$d ok / %2$d skipped / %3$d failed</string>
     <string name="multi_pick_no_convertible">None of the picked files can be converted.</string>
     <string name="multi_pick_scan_failed">Could not read the picked files.</string>
@@ -108,6 +109,7 @@
     <string name="multi_pick_skipped_unsupported_reason">Not a supported game or archive</string>
     <string name="multi_pick_verdict_unsettled">Not identified yet</string>
     <string name="multi_pick_unsettled_all">Could not tell what type any picked file is, so decrypting is not available.</string>
+    <string name="multi_pick_preview_unsettled">Could not read some previews, so those tiles are showing without one.</string>
 
     <string name="about_title">About</string>
     <string name="about_version">Version %1$s</string>
