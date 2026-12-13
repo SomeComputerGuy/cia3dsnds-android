@@ -704,20 +704,10 @@ class MainActivity : ComponentActivity() {
             val dead = withContext(Dispatchers.IO) {
                 candidates.filter { uri ->
                     runCatching {
-                        // A null descriptor is a dead grant like a
-                        // throw (the Cia3ds callers' `?: fail`
-                        // shape): counting it readable would
-                        // publish the delivery dead for its tab
-                        // to fail on deep in a pick lane.
-                        contentResolver.openFileDescriptor(uri, "r")?.use { }
-                            ?: error("no descriptor for $uri")
+                        contentResolver.openFileDescriptor(uri, "r").use { }
                     }.isFailure
                 }
             }
-            // Publish the survivors in restored order (pending
-            // first, then the queued one) into the slots still
-            // free; a survivor that finds both slots taken is
-            // dropped behind the newer opens.
             heldRestoredDeliveries = emptyList()
             val superseded = decryptState.inputChangeGeneration != decryptGeneration ||
                 decryptState.singleAccepting || decryptState.additionalAccepting ||
@@ -725,21 +715,11 @@ class MainActivity : ComponentActivity() {
                 packState.anyLoading
             queuedIncomingState?.let { state ->
                 for (survivor in restored) {
-                    // A dead grant leaves for good, and a survivor
-                    // superseded by a pick, append or clear made
-                    // while the probe ran (see above) -- or one
-                    // that finds both slots taken -- is dropped
-                    // behind the newer input: either way its share
-                    // of the uri's persistable grant is released here.
                     if (survivor.uri in dead) {
                         survivor.releaseGrant()
                         continue
                     }
                     if (superseded) {
-                        Log.w(
-                            TAG,
-                            "restored incoming superseded by a newer pick: ${survivor.uri}",
-                        )
                         survivor.releaseGrant()
                         continue
                     }
@@ -751,9 +731,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
             if (dead.isEmpty()) return@launch
-            dead.forEach { uri ->
-                Log.w(TAG, "restored incoming uri no longer readable: $uri")
-            }
             Toast.makeText(
                 this@MainActivity, R.string.incoming_open_failed, Toast.LENGTH_LONG,
             ).show()
@@ -766,21 +743,9 @@ class MainActivity : ComponentActivity() {
         extractUri(intent)?.let { uri ->
             val state = queuedIncomingState ?: return@let
             val delivery = stampedDelivery(uri)
-            // A delivery still awaiting its tab keeps the slot:
-            // the tabs clear the state only when they consume it,
-            // and that clear hands a queued delivery into the
-            // slot (see QueuedIncomingState), so this open queues
-            // behind it instead of replacing it unseen or being
-            // dropped. With nothing pending it takes the slot
-            // directly.
             if (state.value == null) {
                 state.value = delivery
             } else {
-                // A third open replacing the queued delivery drops
-                // it unseen: release its share of the uri's grant
-                // (the per-uri count keeps the grant while the
-                // same uri still lives in the slot or the new
-                // queued delivery).
                 state.queued?.releaseGrant()
                 state.queued = delivery
             }
@@ -790,13 +755,7 @@ class MainActivity : ComponentActivity() {
     private fun extractUri(intent: Intent?): Uri? {
         if (intent == null) return null
         return when (intent.action) {
-            // Some senders carry the uri only in the clip data,
-            // with intent.data null: fall back to its first item
-            // instead of dropping the delivery silently.
             Intent.ACTION_VIEW -> intent.data
-                ?: intent.clipData
-                    ?.takeIf { it.itemCount > 0 }
-                    ?.getItemAt(0)?.uri
             else -> null
         }
     }
@@ -813,15 +772,6 @@ fun Cia3dsApp(incomingUri: MutableState<IncomingFile?>) {
     ) {
         Cia3dsTheme(pref = themePref.value) {
             var screen by rememberSaveable { mutableStateOf(Screen.Decrypt) }
-            // The persistent Decrypt | Pack tabs inside the 48dp
-            // top bar (no extra row: landscape handhelds have
-            // little height). Decrypt is the default, also after
-            // process death (saveable). Screen.Settings/About
-            // return here -- back from a sub-screen lands on the
-            // active tab, because `tab` is untouched by sub-screen
-            // navigation (the BackHandler and SubScreenTopBar
-            // below both keep setting screen = Screen.Decrypt for
-            // exactly that meaning).
             var tab by rememberSaveable { mutableStateOf(PackTab.Decrypt) }
             val decryptState = viewModel<DecryptUiState>()
             val packState = viewModel<PackUiState>()
@@ -849,11 +799,6 @@ fun Cia3dsApp(incomingUri: MutableState<IncomingFile?>) {
                     }
                 },
             ) { innerPadding ->
-                // Scaffold's content padding already includes the
-                // window insets (no bottom bar, so its bottom is
-                // exactly the navigation-bar inset): adding
-                // navigationBarsPadding() on top would double it
-                // and leave a dead band under the bottom bar.
                 Box(
                     Modifier
                         .fillMaxSize()
@@ -863,25 +808,13 @@ fun Cia3dsApp(incomingUri: MutableState<IncomingFile?>) {
                         Screen.Decrypt -> if (tab == PackTab.Pack) {
                             PackScreen(
                                 packState,
-                                // The Decrypt tab's pre-start phase
-                                // also holds the mutual one-job gate.
                                 decryptState.preStartBusy,
-                                // A non-bundle VIEW delivery on
-                                // the Pack tab switches to Decrypt
-                                // (the inverse of Q3); PackScreen
-                                // leaves it pending for
-                                // DecryptScreen there.
                                 onNonBundleIncoming = { tab = PackTab.Decrypt },
                             )
                         } else {
                             DecryptScreen(
                                 decryptState,
-                                // The Pack tab's pre-start phase
-                                // likewise holds the gate here.
                                 packState.preStartBusy,
-                                // A bundle VIEW delivery switches to
-                                // the Pack tab (Q3); DecryptScreen
-                                // leaves it pending for PackScreen.
                                 onBundleIncoming = { tab = PackTab.Pack },
                             )
                         }
@@ -896,21 +829,10 @@ fun Cia3dsApp(incomingUri: MutableState<IncomingFile?>) {
 
 private enum class Screen { Decrypt, Settings, About }
 
-// The two tabs inside the main top bar. Decrypt is the default;
-// each tab keeps its own ViewModel state across switches.
 internal enum class PackTab { Decrypt, Pack }
 
-// Clipboard payloads travel through a binder transaction (about 1 MiB
-// in total), so a long log is copied from its tail.
 private const val MAX_CLIPBOARD_LOG_BYTES = 256 * 1024
 
-// The top bar's log icon: a menu to save or copy the latest job
-// log. Save runs the picker MainTabTopBar registered once above
-// its width branch (see LogDropdownMenu); Save/Copy themselves
-// live in LogDropdownMenu below, shared with the overflow menu a
-// narrow top bar shows instead of the separate actions
-// (TopBarOverflowMenu picks Log there and opens the same
-// dropdown).
 @Composable
 private fun LogMenu(onSaveLog: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
@@ -929,21 +851,6 @@ private fun LogMenu(onSaveLog: () -> Unit) {
     }
 }
 
-// The log Save/Copy dropdown. Opening it resolves LogStream's
-// readable file once (the current job's log when it exists and is
-// non-empty, else the previous process's log, else none) to enable
-// the items; Copy then re-resolves when it runs, so it copies the
-// log current at the tap rather than the file judged when the menu
-// opened. Save launches the picker registered once in
-// MainTabTopBar, above its width branch (onSaveLog), so a
-// recreation that flips the branch while the picker is open
-// still delivers the result;
-// the save itself re-resolves the log file when the result
-// lands, for the same reason. The items are disabled while
-// there is no log yet, and a failed save or copy is reported
-// with its own string instead of failing silently; a failed
-// save also takes back the destination the picker created for
-// it, so no empty .txt is left behind looking like a saved log.
 @Composable
 private fun LogDropdownMenu(
     expanded: Boolean,
@@ -953,9 +860,6 @@ private fun LogDropdownMenu(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var logFile by remember { mutableStateOf<java.io.File?>(null) }
-    fun showLogError(resId: Int) {
-        Toast.makeText(ctx, ctx.getString(resId), Toast.LENGTH_LONG).show()
-    }
     LaunchedEffect(expanded) {
         if (expanded) {
             logFile = null
@@ -977,80 +881,44 @@ private fun LogDropdownMenu(
             onClick = {
                 onDismissRequest()
                 scope.launch {
-                    // NonCancellable read: this scope dies with
-                    // the composition (navigating to
-                    // Settings/About), and a cancel landing at
-                    // the read's suspension point must not
-                    // suppress the copy itself. A cancellation
-                    // that still surfaces from the read is
-                    // caught as null below, so the outcome is
-                    // reported as a failed copy in the
-                    // NonCancellable block instead of vanishing
-                    // with the cancelled scope.
-                    val text = try {
-                        withContext(NonCancellable + Dispatchers.IO) {
-                            // Read under LogStream's own lock, the one
-                            // its writers hold (@Synchronized append,
-                            // start's truncate): reading outside it
-                            // races a starting job's in-place truncate
-                            // of current.log -- the copy could get the
-                            // new job's header spliced in, or short-read
-                            // and fail spuriously.
-                            synchronized(LogStream) {
-                                val f = LogStream.readableFile(ctx)
-                                f?.let {
-                                    runCatching {
-                                        java.io.RandomAccessFile(it, "r").use { raf ->
-                                            val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
-                                            raf.seek(start)
-                                            val buf = ByteArray((raf.length() - start).toInt())
-                                            raf.readFully(buf)
-                                            // A tail cut lands at an
-                                            // arbitrary byte: start at
-                                            // the next line boundary so
-                                            // the paste never begins
-                                            // mid-line (or mid-UTF-8
-                                            // character), and mark the
-                                            // truncation for whoever
-                                            // reads the pasted log.
-                                            val tailStart = if (start > 0) {
-                                                val nl = buf.indexOf('\n'.code.toByte())
-                                                if (nl >= 0) nl + 1 else buf.size
-                                            } else {
-                                                0
-                                            }
-                                            val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
-                                            if (start > 0) {
-                                                ctx.getString(R.string.log_copy_truncated) + "\n" + tail
-                                            } else {
-                                                tail
-                                            }
+                    val text = withContext(Dispatchers.IO) {
+                        synchronized(LogStream) {
+                            val f = LogStream.readableFile(ctx)
+                            f?.let {
+                                runCatching {
+                                    java.io.RandomAccessFile(it, "r").use { raf ->
+                                        val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
+                                        raf.seek(start)
+                                        val buf = ByteArray((raf.length() - start).toInt())
+                                        raf.readFully(buf)
+                                        val tailStart = if (start > 0) {
+                                            val nl = buf.indexOf('\n'.code.toByte())
+                                            if (nl >= 0) nl + 1 else buf.size
+                                        } else {
+                                            0
                                         }
-                                    }.getOrNull()
-                                }
+                                        val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
+                                        if (start > 0) {
+                                            ctx.getString(R.string.log_copy_truncated) + "\n" + tail
+                                        } else {
+                                            tail
+                                        }
+                                    }
+                                }.getOrNull()
                             }
                         }
-                    } catch (_: CancellationException) {
-                        null
                     }
-                    withContext(NonCancellable) {
-                        val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
-                        val copied = text != null && clipboard != null && runCatching {
-                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
-                        }.isSuccess
-                        if (!copied) showLogError(R.string.log_copy_failed)
-                    }
+                    val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
+                    val copied = text != null && clipboard != null && runCatching {
+                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
+                    }.isSuccess
+                    if (!copied) Toast.makeText(ctx, ctx.getString(R.string.log_copy_failed), Toast.LENGTH_LONG).show()
                 }
             },
         )
     }
 }
 
-// The one overflow button a narrow top bar shows instead of the
-// three separate actions (MainTabTopBar): Settings, Log and About
-// in a dropdown, in the same order as the icons. Picking Log
-// closes this menu and opens the log dropdown in its place,
-// anchored to the same button, so Save and Copy stay behind it.
 @Composable
 private fun TopBarOverflowMenu(onSettings: () -> Unit, onAbout: () -> Unit, onSaveLog: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
@@ -1093,15 +961,6 @@ private fun TopBarOverflowMenu(onSettings: () -> Unit, onAbout: () -> Unit, onSa
     }
 }
 
-// The joined Decrypt | Bundle switch a narrow top bar shows
-// instead of the two tabs (MainTabTopBar), immediately left of
-// the overflow button: both views stay visible with the active
-// one filled, one tap to switch; the segments are the full
-// 48dp bar height, so each touch target stays 48dp. Choosing
-// the active view does nothing -- onTab is not called, so the
-// view is neither reloaded nor reset; choosing the other view
-// switches tab, and each tab keeps its own ViewModel state
-// (picked files, log, running job) across the switch.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TopBarViewSwitcher(tab: PackTab, onTab: (PackTab) -> Unit) {
@@ -1109,26 +968,20 @@ private fun TopBarViewSwitcher(tab: PackTab, onTab: (PackTab) -> Unit) {
         SegmentedButton(
             modifier = Modifier.height(48.dp),
             shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-            onClick = {
-                if (tab != PackTab.Decrypt) onTab(PackTab.Decrypt)
-            },
+            onClick = { onTab(PackTab.Decrypt) },
             selected = tab == PackTab.Decrypt,
             label = { Text(stringResource(R.string.tab_decrypt)) },
         )
         SegmentedButton(
             modifier = Modifier.height(48.dp),
             shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-            onClick = {
-                if (tab != PackTab.Pack) onTab(PackTab.Pack)
-            },
+            onClick = { onTab(PackTab.Pack) },
             selected = tab == PackTab.Pack,
             label = { Text(stringResource(R.string.tab_pack)) },
         )
     }
 }
 
-// Shorter than the 64dp Material default: the landscape handheld
-// screen has little height to spare.
 private val TOP_BAR_HEIGHT = 48.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1139,50 +992,14 @@ internal fun MainTabTopBar(
     onSettings: () -> Unit,
     onAbout: () -> Unit,
 ) {
-    // The log Save picker, registered once here, above the width
-    // branch in the bar below: registering it inside either menu
-    // would key the result to that menu's place in the tree, and
-    // a recreation that flips the branch (rotate while the
-    // picker is open) would lose the result and leave the empty
-    // .txt the picker created. Both menus launch through
-    // onSaveLog instead.
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    // The save-log take-back's scope, deliberately not tied to
-    // this composition: the cleanup hangs off the save job's
-    // completion (see the launcher below), which can fire after
-    // this composition has left -- a scope cancelled with the
-    // composition would be born cancelled there and strand the
-    // empty document. Nothing cancels it; each cleanup launched
-    // into it runs to completion and the scope is dropped with
-    // the composition.
-    val cleanupScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
-    fun showLogError(resId: Int) {
-        Toast.makeText(ctx, ctx.getString(resId), Toast.LENGTH_LONG).show()
-    }
     val saveLogLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
         if (uri != null) {
-            // Flips only once the copy has settled, on the IO
-            // thread; the completion handler reads it from
-            // whichever thread settles the job.
-            val saved = AtomicBoolean(false)
             scope.launch(Dispatchers.IO) {
                 val savedOk = runCatching {
-                    // Snapshot the log to a cache temp under
-                    // LogStream's own lock, the one its writers
-                    // hold (@Synchronized append, start's
-                    // truncate): resolving and reading outside it
-                    // races a starting job's in-place truncate of
-                    // current.log, which would splice the new job's
-                    // header into the saved log mid-copy. The
-                    // snapshot copy itself is local-disk work; the
-                    // write to the picked document below runs
-                    // after the lock is released, so a slow SD or
-                    // cloud provider no longer stalls every
-                    // LogStream.append from the running job behind
-                    // this copy. The temp is deleted once streamed.
                     val snapshot = synchronized(LogStream) {
                         val src = LogStream.readableFile(ctx)
                             ?: error("no log file")
@@ -1196,16 +1013,7 @@ internal fun MainTabTopBar(
                             }
                             tmp
                         } catch (t: Throwable) {
-                            // Checked, like the success path's
-                            // snapshot delete below: a refused
-                            // delete leaks the cache temp silently
-                            // otherwise.
-                            if (runCatching { tmp.delete() }.getOrDefault(false) != true) {
-                                android.util.Log.e(
-                                    "MainActivity",
-                                    "could not delete log-save snapshot ${tmp.name}",
-                                )
-                            }
+                            tmp.delete()
                             throw t
                         }
                     }
@@ -1216,51 +1024,12 @@ internal fun MainTabTopBar(
                             snapshot.inputStream().use { it.copyTo(out) }
                         }
                     } finally {
-                        if (runCatching { snapshot.delete() }.getOrDefault(false) != true) {
-                            android.util.Log.e(
-                                "MainActivity",
-                                "could not delete log-save snapshot ${snapshot.name}",
-                            )
-                        }
+                        snapshot.delete()
                     }
                 }.isSuccess
-                saved.set(savedOk)
                 if (!savedOk) {
-                    // NonCancellable: this scope dies with the
-                    // composition (navigating to Settings/About),
-                    // and a cancel landing here must not suppress
-                    // the failure toast. The empty-document
-                    // take-back itself hangs off the job's
-                    // completion below, not this body: a cancel
-                    // before the body even starts (leaving the
-                    // composition between the picker return and
-                    // the IO dispatch) never reaches here, and a
-                    // take-back registered only inside the body
-                    // would strand the empty .txt.
-                    withContext(NonCancellable + Dispatchers.Main) {
-                        showLogError(R.string.log_save_failed)
-                    }
-                }
-            }.invokeOnCompletion {
-                if (!saved.get()) {
-                    // Checked, like every other created-document
-                    // take-back: a refused delete() would leave
-                    // the empty .txt behind looking like a saved
-                    // log, silently. Runs on the cleanup scope
-                    // (never cancelled with this composition), so
-                    // it lands even when the body above never
-                    // started or was cancelled mid-copy.
-                    cleanupScope.launch {
-                        val deleted = runCatching {
-                            DocumentFile.fromSingleUri(ctx, uri)?.delete()
-                        }.getOrNull() == true
-                        if (!deleted) {
-                            android.util.Log.e(
-                                "MainActivity",
-                                "could not delete empty saved-log document $uri",
-                            )
-                        }
-                    }
+                    runCatching { DocumentFile.fromSingleUri(ctx, uri)?.delete() }
+                    withContext(Dispatchers.Main) { Toast.makeText(ctx, ctx.getString(R.string.log_save_failed), Toast.LENGTH_LONG).show() }
                 }
             }
         }
@@ -1270,16 +1039,6 @@ internal fun MainTabTopBar(
             .format(java.util.Date())
         saveLogLauncher.launch("cia3dsnds-log-$ts.txt")
     }
-    // Under 380dp of bar width the three actions collapse into
-    // the one overflow button (TopBarOverflowMenu) and the two
-    // tabs into the joined Decrypt | Bundle switch beside it
-    // (TopBarViewSwitcher), both views always visible. The
-    // title text is dropped there (the logo stays) to make room
-    // for both labels. At 380dp and above — landscape included,
-    // since it is the bar's width that counts — the title and
-    // the separate icons stay exactly as they are. Keyed on the
-    // bar's own width, not the screen's, so a narrow
-    // split-screen pane counts too.
     BoxWithConstraints {
         val compactTitle = maxWidth < 380.dp
         TopAppBar(
@@ -1311,16 +1070,6 @@ internal fun MainTabTopBar(
                         onSaveLog = onSaveLog,
                     )
                 } else {
-                    // Material3 Tab: proper tab semantics (role, selected,
-                    // position) for accessibility, standalone in the
-                    // actions row. No underline: a standalone Tab draws
-                    // none (the indicator belongs to TabRow), which is
-                    // what the 48dp bar needs. A Tab sizes to the width
-                    // its parent offers (TabRow divides its row between
-                    // tabs), so standalone it must be pinned to its
-                    // content width, or the first tab takes the whole
-                    // actions row and pushes the title, the other tab
-                    // and the icons off screen.
                     Tab(
                         selected = tab == PackTab.Decrypt,
                         onClick = { onTab(PackTab.Decrypt) },
