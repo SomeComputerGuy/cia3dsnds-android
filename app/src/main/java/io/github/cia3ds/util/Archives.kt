@@ -972,8 +972,9 @@ internal data class SettledArchiveEntry(
 // MAX_ARCHIVE_TOTAL_BYTES, so many heads that settle nothing cannot
 // force a full inflate-and-delete per entry at pick time; past the
 // bound the entry stays Unknown for a later on-demand settle, whose
-// default is unbounded); a budget-truncated extract never settles
-// from its short temp -- a head may still settle from the prefix
+// default is unbounded); a sized entry larger than what remains
+// of the bound is not inflated at all (its truncated temp could
+// settle nothing) -- a head may still settle from the prefix
 // bytes it did land, as any bounded head does.
 
 internal suspend fun settleArchiveEntryVerdictDetailed(
@@ -1136,38 +1137,33 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     }
     // Past this settle's extract budget no whole entry inflates:
     // the entry stays Unknown (its on-demand retry settles it) --
-    // the pick-time scan's remaining budget is spent.
+    // the pick-time scan's remaining budget is spent. A sized
+    // entry larger than what remains stays Unknown the same way,
+    // without inflating it: the truncated temp would settle
+    // nothing from its short bytes, and refusing it on space
+    // would charge the whole remaining budget for zero bytes
+    // landed. The retry's default budget is unbounded. A
+    // sizeless entry keeps the unbounded extract below (its
+    // reader caps it per-entry, and its landed length charges
+    // after -- the scan's remaining budget then clamps at zero
+    // for the entries behind it); passing the remaining budget
+    // for a sizeless entry would also trip the extract's space
+    // precheck at the cap, refusing a small entry on a volume
+    // with less free than the remaining budget.
     val wholeCap = if (maxExtractBytes == Long.MAX_VALUE) {
         Long.MAX_VALUE
     } else {
         maxExtractBytes - extractedBytes
     }
-    if (wholeCap <= 0L) {
+    if (wholeCap <= 0L || (entry.size >= 0 && entry.size > wholeCap)) {
         return SettledArchiveEntry(
             NdsVerdict.Unknown, extractedBytes = extractedBytes,
         )
     }
-    // The budget cap passes to the extract only where it binds
-    // below a known size: a sized entry within the remaining
-    // budget extracts whole exactly as before (its length charges
-    // within the cap), and a sizeless entry keeps the unbounded
-    // extract (its reader caps it per-entry, and its landed length
-    // charges after -- the scan's remaining budget then clamps at
-    // zero for the entries behind it). Passing the cap for a
-    // sizeless entry would also trip the extract's space precheck
-    // at the cap, refusing a small entry on a volume with less
-    // free than the remaining budget.
-    val extractCap = if (wholeCap != Long.MAX_VALUE && entry.size >= 0 &&
-        wholeCap < entry.size
-    ) {
-        wholeCap
-    } else {
-        Long.MAX_VALUE
-    }
     val extracted = try {
         extractArchiveEntryToTemp(
             ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
-            kind = entry.kind, session = session, maxBytes = extractCap,
+            kind = entry.kind, session = session,
         )
     } catch (t: CancellationException) {
         throw t
@@ -1177,33 +1173,19 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
         // contract (Unknown for this entry) even against a reader
         // that throws anyway.
         return SettledArchiveEntry(
-            NdsVerdict.Unknown,
-            extractedBytes = extractedBytes +
-                if (extractCap == Long.MAX_VALUE) 0L else extractCap,
+            NdsVerdict.Unknown, extractedBytes = extractedBytes,
         )
     }
     if (extracted is ArchiveExtract.Refused) {
         return SettledArchiveEntry(
             NdsVerdict.Unknown, extracted,
-            extractedBytes = extractedBytes +
-                if (extractCap == Long.MAX_VALUE) 0L else extractCap,
+            extractedBytes = extractedBytes,
         )
     }
     val tmp = (extracted as ArchiveExtract.Extracted).file
     extractedBytes += tmp.length()
-    // A temp the budget cap cut short settles nothing: sniffing the
-    // short bytes could settle a verdict the whole entry would not
-    // (or the reverse), so the entry stays Unknown for its retry.
-    val budgetTruncated = extractCap != Long.MAX_VALUE &&
-        entry.size >= 0 && tmp.length() < entry.size
     return try {
-        if (budgetTruncated) {
-            SettledArchiveEntry(
-                NdsVerdict.Unknown, extractedBytes = extractedBytes,
-            )
-        } else {
-            sniffTmp(tmp)
-        }
+        sniffTmp(tmp)
     } finally {
         session.dropTempFile(tmp)
     }
