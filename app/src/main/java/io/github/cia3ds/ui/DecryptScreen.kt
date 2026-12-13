@@ -1072,16 +1072,29 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 if (uri != null) {
                     singleSniffJob?.cancel()
                     singleSniffJob = null
-                    multiPickEntries = listOf(
-                        MultiPickEntryInfo(
-                            uri,
-                            singleFileName
-                                ?: appContext.getString(R.string.fallback_input_name),
-                            singleFileSize, ndsVerdict,
-                        ),
-                    )
-                    if (singlePreviewFetched) {
-                        multiPickPreviews[uri] = gamePreview
+                    val name = singleFileName
+                        ?: appContext.getString(R.string.fallback_input_name)
+                    if (singleFileName?.isWiiuImageName() == true) {
+                        multiPickSkipped = listOf(
+                            MultiPickSkippedInfo(
+                                uri,
+                                name,
+                                singleFileSize,
+                                isArchive = false,
+                                isWiiu = true,
+                            ),
+                        )
+                    } else {
+                        multiPickEntries = listOf(
+                            MultiPickEntryInfo(
+                                uri,
+                                name,
+                                singleFileSize, ndsVerdict,
+                            ),
+                        )
+                        if (singlePreviewFetched) {
+                            multiPickPreviews[uri] = gamePreview
+                        }
                     }
                     singleFileUri = null
                     singleFileName = null
