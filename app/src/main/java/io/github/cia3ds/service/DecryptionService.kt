@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.IBinder
 import android.os.PowerManager
@@ -329,9 +331,22 @@ class DecryptionService : Service() {
         }
 
     private fun releaseActiveJob(token: Any?) {
-        synchronized(activeJobLock) {
+        val drained: List<() -> Unit> = synchronized(activeJobLock) {
             if (activeJobToken === token) {
                 activeJobToken = null
+                deferredGrantReleases.toList().also {
+                    deferredGrantReleases.clear()
+                }
+            } else {
+                emptyList()
+            }
+        }
+        if (drained.isNotEmpty()) {
+            // The grant share counts are main-thread state
+            // (MainActivity): run the deferred releases there,
+            // not in this completion thread.
+            Handler(Looper.getMainLooper()).post {
+                drained.forEach { runCatching { it() } }
             }
         }
     }
@@ -3850,6 +3865,34 @@ class DecryptionService : Service() {
         // instance (read by onStartCommand's placeholder logic
         // and by the grant-release deferral below).
         internal fun hasActiveJob(): Boolean = activeJobToken != null
+
+        // Transferred VIEW-grant releases a cleared ViewModel
+        // deferred while a job runs (releaseTransferredGrant):
+        // the job re-opens its input uri per item and this
+        // service survives the activity that owned the input, so
+        // the share is job-owned until the job settles. Drained
+        // on the main thread by releaseActiveJob; touched only
+        // under activeJobLock (the deferring callers are
+        // main-thread, the draining completion may not be).
+        private val deferredGrantReleases = mutableListOf<() -> Unit>()
+
+        // Runs one transferred grant share's release (a
+        // ViewModel's onCleared handing over its installed
+        // input's releaseGrant): at once when no job runs, else
+        // deferred to the running job's settle (above) -- the
+        // grant is the job's only access to its input uri for
+        // the items still to come.
+        internal fun releaseTransferredGrant(release: () -> Unit) {
+            val deferred = synchronized(activeJobLock) {
+                if (activeJobToken != null) {
+                    deferredGrantReleases += release
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!deferred) release()
+        }
 
         // The live service instance (see isServiceOwner): claimed
         // in onCreate, so a recreated instance replaces a dying

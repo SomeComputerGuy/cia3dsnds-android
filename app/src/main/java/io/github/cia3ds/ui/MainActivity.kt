@@ -260,22 +260,6 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Releases every held uri's grant, whoever took it: a
-        // finishing teardown's sweep (see onDestroy), where
-        // counts are irrelevant and one system release per held
-        // uri is the whole job.
-        private fun releaseAllPersistableShares(
-            resolver: ContentResolver,
-        ) {
-            for (uri in heldPersistableGrants.keys.toList()) {
-                runCatching {
-                    resolver.releasePersistableUriPermission(
-                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                    )
-                }
-            }
-            heldPersistableGrants.clear()
-        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -484,21 +468,35 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // Finishing is the grant-count's fourth exit: without it a
-    // delivery still pending when the user backs out of the root
-    // screen (a job or input lock holding the tabs) leaks its
-    // counted grant to the quota, since its save-state bundle is
-    // discarded with the finishing instance -- and so does a
-    // share transferred to a ViewModel pick, whose callback no
-    // onCleared runs on the way out. The sweep releases every
-    // held uri whoever took it. A mere recreation (rotation,
-    // process death) must not release: the restored delivery
-    // inherits its predecessor's counted share in the next
-    // instance.
+    // Finishing is the grant-count's fourth exit, for pending
+    // shares only: without it a delivery still awaiting its tab
+    // when the user backs out of the root screen (a job or input
+    // lock holding the tabs) leaks its counted grant to the
+    // quota, since its save-state bundle is discarded with the
+    // finishing instance. The sweep spends exactly those
+    // shares -- the slot's, the queued one's and every
+    // held-restored one's, through their own once-only
+    // releaseGrant. Shares transferred to an installed input
+    // are deliberately not spent here: a job started from that
+    // input runs in the foreground service, which survives this
+    // finish, and its later items re-open the uri under the
+    // very grant a sweep would release. Those shares end with
+    // the input instead -- the owning ViewModel's onCleared
+    // hands its releaseGrant to DecryptionService, which runs
+    // it at once or defers it to the job's settle. A mere
+    // recreation (rotation, process death) must not release
+    // either kind here: the restored delivery inherits its
+    // predecessor's counted share in the next instance, and a
+    // transferred share's owner survives in its retained
+    // ViewModel.
     override fun onDestroy() {
         super.onDestroy()
         if (isFinishing) {
-            releaseAllPersistableShares(applicationContext.contentResolver)
+            val pending = listOfNotNull(
+                incomingUriState?.value,
+                queuedIncomingState?.queued,
+            ) + heldRestoredDeliveries
+            pending.forEach { it.releaseGrant() }
         }
     }
 
