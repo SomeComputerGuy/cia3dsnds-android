@@ -263,6 +263,8 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
         return kWiiuIo;
     }
     if (st == WiiuReadStatus::Corrupt) {
+        out.isWiiu = true;
+        out.isWux = true;
         out.state = "corrupt";
         return 0;
     }
@@ -275,6 +277,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
         return 0;
     }
     if (det == WiiuDetect::Corrupt) {
+        out.isWiiu = true;
         out.state = "corrupt";
         return 0;
     }
