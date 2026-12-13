@@ -1,7 +1,6 @@
 #include "aes_armv8.h"
 
 #include <stddef.h>
-#include <stdatomic.h>
 #include <string.h>
 
 #ifdef __aarch64__
@@ -10,25 +9,16 @@
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
 
-/* _Atomic, not a plain int: available() is reached both under the
- * process mutex (decrypt calls) and without it (nativeCiaProfile),
- * so concurrent first calls raced on the cache. Relaxed is enough --
- * every writer stores the same value getauxval reports. */
-static _Atomic int g_have_aes = -1;
+static int g_have_aes = -1;
 
 int cia3ds_aes_arm_available(void) {
-    int v = atomic_load_explicit(&g_have_aes, memory_order_relaxed);
-    if (v < 0) {
+    if (g_have_aes < 0) {
         unsigned long hw = getauxval(AT_HWCAP);
-        v = (hw & HWCAP_AES) ? 1 : 0;
-        atomic_store_explicit(&g_have_aes, v, memory_order_relaxed);
+        g_have_aes = (hw & HWCAP_AES) ? 1 : 0;
     }
-    return v;
+    return g_have_aes;
 }
 
-/* The AES intrinsics below carry target("aes") themselves: callers only
- * reach them after cia3ds_aes_arm_available() passes (HWCAP_AES), so no
- * other translation unit needs the crypto extension. */
 void __attribute__((target("aes"))) cia3ds_aes_arm_encrypt(int nr, const uint8_t *rk,
                             const uint8_t *in, uint8_t *out) {
     uint8x16_t state = vld1q_u8(in);
