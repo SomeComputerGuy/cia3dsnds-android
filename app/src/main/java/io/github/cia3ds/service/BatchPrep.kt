@@ -780,18 +780,26 @@ suspend fun buildBatchItemsForArchive(
                         }
                         if (gone) {
                             goneAttempts++
-                            // Take back a folder created here
+                            // Take back a folder this pass owns
                             // before forgetting it (guarded by
                             // this claim's sequence, so a folder a
                             // newer prep adopted in the gap
                             // stands): nulling createdDir without
                             // deleting strands one minted folder
-                            // per gone pass. A found folder is
-                            // never taken back here -- it may be
-                            // the user's own, and this pass created
-                            // nothing to forget.
-                            createdHere?.let {
-                                deleteCreatedGroupedFolder(ctx, it, seq)
+                            // per gone pass. The pass owns the
+                            // folder when it created it here, or
+                            // when it adopted it with its
+                            // app-created origin revalidated at
+                            // the claim (appCreated -- the same
+                            // folders the catch and no-reserve
+                            // cleanups take back through
+                            // appCreatedDir): a found folder
+                            // without that origin is never taken
+                            // back here -- it may be the user's
+                            // own, and this pass created nothing
+                            // to forget.
+                            if (createdHere != null || appCreated) {
+                                deleteCreatedGroupedFolder(ctx, dir, seq)
                             }
                             synchronized(groupedFolderLock) {
                                 val key = groupedFolderKey(dir.uri)
