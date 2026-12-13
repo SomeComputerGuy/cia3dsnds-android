@@ -186,6 +186,11 @@ struct CiaTmdLayout {
      * for every default-format CIA. */
     bool simple = false;
     uint8_t simple_ncch_flags = 0;  // NCCH+0x8F of the simple content
+    /* Simple CIA only: the CIA header's content-section size
+     * (header+0x18, the le64 content_size in cia.h) -- the simple
+     * branch's own claimed extent is content_off plus this, in
+     * place of the default format's record-table sum. */
+    uint64_t simple_content_size = 0;
 };
 
 /* How a CIA TMD layout read settled: Ok (the walk completed),
@@ -237,7 +242,8 @@ CiaTmdLayoutStatus read_cia_tmd_layout(const ReadAt &read_at,
         if (cert_size) pos = align_up(pos, kAlign) + cert_size;
         if (ticket_size) pos = align_up(pos, kAlign) + ticket_size;
         if (tmd_size) pos = align_up(pos, kAlign) + tmd_size;
-        if (rd_u64_le(hdr + 0x18) == 0) return CiaTmdLayoutStatus::Invalid;
+        uint64_t simple_content_size = rd_u64_le(hdr + 0x18);
+        if (simple_content_size == 0) return CiaTmdLayoutStatus::Invalid;
         uint64_t content_off = align_up(pos, kAlign);
         uint8_t ncch_hdr[0x200];
         if (!read_at(ncch_hdr, sizeof(ncch_hdr), content_off)) {
@@ -250,6 +256,7 @@ CiaTmdLayoutStatus read_cia_tmd_layout(const ReadAt &read_at,
         }
         out.simple = true;
         out.content_off = content_off;
+        out.simple_content_size = simple_content_size;
         out.num_contents = 1;
         out.simple_ncch_flags = ncch[0x8F];
         uint64_t program_id = 0;
@@ -460,6 +467,16 @@ CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
             out.needs_seed = (tmd.simple_ncch_flags & 0x20) ? 1 : 0;
         }
         out.already_decrypted = (tmd.simple_ncch_flags & 0x04) != 0;
+        /* The claimed extent (SniffedMetadata::claimed_size): the
+         * CIA header's content section at content_off, saturating
+         * -- the layout read already refused a zero section size,
+         * so this is never the 0 "unavailable" value. Without it a
+         * Simple CIA truncated after its NCCH header read
+         * already-decrypted against a claimed size of 0 and the
+         * pipeline's truncated gate never fired. */
+        out.claimed_size = tmd.content_off > UINT64_MAX - tmd.simple_content_size
+                           ? UINT64_MAX
+                           : tmd.content_off + tmd.simple_content_size;
         out.valid = true;
         return CiaSniffStatus::Ok;
     }
@@ -495,9 +512,15 @@ CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
     bool title_key_tried = false;
     bool title_key_ok = false;
     uint8_t title_key[16] = {0};
-    /* The claimed-extent end the walk reaches (content_off plus the
-     * included contents' cumulative sizes), saturating on overflow;
-     * 0 stays "unavailable" unless the walk advances content_pos. */
+    /* The claimed extent published below (SniffedMetadata::
+     * claimed_size): content_off plus the included contents'
+     * declared sizes, summed from the bulk-read record table in
+     * the block below, saturating; 0 stays "unavailable" when that
+     * table could not be read. Summing the table itself -- not
+     * tracking the verdict walk's content_pos -- keeps the extent
+     * complete when the walk stops early once its verdict settles
+     * (the settlement and overflow breaks below), where
+     * content_pos would publish a partial subtotal. */
     uint64_t claimed_end = 0;
     {
         /* The record table is read in one bulk pread (read_cia_records);
@@ -508,6 +531,34 @@ CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
         bool records_ok = read_cia_records(fd, base, length, tmd, records,
                                            cancelled);
         if (!records_ok) any_encrypted = true;
+        /* The claimed extent, summed in memory from the record
+         * table just bulk-read (the verdict walk below may break
+         * early): every included content's declared size, the
+         * bitarray filtering the walk applies, saturating on
+         * overflow. Independent of any header read, so a walk
+         * that settled early still publishes the complete extent;
+         * a failed table read leaves the 0 above. */
+        if (records_ok) {
+            uint64_t claimed_total = 0;
+            bool claimed_overflow = false;
+            for (uint32_t i = 0; i < num_contents; ++i) {
+                const uint8_t *cmd = records.data() + (size_t)i * 48;
+                uint16_t index = rd_u16_be(cmd + 0x04);
+                if ((tmd.content_bitarray[index / 8] & (1u << (7 - (index % 8)))) == 0) continue;
+                uint64_t size = rd_u64_be(cmd + 0x08);
+                if (!claimed_overflow) {
+                    if (size > UINT64_MAX - claimed_total) {
+                        claimed_overflow = true;
+                    } else {
+                        claimed_total += size;
+                    }
+                }
+            }
+            claimed_end = claimed_overflow
+                          || claimed_total > UINT64_MAX - tmd.content_off
+                          ? UINT64_MAX
+                          : tmd.content_off + claimed_total;
+        }
         uint64_t content_pos = 0;
         for (uint32_t i = 0; i < num_contents && records_ok; ++i) {
             /* Poll the caller's cancel token once per content: an
@@ -623,8 +674,6 @@ CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
             }
             content_pos += size;
         }
-        claimed_end = content_pos > UINT64_MAX - tmd.content_off
-                      ? UINT64_MAX : tmd.content_off + content_pos;
     }
 
     /* A cancel that fired inside a sliced read above (the bulk
@@ -710,8 +759,16 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
     bool seed_known_clear = false;
     bool seed_unknown = false;
     NcsdHeader header;
+    /* The claimed extent (SniffedMetadata::claimed_size): the
+     * farthest partition end, complete or 0 -- a partition whose
+     * checked extent fails names no end, so the farthest-end sum of
+     * the rest would be a partial subtotal; publish 0 instead (the
+     * same complete-or-0 contract as the CIA branches). A header
+     * that does not parse leaves it 0 outright below. */
     uint64_t claimed_end = 0;
+    bool claimed_complete = false;
     if (parse_ncsd_header(ncsd, header)) {
+        claimed_complete = true;
         bool any = false;
         bool all = true;
         for (int i = 0; i < 8; ++i) {
@@ -731,6 +788,7 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
             if (extent_ok && off + len > claimed_end) {
                 claimed_end = off + len;
             }
+            if (!extent_ok) claimed_complete = false;
             uint8_t ncch[0x100];
             bool readable = extent_ok && off <= UINT64_MAX - 0x100
                     && pread_bounded_polled(fd, ncch, sizeof(ncch), base,
@@ -783,7 +841,7 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
             : (seed_known_clear && !seed_unknown ? 0 : -1);
     }
     out.already_decrypted = ncch_decrypted;
-    out.claimed_size = claimed_end;
+    out.claimed_size = claimed_complete ? claimed_end : 0;
     out.valid = true;
     return true;
 }
