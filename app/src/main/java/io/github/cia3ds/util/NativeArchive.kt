@@ -165,9 +165,13 @@ internal suspend fun scanNativeArchive(
             MAX_ARCHIVE_TOTAL_BYTES,
             MAX_RETAINED_PREFIX_BYTES.toLong(), MAX_RETAINED_NAME_BYTES.toLong(),
         )
-    fun scanUri(scanUri: Uri): ArchiveScanResult? {
+    suspend fun scanUri(scanUri: Uri): ArchiveScanResult? {
+        // The cancellable fd open (openFileDescriptorCancellable):
+        // a plain openFileDescriptor here blocks before nativeScan's
+        // keepGoing polling ever starts, so a provider stall in the
+        // open parks the scan past Stop with nothing to break it.
         val pfd = try {
-            ctx.contentResolver.openFileDescriptor(scanUri, "r")
+            openFileDescriptorCancellable(ctx, scanUri)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
@@ -293,7 +297,11 @@ internal suspend fun extractNativeEntryToTemp(
         // opened here) and no native peek re-learns NEEDS_SEEK.
         val stagedFile = session.stagedFileFor(archiveUri)
         val inUri = if (stagedFile != null) Uri.fromFile(stagedFile) else archiveUri
-        val inPfd = ctx.contentResolver.openFileDescriptor(inUri, "r")
+        // The cancellable fd open (openFileDescriptorCancellable),
+        // as at the scan: a provider stall in a plain
+        // openFileDescriptor here parks before the native
+        // extract's keepGoing polling starts, past Stop.
+        val inPfd = openFileDescriptorCancellable(ctx, inUri)
         if (inPfd == null) {
             session.untrackTempFile(tmp)
             return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)

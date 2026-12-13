@@ -8,6 +8,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import io.github.cia3ds.jni.NdsVerdict
+import kotlinx.coroutines.CancellationException
 import java.util.Locale
 
 sealed interface SpaceCheckResult {
@@ -227,14 +228,22 @@ class SpaceVolumes internal constructor(
     // to null (Unknown) instead of keeping its stale snapshot;
     // a side no refresh was attempted on (no context/path) keeps
     // the snapshot it had.
-    fun refreshed(destinationUri: Uri): SpaceVolumes {
+    suspend fun refreshed(destinationUri: Uri): SpaceVolumes {
         val ctx = destCtx
         val freshDest = if (ctx == null) {
             destVolume
         } else {
-            val pfd = runCatching { ctx.contentResolver.openFileDescriptor(destinationUri, "r") }
-                .onFailure { Log.w(TAG, "refreshed() destination fd open failed", it) }
-                .getOrNull()
+            // The cancellable fd open (openFileDescriptorCancellable):
+            // a plain openFileDescriptor here parks a stalled
+            // provider's open past Stop with nothing to break it.
+            val pfd = try {
+                openFileDescriptorCancellable(ctx, destinationUri)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w(TAG, "refreshed() destination fd open failed", t)
+                null
+            }
             pfd?.use { volumeFromFd(it) }
         }
         return SpaceVolumes(refreshedCacheVolume(), freshDest, cachePath, destCtx)
@@ -348,7 +357,7 @@ private fun cacheVolumeOf(ctx: Context): SpaceVolume? =
         .onFailure { Log.w(TAG, "StatFs(cache) failed", it) }
         .getOrNull()?.let { SpaceVolume(it, fsidOf(ctx.cacheDir.path)) }
 
-fun resolveSpaceVolumes(ctx: Context, destinationUri: Uri?): SpaceVolumes {
+suspend fun resolveSpaceVolumes(ctx: Context, destinationUri: Uri?): SpaceVolumes {
     val cacheVolume = cacheVolumeOf(ctx)
 
     // The destination side resolves through an fd on the uri
@@ -363,9 +372,17 @@ fun resolveSpaceVolumes(ctx: Context, destinationUri: Uri?): SpaceVolumes {
     // by the time a later item refreshes.
     val appCtx = ctx.applicationContext
     val destVolume = destinationUri?.let { uri ->
-        val pfd = runCatching { appCtx.contentResolver.openFileDescriptor(uri, "r") }
-            .onFailure { Log.w(TAG, "destination fd open failed", it) }
-            .getOrNull() ?: return@let null
+        // The cancellable fd open (openFileDescriptorCancellable),
+        // as in refreshed(): a plain openFileDescriptor parks a
+        // stalled provider's open past Stop.
+        val pfd = try {
+            openFileDescriptorCancellable(appCtx, uri)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.w(TAG, "destination fd open failed", t)
+            null
+        } ?: return@let null
         pfd.use { volumeFromFd(it) }
     }
 
@@ -409,9 +426,19 @@ private fun volumeFromFd(pfd: ParcelFileDescriptor): SpaceVolume? {
 // charge exists to prevent). Callers run this on IO: opening the
 // input is a provider round-trip, and once per item (its result
 // goes into the space charge), never per check.
-fun inputNeedsStaging(ctx: Context, uri: Uri): Boolean {
-    val pfd = runCatching { ctx.contentResolver.openFileDescriptor(uri, "r") }
-        .getOrNull() ?: return true
+suspend fun inputNeedsStaging(ctx: Context, uri: Uri): Boolean {
+    // The cancellable fd open (openFileDescriptorCancellable): a
+    // plain openFileDescriptor here parks before any probe step
+    // can run, so a stalled provider hangs the scan past Stop --
+    // this probe is reached on the archive scan path
+    // (StagedArchiveSession.sourceFor).
+    val pfd = try {
+        openFileDescriptorCancellable(ctx, uri)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        null
+    } ?: return true
     pfd.use { pfd ->
         val stat = runCatching { Os.fstat(pfd.fileDescriptor) }.getOrNull()
             ?: return true

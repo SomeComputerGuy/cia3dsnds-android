@@ -1258,9 +1258,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             // previews -- and the part lands on the original uri
             // with its known size (or -1): the job's own staging
             // then owns the one whole copy, charged.
-            val needsStaging = runCatchingCancellable {
+            val needsStaging = try {
                 inputNeedsStaging(appContext, uri)
-            }.getOrDefault(true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                true
+            }
             if (!needsStaging) {
                 return refused(R.string.pack_refuse_unsupported)
             }
@@ -1339,9 +1343,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 displayName = name,
                 sizeBytes = size,
                 preview = preview,
-                inputNeedsStaging = runCatchingCancellable {
+                inputNeedsStaging = try {
                     inputNeedsStaging(appContext, uri)
-                }.getOrDefault(false),
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    false
+                },
             )
         )
     }
@@ -1908,16 +1916,24 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     // Known-size pipe-backed direct decrypt parts
                     // charge the copy the native engine stages beside
                     // its decrypt work (needsEngineStaging), as the
-                    // service's own preflight and rechecks do.
-                    val (cacheBytes, destBytes) = packSpaceCharges(
-                        request.parts,
-                        request.metadata.size,
-                    ) { part ->
-                        part.needsDecrypt && part.sizeBytes >= 0L &&
+                    // service's own preflight and rechecks do. The
+                    // probe set is built here (inputNeedsStaging is
+                    // suspend now) and handed to packSpaceCharges as
+                    // membership, as the service's preflight does.
+                    val engineStagedParts = mutableSetOf<PackPartRequest>()
+                    for (part in request.parts) {
+                        if (part.needsDecrypt && part.sizeBytes >= 0L &&
                             (part.source as? BatchSource.Direct)?.let {
                                 inputNeedsStaging(appContext, it.uri)
                             } == true
+                        ) {
+                            engineStagedParts += part
+                        }
                     }
+                    val (cacheBytes, destBytes) = packSpaceCharges(
+                        request.parts,
+                        request.metadata.size,
+                    ) { it in engineStagedParts }
                     resolveSpaceVolumes(appContext, outUri)
                         .checkFreeSpace(cacheBytes, destBytes)
                 }

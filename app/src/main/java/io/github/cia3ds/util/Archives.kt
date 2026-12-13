@@ -693,6 +693,39 @@ internal suspend fun openInputStreamCancellable(
     }
 }
 
+// The descriptor twin of openInputStreamCancellable, for the
+// reads that need an fd rather than a stream (the native scan and
+// extract, the seekable zip open, the space probes): the same
+// detached NonCancellable async + cancellable await + close on
+// arrival, so a cancellation lands while the provider's own
+// openFileDescriptor is still blocked in binder -- a plain open
+// there parks the calling thread past Stop with no stream or fd
+// yet existing for any close handler to break. A delivered
+// descriptor is the caller's to close, exactly as a direct
+// openFileDescriptor; a provider refusal (null) or an open
+// failure (the fd open's own exception) passes through unchanged.
+internal suspend fun openFileDescriptorCancellable(
+    ctx: Context,
+    uri: Uri,
+    mode: String = "r",
+): ParcelFileDescriptor? {
+    val opened = CoroutineScope(
+        currentCoroutineContext() + Dispatchers.IO + NonCancellable,
+    ).async {
+        ctx.contentResolver.openFileDescriptor(uri, mode)
+    }
+    try {
+        return opened.await()
+    } catch (t: CancellationException) {
+        opened.invokeOnCompletion { cause ->
+            if (cause == null) {
+                runCatching { runBlocking { opened.await() }?.close() }
+            }
+        }
+        throw t
+    }
+}
+
 // Up to maxBytes from stream, checking cancellation between reads.
 private suspend fun readHeadBytes(stream: InputStream, maxBytes: Int): ByteArray =
     withStreamCloseOnCancel(stream) {

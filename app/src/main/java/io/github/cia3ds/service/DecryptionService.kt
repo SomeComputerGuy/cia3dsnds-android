@@ -62,6 +62,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -825,9 +826,9 @@ class DecryptionService : Service() {
                     // multiplier ignores staging for NDS/TWL, so
                     // the probe (a provider round-trip) never runs
                     // for those, nor for any pre-extract charge.
-                    fun spaceCharge(
+                    suspend fun spaceCharge(
                         verdict: NdsVerdict,
-                        needsStaging: () -> Boolean = { false },
+                        needsStaging: suspend () -> Boolean = { false },
                         zipTemp: Boolean = false,
                         stagedArchiveBytes: Long = 0L,
                     ): Pair<Long, Long> {
@@ -856,7 +857,7 @@ class DecryptionService : Service() {
                     // prep failure never reaches a space check, so
                     // the refresh never falls back to a previous
                     // item's taken-back output.
-                    fun checkSpace(cacheNeededBytes: Long, destNeededBytes: Long): SpaceCheckResult {
+                    suspend fun checkSpace(cacheNeededBytes: Long, destNeededBytes: Long): SpaceCheckResult {
                         var volumes = spaceVolumes
                         val outUri = createdOutputUris[index] ?: item.output
                         if (volumes == null) {
@@ -1148,12 +1149,17 @@ class DecryptionService : Service() {
                         // When it does run it runs once, here on the
                         // job's IO thread, and the charge is drawn
                         // on it at the pre- and post-sniff checks
-                        // alike.
-                        val itemNeedsStaging by lazy {
-                            if (item.source is BatchSource.Direct) {
-                                inputNeedsStaging(this@DecryptionService, inputUri)
-                            } else {
-                                false
+                        // alike. The probe is a lazy deferred (the
+                        // cancellable fd open is suspend now): it
+                        // starts at the first charge that draws it.
+                        val itemScope = CoroutineScope(currentCoroutineContext())
+                        val itemNeedsStaging = lazy {
+                            itemScope.async {
+                                if (item.source is BatchSource.Direct) {
+                                    inputNeedsStaging(this@DecryptionService, inputUri)
+                                } else {
+                                    false
+                                }
                             }
                         }
                         // Space before the sniff: when the sniff does
@@ -1169,7 +1175,7 @@ class DecryptionService : Service() {
                         if (!ignoreLowSpace && item.verdict != NdsVerdict.NotNds) {
                             val charge = spaceCharge(
                                 item.verdict,
-                                needsStaging = { itemNeedsStaging },
+                                needsStaging = { itemNeedsStaging.value.await() },
                             )
                             preSniffCharge = charge
                             preSniffResult = checkSpace(charge.first, charge.second)
@@ -1346,11 +1352,13 @@ class DecryptionService : Service() {
                         // failed sniff, a low-space Continue) never
                         // draw this charge, so neither the charge
                         // nor its probe runs for them.
-                        val sniffedCharge by lazy {
-                            spaceCharge(
-                                if (sniffedInfo != null) NdsVerdict.Nds(sniffedInfo) else NdsVerdict.NotNds,
-                                needsStaging = { itemNeedsStaging },
-                            )
+                        val sniffedCharge = lazy {
+                            itemScope.async {
+                                spaceCharge(
+                                    if (sniffedInfo != null) NdsVerdict.Nds(sniffedInfo) else NdsVerdict.NotNds,
+                                    needsStaging = { itemNeedsStaging.value.await() },
+                                )
+                            }
                         }
                         return if (preSniffLow != null) {
                             lowSpaceFailure(preSniffLow.needed, preSniffLow.available)
@@ -1368,7 +1376,7 @@ class DecryptionService : Service() {
                             addLog(msg)
                             appendJobLog(msg)
                             runEngineCancellable()
-                        } else when (val space =
+                        } else {
                             // Reuse the pre-sniff verdict when the
                             // sniffed charge is the pair already
                             // checked (the common case: the sniff
@@ -1376,24 +1384,30 @@ class DecryptionService : Service() {
                             // volumes against the same charge can
                             // only repeat it. A changed charge --
                             // the sniff reclassified the item --
-                            // still gets its own check.
-                            preSniffResult?.takeIf {
-                                preSniffCharge == sniffedCharge
-                            } ?: checkSpace(sniffedCharge.first, sniffedCharge.second)) {
-                            is SpaceCheckResult.Low -> lowSpaceFailure(space.needed, space.available)
-                            is SpaceCheckResult.Ok -> {
-                                val msg = spacePreflightLogLine("ok", item.inputSizeBytes, space.needed, space.available)
-                                android.util.Log.i(TAG, msg)
-                                addLog(msg)
-                                appendJobLog(msg)
-                                runEngineCancellable()
-                            }
-                            SpaceCheckResult.Unknown -> {
-                                val msg = "space preflight unknown: inputBytes=${item.inputSizeBytes}"
-                                android.util.Log.w(TAG, msg)
-                                addLog(msg)
-                                appendJobLog(msg)
-                                runEngineCancellable()
+                            // still gets its own check. The sniffed
+                            // charge is drawn here, in the branch
+                            // that checks it, so the lazy above keeps
+                            // its promise.
+                            val sniffed = sniffedCharge.value.await()
+                            when (val space =
+                                preSniffResult?.takeIf {
+                                    preSniffCharge == sniffed
+                                } ?: checkSpace(sniffed.first, sniffed.second)) {
+                                is SpaceCheckResult.Low -> lowSpaceFailure(space.needed, space.available)
+                                is SpaceCheckResult.Ok -> {
+                                    val msg = spacePreflightLogLine("ok", item.inputSizeBytes, space.needed, space.available)
+                                    android.util.Log.i(TAG, msg)
+                                    addLog(msg)
+                                    appendJobLog(msg)
+                                    runEngineCancellable()
+                                }
+                                SpaceCheckResult.Unknown -> {
+                                    val msg = "space preflight unknown: inputBytes=${item.inputSizeBytes}"
+                                    android.util.Log.w(TAG, msg)
+                                    addLog(msg)
+                                    appendJobLog(msg)
+                                    runEngineCancellable()
+                                }
                             }
                         }
                     }
@@ -2493,12 +2507,16 @@ class DecryptionService : Service() {
                 // both charge calls). An unknown-size part is
                 // staged by stageIfUnknownSize instead, so it is
                 // not probed here.
-                val engineStagedParts = request.parts.filter { part ->
-                    part.needsDecrypt && part.sizeBytes >= 0L &&
+                val engineStagedParts = mutableSetOf<PackPartRequest>()
+                for (part in request.parts) {
+                    if (part.needsDecrypt && part.sizeBytes >= 0L &&
                         (part.source as? BatchSource.Direct)?.let { direct ->
                             inputNeedsStaging(this@DecryptionService, direct.uri)
                         } == true
-                }.toSet()
+                    ) {
+                        engineStagedParts += part
+                    }
+                }
                 run {
                     val (cacheBytes, destBytes) = packSpaceCharges(
                         request.parts,
