@@ -191,7 +191,7 @@ int nds_modcrypt_apply(int fd, const uint8_t *header,
         uint32_t remaining = areas[a].size;
         uint64_t pos = areas[a].offset;
         while (remaining > 0) {
-            if (progress != NULL && total > 0 &&
+            if (progress != NULL &&
                 progress(ctx, (int)(done * 100 / total)) != 0) {
                 rc = ECANCELED;
                 break;
@@ -273,7 +273,7 @@ static int binary_digest_matches(int fd, const uint8_t *header,
     uint64_t pos = region_off;
     uint32_t remaining = region_size;
     while (remaining > 0 && rc == 0) {
-        if (progress != NULL && total_bytes > 0 &&
+        if (progress != NULL &&
             progress(ctx, (int)(*done_io * 100 / total_bytes)) != 0) {
             mbedtls_md_free(&stored);
             mbedtls_md_free(&decrypted);
@@ -362,7 +362,6 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
     };
     uint32_t region_offs[2] = {0, 0};
     uint32_t region_sizes[2] = {0, 0};
-    int overlaps[2] = {0, 0};
     uint64_t total_bytes = 0;
     for (int i = 0; i < 2; i++) {
         uint32_t region_off = rd_u32_le(header + binaries[i].offset_field);
@@ -386,7 +385,6 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
         }
         region_offs[i] = region_off;
         region_sizes[i] = region_size;
-        overlaps[i] = 1;
         total_bytes += region_size;
     }
 
@@ -394,7 +392,7 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
     int encrypted_evidence = 0;
     uint64_t done = 0;
     for (int i = 0; i < 2; i++) {
-        if (!overlaps[i]) continue;
+        if (region_sizes[i] == 0) continue;
         int stored_match = 0;
         int decrypted_match = 0;
         int drc = binary_digest_matches(fd, header, region_offs[i],
