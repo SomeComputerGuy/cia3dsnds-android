@@ -929,9 +929,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         // A refused pick's reason goes to the log
                         // once, here where it happens; the slot error
                         // keeps the state the verdict reads.
+                        // A null outcome is only the catch above:
+                        // the cause is logged there, and a throw
+                        // that escaped the resolve is a file that
+                        // could not be read, never a settled
+                        // unsupported verdict on its bytes.
                         null -> {
                             val msg = appContext.getString(
-                                R.string.pack_refuse_unsupported,
+                                R.string.pack_refuse_unreadable,
                             )
                             refusalErrorSlot(slot).error = msg
                             appendPackLogLine(msg)
@@ -1567,6 +1572,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                             ),
                         )
                     }
+                    return refused(R.string.pack_refuse_unreadable)
                 }
                 return refused(R.string.pack_refuse_unsupported)
             }
@@ -1632,8 +1638,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // NDS entry renamed .cia/.cci in-archive (the
                 // only way NDS reaches this branch) is refused
                 // from the head's own sniff, and a head temp
-                // short of the cap IS the whole entry, whose
-                // preview verdict (null, just taken) already
+                // short of the cap -- or a known-size entry
+                // within it, whose temp IS the whole entry even
+                // at exactly the cap -- already carries the
+                // preview verdict (null, just taken), which
                 // reads unsupported. Re-extracting either whole
                 // would only repeat both answers at full size.
                 // Only a truncated head settling neither falls
@@ -1646,7 +1654,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 if (headNds is NdsSniffResult.Nds) {
                     return refused(R.string.pack_refuse_nds)
                 }
-                if (headTmp.length() < PACK_ARCHIVE_HEAD_BYTES) {
+                if (headTmp.length() < PACK_ARCHIVE_HEAD_BYTES ||
+                    (entry.size >= 0 && entry.size <= PACK_ARCHIVE_HEAD_BYTES)
+                ) {
                     return refused(R.string.pack_refuse_unsupported)
                 }
                 val wholeResult = runCatchingCancellable {
