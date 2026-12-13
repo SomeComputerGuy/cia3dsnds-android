@@ -729,40 +729,6 @@ std::string leaf_trimmed_end(const std::string &leaf) {
  * does), so the appended extension never doubles. Both capped
  * returns trim trailing dots and spaces again, as the sanitiser
  * does: a cut can land inside an interior dot/space run. */
-std::string leaf_capped_255(const std::string &name) {
-    size_t slash = name.find_last_of("/\\");
-    std::string stripped = leaf_stripped_unsafe(
-        slash == std::string::npos ? name : name.substr(slash + 1));
-    std::string leaf = leaf_trimmed_end(stripped);
-    if (leaf.size() <= 255) return leaf;
-    auto unsplit = [](std::string part) {
-        size_t i = part.size();
-        while (i > 0 && ((unsigned char)part[i - 1] & 0xC0) == 0x80)
-            --i;
-        if (i == 0) return std::string();
-        unsigned char lead = (unsigned char)part[i - 1];
-        size_t want = (lead & 0x80) == 0 ? 1
-                      : (lead & 0xE0) == 0xC0 ? 2
-                      : (lead & 0xF0) == 0xE0 ? 3
-                      : (lead & 0xF8) == 0xF0 ? 4 : 1;
-        if (i - 1 + want > part.size()) part.resize(i - 1);
-        return part;
-    };
-    size_t dot = leaf.rfind('.');
-    if (dot != std::string::npos && dot > 0) {
-        std::string ext = leaf.substr(dot);
-        if (ext.size() < 255) {
-            std::string stem = leaf.substr(0, dot);
-            if (stem.size() > 255 - ext.size())
-                stem.resize(255 - ext.size());
-            stem = unsplit(std::move(stem));
-            return stem + ext;
-        }
-    }
-    leaf.resize(255);
-    return unsplit(std::move(leaf));
-}
-
 bool entry_is_encrypted(struct archive_entry *entry) {
     return archive_entry_is_encrypted(entry) ||
            archive_entry_is_data_encrypted(entry) ||
@@ -779,31 +745,20 @@ std::string entry_name(struct archive_entry *entry, bool rawFormat) {
     return std::string(name);
 }
 
-ArchiveStatus finish_with_error(struct archive *a, const FdSource &source,
-                                std::string &message, uint64_t &needed, uint64_t &limit) {
-    if (source.cancelled) {
-        message = "cancelled";
-        needed = 0;
-        limit = 0;
-        return ArchiveStatus::CANCELLED;
-    }
-    if (source.ioError) {
-        message = "read failed";
-        needed = 0;
-        limit = 0;
-        return ArchiveStatus::IO_ERROR;
-    }
-    message = error_text(a);
-    limit = cia3ds_archive_memlimit_bytes();
-    ArchiveStatus status = map_libarchive_error(a, message, needed);
-    return status;
-}
-
 template <typename Outcome>
 void finish_into(OpenedArchive &opened, Outcome &out) {
     uint64_t needed = 0, limit = 0;
-    out.status = finish_with_error(opened.a, opened.source, out.message,
-                                   needed, limit);
+    if (opened.source.cancelled) {
+        out.message = "cancelled";
+        out.status = ArchiveStatus::CANCELLED;
+    } else if (opened.source.ioError) {
+        out.message = "read failed";
+        out.status = ArchiveStatus::IO_ERROR;
+    } else {
+        out.message = error_text(opened.a);
+        limit = cia3ds_archive_memlimit_bytes();
+        out.status = map_libarchive_error(opened.a, out.message, needed);
+    }
     out.neededBytes = needed;
     out.limitBytes = limit;
 }
@@ -889,7 +844,6 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
     std::vector<std::string> droppedNames;
     uint64_t headersSeen = 0;
     uint64_t retainedPrefixBytes = 0;
-    uint64_t retainedNameBytes = 0;
     uint64_t totalCounted = 0;
     for (;;) {
         struct archive_entry *entry = nullptr;
@@ -927,16 +881,6 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
         bool rawFormat = out.format == "raw";
         ArchiveEntryInfo info;
         info.name = entry_name(entry, rawFormat);
-        {
-            uint64_t remainingName =
-                limits.maxRetainedNameBytes > retainedNameBytes
-                    ? limits.maxRetainedNameBytes - retainedNameBytes
-                    : 0;
-            if ((uint64_t)info.name.size() > remainingName) {
-                info.name = leaf_capped_255(info.name);
-            }
-            retainedNameBytes += info.name.size();
-        }
         bool sizeSet = archive_entry_size_is_set(entry) != 0;
         int64_t declared = sizeSet ? (int64_t)archive_entry_size(entry) : -1;
         if (declared >= 0 && (uint64_t)declared > limits.maxEntryBytes) {
@@ -1114,10 +1058,6 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
 
     CopyOutcome copyOut;
     std::vector<char> chunk(256 * 1024);
-    if (maxOutputBytes == 0) {
-        out.status = ArchiveStatus::OK;
-        return out;
-    }
     for (;;) {
         la_ssize_t n = archive_read_data(opened.a, chunk.data(), chunk.size());
         if (n < 0) {
