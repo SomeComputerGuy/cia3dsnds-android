@@ -248,6 +248,7 @@
     <string name="pack_refuse_missing_id">Could not read a title ID from this file.</string>
     <string name="pack_refuse_nds">NDS/DSi ROMs can\'t be bundled — use the Decrypt tab.</string>
     <string name="pack_refuse_unsupported">That isn\'t a supported game, update, DLC or bundle.</string>
+    <string name="pack_refuse_unreadable">Could not read this file.</string>
     <string name="pack_refuse_update_kind">The update slot needs an update title (0004000E…); this is %1$s (%2$s).</string>
     <string name="pack_refuse_update_mismatch">This update is for %1$s, but the base game is %2$s.</string>
     <string name="pack_refuse_second_update">Already has an update (%1$s) — keep only the newest update.</string>
