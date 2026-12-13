@@ -45,6 +45,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -62,6 +63,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -571,6 +573,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var showThreeDsFormatHelp by mutableStateOf(false)
     var showNdsFormatHelp by mutableStateOf(false)
     var showAcceptedFormatsHelp by mutableStateOf(false)
+    // The clear-files confirmation dialog's visibility (see
+    // clearAllFiles below), held here like the help dialogs above
+    // so it survives the same recompositions, and cleared with
+    // every new input (resetForNewInput).
+    var showClearFilesDialog by mutableStateOf(false)
 
     // Every cleared log starts again from the session header,
     // following the new tail.
@@ -709,20 +716,67 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // True once the last finished job on the current input produced
-    // at least one Success (a single job's result, or any batch
-    // item's): the left panel's bottom button then offers Clear all
-    // instead of adding more files. An AlreadyDecrypted skip is not
-    // a success. A cancelled batch carries the results it finished
-    // before the cut (BatchState.Cancelled), so a batch stopped by
-    // the user or cut by the foreground time limit after some items
-    // succeeded reads as a success here too, and one stopped before
-    // any item finished reads as none. Cleared with the finished
-    // display itself (resetRuntime, via every new input): a new
-    // pick or a new run returns the button to its normal state.
-    fun hasSuccessfulRun(): Boolean =
-        lastResult is DecryptResult.Success ||
-            finishedBatchResults?.any { it.result is DecryptResult.Success } == true
+    // True when at least one file is added to the Decrypt tab: a
+    // single file, a picked archive, or any multi-pick entry or
+    // skipped tile. The trash button beside Add files (see
+    // controlsCard) keys on this through canClearFiles.
+    val hasFilesAdded: Boolean
+        get() = singleFileUri != null || pickedArchiveUri != null ||
+            multiPickEntries.isNotEmpty() || multiPickSkipped.isNotEmpty()
+
+    // The trash button's enable rule: files are added and no job
+    // (or its immediate runway: batch prep, a space preflight, an
+    // Add files gather, a Bundle job) is in flight, which is
+    // exactly the one input-lock rule (inputLocked above). A scan
+    // or sniff still running for the showing input is not a job:
+    // the reset below cancels it, like a tile's X already could.
+    val canClearFiles: Boolean
+        get() = hasFilesAdded && !inputLocked
+
+    // Every uri the current input holds, for the confirm handler
+    // (see dropPendingDeliveriesForUris): a delivery still pending
+    // for one of these must not reinstall it after the clear.
+    fun addedFileUris(): Set<Uri> = buildSet {
+        singleFileUri?.let { add(it) }
+        pickedArchiveUri?.let { add(it) }
+        multiPickEntries.forEach { add(it.uri) }
+        multiPickSkipped.forEach { add(it.uri) }
+    }
+
+    // Clear every added file back to the initial state, as on a
+    // fresh launch -- no inputs, tiles, per-file status or
+    // results, pending prompts or errors -- through the same
+    // reset a tile's X or a replaced pick runs
+    // (resetForNewInput): app-private staging copies are closed,
+    // the installed VIEW delivery's grant share is released and
+    // a picker-created pending output is taken back, while files
+    // in user folders (inputs and decrypted outputs alike) are
+    // never touched. The one difference from that reset: the log
+    // stays exactly as it is, where the reset's own log handling
+    // (resetLog / clearBatchMirror) would wipe it to the header.
+    // The visible log lines are therefore kept verbatim across
+    // the reset -- the batch view's lines when that view is
+    // showing, moved under the session header the single log
+    // carries (both logs start from the same SessionInfo.header()),
+    // since the panel shows logLines once no batch view is active
+    // -- and the mirror cursors restart with the reset, so a
+    // finished job the service still holds cannot resurrect onto
+    // the empty input. A no-op while a job is in flight
+    // (canClearFiles), so no caller can clear under a running job.
+    fun clearAllFiles() {
+        if (!canClearFiles) return
+        val batchView = (batchJob || runningBatch?.isBatch == true) &&
+            batchLogLines.isNotEmpty()
+        val keptLines = if (batchView) batchLogLines.toList() else logLines.toList()
+        val headerSize = (logLines.size - mirroredLogSize).coerceIn(0, keptLines.size)
+        val keptFollowing = logFollowing.value
+        resetForNewInput()
+        inputMode = InputMode.None
+        logLines.clear()
+        logLines.addAll(keptLines)
+        mirroredLogSize = keptLines.size - headerSize
+        logFollowing.value = keptFollowing
+    }
 
     fun resetRuntime() {
         isRunning = false
@@ -844,6 +898,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         showThreeDsFormatHelp = false
         showNdsFormatHelp = false
         showAcceptedFormatsHelp = false
+        showClearFilesDialog = false
         resetRuntime()
     }
 
@@ -2800,9 +2855,13 @@ fun DecryptScreen(
             InputMode.MultiPick -> multiPickEntries.isNotEmpty() || multiPickSkipped.isNotEmpty()
             else -> false
         }
-        val inputButtonShowsClearAll = showInputButton && state.hasSuccessfulRun()
         val inputButtonEnabled = !inputSwitchDisabled && !multiPickScanning &&
             !(inputMode == InputMode.SingleFile && previewLoading)
+        // The trash button beside Add files (see controlsCard):
+        // the state's rule (files added, no job in flight) plus
+        // the Bundle tab's pre-start lock, which only this
+        // composition knows.
+        val clearFilesEnabled = state.canClearFiles && !packPreStartBusy
         val entryVerdicts = when (inputMode) {
             InputMode.Archive -> archiveEntries.map { it.verdict }
             InputMode.MultiPick -> multiPickEntries.map { it.verdict }
@@ -2906,8 +2965,8 @@ fun DecryptScreen(
         // refusal or empty scan, a multi-pick with nothing to
         // convert, and the unsettled-verdict results. They render
         // pinned below the scrolling content in the controls card
-        // (see controlsCard), just above its Add files / Clear all
-        // button -- at the bottom of the card when there is no
+        // (see controlsCard), just above its Add files button
+        // and clear-files icon -- at the bottom of the card when there is no
         // button -- never above the tile, so the tile and the
         // format rows keep the top of the block and the messages
         // stay visible however long the scrolling content is.
@@ -3455,36 +3514,37 @@ fun DecryptScreen(
                         }
                     }
                     if (showInputButton) {
-                        // The input's bottom button, pinned under
+                        // The input's bottom row, pinned under
                         // the scrolling tiles so it stays reachable
                         // however long the selection is: Add files
-                        // appends to the selection showing above;
-                        // once a run on this input succeeded it is
-                        // Clear all instead, removing every tile
-                        // (succeeded and failed alike).
-                        OutlinedButton(
-                            enabled = inputButtonEnabled,
-                            onClick = {
-                                if (inputButtonShowsClearAll) {
-                                    resetForNewInput()
-                                    state.inputMode = InputMode.None
-                                } else {
-                                    launchAdditionalPicker()
-                                }
-                            },
+                        // appends to the selection showing above,
+                        // and the trash icon beside it clears every
+                        // added file back to the initial state
+                        // (after asking, see the dialog below; the
+                        // log is kept).
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Text(
-                                stringResource(
-                                    if (inputButtonShowsClearAll) {
-                                        R.string.clear_all
-                                    } else {
-                                        R.string.add_files
-                                    },
-                                ),
-                            )
+                            OutlinedButton(
+                                enabled = inputButtonEnabled,
+                                onClick = launchAdditionalPicker,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(stringResource(R.string.add_files))
+                            }
+                            IconButton(
+                                enabled = clearFilesEnabled,
+                                onClick = { state.showClearFilesDialog = true },
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Delete,
+                                    contentDescription = stringResource(R.string.clear_files),
+                                )
+                            }
                         }
                     }
                 }
@@ -3633,6 +3693,39 @@ fun DecryptScreen(
         )
     }
 
+    // The clear-files confirmation (the trash icon beside Add
+    // files asks first, like a stop tap): confirming runs the
+    // state's clear (see clearAllFiles), which keeps the log. The
+    // dialog belongs to a clearable input only (files added, no
+    // job in flight): a job starting behind it -- which the modal
+    // already prevents -- or the clear itself closes it.
+    if (state.showClearFilesDialog && state.canClearFiles && !packPreStartBusy) {
+        AlertDialog(
+            onDismissRequest = { state.showClearFilesDialog = false },
+            title = { Text(stringResource(R.string.clear_files_title)) },
+            text = { Text(stringResource(R.string.clear_files_message)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    // Capture the cleared files' uris first: the
+                    // reset releases the installed pick's grant,
+                    // and a VIEW delivery still pending for one of
+                    // them (saved across a restore, delivered
+                    // while the input was locked) must not
+                    // reinstall it once the clear lands.
+                    val clearedUris = state.addedFileUris()
+                    state.showClearFilesDialog = false
+                    state.clearAllFiles()
+                    dropPendingDeliveriesForUris(incomingUriState, clearedUris)
+                }) { Text(stringResource(R.string.action_clear)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { state.showClearFilesDialog = false }) {
+                    Text(stringResource(R.string.clear_files_cancel))
+                }
+            },
+        )
+    }
+
     pendingLowSpace?.let { warn ->
         AlertDialog(
             onDismissRequest = { state.dismissLowSpaceWarning() },
@@ -3776,6 +3869,29 @@ fun DecryptScreen(
                     // input's reset), never at this consume.
                     grantRelease = incoming.releaseGrant,
                 )
+    }
+}
+
+// Drop a still-pending VIEW delivery for a file the user just
+// cleared (see clearAllFiles): the reset released the installed
+// pick's grant share, but a delivery that arrived while the input
+// was locked can still be sitting in the slot -- and is saved by
+// onSaveInstanceState across a restore -- so its consuming effect
+// would reinstall the cleared file once the lock lifts. Writing
+// null consumes the slot like a tab consume does (promoting a
+// queued delivery into it, which the loop then re-checks), so the
+// dropped delivery's own grant share is released first: nothing
+// will open the uri under it. A pending delivery for any other
+// file is left alone.
+internal fun dropPendingDeliveriesForUris(
+    slot: MutableState<IncomingFile?>,
+    clearedUris: Set<Uri>,
+) {
+    while (true) {
+        val pending = slot.value ?: return
+        if (pending.uri !in clearedUris) return
+        pending.releaseGrant()
+        slot.value = null
     }
 }
 
@@ -3985,10 +4101,8 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                     if (!state.batchJob) return@LaunchedEffect
                     state.batchCancelled = true
                     // Keep the results the run finished before the
-                    // cut: hasSuccessfulRun decides Clear all from
-                    // them, so a stopped batch with a success offers
-                    // it like a finished one. The pill below still
-                    // reads cancelled (batchCancelled wins there).
+                    // cut for the finished display below; the pill
+                    // still reads cancelled (batchCancelled wins there).
                     state.finishedBatchResults = bs.results
                     state.cancelReason = bs.reason
                     state.isRunning = false
@@ -4174,8 +4288,8 @@ private fun JobActionBar(
             onClickLabel = stopLabel,
         )
         // Checked before the finished-summary pill: a cancelled
-        // batch mirrors the results it finished before the cut
-        // (for the Clear all decision), but its pill still reads
+        // batch mirrors the results it finished before the cut,
+        // but its pill still reads
         // cancelled (or the foreground time limit), never a done
         // summary over the items that never ran.
         state.batchCancelled -> ProgressPillState(
