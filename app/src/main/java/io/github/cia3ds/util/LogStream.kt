@@ -4,13 +4,6 @@ import android.content.Context
 import java.io.File
 import java.io.FileWriter
 import java.io.PrintWriter
-import java.util.concurrent.atomic.AtomicInteger
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 
 internal fun panelLine(line: String): String {
     if (line.none { it == '\r' || it == '\n' }) return line
@@ -29,10 +22,6 @@ object LogStream {
     @Volatile private var writer: PrintWriter? = null
 
     private var rotated = false
-
-    private val uiLineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
-    private val uiLinesLaunched = AtomicInteger(0)
-    private val uiLinesCompleted = AtomicInteger(0)
 
     fun file(ctx: Context): File {
         val dir = ctx.cacheDir.resolve("decrypt-logs").apply { mkdirs() }
@@ -72,17 +61,14 @@ object LogStream {
         return null
     }
 
+    @Synchronized
     fun start(ctx: Context, header: List<String>) {
-        drainUiLines()
-        synchronized(this) {
-            runCatching { writer?.flush(); writer?.close() }
-            writer = null
-            rotateOnceLocked(ctx)
-            val f = file(ctx)
-            runCatching { f.parentFile?.mkdirs() }
-            writer = runCatching { PrintWriter(FileWriter(f, false), false) }.getOrNull()
-            header.forEach { line -> append(line) }
-        }
+        runCatching { writer?.flush(); writer?.close() }
+        writer = null
+        rotateOnceLocked(ctx)
+        val f = file(ctx)
+        writer = runCatching { PrintWriter(FileWriter(f, false), false) }.getOrNull()
+        header.forEach { line -> append(line) }
     }
 
     @Synchronized
@@ -94,50 +80,21 @@ object LogStream {
         }
     }
 
-    fun appendUiLine(ctx: Context, line: String) {
-        uiLinesLaunched.incrementAndGet()
-        uiLineScope.launch {
-            try {
-                writeUiLine(ctx, line)
-            } finally {
-                uiLinesCompleted.incrementAndGet()
-            }
-        }
-    }
-
-    private fun drainUiLines() {
-        while (true) {
-            val barrier = uiLineScope.async { }
-            runBlocking { barrier.await() }
-            if (uiLinesLaunched.get() == uiLinesCompleted.get()) return
-        }
-    }
-
     @Synchronized
-    private fun writeUiLine(ctx: Context, line: String) {
-        val w = writer
-        if (w != null) {
-            runCatching {
-                w.println(panelLine(line))
-                w.flush()
-            }
+    fun appendUiLine(ctx: Context, line: String) {
+        if (writer != null) {
+            append(line)
             return
         }
         runCatching {
             val f = readableFile(ctx) ?: file(ctx)
-            f.parentFile?.mkdirs()
-            PrintWriter(FileWriter(f, true)).use {
-                it.println(panelLine(line))
-                it.flush()
-            }
+            PrintWriter(FileWriter(f, true)).use { it.println(panelLine(line)) }
         }
     }
 
+    @Synchronized
     fun stop() {
-        drainUiLines()
-        synchronized(this) {
-            runCatching { writer?.flush(); writer?.close() }
-            writer = null
-        }
+        runCatching { writer?.flush(); writer?.close() }
+        writer = null
     }
 }
