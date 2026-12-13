@@ -260,21 +260,47 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Releases every held uri's grant, whoever took it: a
-        // finishing teardown's sweep (see onDestroy), where
-        // counts are irrelevant and one system release per held
-        // uri is the whole job.
-        private fun releaseAllPersistableShares(
-            resolver: ContentResolver,
-        ) {
-            for (uri in heldPersistableGrants.keys.toList()) {
-                runCatching {
-                    resolver.releasePersistableUriPermission(
-                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                    )
+        // Whether this process already reconciled the persisted
+        // grants it inherited (see reconcilePersistedGrants):
+        // set only by a successful listing, so a failed query
+        // retries at the next create.
+        private var persistedGrantsReconciled = false
+
+        // Releases this app's persisted read grants that no share
+        // counted in this process accounts for, once per process
+        // (called from the first onCreate, after that create's own
+        // deliveries are counted). Process death drops the count
+        // map with the process while the system grants survive,
+        // and a consumed delivery's share -- transferred to an
+        // installed pick, saved nowhere (see onSaveInstanceState)
+        // -- has no record left to release it through: one quota
+        // slot leaked per VIEW-open-then-process-death. The next
+        // process counts only the shares still live (a restored
+        // pending delivery re-took or adopted its share above, a
+        // fresh delivery its own), so every other persisted read
+        // grant of this app is an orphan and goes. A uri a pending
+        // delivery and a consumed share shared keeps its grant
+        // under the pending share's count: the system grant is
+        // one per uri, and the pending delivery's later opens
+        // still need it. This app takes persistable grants only
+        // in takePersistableIfOffered, so nothing else's grant is
+        // in the list.
+        private fun reconcilePersistedGrants(resolver: ContentResolver) {
+            if (persistedGrantsReconciled) return
+            val persisted = runCatching { resolver.persistedUriPermissions }
+                .getOrNull() ?: return
+            persistedGrantsReconciled = true
+            for (permission in persisted) {
+                if (permission.isReadPermission &&
+                    permission.uri !in heldPersistableGrants
+                ) {
+                    runCatching {
+                        resolver.releasePersistableUriPermission(
+                            permission.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        )
+                    }
                 }
             }
-            heldPersistableGrants.clear()
         }
     }
 
@@ -360,6 +386,11 @@ class MainActivity : ComponentActivity() {
             }
             revalidateRestoredDeliveries(heldRestoredDeliveries)
         }
+        // Orphaned persisted grants from a dead predecessor
+        // process (a consumed delivery's share above all) go
+        // here, once per process, after this create counted its
+        // own deliveries -- see reconcilePersistedGrants.
+        reconcilePersistedGrants(contentResolver)
         setContent {
             Cia3dsApp(incoming)
         }
@@ -377,7 +408,10 @@ class MainActivity : ComponentActivity() {
         // re-taken). A consumed delivery reads in none of these:
         // its share moved to the installed pick, which no save
         // carries -- the fresh-create rule above then keeps the
-        // re-delivered intent from replaying it.
+        // re-delivered intent from replaying it. After process
+        // death that share is an orphan only the next process
+        // can see (its in-memory count died with the old one):
+        // reconcilePersistedGrants releases it there.
         val live = listOfNotNull(
             incomingUriState?.value,
             queuedIncomingState?.queued,
@@ -484,21 +518,35 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // Finishing is the grant-count's fourth exit: without it a
-    // delivery still pending when the user backs out of the root
-    // screen (a job or input lock holding the tabs) leaks its
-    // counted grant to the quota, since its save-state bundle is
-    // discarded with the finishing instance -- and so does a
-    // share transferred to a ViewModel pick, whose callback no
-    // onCleared runs on the way out. The sweep releases every
-    // held uri whoever took it. A mere recreation (rotation,
-    // process death) must not release: the restored delivery
-    // inherits its predecessor's counted share in the next
-    // instance.
+    // Finishing is the grant-count's fourth exit, for pending
+    // shares only: without it a delivery still awaiting its tab
+    // when the user backs out of the root screen (a job or input
+    // lock holding the tabs) leaks its counted grant to the
+    // quota, since its save-state bundle is discarded with the
+    // finishing instance. The sweep spends exactly those
+    // shares -- the slot's, the queued one's and every
+    // held-restored one's, through their own once-only
+    // releaseGrant. Shares transferred to an installed input
+    // are deliberately not spent here: a job started from that
+    // input runs in the foreground service, which survives this
+    // finish, and its later items re-open the uri under the
+    // very grant a sweep would release. Those shares end with
+    // the input instead -- the owning ViewModel's onCleared
+    // hands its releaseGrant to DecryptionService, which runs
+    // it at once or defers it to the job's settle. A mere
+    // recreation (rotation, process death) must not release
+    // either kind here: the restored delivery inherits its
+    // predecessor's counted share in the next instance, and a
+    // transferred share's owner survives in its retained
+    // ViewModel.
     override fun onDestroy() {
         super.onDestroy()
         if (isFinishing) {
-            releaseAllPersistableShares(applicationContext.contentResolver)
+            val pending = listOfNotNull(
+                incomingUriState?.value,
+                queuedIncomingState?.queued,
+            ) + heldRestoredDeliveries
+            pending.forEach { it.releaseGrant() }
         }
     }
 

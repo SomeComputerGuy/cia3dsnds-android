@@ -575,10 +575,28 @@ suspend fun buildBatchItemsForArchive(
                     // contending preps keep trading the intent,
                     // and a split into a uniquified sibling beats
                     // resolving forever.
+                    // The adoption revalidation's evidence,
+                    // gathered outside the lock like the listing
+                    // above: a found folder's contents (an adopted
+                    // folder holding anything drops a stale
+                    // app-created origin) -- a folder created here
+                    // needs neither, its claim stamps its own.
+                    val folderNonEmptyAtClaim = if (createdHere == null) {
+                        groupedFolderNonEmpty(ctx, dir)
+                    } else {
+                        null
+                    }
+                    val folderModifiedMs = groupedFolderLastModified(dir)
                     val (seq, appCreated) = synchronized(groupedFolderLock) {
                         val claimed = claimGroupedFolderLocked(
                             ctx, dir.uri, createdHere = createdHere != null,
                             seq = groupedIntentSeq,
+                            folderModifiedMs = folderModifiedMs,
+                            folderNonEmpty = if (createdHere != null) {
+                                null
+                            } else {
+                                folderNonEmptyAtClaim
+                            },
                         )
                         if (groupedFolderIntents[intentKey] == groupedIntentSeq) {
                             groupedFolderIntents.remove(intentKey)
@@ -598,10 +616,12 @@ suspend fun buildBatchItemsForArchive(
                     // prep that found an existing folder created
                     // nothing: the retry simply re-lists.
                     createdHere?.let { created ->
+                        val createdModifiedMs = groupedFolderLastModified(created)
                         synchronized(groupedFolderLock) {
                             claimGroupedFolderLocked(
                                 ctx, created.uri, createdHere = true,
                                 seq = groupedIntentSeq,
+                                folderModifiedMs = createdModifiedMs,
                             )
                         }
                         deleteCreatedGroupedFolder(ctx, created, groupedIntentSeq)
@@ -743,9 +763,11 @@ suspend fun buildBatchItemsForArchive(
             }
         }
         createdDir?.takeIf { it !== appCreatedDir }?.let { dir ->
+            val createdModifiedMs = groupedFolderLastModified(dir)
             synchronized(groupedFolderLock) {
                 claimGroupedFolderLocked(
                     ctx, dir.uri, createdHere = true, seq = groupedIntentSeq,
+                    folderModifiedMs = createdModifiedMs,
                 )
             }
             deleteCreatedGroupedFolder(ctx, dir, groupedIntentSeq)
@@ -910,7 +932,12 @@ suspend fun buildBatchItemsForDirect(
 // abandoning the adopter's items, or the adopter reserving
 // nothing, still takes the app-created empty folder back --
 // while a folder the user already had keeps origin false and is
-// never taken back. Every claim and every guarded delete takes
+// never taken back. The origin an adopter inherits is
+// revalidated at its claim (adoptedFolderKeepsAppCreated): the
+// registry lives for the process and keys by path on the
+// external-storage provider, so a folder the user deleted and
+// recreated empty at the same path would otherwise inherit
+// appCreated and lose that folder to a later take-back. Every claim and every guarded delete takes
 // groupedFolderLock for its registry check (the delete's provider
 // listing runs outside the lock, its delete inside, after a
 // recheck -- see deleteGroupedFolderGuarded), and a prep claims
@@ -939,37 +966,113 @@ private var nextGroupedFolderSeq = 0L
 // One grouped folder's registry record: the latest adopter's
 // sequence, and the folder's origin (app-created, by the prep
 // sequence that created it; creatorSeq 0 when the folder
-// pre-existed this process).
+// pre-existed this process). createdModifiedMs is the folder's
+// lastModified stamped at creation (0 when the provider reports
+// none): the identity an adoption revalidates the origin against
+// (see claimGroupedFolderLocked).
 private data class GroupedFolderOrigin(
     val latestSeq: Long,
     val appCreated: Boolean,
     val creatorSeq: Long,
+    val createdModifiedMs: Long = 0L,
 )
+
+// Whether an adopted folder (found, not created by this claim)
+// may keep an earlier claim's app-created origin. The registry
+// is keyed by path on the external-storage provider, so a folder
+// the user deleted and recreated at the same path inherits the
+// entry: keeping the origin then would let a later take-back
+// delete the user's own (still empty) folder, the delete the
+// origin exists to prevent. The folder proves it is still the
+// app's only when it holds nothing and its modification time is
+// still the creation one the creator recorded -- contents
+// written or removed since, a recreation, or a provider that
+// reports no time all read as not proven, and the origin drops
+// (the folder then simply is never taken back by an adopter; a
+// created-here folder keeps its own claim's origin regardless).
+internal fun adoptedFolderKeepsAppCreated(
+    existingAppCreated: Boolean,
+    existingCreatedModifiedMs: Long,
+    folderModifiedMs: Long,
+    folderNonEmpty: Boolean?,
+): Boolean =
+    existingAppCreated &&
+        folderNonEmpty == false &&
+        existingCreatedModifiedMs != 0L &&
+        folderModifiedMs == existingCreatedModifiedMs
 
 // Caller holds groupedFolderLock and passes the prep's intent
 // sequence (minted when the intent was recorded, before the
 // resolution IO). createdHere stamps the origin onto the record
 // at claim time: a folder this claim created has this prep as
 // its creator, while an adopted folder keeps the origin an
-// earlier claim recorded (appCreated, with its creator) or reads
-// never-created-by-the-app when no claim ever recorded one (the
-// folder pre-existed). Returns the sequence and the folder's
-// app-created origin.
+// earlier claim recorded only when adoptedFolderKeepsAppCreated
+// revalidates it against the folder this claim found
+// (folderModifiedMs / folderNonEmpty, gathered outside the lock
+// by the caller -- a folder a user deleted and recreated at the
+// same path, or one holding contents, drops the stale origin
+// instead of inheriting it); with no earlier claim recorded it
+// reads never-created-by-the-app (the folder pre-existed).
+// Returns the sequence and the folder's app-created origin.
 private fun claimGroupedFolderLocked(
     ctx: Context,
     uri: Uri,
     createdHere: Boolean,
     seq: Long,
+    folderModifiedMs: Long = 0L,
+    folderNonEmpty: Boolean? = null,
 ): Pair<Long, Boolean> {
     val key = groupedFolderKey(uri)
     val origin = if (createdHere) {
-        GroupedFolderOrigin(seq, true, seq)
+        GroupedFolderOrigin(
+            seq, true, seq, createdModifiedMs = folderModifiedMs,
+        )
     } else {
-        groupedFolderAdoption[key]?.copy(latestSeq = seq)
-            ?: GroupedFolderOrigin(seq, false, 0L)
+        val existing = groupedFolderAdoption[key]
+        if (existing != null && adoptedFolderKeepsAppCreated(
+                existing.appCreated,
+                existing.createdModifiedMs,
+                folderModifiedMs,
+                folderNonEmpty,
+            )
+        ) {
+            existing.copy(latestSeq = seq)
+        } else {
+            GroupedFolderOrigin(seq, false, 0L)
+        }
     }
     groupedFolderAdoption[key] = origin
     return seq to origin.appCreated
+}
+
+// The modification time a grouped-folder claim records (at
+// creation) or revalidates against (at adoption): the folder's
+// own lastModified, 0 when the provider reports none or the
+// query fails (an adoption then never revalidates -- see
+// adoptedFolderKeepsAppCreated). A CancellationException
+// rethrows, as the file's other listing catches do.
+private fun groupedFolderLastModified(dir: DocumentFile): Long =
+    try {
+        dir.lastModified()
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        0L
+    }
+
+// Whether the grouped folder holds anything at claim time, in
+// the guarded delete's own shape (the one-query listing, its
+// fallback on a listing that cannot query): null when neither
+// listing answers, which the adoption revalidation reads as not
+// proven. Runs outside groupedFolderLock like every listing.
+private fun groupedFolderNonEmpty(ctx: Context, dir: DocumentFile): Boolean? {
+    val children = listChildren(ctx, dir)
+    if (children != null) return children.isNotEmpty()
+    return try {
+        dir.listFiles().isNotEmpty()
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        null
+    }
 }
 
 private enum class GroupedFolderDelete { Deleted, Adopted, NotEmpty, Failed }

@@ -618,6 +618,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // cleanupScope like every other drop above, or the empty
     // outputs strand in user storage.
     override fun onCleared() {
+        // The installed VIEW bundle's grant share too (as in
+        // the drops above): no bundle end will run it once this
+        // state is cleared, but a job running from the bundle
+        // still opens its uri per part -- deferred to its settle
+        // (releaseTransferredGrant).
+        val release = incomingGrantRelease
+        incomingGrantRelease = null
+        if (release != null) DecryptionService.releaseTransferredGrant(release)
         dropPendingStart()
         dropPendingLowSpace()
         super.onCleared()

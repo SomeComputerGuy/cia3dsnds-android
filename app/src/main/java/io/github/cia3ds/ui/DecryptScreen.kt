@@ -958,6 +958,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         resetRuntime()
     }
 
+    // This state cleared with its input still installed (the
+    // activity finishing): the installed VIEW delivery's grant
+    // share ends here, since no input reset will run it -- but
+    // deferred while a job runs from that input, whose later
+    // items still open the uri (releaseTransferredGrant).
+    override fun onCleared() {
+        val release = incomingGrantRelease
+        incomingGrantRelease = null
+        incomingGrantUri = null
+        if (release != null) DecryptionService.releaseTransferredGrant(release)
+        super.onCleared()
+    }
+
     // The single writer for sniff verdicts: a settled result lands
     // exactly once per input, whichever async path ran the sniff,
     // and only while its generation is still current. A Failed

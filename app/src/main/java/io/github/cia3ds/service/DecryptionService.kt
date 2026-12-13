@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.IBinder
 import android.os.PowerManager
@@ -144,7 +146,7 @@ class DecryptionService : Service() {
             // this startId, as the placeholder below does. With a
             // job running, cancel() above stops that job and its
             // own completion path stops the service.
-            if (batchJob == null && packJob == null) {
+            if (batchJob == null && packJob == null && !hasActiveJob()) {
                 stopSelf(startId)
             }
             return START_NOT_STICKY
@@ -164,8 +166,11 @@ class DecryptionService : Service() {
         // notification whose Cancel does nothing, so with no job:
         // enter the foreground to meet the deadline, then leave it
         // and stop -- for this startId only, so a newer start's
-        // foreground is never stopped out from under it.
-        if (batchJob == null && packJob == null) {
+        // foreground is never stopped out from under it. A job
+        // on a previous instance still holds the process-wide
+        // token (hasActiveJob) while it unwinds: that start owes
+        // no placeholder either.
+        if (batchJob == null && packJob == null && !hasActiveJob()) {
             try {
                 startForegroundCompat(1, 0, 0)
                 stopForegroundCompat()
@@ -303,6 +308,49 @@ class DecryptionService : Service() {
         }
     }
 
+    // Claim the process-wide job exclusion (the companion's
+    // activeJobToken): batchJob/packJob above refuse a second
+    // job on this instance, but onDestroy cannot join a job
+    // unwinding its NonCancellable native call (see claimJobLog),
+    // and a recreated instance starts with null fields -- the
+    // token is what refuses its first start while the old job
+    // still settles (the native calls serialize on the engine
+    // mutex regardless; beside it they would share the global
+    // cancel flag, the temp sweeps and the log/state). Claimed
+    // at start once the instance guards pass, released by the
+    // owning job's completion handler where the instance field
+    // clears (a foreground failure releases it at once: no job
+    // ever ran). Null when another instance's job holds it.
+    private fun claimActiveJob(): Any? =
+        synchronized(activeJobLock) {
+            if (activeJobToken != null) {
+                null
+            } else {
+                Any().also { activeJobToken = it }
+            }
+        }
+
+    private fun releaseActiveJob(token: Any?) {
+        val drained: List<() -> Unit> = synchronized(activeJobLock) {
+            if (activeJobToken === token) {
+                activeJobToken = null
+                deferredGrantReleases.toList().also {
+                    deferredGrantReleases.clear()
+                }
+            } else {
+                emptyList()
+            }
+        }
+        if (drained.isNotEmpty()) {
+            // The grant share counts are main-thread state
+            // (MainActivity): run the deferred releases there,
+            // not in this completion thread.
+            Handler(Looper.getMainLooper()).post {
+                drained.forEach { runCatching { it() } }
+            }
+        }
+    }
+
     // One job model: every decrypt is a list of items here -- a
     // batch is many archive entries, a single decrypt (file or
     // single archive entry) is a one-item list -- so every job runs in this
@@ -425,6 +473,14 @@ class DecryptionService : Service() {
             stillStopping()
             return BatchStart.Busy
         }
+        // The same refusal across a recreation (claimActiveJob):
+        // this instance's fields are null, but the dying
+        // instance's job may still hold the process-wide token
+        // while it unwinds.
+        val activeJob = claimActiveJob() ?: run {
+            stillStopping()
+            return BatchStart.Busy
+        }
         try {
             startForegroundCompat(items.size, 0, 0)
         } catch (e: Exception) {
@@ -443,6 +499,7 @@ class DecryptionService : Service() {
             val failedResults = items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) }
             val batchLog = BatchLog(SessionInfo.header())
             settleDone(batchLog, failedResults, writeLogFile = false, notify = false)
+            releaseActiveJob(activeJob)
             return BatchStart.StartFailed
         }
         // This job starts (the Busy guard above refused nothing):
@@ -1634,12 +1691,25 @@ class DecryptionService : Service() {
                             stopForegroundIfOwner()
                             stopSelfIfOwner()
                             if (batchJob === job) batchJob = null
+                            // The exclusion token releases with
+                            // the field, here at the backstop's
+                            // end: this handler fired before the
+                            // backstop cleanup ran, and a new job
+                            // on a recreated instance must not
+                            // claim beside it (claimActiveJob).
+                            releaseActiveJob(activeJob)
                         }
                     }
                 } else {
                     backstopStagedSession?.close()
                     batchJob = null
+                    releaseActiveJob(activeJob)
                 }
+            } else {
+                // This job already settled and cleared the field
+                // (its body's finally); the token is this job's
+                // to release all the same.
+                releaseActiveJob(activeJob)
             }
         }
         // LAZY above: the field and handler are in place before the
@@ -1661,6 +1731,12 @@ class DecryptionService : Service() {
             stillStopping()
             return BatchStart.Busy
         }
+        // The same refusal across a recreation (claimActiveJob),
+        // as in startBatch.
+        val activeJob = claimActiveJob() ?: run {
+            stillStopping()
+            return BatchStart.Busy
+        }
         try {
             startForegroundCompat(1, 0, 0, 0, packRunningTitle(request.mode))
         } catch (e: Exception) {
@@ -1678,6 +1754,7 @@ class DecryptionService : Service() {
             _batchLog.value = batchLog
             _packState.value = PackState.Done(failure, request.mode, request.displayName)
             stopSelfIfOwner()
+            releaseActiveJob(activeJob)
             return BatchStart.StartFailed
         }
         // This job starts (the Busy guard above refused nothing):
@@ -1736,12 +1813,19 @@ class DecryptionService : Service() {
                             stopForegroundIfOwner()
                             stopSelfIfOwner()
                             if (packJob === job) packJob = null
+                            // The exclusion token releases with
+                            // the field, at the backstop's end
+                            // (as in startBatch).
+                            releaseActiveJob(activeJob)
                         }
                     }
                 } else {
                     backstopSessions.forEach { it.close() }
                     packJob = null
+                    releaseActiveJob(activeJob)
                 }
+            } else {
+                releaseActiveJob(activeJob)
             }
         }
         job.start()
@@ -3768,6 +3852,47 @@ class DecryptionService : Service() {
         // and the new instance's job share this one owner slot.
         private val jobLogLock = Any()
         private var jobLogOwner: Any? = null
+
+        // The one running job's exclusion token, process-wide
+        // like jobLogOwner (see claimActiveJob): the per-instance
+        // batchJob/packJob fields cannot span a recreation, so
+        // without this a recreated instance could start a second
+        // job beside the first instance's still-unwinding one.
+        private val activeJobLock = Any()
+        @Volatile private var activeJobToken: Any? = null
+
+        // Whether a job holds the exclusion token on any
+        // instance (read by onStartCommand's placeholder logic
+        // and by the grant-release deferral below).
+        internal fun hasActiveJob(): Boolean = activeJobToken != null
+
+        // Transferred VIEW-grant releases a cleared ViewModel
+        // deferred while a job runs (releaseTransferredGrant):
+        // the job re-opens its input uri per item and this
+        // service survives the activity that owned the input, so
+        // the share is job-owned until the job settles. Drained
+        // on the main thread by releaseActiveJob; touched only
+        // under activeJobLock (the deferring callers are
+        // main-thread, the draining completion may not be).
+        private val deferredGrantReleases = mutableListOf<() -> Unit>()
+
+        // Runs one transferred grant share's release (a
+        // ViewModel's onCleared handing over its installed
+        // input's releaseGrant): at once when no job runs, else
+        // deferred to the running job's settle (above) -- the
+        // grant is the job's only access to its input uri for
+        // the items still to come.
+        internal fun releaseTransferredGrant(release: () -> Unit) {
+            val deferred = synchronized(activeJobLock) {
+                if (activeJobToken != null) {
+                    deferredGrantReleases += release
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!deferred) release()
+        }
 
         // The live service instance (see isServiceOwner): claimed
         // in onCreate, so a recreated instance replaces a dying
