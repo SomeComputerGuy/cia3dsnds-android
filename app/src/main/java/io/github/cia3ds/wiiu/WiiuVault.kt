@@ -186,7 +186,7 @@ object WiiuVaultParser {
 
     fun parseJson(text: String): VaultParseResult {
         val array = try {
-            JSONArray(text)
+            JSONArray(text.removePrefix("\uFEFF"))
         } catch (e: CancellationException) {
             throw e
         } catch (e: JSONException) {
