@@ -5,9 +5,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <cstdio>
-#include <cstdarg>
-#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
@@ -38,9 +35,9 @@ struct SniffedInput {
     NdsInfo info;
 };
 
-int reject_sniff(const Log &sink, int rc, const NdsInfo &info, bool is_twl,
+int reject_sniff(const Log &sink, int rc, const NdsInfo &info,
                  bool from_twl_srl) {
-    if (is_twl || rc == 0) return 0;
+    if (rc == 0) return 0;
     if (rc == 13) {
         sink.emit("Cancelled by user.");
         return 13;
@@ -224,14 +221,12 @@ jobject make_info_result_from_twl_srl(JNIEnv *env,
     return make_nds_info_result(env, text, info.banner_icon,
                                 info.has_banner_icon, false);
 }
-
 }
 
 extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
     JNIEnv *env, jobject, jint inFd, jstring jTmpDir,
     jobject jSniffCancel) {
-
     CancelPoller sniff_cancel = cancel_poller(env, jSniffCancel);
     auto cancelled = [&]() -> bool {
         return g_cancel.load(std::memory_order_relaxed) ||
@@ -319,7 +314,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
 extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeIsTwlCia(
     JNIEnv *env, jobject, jbyteArray jPrefix) {
-
     ByteArrayGuard prefix(env, jPrefix);
     if (!prefix.ok()) return -1;
     int twl = sniff_cia_twl_prefix((const uint8_t *)prefix.bytes,
@@ -330,7 +324,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeIsTwlCia(
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeIsNdsRomPrefix(
     JNIEnv *env, jobject, jbyteArray jPrefix) {
-
     ByteArrayGuard prefix(env, jPrefix);
     if (!prefix.ok()) return JNI_FALSE;
     return nds_looks_like_rom_header((const uint8_t *)prefix.bytes,
@@ -340,24 +333,15 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeIsNdsRomPrefix(
 extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeNdsTileInfo(
     JNIEnv *env, jobject, jbyteArray jHeader, jbyteArray jBanner) {
-
     ByteArrayGuard header(env, jHeader);
     if (!header.ok()) return nullptr;
 
-    std::vector<uint8_t> banner_copy;
-    if (jBanner != nullptr) {
-        ByteArrayGuard banner_guard(env, jBanner);
-        if (banner_guard.ok()) {
-            banner_copy.assign((const uint8_t *)banner_guard.bytes,
-                               (const uint8_t *)banner_guard.bytes
-                                   + banner_guard.len);
-        }
-    }
+    ByteArrayGuard banner_guard(env, jBanner);
     NdsInfo info;
-    if (!nds_info_from_header_banner((const uint8_t *)header.bytes,
-                                     (size_t)header.len,
-                                     banner_copy.data(), banner_copy.size(),
-                                     info)) {
+    if (!nds_info_from_header_banner(
+            (const uint8_t *)header.bytes, (size_t)header.len,
+            banner_guard.ok() ? (const uint8_t *)banner_guard.bytes : nullptr,
+            banner_guard.ok() ? (size_t)banner_guard.len : 0, info)) {
         return nullptr;
     }
     return make_nds_info_result(env, nds_format_info(info), info.banner_icon,
@@ -370,7 +354,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     jint inFd, jint outFd,
     jstring jTmpDir, jstring jOriginalName, jint ops, jlong inputSizeHint,
     jobject progressCallback, jobject logCallback) {
-
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
     std::string tmp_dir;
@@ -424,7 +407,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         meta = in.meta;
         info = in.info;
         is_twl = in.is_twl;
-        if (int rc = reject_sniff(sink, in.rc, in.info, in.is_twl, false); rc != 0) {
+        if (int rc = reject_sniff(sink, in.rc, in.info, false); rc != 0) {
             return rc;
         }
         if (is_twl) emit_twl_meta(meta);
@@ -463,7 +446,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         meta = in.meta;
         info = in.info;
         is_twl = in.is_twl;
-        if (int rc = reject_sniff(sink, in.rc, in.info, in.is_twl, false); rc != 0) {
+        if (int rc = reject_sniff(sink, in.rc, in.info, false); rc != 0) {
             return rc;
         }
         if (is_twl) emit_twl_meta(meta);
@@ -471,7 +454,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
 
     std::string staged;
     if (is_twl) {
-
         progress.post(staged_input.empty() ? 5 : 40,
                       "Extracting DSiWare title");
         int erc = extract_twl_srl((int)inFd, staged_input,
@@ -496,7 +478,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         }
         int srl_rc = nds_sniff_fd(srl_fd.fd, info, sniff_wants, cancelled,
                                   sniff_progress);
-        if (int rc = reject_sniff(sink, srl_rc, info, false, true); rc != 0) {
+        if (int rc = reject_sniff(sink, srl_rc, info, true); rc != 0) {
             return rc;
         }
         sink.emitf("META: title_id=%s", meta.title_id.c_str());
@@ -506,7 +488,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     } else if (!staged_input.empty()) {
         staged = staged_input;
     } else {
-
         staged = work + "/input.nds";
         progress.post(5, "Staging input");
         int src = stage_fd_to_path((int)inFd, staged, sink,
@@ -532,7 +513,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
                       "sniffed input");
             return 22;
         }
-        if (int rc = reject_sniff(sink, in.rc, in.info, in.is_twl, false);
+        if (int rc = reject_sniff(sink, in.rc, in.info, false);
             rc != 0) {
             return rc;
         }
