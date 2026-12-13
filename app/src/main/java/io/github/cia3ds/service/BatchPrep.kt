@@ -520,6 +520,44 @@ suspend fun buildBatchItemsForArchive(
             )
             settled.verdict to settled.refused
         }
+    // Every entry as a no-grouped-folder prep failure (the
+    // resolution's dir == null exit, and its gone-retry cap exit
+    // below): an entry the settled verdict already decides is an
+    // already-decrypted no-op rides along as the plain no-op item
+    // the main loop builds for it, the rest carry this folder's
+    // failure. Entries still Unknown settle first, exactly as the
+    // main loop settles them (see settleUnknownEntry).
+    suspend fun groupedFolderFailureItems(): List<BatchItem> =
+        entries.map { entry ->
+            var verdict = entry.verdict
+            if (verdict == NdsVerdict.Unknown) {
+                verdict = settleUnknownEntry(entry).first
+                if (verdict != NdsVerdict.Unknown) {
+                    onEntrySettled?.invoke(entry, verdict)
+                }
+            }
+            if (alreadyDecryptedNoOp(
+                    verdict, entry.name, format, ndsFormat, null,
+                )
+            ) {
+                archiveItem(
+                    entry = entry,
+                    verdict = verdict,
+                    output = null,
+                )
+            } else {
+                archiveItem(
+                    entry = entry,
+                    verdict = verdict,
+                    output = null,
+                    prepFailure = DecryptResult.Failure(
+                        ctx.getString(
+                            R.string.archive_prep_grouped_folder_failed, archiveBaseName,
+                        ),
+                    ),
+                )
+            }
+        }
     try {
         val targetDir: DocumentFile = if (archiveGrouped) {
             // The resolution+claim atomicity the lock used to
@@ -551,6 +589,7 @@ suspend fun buildBatchItemsForArchive(
             groupedIntentKey = intentKey
             var resolved: DocumentFile? = null
             var attempts = 0
+            var goneAttempts = 0
             while (resolved == null) {
                 attempts++
                 // A prep cancelled during the wait claims
@@ -600,36 +639,7 @@ suspend fun buildBatchItemsForArchive(
                             groupedFolderIntents.remove(intentKey)
                         }
                     }
-                    return entries.map { entry ->
-                        var verdict = entry.verdict
-                        if (verdict == NdsVerdict.Unknown) {
-                            verdict = settleUnknownEntry(entry).first
-                            if (verdict != NdsVerdict.Unknown) {
-                                onEntrySettled?.invoke(entry, verdict)
-                            }
-                        }
-                        if (alreadyDecryptedNoOp(
-                                verdict, entry.name, format, ndsFormat, null,
-                            )
-                        ) {
-                            archiveItem(
-                                entry = entry,
-                                verdict = verdict,
-                                output = null,
-                            )
-                        } else {
-                            archiveItem(
-                                entry = entry,
-                                verdict = verdict,
-                                output = null,
-                                prepFailure = DecryptResult.Failure(
-                                    ctx.getString(
-                                        R.string.archive_prep_grouped_folder_failed, archiveBaseName,
-                                    ),
-                                ),
-                            )
-                        }
-                    }
+                    return groupedFolderFailureItems()
                 }
                 currentCoroutineContext().ensureActive()
                 val stillLatest = synchronized(groupedFolderLock) {
@@ -664,6 +674,7 @@ suspend fun buildBatchItemsForArchive(
                         null
                     }
                     val folderModifiedMs = groupedFolderLastModified(dir)
+                    val folderName = groupedFolderName(dir)
                     val claimed = synchronized(groupedFolderLock) {
                         val claim = claimGroupedFolderLocked(
                             ctx, dir.uri, createdHere = createdHere != null,
@@ -675,7 +686,13 @@ suspend fun buildBatchItemsForArchive(
                                 folderNonEmptyAtClaim
                             },
                             adopt = true,
-                            intentKey = intentKey,
+                            intentKey = if (groupedFolderAdoptableByIntent(
+                                    folderName, archiveBaseName,
+                                )) {
+                                intentKey
+                            } else {
+                                null
+                            },
                         )
                         if (groupedFolderIntents[intentKey] == groupedIntentSeq) {
                             groupedFolderIntents.remove(intentKey)
@@ -698,9 +715,15 @@ suspend fun buildBatchItemsForArchive(
                         // reserved into and fail every item at
                         // output creation. A vanished folder drops
                         // this claim and retries the resolution
-                        // onto a fresh one; a failed query reads as
-                        // still there (the service's createFile is
-                        // the backstop, as at prep's listing).
+                        // onto a fresh one -- bounded like every
+                        // other leg: past the attempts budget the
+                        // prep falls through to the folder-failure
+                        // items instead of minting a folder
+                        // per pass on a provider whose exists()
+                        // persistently disagrees with its listing;
+                        // a failed query reads as still there (the
+                        // service's createFile is the backstop, as
+                        // at prep's listing).
                         val gone = try {
                             !dir.exists()
                         } catch (t: Throwable) {
@@ -708,6 +731,20 @@ suspend fun buildBatchItemsForArchive(
                             false
                         }
                         if (gone) {
+                            goneAttempts++
+                            // Take back a folder created here
+                            // before forgetting it (guarded by
+                            // this claim's sequence, so a folder a
+                            // newer prep adopted in the gap
+                            // stands): nulling createdDir without
+                            // deleting strands one minted folder
+                            // per gone pass. A found folder is
+                            // never taken back here -- it may be
+                            // the user's own, and this pass created
+                            // nothing to forget.
+                            createdHere?.let {
+                                deleteCreatedGroupedFolder(ctx, it, seq)
+                            }
                             synchronized(groupedFolderLock) {
                                 val key = groupedFolderKey(dir.uri)
                                 if (groupedFolderAdoption[key]?.latestSeq == seq) {
@@ -718,6 +755,30 @@ suspend fun buildBatchItemsForArchive(
                             appCreatedDir = null
                             if (createdHere != null) createdDir = null
                             resolved = null
+                            if (goneAttempts >= 3) {
+                                // Past the attempts budget (the
+                                // same three the supersession cap
+                                // forces a claim on): fall through
+                                // to the no-grouped-folder failure
+                                // items, like the dir == null exit
+                                // above, instead of resolving
+                                // forever. The claim above already
+                                // dropped this pass's intent when
+                                // it matched; clear it again in
+                                // case it is still this prep's.
+                                synchronized(groupedFolderLock) {
+                                    if (groupedFolderIntents[intentKey] == groupedIntentSeq) {
+                                        groupedFolderIntents.remove(intentKey)
+                                    }
+                                }
+                                return groupedFolderFailureItems()
+                            }
+                            // As on the refused leg below: a
+                            // short delay keeps this prep
+                            // cancellable and gives a lagging
+                            // provider a moment to settle instead
+                            // of minting per pass at full speed.
+                            delay(20)
                         }
                     } else {
                         // Refused (null): a guarded delete of this
@@ -750,12 +811,19 @@ suspend fun buildBatchItemsForArchive(
                     // nothing: the retry simply re-lists.
                     createdHere?.let { created ->
                         val createdModifiedMs = groupedFolderLastModified(created)
+                        val createdName = groupedFolderName(created)
                         synchronized(groupedFolderLock) {
                             claimGroupedFolderLocked(
                                 ctx, created.uri, createdHere = true,
                                 seq = groupedIntentSeq,
                                 folderModifiedMs = createdModifiedMs,
-                                intentKey = intentKey,
+                                intentKey = if (groupedFolderAdoptableByIntent(
+                                        createdName, archiveBaseName,
+                                    )) {
+                                    intentKey
+                                } else {
+                                    null
+                                },
                             )
                         }
                         deleteCreatedGroupedFolder(ctx, created, groupedIntentSeq)
@@ -901,11 +969,18 @@ suspend fun buildBatchItemsForArchive(
         }
         createdDir?.takeIf { it !== appCreatedDir }?.let { dir ->
             val createdModifiedMs = groupedFolderLastModified(dir)
+            val dirName = groupedFolderName(dir)
             synchronized(groupedFolderLock) {
                 claimGroupedFolderLocked(
                     ctx, dir.uri, createdHere = true, seq = groupedIntentSeq,
                     folderModifiedMs = createdModifiedMs,
-                    intentKey = groupedIntentKey,
+                    intentKey = if (groupedFolderAdoptableByIntent(
+                            dirName, archiveBaseName,
+                        )) {
+                        groupedIntentKey
+                    } else {
+                        null
+                    },
                 )
             }
             deleteCreatedGroupedFolder(ctx, dir, groupedIntentSeq)
@@ -1093,9 +1168,11 @@ suspend fun buildBatchItemsForDirect(
 // (the resolution retries onto a uniquified sibling: its
 // listing skips a marked folder outright) and the delete itself
 // honours a live resolution intent for the folder name (the key
-// the record carries), so claim and check-and-delete never
-// interleave: the delete either lands before the claim (the
-// resolution then finds no folder and creates its own) or after
+// the record carries, stamped only on a folder that intent could
+// adopt -- see groupedFolderAdoptableByIntent), so claim and
+// check-and-delete never interleave: the delete either lands
+// before the claim (the resolution then finds no folder and
+// creates its own) or after
 // it (the delete sees a newer adopter, a live intent, or the
 // tombstone -- and skips, or the claim retries). A sequence
 // of 0 (an item built
@@ -1149,7 +1226,11 @@ private var nextGroupedFolderSeq = 0L
 // intent key (output folder + grouped name) this folder was
 // claimed under: the guarded delete reads the live intent for
 // that key, so a prep still resolving this folder name blocks a
-// take-back even before it claims.
+// take-back even before it claims. Stamped only when the folder
+// is one that intent could adopt (groupedFolderAdoptableByIntent:
+// its name is the exact grouped base name) -- a uniquified
+// sibling's registration carries null instead, so a live intent
+// never blocks taking back a folder it can never adopt.
 private data class GroupedFolderOrigin(
     val latestSeq: Long,
     val appCreated: Boolean,
@@ -1182,6 +1263,22 @@ internal fun adoptedFolderKeepsAppCreated(
         existingCreatedModifiedMs != 0L &&
         folderModifiedMs == existingCreatedModifiedMs
 
+// Whether a folder claimed under a resolution intent may still be
+// adopted by a prep resolving that intent: the resolution listing
+// matches the exact grouped base name only (findGroupedFolderChild),
+// so a provider-uniquified sibling ("Games (1)") can never be adopted
+// by it -- a live intent for the base name must not block taking that
+// sibling back, or one empty folder strands per both-preps-created
+// race. A folder whose name the provider did not report reads
+// adoptable: blocking its delete is the safe side (the take-back
+// strands at worst; deleting under a resolver strands its reserved
+// names). Pure, so the stamping rule is unit-testable.
+internal fun groupedFolderAdoptableByIntent(
+    folderName: String?,
+    archiveBaseName: String,
+): Boolean =
+    folderName == null || folderName.equals(archiveBaseName, ignoreCase = true)
+
 // Caller holds groupedFolderLock and passes the prep's intent
 // sequence (minted when the intent was recorded, before the
 // resolution IO). An adopting claim (adopt) mints its adopter
@@ -1211,6 +1308,10 @@ internal fun adoptedFolderKeepsAppCreated(
 // so the refusal is the found-folder case in practice.)
 // Returns the effective adopter sequence and the folder's
 // app-created origin, or null when the folder is being deleted.
+// The caller stamps intentKey only when the folder is one that
+// intent could adopt (groupedFolderAdoptableByIntent -- a
+// uniquified sibling's registration carries null, so its guarded
+// take-back is never blocked by that live intent.
 private fun claimGroupedFolderLocked(
     ctx: Context,
     uri: Uri,
@@ -1276,6 +1377,19 @@ private fun groupedFolderLastModified(dir: DocumentFile): Long =
         0L
     }
 
+// The display name a grouped-folder claim stamps adoptability from
+// (groupedFolderAdoptableByIntent): the folder's own name, null when
+// the provider reports none or the query fails (an unknown name reads
+// adoptable there). A CancellationException rethrows, as
+// groupedFolderLastModified does.
+private fun groupedFolderName(dir: DocumentFile): String? =
+    try {
+        dir.name
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        null
+    }
+
 // Whether the grouped folder holds anything at claim time, in
 // the guarded delete's own shape (the one-query listing, its
 // fallback on a listing that cannot query): null when neither
@@ -1303,7 +1417,11 @@ private enum class GroupedFolderDelete { Deleted, Adopted, NotEmpty, Failed }
 // name (the live intent the adoption record carries is another
 // prep's: it may claim this very folder once its IO lands, so
 // unlinking under it would strand its reserved names). The
-// deleter's own live intent (seq itself) never blocks.
+// deleter's own live intent (seq itself) never blocks. The
+// record carries that key only for a folder the intent could
+// adopt (groupedFolderAdoptableByIntent), so taking back a
+// uniquified sibling the deleter created is never blocked by a
+// live intent it can never be adopted under.
 private fun groupedFolderDeleteBlockedLocked(key: String, seq: Long): Boolean {
     if (key in groupedFolderDeleting) return true
     if (seq <= 0) return false
