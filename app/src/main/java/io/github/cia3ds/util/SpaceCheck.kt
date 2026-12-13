@@ -190,6 +190,15 @@ suspend fun inputNeedsStaging(ctx: Context, uri: Uri): Boolean {
         if (!OsConstants.S_ISREG(stat.st_mode)) return true
         runCatching { Os.lseek(pfd.fileDescriptor, 0, OsConstants.SEEK_CUR) }
             .getOrElse { return true }
+        val dupPfd = runCatching { pfd.dup() }.getOrNull() ?: return true
+        try {
+            val probe = runCatching {
+                Os.open("/proc/self/fd/${dupPfd.fd}", OsConstants.O_RDONLY, 0)
+            }.getOrNull() ?: return true
+            runCatching { Os.close(probe) }
+        } finally {
+            runCatching { dupPfd.close() }
+        }
         return false
     }
 }
