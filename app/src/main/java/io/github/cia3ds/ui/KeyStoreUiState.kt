@@ -343,10 +343,12 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
             val remaining = extractedCap - extractedTotal
             if (remaining <= 0L) {
                 sawTooLarge = true
+                ignoredEntries++
                 continue
             }
             if (entry.size >= 0L && entry.size > remaining) {
                 sawTooLarge = true
+                ignoredEntries++
                 continue
             }
             when (
@@ -361,6 +363,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                     ) {
                         sawTooLarge = true
                     }
+                    ignoredEntries++
                 }
                 is ArchiveExtract.Extracted -> {
                     val file = extracted.file
@@ -382,8 +385,9 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                             }
                             KeyFilesRead.TextTooLarge, KeyFilesRead.TooLarge -> {
                                 sawTooLarge = true
+                                ignoredEntries++
                             }
-                            else -> Unit
+                            else -> ignoredEntries++
                         }
                     } finally {
                         session.dropTempFile(file)
