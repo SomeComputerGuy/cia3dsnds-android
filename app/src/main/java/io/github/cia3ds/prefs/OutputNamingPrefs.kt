@@ -8,6 +8,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
+import io.github.cia3ds.util.isUnsafeFileNameChar
 import io.github.cia3ds.util.takeUtf8Bytes
 
 const val DEFAULT_OUTPUT_TEMPLATE = "{name}-decrypted"
@@ -98,11 +99,7 @@ private fun applyTemplate(
     // double-extend the same way.
     val extBytes = ".$extension".toByteArray(Charsets.UTF_8).size
     var result = body.toString()
-        .filter { c ->
-            c.code >= 0x20 && c.code !in 0x7F..0x9F &&
-                c !in "/\\:*?\"<>|" && c.code != 0x2028 && c.code != 0x2029 &&
-                c.code !in 0x202A..0x202E && c.code !in 0x2066..0x2069
-        }
+        .filter { !it.isUnsafeFileNameChar() }
     val trailingToken = ".$token"
     val trailingExtension = ".$extension"
     when {

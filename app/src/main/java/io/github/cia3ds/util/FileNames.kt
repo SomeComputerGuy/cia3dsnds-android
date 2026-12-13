@@ -142,15 +142,17 @@ fun String.hasBareMultiVolumeSuffix(): Boolean {
 // FAT set a destination SD card refuses (`:*?"<>|` plus the path
 // separators -- legal in a picked ext4/cloud name, so they must
 // not ride there only to fail) and the C0/C1/DEL controls with
-// the line-separator and bidi overrides the panel escape masks.
-// The one set the output-name builder (prefs/OutputNamingPrefs)
-// strips and the filters below strip: a name reaching
-// createDirectory/createFile with any of these fails there or
-// lands under a provider-mangled name.
+// the line-separator and bidi controls the panel escape masks
+// (the embedding/override marks and the direction marks that
+// reorder a displayed name). The one set the output-name builder
+// (prefs/OutputNamingPrefs) strips and the filters below strip: a
+// name reaching createDirectory/createFile with any of these fails
+// there or lands under a provider-mangled name.
 internal fun Char.isUnsafeFileNameChar(): Boolean =
     code < 0x20 || code in 0x7F..0x9F ||
-        this in "/\\:*?\"<>|" || code == 0x2028 || code == 0x2029 ||
-        code in 0x202A..0x202E || code in 0x2066..0x2069
+        this in "/\\:*?\"<>|" || code == 0x061C || code == 0x200E ||
+        code == 0x200F || code == 0x2028 || code == 0x2029 ||
+        code in 0x202A..0x202E || code in 0x2066..0x206F
 
 // The archive name with every archive suffix stripped, repeatedly:
 // the grouped-output folder name ("game.tar.gz" -> "game", and a
