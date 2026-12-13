@@ -30,9 +30,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.IOException
 import java.nio.ByteBuffer
-import java.util.Locale
 
 class Cia3ds private constructor(private val appCtx: Context) {
 

@@ -4,7 +4,6 @@ import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -73,11 +72,7 @@ import io.github.cia3ds.R
 import io.github.cia3ds.prefs.rememberOutputTemplateState
 import io.github.cia3ds.util.LogStream
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -101,8 +96,6 @@ private const val KEY_INCOMING_IS_BUNDLE = "incomingIsBundle"
 private const val KEY_INCOMING_GRANT_HELD = "incomingGrantHeld"
 private const val KEY_RESTORED_DECRYPT_GENERATION = "restoredDecryptGeneration"
 private const val KEY_RESTORED_PACK_GENERATION = "restoredPackGeneration"
-
-private const val TAG = "cia3ds-main"
 
 private class QueuedIncomingState(initial: IncomingFile?) :
     MutableState<IncomingFile?> {

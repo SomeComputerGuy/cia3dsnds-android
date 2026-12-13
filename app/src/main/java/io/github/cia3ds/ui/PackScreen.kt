@@ -81,11 +81,9 @@ import io.github.cia3ds.service.LivePackPickTemps
 import io.github.cia3ds.service.PackJobMode
 import io.github.cia3ds.service.PackJobRequest
 import io.github.cia3ds.service.PackPartRequest
-import io.github.cia3ds.service.PackPlatform
 import io.github.cia3ds.service.PackState
 import io.github.cia3ds.service.UnpackEntryRequest
 import io.github.cia3ds.service.packSpaceCharges
-import io.github.cia3ds.service.saturatingAdd
 import io.github.cia3ds.service.unpackSpaceCharges
 import io.github.cia3ds.util.BundleVerdict
 import io.github.cia3ds.util.ChooseKind
@@ -97,7 +95,6 @@ import io.github.cia3ds.util.RefusalKind
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.buildBundleMetadata
-import io.github.cia3ds.util.panelLine
 import io.github.cia3ds.util.bundleEntryName
 import io.github.cia3ds.util.bundleVerdict
 import io.github.cia3ds.util.chooseKinds
@@ -156,7 +153,6 @@ data class PackPartInfo(
     val contentSize: Long,
     val gameName: String?,
     val icon: Bitmap?,
-    val inputNeedsStaging: Boolean = false,
 ) {
     fun toMatchPart(): MatchPart = MatchPart(
         titleId = titleId,
@@ -171,7 +167,6 @@ class PackSlotState(val id: Int, val labelRes: Int) {
     var part by mutableStateOf<PackPartInfo?>(null)
     var loading by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
-    var generation = 0
 }
 
 data class BundlePickState(
@@ -209,8 +204,6 @@ private sealed interface PickOutcome {
 class PackUiState(application: Application) : AndroidViewModel(application) {
     private val appContext: Context
         get() = getApplication<Application>()
-
-    var platform by mutableStateOf<PackPlatform?>(null)
 
     val baseSlot = PackSlotState(0, R.string.pack_base_label)
     val updateSlot = PackSlotState(1, R.string.pack_update_label)
@@ -328,9 +321,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun appendPackLogLine(line: String) {
-        val safeLine = panelLine(line)
-        packLogLines += safeLine
-        LogStream.appendUiLine(appContext, safeLine)
+        packLogLines += line
+        LogStream.appendUiLine(appContext, line)
     }
 
     fun logRefusalOnce(refusalText: String?) {
@@ -353,13 +345,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
 
     private fun deleteOutputAsync(uri: Uri) {
         cleanupScope.launch { deleteOutput(uri) }
-    }
-
-    private fun deleteTempChecked(file: File) {
-        val deleted = runCatching { file.delete() }.getOrDefault(false)
-        if (!deleted && file.exists()) {
-            Log.e(TAG, "could not delete pack pick temp ${file.name}")
-        }
     }
 
     private fun dropPendingStart() {
@@ -396,7 +381,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     private fun resetSlot(slot: PackSlotState, exceptJob: Job? = null) {
-        slot.generation += 1
         var sparedJob = false
         var cancelledJob: Job? = null
         slotJobs.remove(slot.id)?.let { job ->
@@ -481,15 +465,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         packLaunched = false
     }
 
-    fun resolvePick(
-        uri: Uri,
-        slotId: Int,
-        knownBundle: Boolean = false,
-        grantRelease: (() -> Unit)? = null,
-    ) {
-        resolvePicks(listOf(uri), slotId, knownBundle, grantRelease)
-    }
-
     fun resolvePicks(
         uris: List<Uri>,
         slotId: Int,
@@ -572,7 +547,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     cancelOrphanedSlotJobs(exceptJob)
                 }
                 bundle = null
-                platform = PackPlatform.ThreeDs
                 baseSlot.error = null
                 baseSlot.part = info
                 refreshEmptyDlcSlot()
@@ -628,7 +602,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         dlcSlots.clear()
         cancelOrphanedSlotJobs(exceptJob)
         loggedRefusalText = null
-        platform = PackPlatform.ThreeDs
         bundle = picked
         incomingGrantRelease = grantRelease
         clearTerminalMirror()
@@ -717,7 +690,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                             displayName = name,
                             sizeBytes = size,
                             preview = stagedPreview,
-                            inputNeedsStaging = true,
                         )
                     )
                 }
@@ -730,7 +702,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 }
                 return refused(R.string.pack_refuse_unsupported)
             } finally {
-                deleteTempChecked(staged)
+                staged.delete()
                 LivePackPickTemps.unregister(staged)
             }
         }
@@ -740,7 +712,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 displayName = name,
                 sizeBytes = size,
                 preview = preview,
-                inputNeedsStaging = inputNeedsStaging(appContext, uri),
             )
         )
     }
@@ -818,7 +789,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         sizeBytes: Long,
         preview: GamePreview,
         alreadyDecrypted: Boolean = preview.alreadyDecrypted,
-        inputNeedsStaging: Boolean = false,
     ): PackPartInfo = PackPartInfo(
         source = source,
         displayName = displayName,
@@ -832,7 +802,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         contentSize = preview.contentSize,
         gameName = preview.name?.takeIf { it.isNotBlank() },
         icon = preview.icon,
-        inputNeedsStaging = inputNeedsStaging,
     )
 
     private suspend fun resolveArchiveIo(uri: Uri, archiveName: String): PickOutcome {
@@ -1036,9 +1005,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         if (listed.error == BUNDLE_LIST_NOT_REGULAR_ERROR) {
             return refused(R.string.pack_error_bundle_not_regular)
         }
-        if (listed.error == 36) {
-            return refused(R.string.pack_refuse_bundle_too_many)
-        }
         if (listed.error == 34) {
             return refused(R.string.pack_refuse_unreadable)
         }
@@ -1097,7 +1063,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     info.titleId, info.gameName, producedExt, taken,
                 ),
                 producedExtension = producedExt,
-                inputNeedsStaging = info.inputNeedsStaging,
             )
         }
         val mainEntryName = parts.first().entryName
@@ -1120,7 +1085,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             mode = PackJobMode.Pack,
             output = output,
             displayName = suggestedOutputName() ?: base.displayName,
-            platform = platform ?: PackPlatform.ThreeDs,
             parts = parts,
             metadata = metadata,
         )
@@ -1132,7 +1096,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             mode = PackJobMode.Unpack,
             tree = tree,
             displayName = picked.displayName,
-            platform = platform ?: PackPlatform.ThreeDs,
             bundleUri = picked.uri,
             unpackEntries = picked.entries.mapIndexedNotNull { index, entry ->
                 if (picked.selected[index] == true) {
@@ -1225,7 +1188,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
                 val selectedBytes = request.unpackEntries.fold(0L) { acc, entry ->
-                    saturatingAdd(acc, entry.size.coerceAtLeast(0L))
+                    acc + entry.size.coerceAtLeast(0L)
                 }
                 val (cacheBytes, destBytes) = unpackSpaceCharges(
                     selectedBytes = selectedBytes,
@@ -1401,8 +1364,8 @@ fun PackScreen(
                 if (!consumeIncomingIfCurrent(incomingUriState, incoming)) {
                     return@LaunchedEffect
                 }
-                state.resolvePick(
-                    uri, state.baseSlot.id, knownBundle = true,
+                state.resolvePicks(
+                    listOf(uri), state.baseSlot.id, knownBundle = true,
                     grantRelease = incoming.releaseGrant,
                 )
                 return@LaunchedEffect
@@ -1442,8 +1405,8 @@ fun PackScreen(
         if (!consumeIncomingIfCurrent(incomingUriState, incoming)) {
             return@LaunchedEffect
         }
-        state.resolvePick(
-            uri, state.baseSlot.id, knownBundle = true,
+        state.resolvePicks(
+            listOf(uri), state.baseSlot.id, knownBundle = true,
             grantRelease = incoming.releaseGrant,
         )
     }

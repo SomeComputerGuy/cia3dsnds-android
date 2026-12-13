@@ -27,8 +27,6 @@ extern "C" {
 int makerom_main(int argc, char *argv[]);
 }
 
-#include "mbedtls/aesni.h"
-
 #include "argv.h"
 #include "cancel_flag.h"
 #include "copy_file.h"

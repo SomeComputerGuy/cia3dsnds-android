@@ -89,22 +89,6 @@ int nds_modcrypt_areas(const uint8_t *header, struct NdsModcryptArea areas[2]) {
     return count;
 }
 
-int nds_modcrypt_areas_sane(const struct NdsModcryptArea areas[2],
-                            uint64_t file_size, int secure_present) {
-    const uint64_t secure_begin = SECURE_AREA_OFFSET;
-    const uint64_t secure_end = secure_begin + SECURE_AREA_SIZE;
-    for (int i = 0; i < 2; i++) {
-        if (areas[i].size == 0) continue;
-        const uint64_t begin = areas[i].offset;
-        const uint64_t end = begin + areas[i].size;
-        if (begin < SECURE_AREA_OFFSET || end > file_size) return 0;
-        if (secure_present && begin < secure_end && secure_begin < end) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 static void reverse16(const uint8_t in[16], uint8_t out[16]) {
     for (int i = 0; i < 16; i++) {
         out[i] = in[15 - i];

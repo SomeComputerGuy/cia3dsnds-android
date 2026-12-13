@@ -125,12 +125,6 @@ class SpaceVolumes internal constructor(
         val cache = cacheVolume
         val dest = destVolume
 
-        if ((cache == null && cacheNeededBytes > 0L) ||
-            (dest == null && destNeededBytes > 0L)
-        ) {
-            return SpaceCheckResult.Unknown
-        }
-
         if (cache != null && dest != null &&
             cache.fsid != null && dest.fsid != null &&
             cache.fsid != dest.fsid

@@ -148,12 +148,10 @@
     <string name="error_fg_limit">Android\'s background time limit was reached. Try again later.</string>
     <string name="error_service_start_failed">could not start the background decrypt service</string>
     <string name="error_service_busy">another job is already running</string>
-    <string name="service_still_stopping">The previous job is still stopping.</string>
     <string name="error_batch_prepare_failed">batch preparation failed</string>
     <string name="error_already_decrypted">Already decrypted, nothing to do.</string>
     <string name="error_create_output">Could not create the output file for %1$s.</string>
     <string name="error_rename_output">Could not rename the completed output to %1$s.</string>
-    <string name="error_renamed_name">Renamed output is %1$s, not %2$s.</string>
     <string name="error_engine_no_result">Engine finished without a result.</string>
     <string name="error_engine_load_failed">could not load the native engine</string>
     <string name="error_unexpected">unexpected error</string>
@@ -260,7 +258,6 @@
     <string name="pack_refuse_zip_none">No 3DS ROM found in this archive.</string>
     <string name="pack_refuse_zip_bundle">Archives holding bundles aren\'t supported — pick the bundle file itself.</string>
     <string name="pack_refuse_bundle_corrupt">This bundle is corrupt, or not a ROM bundle.</string>
-    <string name="pack_refuse_bundle_too_many">This bundle has too many files to list here.</string>
     <string name="pack_refuse_encrypted_cxi">An encrypted .cxi/.app base can\'t be packed — the pack job reads .cia and .cci/.3ds files. Pick the .cia, .cci or .3ds instead.</string>
     <string name="pack_refuse_bundle_empty">This bundle has no ROM files to unpack.</string>
 

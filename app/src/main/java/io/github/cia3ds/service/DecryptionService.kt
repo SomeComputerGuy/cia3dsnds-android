@@ -62,7 +62,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -138,12 +137,6 @@ class DecryptionService : Service() {
 
     private val _packState = MutableStateFlow<PackState>(PackState.Idle)
     val packState: StateFlow<PackState> = _packState.asStateFlow()
-
-    private fun stillStopping() {
-        val line = getString(R.string.service_still_stopping)
-        _batchLog.value?.append(line)
-        LogStream.appendUiLine(this, line)
-    }
 
     private fun claimJobLog(): Any {
         val token = Any()
@@ -271,7 +264,6 @@ class DecryptionService : Service() {
                         writeLogFile = false, notify = false,
                     )
                 } catch (s: Throwable) {
-                    if (s is CancellationException) throw s
                     android.util.Log.e(TAG, "settling a failed start failed", s)
                 }
                 return BatchStart.StartFailed
@@ -310,8 +302,7 @@ class DecryptionService : Service() {
             return failStart(t)
         }
         val heldLock = lock!!
-        val job = try {
-            scope.launch(start = CoroutineStart.LAZY) {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             val thisJob = coroutineContext[Job]!!
             val stagedSession = items.firstNotNullOfOrNull { item ->
                 (item.source as? BatchSource.ArchiveEntry)?.session
@@ -802,10 +793,6 @@ class DecryptionService : Service() {
                 }
             }
         }
-        } catch (t: Throwable) {
-            android.util.Log.e(TAG, "job start failed", t)
-            return failStart(t)
-        }
         batchJob = job
         job.invokeOnCompletion {
             runCatching { if (heldLock.isHeld) heldLock.release() }
@@ -849,13 +836,9 @@ class DecryptionService : Service() {
 
     fun startPackJob(request: PackJobRequest): BatchStart {
         if (batchJob != null || packJob != null) {
-            stillStopping()
             return BatchStart.Busy
         }
-        val activeJob = claimActiveJob() ?: run {
-            stillStopping()
-            return BatchStart.Busy
-        }
+        val activeJob = claimActiveJob() ?: return BatchStart.Busy
         var lock: PowerManager.WakeLock? = null
         fun settleStartFailed() {
             val msg = getString(R.string.error_service_start_failed)
@@ -1265,18 +1248,15 @@ class DecryptionService : Service() {
                 val decryptInputsEst = request.parts
                     .filter { it.needsDecrypt }
                     .fold(0L) { acc, part ->
-                        saturatingAdd(acc, part.sizeBytes.coerceAtLeast(0L))
+                        acc + part.sizeBytes.coerceAtLeast(0L)
                     }
-                var totalWeight = saturatingAdd(
-                    decryptInputsEst,
-                    bundleArchiveSize(producedEst, request.metadata.size),
-                )
+                var totalWeight = decryptInputsEst +
+                    bundleArchiveSize(producedEst, request.metadata.size)
                 var weightsDone = 0L
                 fun slicePercent(sliceDone: Long): Int {
                     val total = totalWeight.coerceAtLeast(1L)
-                    val pct = (saturatingMul(
-                        saturatingAdd(weightsDone, sliceDone), 100L,
-                    ) / total).coerceIn(0L, 100L).toInt()
+                    val pct = ((weightsDone + sliceDone) * 100L / total)
+                        .coerceIn(0L, 100L).toInt()
                     return pct.coerceAtLeast(lastPercent.coerceAtLeast(0))
                 }
 
@@ -1292,10 +1272,10 @@ class DecryptionService : Service() {
                     )
                     var delta = newArchive - oldArchive
                     if (part.needsDecrypt) {
-                        delta = saturatingAdd(delta, actual - estimate)
+                        delta += actual - estimate
                     }
                     if (delta != 0L) {
-                        totalWeight = saturatingAdd(totalWeight, delta)
+                        totalWeight += delta
                         lastPercent = -1
                     }
                 }
@@ -1834,11 +1814,6 @@ class DecryptionService : Service() {
                     }
                     is DecryptResult.Cancelled -> throw CancellationException()
                     is DecryptResult.Failure -> settleFailure(writeResult)
-                    is DecryptResult.AlreadyDecrypted -> settleFailure(
-                        DecryptResult.Failure(
-                            getString(R.string.pack_error_no_output)
-                        )
-                    )
                 }
                 return
             }
@@ -2047,18 +2022,6 @@ class DecryptionService : Service() {
         }
         deleteDocument(part.uri, logToken)
         val direct = dir.createFile("application/octet-stream", finalName) ?: return null
-        val actualName = runCatching { direct.name }.getOrNull()
-        if (actualName != null && actualName != finalName) {
-            val err = getString(R.string.error_renamed_name, actualName, finalName)
-            android.util.Log.e(TAG, err)
-            if (logToken != null) {
-                appendJobLogToken(logToken, "ERR: $err")
-            } else {
-                LogStream.appendUiLine(this, "ERR: $err")
-            }
-            deleteDocument(direct.uri, logToken)
-            return null
-        }
         return direct.uri to false
     }
 

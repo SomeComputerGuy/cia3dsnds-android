@@ -79,7 +79,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -87,9 +86,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -134,7 +131,6 @@ import io.github.cia3ds.service.buildBatchItemsForDirect
 import io.github.cia3ds.service.buildBatchItemsForArchive
 import io.github.cia3ds.service.deleteBatchOutputs
 import io.github.cia3ds.util.LogStream
-import io.github.cia3ds.util.panelLine
 import io.github.cia3ds.util.PickFileKind
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
@@ -379,13 +375,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     val canClearFiles: Boolean
         get() = hasFilesAdded && inputControlsEnabled
-
-    fun addedFileUris(): Set<Uri> = buildSet {
-        singleFileUri?.let { add(it) }
-        pickedArchiveUri?.let { add(it) }
-        multiPickEntries.forEach { add(it.uri) }
-        multiPickSkipped.forEach { add(it.uri) }
-    }
 
     fun clearAllFiles() {
         if (!canClearFiles) return
@@ -2494,18 +2483,6 @@ fun DecryptScreen(
             fromViewDelivery = true,
             grantRelease = incoming.releaseGrant,
         )
-    }
-}
-
-internal fun dropPendingDeliveriesForUris(
-    slot: MutableState<IncomingFile?>,
-    clearedUris: Set<Uri>,
-) {
-    while (true) {
-        val pending = slot.value ?: return
-        if (pending.uri !in clearedUris) return
-        pending.releaseGrant()
-        slot.value = null
     }
 }
 

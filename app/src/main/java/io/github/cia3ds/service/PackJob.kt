@@ -17,8 +17,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
-enum class PackPlatform { ThreeDs }
-
 enum class PackJobMode { Pack, Unpack }
 
 data class PackPartRequest(
@@ -30,7 +28,6 @@ data class PackPartRequest(
     val decryptFormat: OutputFormat?,
     val entryName: String,
     val producedExtension: String,
-    val inputNeedsStaging: Boolean = false,
 )
 
 data class UnpackEntryRequest(
@@ -44,7 +41,6 @@ data class PackJobRequest(
     val output: Uri? = null,
     val tree: Uri? = null,
     val displayName: String,
-    val platform: PackPlatform = PackPlatform.ThreeDs,
     val parts: List<PackPartRequest> = emptyList(),
     val metadata: ByteArray = ByteArray(0),
     val bundleUri: Uri? = null,
@@ -73,20 +69,6 @@ sealed interface PackState {
         val unpackedCount: Int = 0,
     ) : PackState
 }
-
-internal fun saturatingAdd(a: Long, b: Long): Long =
-    try {
-        Math.addExact(a, b)
-    } catch (_: ArithmeticException) {
-        if (a < 0L) Long.MIN_VALUE else Long.MAX_VALUE
-    }
-
-internal fun saturatingMul(a: Long, b: Long): Long =
-    try {
-        Math.multiplyExact(a, b)
-    } catch (_: ArithmeticException) {
-        if ((a < 0L) != (b < 0L)) Long.MIN_VALUE else Long.MAX_VALUE
-    }
 
 fun bundleArchiveSize(sizes: List<Long>, metadataSize: Int): Long {
     fun block(size: Long): Long {
@@ -126,9 +108,7 @@ fun packSpaceCharges(
                 size,
                 part.needsDecrypt,
                 part.source is BatchSource.ArchiveEntry ||
-                    needsEngineStaging(part) ||
-                    (part.needsDecrypt && part.inputNeedsStaging &&
-                        part.sizeBytes >= 0L),
+                    needsEngineStaging(part),
             ),
         )
     }
@@ -164,9 +144,7 @@ fun packRemainingSpaceCharges(
                 size,
                 part.needsDecrypt,
                 (!inFlight && part.source is BatchSource.ArchiveEntry) ||
-                    needsEngineStaging(part) ||
-                    (part.needsDecrypt && part.inputNeedsStaging &&
-                        part.sizeBytes >= 0L),
+                    needsEngineStaging(part),
             ),
         )
     }

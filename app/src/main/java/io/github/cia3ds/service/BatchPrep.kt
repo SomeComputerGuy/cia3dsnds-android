@@ -29,7 +29,6 @@ import io.github.cia3ds.util.takeUtf8Bytes
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 
 data class MultiPickEntryInfo(
@@ -135,13 +134,6 @@ internal fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> 
     }?.toSet() ?: targetDir.listFiles()
         .mapNotNull { it.name?.lowercase(Locale.ROOT) }
         .toSet()
-
-internal fun listedChildNameTaken(
-    ctx: Context,
-    targetDir: DocumentFile,
-    displayName: String,
-): Boolean =
-    listedOutNames(ctx, targetDir).contains(displayName.lowercase(Locale.ROOT))
 
 private fun findExistingGroupedFolder(
     ctx: Context,
@@ -355,7 +347,6 @@ suspend fun buildBatchItemsForArchive(
                         null
                     }
                     val folderModifiedMs = groupedFolderLastModified(dir)
-                    val folderName = groupedFolderName(dir)
                     val claimed = synchronized(groupedFolderLock) {
                         val claim = claimGroupedFolderLocked(
                             ctx, dir.uri, createdHere = createdHere != null,
@@ -367,13 +358,6 @@ suspend fun buildBatchItemsForArchive(
                                 folderNonEmptyAtClaim
                             },
                             adopt = true,
-                            intentKey = if (groupedFolderAdoptableByIntent(
-                                    folderName, archiveBaseName,
-                                )) {
-                                intentKey
-                            } else {
-                                null
-                            },
                         )
                         if (groupedFolderIntents[intentKey] == groupedIntentSeq) {
                             groupedFolderIntents.remove(intentKey)
@@ -385,8 +369,6 @@ suspend fun buildBatchItemsForArchive(
                         groupedSeq = seq
                         if (appCreated) appCreatedDir = dir
                         resolved = dir
-                    } else {
-                        delay(20)
                     }
                 } else {
                     createdHere?.let { created ->
@@ -631,12 +613,6 @@ internal fun adoptedFolderKeepsAppCreated(
         existingCreatedModifiedMs != 0L &&
         folderModifiedMs == existingCreatedModifiedMs
 
-internal fun groupedFolderAdoptableByIntent(
-    folderName: String?,
-    archiveBaseName: String,
-): Boolean =
-    folderName == null || folderName.equals(archiveBaseName, ignoreCase = true)
-
 private fun claimGroupedFolderLocked(
     ctx: Context,
     uri: Uri,
@@ -645,7 +621,6 @@ private fun claimGroupedFolderLocked(
     folderModifiedMs: Long = 0L,
     folderNonEmpty: Boolean? = null,
     adopt: Boolean = false,
-    intentKey: String? = null,
 ): Pair<Long, Boolean>? {
     val key = groupedFolderKey(uri)
     val existing = groupedFolderAdoption[key]
@@ -681,14 +656,6 @@ private fun groupedFolderLastModified(dir: DocumentFile): Long =
     } catch (t: Throwable) {
         if (t is CancellationException) throw t
         0L
-    }
-
-private fun groupedFolderName(dir: DocumentFile): String? =
-    try {
-        dir.name
-    } catch (t: Throwable) {
-        if (t is CancellationException) throw t
-        null
     }
 
 private fun groupedFolderNonEmpty(ctx: Context, dir: DocumentFile): Boolean? {
@@ -819,4 +786,4 @@ internal fun shouldDeleteBatchOutput(result: DecryptResult): Boolean =
     result !is DecryptResult.Success
 
 internal fun <T> unfinishedItems(items: List<T>, completedCount: Int): List<T> =
-    items.drop(completedCount.coerceIn(0, items.size))
+    items.drop(completedCount)

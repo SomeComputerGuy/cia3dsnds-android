@@ -17,9 +17,6 @@ struct NdsModcryptArea {
 
 int nds_modcrypt_areas(const uint8_t *header, struct NdsModcryptArea areas[2]);
 
-int nds_modcrypt_areas_sane(const struct NdsModcryptArea areas[2],
-                            uint64_t file_size, int secure_present);
-
 int nds_modcrypt_apply(int fd, const uint8_t *header,
                        const struct NdsModcryptArea areas[2],
                        int (*progress)(void *ctx, int percent), void *ctx);
