@@ -765,7 +765,7 @@ int streamPlainFile(const WiiuPlainTitle &title, size_t index,
 int prepareFolderTitles(const std::vector<WiiuFolderTitle> &titles,
                         const std::vector<WiiuCandidate> &candidates,
                         const WiiuKey &commonKey, const WiiuEnv &env,
-                        bool verify, WiiuPreparedBundle &out) {
+                        WiiuPreparedBundle &out) {
 
     std::vector<std::unique_ptr<NusVolume>> nusVolumes;
     out.titles.reserve(titles.size());
@@ -775,10 +775,8 @@ int prepareFolderTitles(const std::vector<WiiuFolderTitle> &titles,
             auto vol = std::make_unique<NusVolume>();
             int rc = openNusVolume(*nus, candidates, commonKey, env, *vol);
             if (rc != 0) return rc;
-            if (verify) {
-                rc = verifyNusContents(*vol, *nus, env);
-                if (rc != 0) return rc;
-            }
+            rc = verifyNusContents(*vol, *nus, env);
+            if (rc != 0) return rc;
 
             WiiuPreparedTitle preparedTitle;
             preparedTitle.folderId = vol->tmd.titleId;
@@ -865,8 +863,7 @@ int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
                      const WiiuKey &commonKey, const WiiuEnv &env) {
     if (titles.empty()) return kWiiuNotWiiu;
     WiiuPreparedBundle bundle;
-    int rc = prepareFolderTitles(titles, candidates, commonKey, env,
-                                 false, bundle);
+    int rc = prepareFolderTitles(titles, candidates, commonKey, env, bundle);
     if (rc != 0) return rc;
     return wiiuWriteWua(outFd, bundle.titles, env);
 }
@@ -886,7 +883,7 @@ int wiiuBundleToWua(int outFd,
         } else if (const auto *folder =
                        std::get_if<WiiuFolderTitle>(&source)) {
             rc = prepareFolderTitles({*folder}, candidates, commonKey, env,
-                                     true, bundle);
+                                     bundle);
         } else {
             const auto &wua = std::get<WiiuWuaTitle>(source);
             rc = wiiuPrepareWuaTitle(wua.fd, "", env, bundle);
