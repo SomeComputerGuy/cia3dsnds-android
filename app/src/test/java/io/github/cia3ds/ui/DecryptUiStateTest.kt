@@ -100,7 +100,9 @@ class DecryptUiStateTest {
     // returns the Decrypt tab to its initial state through the
     // same reset a replaced pick runs, keeping the visible log
     // exactly as it was, and stays disabled while a job is in
-    // flight ---
+    // flight -- under the bottom row's one enable rule
+    // (inputControlsEnabled), which an archive's Clear all
+    // button shares ---
 
     @Test
     fun clearAllFilesReturnsToInitialStateKeepingTheLog() {
@@ -191,6 +193,78 @@ class DecryptUiStateTest {
         assertFalse(state.canClearFiles)
         state.isRunning = false
         assertTrue(state.canClearFiles)
+    }
+
+    @Test
+    fun clearControlsAreDisabledWhileAScanOrSniffRuns() {
+        // The trash icon uses the Add files button's enable rule
+        // exactly (inputControlsEnabled in the state, plus the
+        // composition's Bundle pre-start lock): a scan or sniff
+        // still settling the showing input disables it too, and
+        // clearing is then a no-op.
+        val single = DecryptUiState(Application())
+        single.inputMode = InputMode.SingleFile
+        single.singleFileUri = FakeUri()
+        assertTrue(single.inputControlsEnabled)
+        assertTrue(single.canClearFiles)
+
+        single.previewLoading = true
+        assertFalse(single.inputControlsEnabled)
+        assertFalse(single.canClearFiles)
+        single.clearAllFiles()
+        assertNotNull(single.singleFileUri)
+
+        single.previewLoading = false
+        assertTrue(single.inputControlsEnabled)
+        assertTrue(single.canClearFiles)
+
+        val multi = DecryptUiState(Application())
+        multi.inputMode = InputMode.MultiPick
+        multi.multiPickEntries = listOf(MultiPickEntryInfo(FakeUri(), "a.cia", 1L))
+        assertTrue(multi.canClearFiles)
+
+        multi.multiPickScanning = true
+        assertFalse(multi.inputControlsEnabled)
+        assertFalse(multi.canClearFiles)
+        multi.clearAllFiles()
+        assertEquals(1, multi.multiPickEntries.size)
+
+        multi.multiPickScanning = false
+        assertTrue(multi.canClearFiles)
+    }
+
+    @Test
+    fun archiveClearAllClearsTheArchiveKeepingTheLog() {
+        // An archive has no trash icon: its pinned Clear all
+        // button shares the bottom row's one enable rule (so it
+        // is disabled while the archive scan runs) and clears
+        // through the same path, log kept.
+        val state = DecryptUiState(Application())
+        state.inputMode = InputMode.Archive
+        state.pickedArchiveUri = FakeUri()
+        state.pickedArchiveName = "games.zip"
+        state.logLines.addAll(listOf("header", "line one"))
+        state.mirroredLogSize = 1
+        assertTrue(state.canClearFiles)
+
+        state.archiveScanning = true
+        assertFalse(state.inputControlsEnabled)
+        assertFalse(state.canClearFiles)
+        state.clearAllFiles()
+        assertNotNull(state.pickedArchiveUri)
+        assertEquals(InputMode.Archive, state.inputMode)
+
+        state.archiveScanning = false
+        assertTrue(state.inputControlsEnabled)
+        assertTrue(state.canClearFiles)
+        state.clearAllFiles()
+
+        assertEquals(InputMode.None, state.inputMode)
+        assertNull(state.pickedArchiveUri)
+        assertNull(state.pickedArchiveName)
+        assertFalse(state.hasFilesAdded)
+        assertEquals(listOf("header", "line one"), state.logLines.toList())
+        assertEquals(1, state.mirroredLogSize)
     }
 
     @Test

@@ -31,6 +31,7 @@
 
     <string name="single_pick">Choose a file</string>
     <string name="add_files">Add files</string>
+    <string name="clear_all">Clear all</string>
     <string name="clear_files">Clear files</string>
     <string name="clear_files_title">Clear all files?</string>
     <string name="clear_files_message">This removes every file from the list. Decrypted files and the log are kept.</string>

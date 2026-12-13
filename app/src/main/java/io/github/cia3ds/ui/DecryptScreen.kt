@@ -718,20 +718,30 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     // True when at least one file is added to the Decrypt tab: a
     // single file, a picked archive, or any multi-pick entry or
-    // skipped tile. The trash button beside Add files (see
-    // controlsCard) keys on this through canClearFiles.
+    // skipped tile. The clear controls in the pinned bottom row
+    // (see controlsCard) key on this through canClearFiles.
     val hasFilesAdded: Boolean
         get() = singleFileUri != null || pickedArchiveUri != null ||
             multiPickEntries.isNotEmpty() || multiPickSkipped.isNotEmpty()
 
-    // The trash button's enable rule: files are added and no job
-    // (or its immediate runway: batch prep, a space preflight, an
-    // Add files gather, a Bundle job) is in flight, which is
-    // exactly the one input-lock rule (inputLocked above). A scan
-    // or sniff still running for the showing input is not a job:
-    // the reset below cancels it, like a tile's X already could.
+    // The pinned bottom row's one enable rule (Add files, the
+    // trash icon beside it, an archive's Clear all -- see
+    // controlsCard in DecryptScreen): no job or input lock in
+    // flight (inputLocked above; the Bundle tab's pre-start lock
+    // joins it in the composition, the only place it is known)
+    // and no scan or sniff for the showing input still running
+    // -- a multi-pick scan, an archive scan, or a single file's
+    // preview load. Every control in that row derives its
+    // enable from this one predicate, so clearing or appending
+    // can never race the work still settling the input.
+    val inputControlsEnabled: Boolean
+        get() = !inputLocked && !multiPickScanning && !archiveScanning &&
+            !(inputMode == InputMode.SingleFile && previewLoading)
+
+    // The clear controls' enable rule: files are added and the
+    // bottom row's controls are enabled (above).
     val canClearFiles: Boolean
-        get() = hasFilesAdded && !inputLocked
+        get() = hasFilesAdded && inputControlsEnabled
 
     // Every uri the current input holds, for the confirm handler
     // (see dropPendingDeliveriesForUris): a delivery still pending
@@ -761,8 +771,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // since the panel shows logLines once no batch view is active
     // -- and the mirror cursors restart with the reset, so a
     // finished job the service still holds cannot resurrect onto
-    // the empty input. A no-op while a job is in flight
-    // (canClearFiles), so no caller can clear under a running job.
+    // the empty input. A no-op while clearing is disabled
+    // (canClearFiles), so no caller can clear under a running job
+    // or a scan/sniff still settling the input.
     fun clearAllFiles() {
         if (!canClearFiles) return
         val batchView = (batchJob || runningBatch?.isBatch == true) &&
@@ -2843,25 +2854,22 @@ fun DecryptScreen(
         // whenever a picked file's tile is showing -- a single file
         // or a multi-pick selection, never an archive (remove the
         // archive to pick other files) and never while no input is
-        // loaded (the pick button shows then). It follows the same
-        // disabled predicate as the pickers, and stays disabled
-        // while a scan/sniff for the showing input is still running
-        // -- including an append still gathering ahead of its scan,
-        // before multiPickScanning rises -- so an append cannot
-        // start in either window and cancel the scan it would
-        // supersede.
+        // loaded (the pick button shows then). An archive's pinned
+        // slot holds its Clear all button instead (below). The
+        // row's one enable rule is the state's inputControlsEnabled
+        // plus the Bundle tab's pre-start lock, which only this
+        // composition knows -- the same predicate enables Add
+        // files, the trash icon beside it and an archive's Clear
+        // all, so none of them can act while a job is in flight or
+        // a scan/sniff for the showing input is still running.
         val showInputButton = when (inputMode) {
             InputMode.SingleFile -> singleFileUri != null
             InputMode.MultiPick -> multiPickEntries.isNotEmpty() || multiPickSkipped.isNotEmpty()
             else -> false
         }
-        val inputButtonEnabled = !inputSwitchDisabled && !multiPickScanning &&
-            !(inputMode == InputMode.SingleFile && previewLoading)
-        // The trash button beside Add files (see controlsCard):
-        // the state's rule (files added, no job in flight) plus
-        // the Bundle tab's pre-start lock, which only this
-        // composition knows.
-        val clearFilesEnabled = state.canClearFiles && !packPreStartBusy
+        val inputButtonEnabled = state.inputControlsEnabled && !packPreStartBusy
+        val showArchiveClearButton =
+            inputMode == InputMode.Archive && pickedArchiveUri != null
         val entryVerdicts = when (inputMode) {
             InputMode.Archive -> archiveEntries.map { it.verdict }
             InputMode.MultiPick -> multiPickEntries.map { it.verdict }
@@ -2966,7 +2974,8 @@ fun DecryptScreen(
         // convert, and the unsettled-verdict results. They render
         // pinned below the scrolling content in the controls card
         // (see controlsCard), just above its Add files button
-        // and clear-files icon -- at the bottom of the card when there is no
+        // and clear-files icon (an archive's Clear all button
+        // instead) -- at the bottom of the card when there is no
         // button -- never above the tile, so the tile and the
         // format rows keep the top of the block and the messages
         // stay visible however long the scrolling content is.
@@ -3518,10 +3527,11 @@ fun DecryptScreen(
                         // the scrolling tiles so it stays reachable
                         // however long the selection is: Add files
                         // appends to the selection showing above,
-                        // and the trash icon beside it clears every
-                        // added file back to the initial state
-                        // (after asking, see the dialog below; the
-                        // log is kept).
+                        // and the trash icon beside it -- enabled
+                        // exactly like Add files (inputButtonEnabled)
+                        // -- clears every added file back to the
+                        // initial state (after asking, see the dialog
+                        // below; the log is kept).
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -3537,7 +3547,7 @@ fun DecryptScreen(
                                 Text(stringResource(R.string.add_files))
                             }
                             IconButton(
-                                enabled = clearFilesEnabled,
+                                enabled = inputButtonEnabled,
                                 onClick = { state.showClearFilesDialog = true },
                             ) {
                                 Icon(
@@ -3545,6 +3555,22 @@ fun DecryptScreen(
                                     contentDescription = stringResource(R.string.clear_files),
                                 )
                             }
+                        }
+                    } else if (showArchiveClearButton) {
+                        // An archive has no Add files row (one archive
+                        // at a time; its header card's X above removes
+                        // it): the same pinned slot holds the
+                        // full-width Clear all instead, asking through
+                        // the same dialog and keeping the log like the
+                        // trash icon, enabled exactly like it.
+                        OutlinedButton(
+                            enabled = inputButtonEnabled,
+                            onClick = { state.showClearFilesDialog = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                        ) {
+                            Text(stringResource(R.string.clear_all))
                         }
                     }
                 }
@@ -3599,7 +3625,7 @@ fun DecryptScreen(
                     }
                     val messagesHeight = with(density) { messagesHeightPx.toDp() }
                     val needed = contentHeight + messagesHeight + 16.dp +
-                        if (showInputButton) 56.dp else 0.dp
+                        if (showInputButton || showArchiveClearButton) 56.dp else 0.dp
                     Modifier
                         .fillMaxWidth()
                         .height(needed.coerceAtMost(windowHeight * 0.6f))
@@ -3694,11 +3720,13 @@ fun DecryptScreen(
     }
 
     // The clear-files confirmation (the trash icon beside Add
-    // files asks first, like a stop tap): confirming runs the
-    // state's clear (see clearAllFiles), which keeps the log. The
-    // dialog belongs to a clearable input only (files added, no
-    // job in flight): a job starting behind it -- which the modal
-    // already prevents -- or the clear itself closes it.
+    // files and an archive's Clear all button ask here, like a
+    // stop tap): confirming runs the state's clear (see
+    // clearAllFiles), which keeps the log. The dialog belongs to
+    // a clearable input only (files added, the bottom row's
+    // controls enabled): a job or scan starting behind it --
+    // which the modal already prevents -- or the clear itself
+    // closes it.
     if (state.showClearFilesDialog && state.canClearFiles && !packPreStartBusy) {
         AlertDialog(
             onDismissRequest = { state.showClearFilesDialog = false },
