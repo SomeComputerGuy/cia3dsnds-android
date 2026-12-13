@@ -176,7 +176,8 @@ private fun detectWiiuFolderTree(ctx: Context, treeUri: Uri): WiiuFolderDetect {
         else -> {
             val subListings = mutableMapOf<String, List<WiiuFolderChild>>()
             for (child in root.filter { it.isDir }.take(WIIU_FOLDER_PARENT_SCAN_CAP)) {
-                val listing = listSafChildren(appCtx, treeUri, child.id) ?: continue
+                val listing = listSafChildren(appCtx, treeUri, child.id)
+                    ?: return WiiuFolderDetect.Failed
                 subListings[child.name] =
                     listing.map { WiiuFolderChild(it.name, it.isDir) }
                 if (wiiuFolderShape(subListings.getValue(child.name)) != null) break
