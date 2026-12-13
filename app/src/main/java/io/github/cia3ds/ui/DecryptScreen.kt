@@ -388,6 +388,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // no entry: their info rides on the entry verdict.
     val multiPickPreviews = mutableStateMapOf<Uri, GamePreview?>()
     val multiPickPreviewLoading = mutableStateMapOf<Uri, Boolean>()
+    // The picked files whose preview fetch failed (never settled)
+    // for this selection. Kept out of the cache and out of
+    // loadMultiPickPreviews' pending filter, so a failed fetch is
+    // not retried on every effect run; the tiles' retry message
+    // clears this set and reloads (see retryFailedMultiPickPreviews).
+    val multiPickPreviewFailed = mutableStateMapOf<Uri, Boolean>()
     private val multiPickPreviewSemaphore = Semaphore(3)
     // The in-flight preview fetches, by Uri, kept like the scans so
     // a new input (or a tile's removal) cancels them outright:
@@ -945,6 +951,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         singleAccepting = false
         multiPickPreviews.clear()
         multiPickPreviewLoading.clear()
+        multiPickPreviewFailed.clear()
         gamePreview = null
         ndsVerdict = NdsVerdict.Unknown
         previewLoading = false
@@ -1544,7 +1551,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // would still query every remaining Uri.
                     currentCoroutineContext().ensureActive()
                     val (name, size) = queryPickedNameAndSize(appContext, uri)
-                    Triple(uri, name ?: uri.lastPathSegment ?: "", size)
+                    Triple(
+                        uri,
+                        name ?: appContext.getString(R.string.fallback_input_name),
+                        size,
+                    )
                 }
             }
             // A changed generation means resetForNewInput already
@@ -1644,7 +1655,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     singleSniffJob = null
                     multiPickEntries = listOf(
                         MultiPickEntryInfo(
-                            uri, singleFileName ?: "", singleFileSize, ndsVerdict,
+                            uri,
+                            singleFileName
+                                ?: appContext.getString(R.string.fallback_input_name),
+                            singleFileSize, ndsVerdict,
                         ),
                     )
                     if (singlePreviewFetched) {
@@ -2037,7 +2051,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                                 appendLogLine(
                                     appContext.getString(
                                         R.string.archive_skipped_log,
-                                        archiveName ?: "?",
+                                        archiveName
+                                            ?: appContext.getString(R.string.fallback_archive_name),
                                         archiveSkippedNamesText(scan.skippedEntryNames) { extra ->
                                             appContext.resources.getQuantityString(
                                                 R.plurals.archive_skipped_more, extra, extra,
@@ -2112,7 +2127,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         // is cancelled (superseded or reset).
                         currentCoroutineContext().ensureActive()
                         val (name, size) = queryPickedNameAndSize(appContext, uri)
-                        Triple(uri, name ?: uri.lastPathSegment ?: "", size)
+                        Triple(
+                            uri,
+                            name ?: appContext.getString(R.string.fallback_input_name),
+                            size,
+                        )
                     }
                     val split = multiPickSplit(picked.map { it.second })
                     val supportedSet = split.supportedIndices.toSet()
@@ -2189,6 +2208,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val pending = multiPickEntries.filter { entry ->
             entry.verdict == NdsVerdict.NotNds &&
                 entry.uri !in multiPickPreviews &&
+                entry.uri !in multiPickPreviewFailed &&
                 multiPickPreviewLoading[entry.uri] != true
         }
         pending.forEach { entry ->
@@ -2214,8 +2234,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // counts, cached as null): a Failed sniff cached
                     // under the uri would read as fetched forever
                     // (the pending filter and the removal carry-over
-                    // both key on the map), where leaving it uncached
-                    // lets the next load refetch.
+                    // both key on the map). An unsettled fetch is
+                    // marked failed instead (see
+                    // multiPickPreviewFailed): the pending filter
+                    // skips it, so nothing refetches it until the
+                    // tiles' retry clears the mark.
                     val sniff = result.getOrNull()
                     if (sniff is PreviewSniffResult.Failed) {
                         Log.e(TAG, "multi-pick preview failed: ${sniff.reason}")
@@ -2224,16 +2247,25 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         sniff is PreviewSniffResult.Not3ds
                     if (inputGeneration == loadGeneration &&
                         multiPickPreviewJobs[entry.uri] === previewJob &&
-                        entry.uri !in multiPickPreviews &&
-                        settled
+                        entry.uri !in multiPickPreviews
                     ) {
-                        multiPickPreviews[entry.uri] =
-                            (sniff as? PreviewSniffResult.Preview)?.preview
+                        if (settled) {
+                            multiPickPreviews[entry.uri] =
+                                (sniff as? PreviewSniffResult.Preview)?.preview
+                        } else {
+                            multiPickPreviewFailed[entry.uri] = true
+                        }
                     }
                 } catch (t: CancellationException) {
                     throw t
                 } catch (t: Throwable) {
                     Log.e(TAG, "multi-pick preview failed", t)
+                    if (inputGeneration == loadGeneration &&
+                        multiPickPreviewJobs[entry.uri] === previewJob &&
+                        entry.uri !in multiPickPreviews
+                    ) {
+                        multiPickPreviewFailed[entry.uri] = true
+                    }
                 } finally {
                     if (inputGeneration == loadGeneration &&
                         multiPickPreviewJobs[entry.uri] === previewJob
@@ -2247,6 +2279,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             }
             multiPickPreviewJobs[entry.uri] = previewJob
         }
+    }
+
+    // Retry the multi-pick previews whose fetch never settled
+    // (the tiles' retry message): clearing the failed marks
+    // re-admits those files to loadMultiPickPreviews' pending
+    // filter. This tap is the only caller, so a still-failing
+    // fetch only re-marks its file -- no retry loop.
+    fun retryFailedMultiPickPreviews() {
+        if (multiPickPreviewFailed.isEmpty()) return
+        multiPickPreviewFailed.clear()
+        loadMultiPickPreviews()
     }
 
     // Remove one file from the multi-pick selection (its tile's X).
@@ -2263,6 +2306,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (multiPickEntries.none { it.uri == entry.uri }) {
             multiPickPreviews.remove(entry.uri)
             multiPickPreviewLoading.remove(entry.uri)
+            multiPickPreviewFailed.remove(entry.uri)
             multiPickPreviewJobs.remove(entry.uri)?.cancel()
         }
         afterMultiPickRemoval()
@@ -3018,6 +3062,16 @@ fun DecryptScreen(
             InputMode.None -> false
         } && state.effectiveNdsVerdict() == NdsVerdict.Unknown
         val singleDetecting = singleUnsettled && (previewLoading || archiveScanning)
+        // A settled single file whose preview fetch failed (never
+        // settled, so singlePreviewFetched stayed false): the
+        // verdict is in, so the unsettled retry above never
+        // shows, but the tile stays generic until a refetch.
+        // Preview-only -- starting stays available; the retry
+        // re-runs startSingleSniff, which refetches the preview.
+        val singlePreviewFailed = inputMode == InputMode.SingleFile &&
+            singleFileUri != null && !previewLoading &&
+            !state.singlePreviewFetched &&
+            state.effectiveNdsVerdict() == NdsVerdict.NotNds
         // A refused archive scan has no entries to convert, so
         // neither format row applies to it. A completed scan with
         // no supported entries is the same state -- same tile, same
@@ -3147,6 +3201,21 @@ fun DecryptScreen(
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
+                    // Tiles whose preview fetch failed never
+                    // settled (see multiPickPreviewFailed): the
+                    // retry clears their marks and refetches.
+                    // Tile-only, like the single-file twin above.
+                    if (state.multiPickPreviewFailed.isNotEmpty()) {
+                        Text(
+                            stringResource(R.string.multi_pick_preview_unsettled),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(
+                            onClick = { state.retryFailedMultiPickPreviews() },
+                            enabled = !inputSwitchDisabled,
+                        ) { Text(stringResource(R.string.nds_format_retry)) }
+                    }
                 }
                 if (batchNoSettled && !archiveScanning && !multiPickScanning) {
                     Text(
@@ -3168,6 +3237,20 @@ fun DecryptScreen(
                         stringResource(R.string.nds_format_unsettled),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
+                    )
+                    TextButton(
+                        onClick = { retrySniff() },
+                        enabled = !inputSwitchDisabled,
+                    ) { Text(stringResource(R.string.nds_format_retry)) }
+                }
+                // A settled verdict whose preview fetch failed:
+                // tile-only, so no blocking error -- just the
+                // retry that refetches it (see singlePreviewFailed).
+                if (singlePreviewFailed) {
+                    Text(
+                        stringResource(R.string.preview_unsettled),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     TextButton(
                         onClick = { retrySniff() },
@@ -3258,7 +3341,11 @@ fun DecryptScreen(
                 if (info != null) {
                     NdsPreviewCard(info, clear)
                 } else {
-                    GamePreviewCard(gamePreview, previewLoading, singleFileName ?: "?", clear)
+                    GamePreviewCard(
+                        gamePreview, previewLoading,
+                        singleFileName ?: stringResource(R.string.fallback_input_name),
+                        clear,
+                    )
                 }
             } else if (inputMode == InputMode.Archive && !isBatch && info != null) {
                 // A single-entry archive sniffed as an NDS title gets
@@ -3271,7 +3358,8 @@ fun DecryptScreen(
                 )
             } else if (inputMode == InputMode.Archive) {
                 PreviewCard(
-                    title = pickedArchiveName ?: "?",
+                    title = pickedArchiveName
+                        ?: stringResource(R.string.fallback_archive_name),
                     subtitle = when {
                         archiveScanning -> stringResource(R.string.archive_scanning)
                         archiveRefused || archiveEmpty -> ""
