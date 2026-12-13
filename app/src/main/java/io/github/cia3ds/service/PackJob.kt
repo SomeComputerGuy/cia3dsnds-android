@@ -80,6 +80,7 @@ fun refreshedArchiveSession(
 data class WiiuUnpackTitleRequest(
     val root: String,
     val dataBytes: Long,
+    val fileCount: Int = 0,
 )
 
 sealed interface PackState {

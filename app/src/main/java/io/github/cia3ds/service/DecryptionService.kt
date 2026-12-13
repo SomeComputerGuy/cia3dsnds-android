@@ -1604,7 +1604,10 @@ class DecryptionService : Service() {
                 }
                 run {
                     val selectedBytes = request.wiiuUnpackTitles.fold(0L) { acc, t ->
-                        saturatingAdd(acc, t.dataBytes.coerceAtLeast(0L))
+                        saturatingAdd(
+                            acc,
+                            wiiuSpaceDestBytes(WiiuOp.Wua, t.dataBytes, 0L, t.fileCount),
+                        )
                     }
                     val volumes = resolveSpaceVolumes(this@DecryptionService, treeUri)
                     val check = volumes.checkFreeSpace(0L, selectedBytes)

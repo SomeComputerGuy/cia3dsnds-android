@@ -91,6 +91,7 @@ import io.github.cia3ds.jni.WiiuProbeState
 import io.github.cia3ds.jni.WiiuFileFolderAccess
 import io.github.cia3ds.jni.WiiuFolderTitle
 import io.github.cia3ds.jni.WuaTitleInfo
+import io.github.cia3ds.jni.WiiuOp
 import io.github.cia3ds.service.WiiuPackPart
 import io.github.cia3ds.service.WiiuPackSourceKind
 import io.github.cia3ds.service.WiiuUnpackTitleRequest
@@ -158,6 +159,7 @@ import io.github.cia3ds.util.wiiuInstalledProbeFromReads
 import io.github.cia3ds.util.readWiiuArchiveRootBytes
 import io.github.cia3ds.util.WiiuZipFolderAccess
 import io.github.cia3ds.util.wiiuZipOffsetsFor
+import io.github.cia3ds.util.wiiuSpaceDestBytes
 import io.github.cia3ds.util.WiiuPickStaging
 import io.github.cia3ds.util.wiiuPickStaging
 import io.github.cia3ds.wiiu.WiiuKeyStore
@@ -2166,7 +2168,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 bundleUri = picked.uri,
                 wiiuUnpackTitles = picked.titles.mapIndexedNotNull { index, title ->
                     if (picked.selected[index] == true) {
-                        WiiuUnpackTitleRequest(title.root, title.dataBytes)
+                        WiiuUnpackTitleRequest(title.root, title.dataBytes, title.fileCount)
                     } else {
                         null
                     }
@@ -2275,7 +2277,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
                 val selectedBytes = if (request.platform == PackPlatform.WiiU) {
-                    request.wiiuUnpackTitles.sumOf { it.dataBytes }
+                    request.wiiuUnpackTitles.fold(0L) { acc, t ->
+                        saturatingAdd(
+                            acc,
+                            wiiuSpaceDestBytes(WiiuOp.Wua, t.dataBytes, 0L, t.fileCount),
+                        )
+                    }
                 } else {
                     request.unpackEntries.fold(0L) { acc, entry ->
                         acc + entry.size.coerceAtLeast(0L)
