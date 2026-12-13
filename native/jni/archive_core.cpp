@@ -648,11 +648,39 @@ bool ends_with_ext_ci(const std::string &s, const std::string &ext) {
  * sanitiser filters first, then trims) and before the extension
  * is read below, so a leaf like "game.cci " or "game.cci." caps
  * beside the extension the sanitiser keeps, not beside the
- * trailing copy it trimmed away. */
+ * trailing copy it trimmed away. The sanitiser trims every
+ * isWhitespace character, not just the ASCII space: the C0
+ * whitespace is already gone from the unsafe strip, so what
+ * remains to peel here is the space itself and the Unicode
+ * space separators Java's isWhitespace admits (the non-breaking
+ * U+00A0/U+2007/U+202F excluded), as their UTF-8 forms. */
 std::string leaf_trimmed_end(const std::string &leaf) {
     size_t end = leaf.size();
-    while (end > 0 && (leaf[end - 1] == '.' || leaf[end - 1] == ' '))
-        --end;
+    while (end > 0) {
+        unsigned char c = (unsigned char)leaf[end - 1];
+        if (c == '.' || c == ' ') {
+            --end;
+            continue;
+        }
+        /* U+1680 (E1 9A 80), U+2000..U+2006 and U+2008..U+200A
+         * (E2 80 80..86, 88..8A), U+205F (E2 81 9F) and U+3000
+         * (E3 80 80). */
+        if (end >= 3) {
+            unsigned char b2 = (unsigned char)leaf[end - 2];
+            unsigned char b1 = (unsigned char)leaf[end - 3];
+            bool space = (b1 == 0xE1 && b2 == 0x9A && c == 0x80) ||
+                         (b1 == 0xE2 && b2 == 0x80 &&
+                          ((c >= 0x80 && c <= 0x86) ||
+                           (c >= 0x88 && c <= 0x8A))) ||
+                         (b1 == 0xE2 && b2 == 0x81 && c == 0x9F) ||
+                         (b1 == 0xE3 && b2 == 0x80 && c == 0x80);
+            if (space) {
+                end -= 3;
+                continue;
+            }
+        }
+        break;
+    }
     return leaf.substr(0, end);
 }
 
@@ -678,8 +706,16 @@ std::string leaf_trimmed_end(const std::string &leaf) {
  * does: a cut can land inside an interior dot/space run. */
 std::string leaf_capped_255(const std::string &name) {
     size_t slash = name.find_last_of("/\\");
-    std::string leaf = leaf_trimmed_end(leaf_stripped_unsafe(
-        slash == std::string::npos ? name : name.substr(slash + 1)));
+    std::string stripped = leaf_stripped_unsafe(
+        slash == std::string::npos ? name : name.substr(slash + 1));
+    std::string leaf = leaf_trimmed_end(stripped);
+    /* A leaf of only dots and spaces trims to nothing: keep the
+     * stripped leaf instead, so the caller's sanitiser sees the
+     * dots/spaces and falls back itself. An empty name crossing
+     * JNI reads as the raw format's sentinel there, which would
+     * name this entry from the archive instead and disagree
+     * with the extracted name's fallback. */
+    if (leaf.empty()) return stripped;
     if (leaf.size() <= 255) return leaf;
     auto unsplit = [](std::string part) {
         size_t i = part.size();
