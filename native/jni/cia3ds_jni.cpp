@@ -1411,17 +1411,31 @@ jint decrypt_cia_impl(
         splice_opts.cancelled = cancelled;
         std::array<std::thread, 3> threads;
         std::array<bool, 3> results{ true, true, true };
+        std::array<bool, 3> started{ false, false, false };
         for (int i = 0; i < 3; ++i) {
             if (!jobs[i].needed) continue;
-            threads[i] = std::thread([&, i]() {
-                try {
-                    results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path, jobs[i].copy_len, splice_opts);
-                } catch (...) {
-                    results[i] = false;
-                }
-            });
+            try {
+                threads[i] = std::thread([&, i]() {
+                    try {
+                        results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path, jobs[i].copy_len, splice_opts);
+                    } catch (...) {
+                        results[i] = false;
+                    }
+                });
+                started[i] = true;
+            } catch (...) {
+                started[i] = false;
+            }
         }
         for (auto &t : threads) if (t.joinable()) t.join();
+        for (int i = 0; i < 3; ++i) {
+            if (!jobs[i].needed || started[i]) continue;
+            try {
+                results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path, jobs[i].copy_len, splice_opts);
+            } catch (...) {
+                results[i] = false;
+            }
+        }
         if (cancelled()) {
             sink.emit("Cancelled by user.");
             return 13;
