@@ -102,7 +102,6 @@
     <string name="nds_format_detecting">Detecting file type…</string>
     <string name="nds_format_unsettled">Could not tell whether this file is 3DS or NDS, so decrypting is not available.</string>
     <string name="nds_format_retry">Retry</string>
-    <string name="preview_unsettled">Could not read the preview of this file, so its tile is showing without one.</string>
     <string name="batch_done_summary">Done: %1$d ok / %2$d skipped / %3$d failed</string>
     <string name="multi_pick_no_convertible">None of the picked files can be converted.</string>
     <string name="multi_pick_scan_failed">Could not read the picked files.</string>
@@ -245,13 +244,11 @@
     <string name="pack_refuse_base_demo">A demo can\'t be the base of a bundle (%1$s).</string>
     <string name="pack_refuse_base_system">A system title can\'t be the base of a bundle (%1$s).</string>
     <string name="pack_refuse_dsiware">DSiWare titles can\'t go in a bundle (%1$s).</string>
-    <string name="pack_refuse_missing_id">Could not read a title ID from this file.</string>
     <string name="pack_refuse_nds">NDS/DSi ROMs can\'t be bundled — use the Decrypt tab.</string>
     <string name="pack_refuse_unsupported">That isn\'t a supported game, update, DLC or bundle.</string>
     <string name="pack_refuse_unreadable">Could not read this file.</string>
     <string name="pack_refuse_update_kind">The update slot needs an update title (0004000E…); this is %1$s (%2$s).</string>
     <string name="pack_refuse_update_mismatch">This update is for %1$s, but the base game is %2$s.</string>
-    <string name="pack_refuse_second_update">Already has an update (%1$s) — keep only the newest update.</string>
     <string name="pack_refuse_second_update_not_added">Already has an update (%1$s) — not added. Keep only the newest update.</string>
     <string name="pack_refuse_dlc_kind">The DLC slot needs a DLC title (0004008C…); this is %1$s (%2$s).</string>
     <string name="pack_refuse_dlc_mismatch">This DLC is for %1$s, but the other picked files are for %2$s.</string>
@@ -297,11 +294,9 @@
     <string name="pack_error_stage_no_space">Not enough free space to stage %1$s. Free space or choose another source, then try again.</string>
     <string name="pack_error_stage">Could not stage %1$s.</string>
     <string name="pack_error_no_output">Bundle creation produced no output.</string>
-    <string name="pack_error_unpack_no_file">Unpack produced no file.</string>
     <string name="pack_error_no_decrypt_format">No decrypt format for %1$s.</string>
     <string name="pack_error_position_output">Could not position the bundle output.</string>
     <string name="pack_error_read_position">Could not read the bundle output position.</string>
-    <string name="pack_error_truncate_output">Could not truncate the bundle output.</string>
     <string name="pack_error_close_output">Could not close the bundle output file.</string>
     <plurals name="pack_unpack_cancelled_kept">
         <item quantity="one">Cancelled — %1$d finished file kept</item>
