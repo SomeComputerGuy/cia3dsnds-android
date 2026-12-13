@@ -849,18 +849,22 @@ suspend fun scanArchive(
 // stop with before writing anything, when the temp volume
 // cannot hold what it is about to write: NotEnoughSpace when
 // the bytes the extract will write -- the known entry size,
-// capped at a bounded head's maxBytes; the head alone when no
-// size is known but a bound is -- exceed tmpRoot's usable
+// capped at a bounded head's maxBytes -- exceed tmpRoot's usable
 // space, and null when they fit, when nothing can be known
 // ahead (a whole extract of unknown size: the readers' ENOSPC
-// mapping then reports the same refusal mid-write), or when
-// the volume's free space cannot be measured at all (an
-// unmeasurable volume must not refuse every extract; the
-// mid-write mapping still reports a fill). tmpRoot is created
-// so the measurement reads the volume the temp will land on.
-// Checked before the first byte is written so a pick-time or
-// job-time whole-extract that cannot fit refuses cleanly
-// instead of filling the cache volume and reading Unreadable.
+// mapping then reports the same refusal mid-write; a finite
+// maxBytes there is a cap the readers stop at, not a prediction
+// of what the entry holds, so charging it against the volume
+// would refuse every unknown-size entry on a volume holding
+// less than the cap -- the cap bounds the inflate, the volume
+// fill bounds itself mid-write), or when the volume's free
+// space cannot be measured at all (an unmeasurable volume must
+// not refuse every extract; the mid-write mapping still reports
+// a fill). tmpRoot is created so the measurement reads the
+// volume the temp will land on. Checked before the first byte
+// is written so a pick-time or job-time whole-extract that
+// cannot fit refuses cleanly instead of filling the cache
+// volume and reading Unreadable.
 internal fun archiveExtractSpaceRefusal(
     tmpRoot: File,
     entrySize: Long,
@@ -868,7 +872,6 @@ internal fun archiveExtractSpaceRefusal(
 ): ArchiveRefusal? {
     val needed = when {
         entrySize >= 0 -> minOf(entrySize, maxBytes)
-        maxBytes != Long.MAX_VALUE -> maxBytes
         else -> return null
     }
     if (needed <= 0L) return null
@@ -1232,13 +1235,14 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     // nothing from its short bytes, and refusing it on space
     // would charge the whole remaining budget for zero bytes
     // landed. The retry's default budget is unbounded. A
-    // sizeless entry keeps the unbounded extract below (its
-    // reader caps it per-entry, and its landed length charges
-    // after -- the scan's remaining budget then clamps at zero
-    // for the entries behind it); passing the remaining budget
-    // for a sizeless entry would also trip the extract's space
-    // precheck at the cap, refusing a small entry on a volume
-    // with less free than the remaining budget.
+    // sizeless entry passes what remains as its extract cap
+    // below: its readers stop at the cap (a truncated temp
+    // settles nothing past its head bytes, as a sized entry's
+    // would), so one sizeless entry cannot inflate a per-entry
+    // cap past the aggregate budget and charge it only after
+    // landing. The cap is not charged against the volume ahead
+    // (see archiveExtractSpaceRefusal: an unknown size predicts
+    // nothing, and the readers' ENOSPC mapping reports a fill).
     val wholeCap = if (maxExtractBytes == Long.MAX_VALUE) {
         Long.MAX_VALUE
     } else {
@@ -1276,6 +1280,7 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
         extractArchiveEntryToTemp(
             ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
             kind = entry.kind, session = session, entryRawName = entry.rawName,
+            maxBytes = if (entry.size >= 0L) Long.MAX_VALUE else wholeCap,
         )
     } catch (t: CancellationException) {
         throw t

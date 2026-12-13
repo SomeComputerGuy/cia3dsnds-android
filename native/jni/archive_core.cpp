@@ -993,12 +993,17 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
              * 0 at once and charge nothing. A sizeless entry
              * reads through the same way -- its payload inflates
              * on the advance exactly as a sized one's does, so
-             * only the read-through itself can charge it. */
+             * only the read-through itself can charge it. A
+             * size-set entry whose declared size cast negative
+             * (a forged u64 past INT64_MAX) is sizeless for this
+             * purpose: its payload is real, only the declared
+             * count is unusable, so it reads through too (the
+             * != 0 test below, where 0 alone is no payload). */
             bool droppedSizeless =
                 archive_entry_size_is_set(entry) == 0;
             int64_t droppedDeclared = droppedSizeless
                 ? -1 : (int64_t)archive_entry_size(entry);
-            if ((droppedSizeless || droppedDeclared > 0) &&
+            if ((droppedSizeless || droppedDeclared != 0) &&
                 remainder_must_be_inflated(opened, out.format)) {
                 for (;;) {
                     la_ssize_t n = archive_read_data(
@@ -1079,8 +1084,11 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
          * space charge then under-reserves the entry until
          * extraction runs into ENOSPC mid-entry. Reading through
          * is capped at maxEntryBytes and polls per chunk, like
-         * the raw format always was. */
-        bool counting = !sizeSet;
+         * the raw format always was. A size-set entry whose
+         * declared size cast negative (a forged u64 past
+         * INT64_MAX) counts the same way: no usable declared
+         * size, real payload. */
+        bool counting = !sizeSet || declared < 0;
         if (wantKept > 0) info.hasPrefix = true;
         /* Past the retained budget the prefix is not kept, but
          * the ask (wantPrefix) can still settle this entry:
@@ -1261,7 +1269,8 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
      * target late otherwise inflates every skipped remainder in
      * full with no total at all. A maxTotalBytes of 0 (a caller
      * that sets no aggregate) charges nothing, as before. A
-     * sizeless skipped entry has no declared remainder to charge:
+     * sizeless skipped entry (or one whose declared size cast
+     * negative) has no usable declared remainder to charge:
      * it is read through here chunk by chunk on the same
      * predicate, charging what it actually inflates, exactly as
      * the scan's dropped-entry path does. Returns 1 when the
@@ -1273,7 +1282,12 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
     auto charge_skipped = [&](struct archive_entry *entry) -> int {
         if (entry == nullptr) return 1;
         if (!remainder_must_be_inflated(opened, format)) return 1;
-        if (archive_entry_size_is_set(entry) == 0) {
+        int64_t skipDeclared = (int64_t)archive_entry_size(entry);
+        /* A sizeless skip -- and a size-set skip whose declared
+         * size cast negative (a forged u64 past INT64_MAX: real
+         * payload, unusable count) -- read through here, charged
+         * chunk by chunk like the scan's dropped path. */
+        if (archive_entry_size_is_set(entry) == 0 || skipDeclared < 0) {
             if (limits.maxTotalBytes == 0) return 1;
             for (;;) {
                 la_ssize_t n = archive_read_data(
@@ -1295,8 +1309,7 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
             }
             return 1;
         }
-        int64_t skipDeclared = (int64_t)archive_entry_size(entry);
-        if (skipDeclared <= 0 || limits.maxTotalBytes == 0) return 1;
+        if (skipDeclared == 0 || limits.maxTotalBytes == 0) return 1;
         if ((uint64_t)skipDeclared > limits.maxTotalBytes - skippedTotal) {
             return 0;
         }
