@@ -1156,7 +1156,7 @@ class DecryptionService : Service() {
         sweepArchiveTmpDir(this@DecryptionService)
         packTmpRoot.listFiles()?.forEach { file ->
             if (file.absoluteFile in LivePackPickTemps.liveFiles()) return@forEach
-            file.delete()
+            runCatching { file.deleteRecursively() }
         }
 
         val header = SessionInfo.header()
