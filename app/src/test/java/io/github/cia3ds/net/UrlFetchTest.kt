@@ -21,6 +21,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.util.concurrent.CountDownLatch
@@ -100,7 +101,7 @@ class UrlFetchTest {
     private fun opener(
         connections: MutableList<FakeConnection>,
         vararg fakes: FakeConnection,
-    ): (URI) -> HttpsURLConnection {
+    ): (URI) -> HttpURLConnection {
         val queue = ArrayDeque(fakes.asList())
         return {
             val fake = queue.removeFirst()
@@ -115,21 +116,20 @@ class UrlFetchTest {
         getOrThrow().use { it.readBytes() }
 
     @Test
-    fun httpUrlIsRefusedBeforeAnyConnection() = runBlocking {
-        var opened = false
+    fun httpUrlConnects() = runBlocking {
+        val seen = mutableListOf<FakeConnection>()
+        val only = FakeConnection(
+            URL("http://example.test/keys.txt"),
+            code = 200,
+            body = "ok\n".toByteArray(Charsets.UTF_8),
+        )
         val result = fetchUrlStream(
             "http://example.test/keys.txt",
             UrlAuth.None,
-            openConnection = {
-                opened = true
-                throw AssertionError("must not connect")
-            },
+            opener(seen, only),
         )
-        assertFalse(opened)
-        assertEquals(
-            UrlFetchErrorKind.NotHttps,
-            (result.exceptionOrNull() as UrlFetchException).kind,
-        )
+        assertArrayEquals("ok\n".toByteArray(Charsets.UTF_8), result.bodyBytes())
+        assertEquals(1, seen.size)
     }
 
     @Test
@@ -241,7 +241,7 @@ class UrlFetchTest {
     }
 
     @Test
-    fun hostlessHttpsUrlIsInvalidNotNotHttps() = runBlocking {
+    fun hostlessHttpsUrlIsInvalid() = runBlocking {
         val result = fetchUrlStream(
             "https:///keys.txt",
             UrlAuth.None,
@@ -254,26 +254,27 @@ class UrlFetchTest {
     }
 
     @Test
-    fun httpsToHttpRedirectIsRefusedEvenToTheSameHost() = runBlocking {
+    fun httpsToHttpRedirectSucceedsWithoutCredentials() = runBlocking {
         val seen = mutableListOf<FakeConnection>()
         val first = FakeConnection(
             URL("https://first.test/keys.txt"),
             code = 302,
             location = "http://first.test/keys.txt",
         )
+        val second = FakeConnection(
+            URL("http://first.test/keys.txt"),
+            code = 200,
+            body = "ok\n".toByteArray(Charsets.UTF_8),
+        )
         val result = fetchUrlStream(
             "https://first.test/keys.txt",
             UrlAuth.Bearer("secret-token"),
-            opener(seen, first),
+            opener(seen, first, second),
         )
-        assertEquals(
-            UrlFetchErrorKind.NotHttps,
-            (result.exceptionOrNull() as UrlFetchException).kind,
-        )
-        // Refused before any second connection: credentials never
-        // had the chance to travel to the http URL.
-        assertEquals(1, seen.size)
+        assertArrayEquals("ok\n".toByteArray(Charsets.UTF_8), result.bodyBytes())
+        assertEquals(2, seen.size)
         assertEquals("Bearer secret-token", first.requestHeaders["Authorization"])
+        assertFalse(second.requestHeaders.containsKey("Authorization"))
     }
 
     @Test

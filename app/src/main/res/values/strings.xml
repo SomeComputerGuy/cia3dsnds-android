@@ -376,8 +376,8 @@
     <string name="wiiu_action_cancel">Cancel</string>
     <string name="wiiu_download">Download</string>
     <string name="wiiu_url_label">Key file URL</string>
-    <string name="wiiu_https_only">HTTPS only.</string>
-    <string name="wiiu_https_only_help">• Only https:// URLs can be used, so credentials are never sent in clear.</string>
+    <string name="wiiu_http_or_https_only">http:// or https:// only.</string>
+    <string name="wiiu_http_or_https_only_help">• Only http:// or https:// URLs can be used; credentials go only to the same host the URL starts on.</string>
     <string name="wiiu_auth_none">None</string>
     <string name="wiiu_auth_basic">Basic (username and password)</string>
     <string name="wiiu_auth_bearer">Bearer token</string>

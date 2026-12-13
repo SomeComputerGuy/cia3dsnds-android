@@ -89,7 +89,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
-    var showHttpsHelp by remember { mutableStateOf(false) }
+    var showUrlHelp by remember { mutableStateOf(false) }
 
     fun showResult(text: String, isError: Boolean = false) {
         message = text
@@ -421,21 +421,21 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            stringResource(R.string.wiiu_https_only),
+                            stringResource(R.string.wiiu_http_or_https_only),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
                         )
                         HelpButton(
                             contentDescription = stringResource(R.string.wiiu_import_url_help_description),
-                            onClick = { showHttpsHelp = true },
+                            onClick = { showUrlHelp = true },
                         )
                     }
-                    if (showHttpsHelp) {
+                    if (showUrlHelp) {
                         HelpDialog(
                             title = stringResource(R.string.wiiu_import_url),
-                            help = listOf(stringResource(R.string.wiiu_https_only_help)),
-                            onDismiss = { showHttpsHelp = false },
+                            help = listOf(stringResource(R.string.wiiu_http_or_https_only_help)),
+                            onDismiss = { showUrlHelp = false },
                         )
                     }
                     urlError?.let { error ->
@@ -511,9 +511,11 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                     enabled = !downloading && urlText.isNotBlank(),
                     onClick = {
                         val trimmed = urlText.trim()
-                        if (!trimmed.startsWith("https://", ignoreCase = true)) {
+                        if (!trimmed.startsWith("http://", ignoreCase = true) &&
+                            !trimmed.startsWith("https://", ignoreCase = true)
+                        ) {
                             keyStoreState.setUrlError(
-                                ctx.getString(R.string.wiiu_https_only),
+                                ctx.getString(R.string.wiiu_http_or_https_only),
                             )
                             return@TextButton
                         }

@@ -14,10 +14,10 @@ import kotlinx.coroutines.withContext
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URISyntaxException
 import java.util.concurrent.atomic.AtomicReference
-import javax.net.ssl.HttpsURLConnection
 
 // Optional credentials for a fetched URL. Whatever the user types
 // here stays in this call: nothing is persisted, and the URL,
@@ -46,7 +46,6 @@ private const val MAX_REDIRECTS = 5
 // its status code). Anything else a fetch can hit (DNS, TLS,
 // timeouts) is Failed.
 enum class UrlFetchErrorKind {
-    NotHttps,
     InvalidUrl,
     Offline,
     RedirectNoLocation,
@@ -58,11 +57,7 @@ enum class UrlFetchErrorKind {
 class UrlFetchException(val kind: UrlFetchErrorKind, val httpCode: Int = 0) :
     IOException("fetch failed")
 
-// Fetches a URL as a stream. https only: credentials would go over
-// the wire in clear on http, so http (and https redirects to
-// http, or to another origin carrying the credentials) are
-// refused. The platform TLS validation does the authentication;
-// there are no trust overrides and no pinning. The body is not
+// Fetches a URL as a stream. The body is not
 // buffered or decoded (a gzip body stays gzipped): closing the
 // returned stream disconnects the connection, and the caller
 // caps what it reads from it while streaming, exactly as it
@@ -79,12 +74,12 @@ suspend fun fetchUrlStream(
     fetchUrlStream(
         url = url,
         auth = auth,
-        openConnection = { uri -> uri.toURL().openConnection() as HttpsURLConnection },
+        openConnection = { uri -> uri.toURL().openConnection() as HttpURLConnection },
         isOnline = { isOnline(context) },
     )
 
 // The opener, the Basic-auth encoder and the online check are
-// seams for tests: production opens a real HttpsURLConnection,
+// seams for tests: production opens a real connection,
 // encodes with android.util.Base64 (which a plain JVM test
 // cannot run) and asks the ConnectivityManager, a test hands
 // back a fake connection, its own encoder and its own answer.
@@ -94,13 +89,13 @@ suspend fun fetchUrlStream(
 internal suspend fun fetchUrlStream(
     url: String,
     auth: UrlAuth,
-    openConnection: (URI) -> HttpsURLConnection,
+    openConnection: (URI) -> HttpURLConnection,
     encodeBasic: (ByteArray) -> String = { credentials ->
         Base64.encodeToString(credentials, Base64.NO_WRAP)
     },
     isOnline: () -> Boolean = { true },
 ): Result<InputStream> {
-    val active = AtomicReference<HttpsURLConnection?>(null)
+    val active = AtomicReference<HttpURLConnection?>(null)
     // Cancelling the caller cannot interrupt a blocking socket
     // read on its own; disconnecting the connection can. The
     // registration moves to the returned stream, which disposes
@@ -110,7 +105,7 @@ internal suspend fun fetchUrlStream(
     val connection = try {
         withContext(Dispatchers.IO) {
             try {
-                openHttpsStream(url, auth, openConnection, encodeBasic, isOnline, active)
+                openUrlStream(url, auth, openConnection, encodeBasic, isOnline, active)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: UrlFetchException) {
@@ -152,7 +147,7 @@ internal suspend fun fetchUrlStream(
 // registration and disconnects the connection.
 private class FetchStream(
     raw: InputStream,
-    private val connection: HttpsURLConnection,
+    private val connection: HttpURLConnection,
     private val registration: DisposableHandle?,
 ) : FilterInputStream(raw) {
     override fun close() {
@@ -165,16 +160,16 @@ private class FetchStream(
     }
 }
 
-private suspend fun openHttpsStream(
+private suspend fun openUrlStream(
     url: String,
     auth: UrlAuth,
-    openConnection: (URI) -> HttpsURLConnection,
+    openConnection: (URI) -> HttpURLConnection,
     encodeBasic: (ByteArray) -> String,
     isOnline: () -> Boolean,
-    active: AtomicReference<HttpsURLConnection?>,
-): HttpsURLConnection {
+    active: AtomicReference<HttpURLConnection?>,
+): HttpURLConnection {
     if (!isOnline()) throw UrlFetchException(UrlFetchErrorKind.Offline)
-    var current = parseHttps(url)
+    var current = parseUrl(url)
     var currentAuth = auth
     var redirects = 0
     while (true) {
@@ -221,7 +216,7 @@ private suspend fun openHttpsStream(
                 if (++redirects > MAX_REDIRECTS) {
                     throw UrlFetchException(UrlFetchErrorKind.TooManyRedirects)
                 }
-                val next = parseHttpsSafe(current.resolve(location))
+                val next = parseUrlSafe(current.resolve(location))
                 if (!sameOrigin(next, current)) currentAuth = UrlAuth.None
                 current = next
                 continue
@@ -240,18 +235,20 @@ private suspend fun openHttpsStream(
     }
 }
 
-private fun parseHttps(url: String): URI {
+private fun parseUrl(url: String): URI {
     val uri = try {
         URI(url.trim())
     } catch (e: URISyntaxException) {
         throw UrlFetchException(UrlFetchErrorKind.InvalidUrl)
     }
-    return parseHttpsSafe(uri)
+    return parseUrlSafe(uri)
 }
 
-private fun parseHttpsSafe(uri: URI): URI {
-    if (!uri.scheme.equals("https", ignoreCase = true)) {
-        throw UrlFetchException(UrlFetchErrorKind.NotHttps)
+private fun parseUrlSafe(uri: URI): URI {
+    if (!uri.scheme.equals("http", ignoreCase = true) &&
+        !uri.scheme.equals("https", ignoreCase = true)
+    ) {
+        throw UrlFetchException(UrlFetchErrorKind.InvalidUrl)
     }
     if (uri.host.isNullOrEmpty()) {
         throw UrlFetchException(UrlFetchErrorKind.InvalidUrl)
@@ -260,7 +257,7 @@ private fun parseHttpsSafe(uri: URI): URI {
 }
 
 // Credentials travel only within one origin: scheme, host and
-// effective port (an absent port is the https default), so a
+// effective port, so a
 // redirect to another port on the same host — another service in
 // front of the same name — is treated as a different origin.
 private fun sameOrigin(a: URI, b: URI): Boolean =
@@ -269,7 +266,13 @@ private fun sameOrigin(a: URI, b: URI): Boolean =
         effectivePort(a) == effectivePort(b)
 
 private fun effectivePort(uri: URI): Int =
-    if (uri.port >= 0) uri.port else 443
+    if (uri.port >= 0) {
+        uri.port
+    } else if (uri.scheme.equals("http", ignoreCase = true)) {
+        80
+    } else {
+        443
+    }
 
 // INTERNET capability alone is the test: VALIDATED would also
 // require Android's probe of connectivitycheck.gstatic.com to

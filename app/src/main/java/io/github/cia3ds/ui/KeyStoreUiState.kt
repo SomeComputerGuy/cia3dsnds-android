@@ -331,8 +331,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         val error = e as? UrlFetchException
             ?: return appContext.getString(R.string.wiiu_download_failed)
         return when (error.kind) {
-            UrlFetchErrorKind.NotHttps ->
-                appContext.getString(R.string.wiiu_https_only)
             UrlFetchErrorKind.InvalidUrl ->
                 appContext.getString(R.string.wiiu_download_invalid_url)
             UrlFetchErrorKind.Offline ->
