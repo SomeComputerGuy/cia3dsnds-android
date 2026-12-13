@@ -140,8 +140,6 @@ struct Partition {
     uint32_t content_id;
     uint64_t offset = 0;
     uint64_t size = 0;
-    uint8_t ncch_header[0x200] = {};
-    bool ncch_header_valid = false;
 };
 
 bool partition_is_update_cfa(const uint8_t *hdr) {
@@ -177,7 +175,8 @@ bool carve_ncsd_partitions(const std::string &input_path,
             break;
         }
         uint8_t ncch_hdr[0x200];
-        bool ncch_hdr_ok = pread_full(fd, ncch_hdr, sizeof(ncch_hdr), off);
+        bool ncch_hdr_ok = skip_update_cfa
+            && pread_full(fd, ncch_hdr, sizeof(ncch_hdr), off);
         if (skip_update_cfa && ncch_hdr_ok && partition_is_update_cfa(ncch_hdr)) {
             if (sink) sink->emitf("skipping system-update partition in slot %d (%llu bytes): not part of a CIA",
                                   i, (unsigned long long)len);
@@ -198,10 +197,6 @@ bool carve_ncsd_partitions(const std::string &input_path,
         p.content_id = (uint32_t)i;
         p.offset = off;
         p.size = len;
-        if (ncch_hdr_ok) {
-            memcpy(p.ncch_header, ncch_hdr, sizeof(p.ncch_header));
-            p.ncch_header_valid = true;
-        }
         out.push_back(std::move(p));
         any = true;
     }
@@ -299,12 +294,6 @@ bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
         out.ok = false;
         return false;
     }
-    if (out.copied != out.total) {
-        out.error = EIO;
-        out.phase = CopyPhase::Read;
-        out.ok = false;
-        return false;
-    }
     return copy_flush_fd(out_fd, out);
 }
 
@@ -338,22 +327,15 @@ struct NcchRegions {
 enum class NcchRegionsResult { Ok, NotNcch, Bad };
 
 NcchRegionsResult read_ncch_regions(const Partition &part, NcchRegions &out) {
-    uint8_t hdr_storage[0x200];
-    const uint8_t *hdr = part.ncch_header;
-    if (!part.ncch_header_valid) {
-        FILE *f = fopen(part.path.c_str(), "rb");
-        if (!f) return NcchRegionsResult::Bad;
-        size_t got = fread(hdr_storage, 1, sizeof(hdr_storage), f);
-        fclose(f);
-        if (got < 0x100 + 4
-            || memcmp(hdr_storage + 0x100, "NCCH", 4) != 0) {
-            return NcchRegionsResult::NotNcch;
-        }
-        if (got != sizeof(hdr_storage)) return NcchRegionsResult::Bad;
-        hdr = hdr_storage;
-    } else if (memcmp(hdr + 0x100, "NCCH", 4) != 0) {
+    uint8_t hdr[0x200];
+    FILE *f = fopen(part.path.c_str(), "rb");
+    if (!f) return NcchRegionsResult::Bad;
+    size_t got = fread(hdr, 1, sizeof(hdr), f);
+    fclose(f);
+    if (got < 0x100 + 4 || memcmp(hdr + 0x100, "NCCH", 4) != 0) {
         return NcchRegionsResult::NotNcch;
     }
+    if (got != sizeof(hdr)) return NcchRegionsResult::Bad;
     auto rd_u32 = [&](size_t off) -> uint32_t {
         return rd_u32_le(hdr + off);
     };
