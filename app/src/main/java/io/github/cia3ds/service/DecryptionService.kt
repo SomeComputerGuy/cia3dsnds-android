@@ -1403,8 +1403,10 @@ class DecryptionService : Service() {
                     } catch (_: Throwable) {
                         null
                     }
-                suspend fun stageArchivedTitle(part: WiiuPackPart): WiiuFolderTitle? {
-                    val archiveUri = part.uri ?: return null
+                suspend fun stageArchivedTitle(
+                    part: WiiuPackPart,
+                ): Pair<WiiuFolderTitle?, String?> {
+                    val archiveUri = part.uri ?: return null to null
                     val archiveName = withContext(Dispatchers.IO) {
                         DocumentFile.fromSingleUri(this@DecryptionService, archiveUri)?.name
                     } ?: part.displayName
@@ -1415,7 +1417,10 @@ class DecryptionService : Service() {
                             this@DecryptionService, archiveUri, archiveName, session,
                         )
                     ) {
-                        is ArchiveScan.Refused -> return null
+                        is ArchiveScan.Refused -> return null to archiveRefusalText(
+                            this@DecryptionService, scan.reason,
+                            scan.neededBytes, scan.limitBytes,
+                        )
                         is ArchiveScan.Entries -> scan.entries
                     }
                     val dir = File(packTmpRoot, "wiiu-${UUID.randomUUID()}")
@@ -1434,7 +1439,12 @@ class DecryptionService : Service() {
                             this@DecryptionService, archiveUri, archiveName,
                             session, entries, part.archivePrefix, dir,
                         ) { rel -> rel in compressedRels }
-                        if (staged is ArchiveExtract.Refused) return null
+                        if (staged is ArchiveExtract.Refused) {
+                            return null to archiveRefusalText(
+                                this@DecryptionService, staged.reason,
+                                staged.neededBytes, staged.limitBytes,
+                            )
+                        }
                         val access = WiiuZipFolderAccess(
                             this@DecryptionService, archiveUri, session,
                             entries, part.archivePrefix, dir, zipOffsets,
@@ -1448,7 +1458,7 @@ class DecryptionService : Service() {
                                 this@DecryptionService, archiveUri, archiveName,
                                 session, entries, part.archivePrefix,
                                 "title.tmd", 1024 * 1024,
-                            ) ?: return null
+                            ) ?: return null to null
                             val ticket = readWiiuArchiveRootBytes(
                                 this@DecryptionService, archiveUri, archiveName,
                                 session, entries, part.archivePrefix,
@@ -1458,16 +1468,21 @@ class DecryptionService : Service() {
                                 session, entries, part.archivePrefix,
                                 "cetk", 1024 * 1024,
                             )
-                            WiiuFolderTitle.nus(access, tmd, ticket)
+                            WiiuFolderTitle.nus(access, tmd, ticket) to null
                         } else {
-                            WiiuFolderTitle.plain(access, dirs = access.dirs())
+                            WiiuFolderTitle.plain(access, dirs = access.dirs()) to null
                         }
                     }
                     val staged = stageWiiuArchiveTitle(
                         this@DecryptionService, archiveUri, archiveName,
                         session, entries, part.archivePrefix, dir,
                     ) { true }
-                    if (staged is ArchiveExtract.Refused) return null
+                    if (staged is ArchiveExtract.Refused) {
+                        return null to archiveRefusalText(
+                            this@DecryptionService, staged.reason,
+                            staged.neededBytes, staged.limitBytes,
+                        )
+                    }
                     val access = WiiuFileFolderAccess(dir)
                     val hasTmd = dir.listFiles()?.any {
                         it.isFile && it.name.lowercase(
@@ -1475,12 +1490,12 @@ class DecryptionService : Service() {
                         ) == "title.tmd"
                     } == true
                     return if (hasTmd) {
-                        val tmd = readStagedSmall(dir, "title.tmd") ?: return null
+                        val tmd = readStagedSmall(dir, "title.tmd") ?: return null to null
                         val ticket = readStagedSmall(dir, "title.tik")
                             ?: readStagedSmall(dir, "cetk")
-                        WiiuFolderTitle.nus(access, tmd, ticket)
+                        WiiuFolderTitle.nus(access, tmd, ticket) to null
                     } else {
-                        WiiuFolderTitle.plain(access, dirs = access.dirs())
+                        WiiuFolderTitle.plain(access, dirs = access.dirs()) to null
                     }
                 }
                 try {
@@ -1536,10 +1551,10 @@ class DecryptionService : Service() {
                                 }
                             }
                             WiiuPackSourceKind.ArchivedFolder -> {
-                                val title = stageArchivedTitle(part)
+                                val (title, refusal) = stageArchivedTitle(part)
                                 if (title == null) {
                                     buildFailure = DecryptResult.Failure(
-                                        getString(R.string.pack_wiiu_refuse_corrupt),
+                                        refusal ?: getString(R.string.pack_wiiu_refuse_corrupt),
                                     )
                                     null
                                 } else {
