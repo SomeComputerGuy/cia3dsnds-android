@@ -223,7 +223,7 @@ class PackMatchTest {
             refusedKind(
                 matchParts(
                     smashBase(),
-                    part("0004000E000EDF00", TitleKind.Patch, container = "ncsd"),
+                    part("00040002000EDF00", TitleKind.Demo, container = "ncsd"),
                     emptyList(),
                 )
             ),
@@ -236,7 +236,7 @@ class PackMatchTest {
                     null,
                     listOf(
                         part(
-                            "0004008C000EDF00", TitleKind.DLC,
+                            "00040002000EDF00", TitleKind.Demo,
                             container = "ncsd",
                         )
                     ),
