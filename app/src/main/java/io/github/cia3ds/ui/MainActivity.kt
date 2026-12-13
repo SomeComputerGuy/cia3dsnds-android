@@ -1,5 +1,6 @@
 package io.github.cia3ds.ui
 
+import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -113,15 +114,18 @@ val LocalOutputTemplate = compositionLocalOf<MutableState<String>> {
 
 // Saved-state keys for the live VIEW deliveries still awaiting
 // their tabs (see onSaveInstanceState): every live delivery's
-// uri, in save order (slot, queued, then held-restored), and
-// its bundle verdict beside it (null while unprobed, stored as
-// -1). One list, not named slots per delivery: which slot a
-// delivery occupies is transient (a recreation inside the probe
-// window holds slot, queued and held deliveries all at once),
-// and naming slots let the save prefer one over another and
-// silently drop the rest.
+// uri, in save order (slot, queued, then held-restored), its
+// bundle verdict beside it (null while unprobed, stored as -1),
+// and whether its persistable take succeeded (stored as 1/0),
+// which the restore reads to inherit the predecessor's counted
+// share instead of re-taking it. One list, not named slots per
+// delivery: which slot a delivery occupies is transient (a
+// recreation inside the probe window holds slot, queued and held
+// deliveries all at once), and naming slots let the save prefer
+// one over another and silently drop the rest.
 private const val KEY_INCOMING_URIS = "incomingUris"
 private const val KEY_INCOMING_IS_BUNDLE = "incomingIsBundle"
+private const val KEY_INCOMING_GRANT_HELD = "incomingGrantHeld"
 
 private const val TAG = "cia3ds-main"
 
@@ -202,20 +206,77 @@ class MainActivity : ComponentActivity() {
     // delivery the save carries (slot, queued, held) restores
     // into this one list, in save order.
     private var heldRestoredDeliveries: List<IncomingFile> = emptyList()
-    // Live VIEW deliveries per uri whose persistable grant this
-    // instance took (see takePersistableIfOffered): the count is
-    // the deliveries of that uri still holding a share -- pending,
-    // queued, held here, or transferred to an installed pick
-    // whose owner has not yet run the delivery's releaseGrant --
-    // and the grant is released when the last share runs (see
+    // Live VIEW deliveries per uri whose persistable grant was
+    // taken (see takePersistableIfOffered): the count is the
+    // shares of that uri still holding one -- pending, queued,
+    // held here, or transferred to an installed pick whose owner
+    // has not yet run the delivery's releaseGrant -- and the
+    // grant is released when the last share runs (see
     // releasePersistableShare), on a drop the share's own
-    // releaseGrant runs it. Instance state on purpose: a
-    // recreation's restored delivery re-takes in the new instance
-    // (count 1 there, released on its input's reset), so one
-    // long-lived process-wide count would double-count every
-    // rotation. Main thread only, like QueuedIncomingState's
-    // writes: every take and release site runs there.
-    private val heldPersistableGrants = mutableMapOf<Uri, Int>()
+    // releaseGrant runs it. Process-wide (the companion), not
+    // instance state: a transferred share's releaseGrant lives in
+    // a retained ViewModel that outlives this Activity across a
+    // recreation, so its callback must spend the one live count
+    // through the application context -- an instance count would
+    // leak the grant when the recreated instance backs out (it
+    // holds no count for the installed uri) and release it under
+    // a same-uri delivery the new instance took meanwhile. A
+    // recreation's restored delivery inherits its predecessor's
+    // counted share instead of re-taking (see onCreate), so the
+    // count does not double across rotations. Main thread only,
+    // like QueuedIncomingState's writes: every take and release
+    // site runs there.
+    companion object {
+        private val heldPersistableGrants = mutableMapOf<Uri, Int>()
+
+        // Spends one holding delivery's share of its uri's
+        // persistable grant (called from a delivery's
+        // releaseGrant, which is built from the application
+        // context -- see grantReleaseCallback): the grant itself
+        // is released only when the last holding delivery of
+        // that uri releases (the same file opened twice while
+        // one delivery waited counts twice, and the second is
+        // still pending). A delivery whose take was refused
+        // releases nothing (grantHeld false, see
+        // takePersistableIfOffered); a release the system refuses
+        // (the grant already gone with a revoked provider) is
+        // swallowed like the take's refusal.
+        private fun releasePersistableShare(
+            resolver: ContentResolver,
+            uri: Uri,
+            grantHeld: Boolean,
+        ) {
+            if (!grantHeld) return
+            val count = heldPersistableGrants[uri] ?: return
+            if (count > 1) {
+                heldPersistableGrants[uri] = count - 1
+                return
+            }
+            heldPersistableGrants.remove(uri)
+            runCatching {
+                resolver.releasePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+        }
+
+        // Releases every held uri's grant, whoever took it: a
+        // finishing teardown's sweep (see onDestroy), where
+        // counts are irrelevant and one system release per held
+        // uri is the whole job.
+        private fun releaseAllPersistableShares(
+            resolver: ContentResolver,
+        ) {
+            for (uri in heldPersistableGrants.keys.toList()) {
+                runCatching {
+                    resolver.releasePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+            heldPersistableGrants.clear()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
@@ -259,17 +320,37 @@ class MainActivity : ComponentActivity() {
         // the sender offered one (stampedDelivery), so a delivery
         // still awaiting its tab survives process death and
         // reboot (the saved uri string alone does not: intent
-        // grants clear at reboot). Restored deliveries re-take
-        // where the grant is still alive and offered -- the
-        // re-take stamps each restored delivery's grantHeld for
-        // this instance -- then revalidate below. With a restored
-        // delivery pending the fresh-delivery take is skipped:
-        // initial then just echoes a restored uri, and counting
-        // the same delivery twice would leave the count one short
-        // of released forever.
+        // grants clear at reboot). Restored deliveries inherit
+        // the share their predecessor counted where this process
+        // still counts one for the uri (a recreation: the count
+        // is process-wide, and re-taking would double-count the
+        // same logical delivery every rotation); where the
+        // process counts none -- process death, or a predecessor
+        // whose take was refused -- they re-take where the grant
+        // is still alive and offered, then revalidate below.
+        // With a restored delivery pending the fresh-delivery
+        // take is skipped: initial then just echoes a restored
+        // uri, and counting the same delivery twice would leave
+        // the count one short of released forever.
         if (hasRestored) {
+            // The shares this process already counts, snapshotted
+            // before any re-take below: a restored delivery whose
+            // predecessor held a share (grantHeld in the saved
+            // state) inherits one of those counts while any
+            // remain for its uri; the inherited total can exceed
+            // the restored ones by the shares transferred to
+            // ViewModel picks, whose callbacks still spend theirs.
+            val inheritedShares = heldPersistableGrants.toMap()
+            val adoptedShares = mutableMapOf<Uri, Int>()
             heldRestoredDeliveries = restoredDeliveries.map { delivery ->
-                val taken = takePersistableIfOffered(delivery.uri)
+                val adopted = delivery.grantHeld &&
+                    (adoptedShares[delivery.uri] ?: 0) <
+                    (inheritedShares[delivery.uri] ?: 0)
+                if (adopted) {
+                    adoptedShares[delivery.uri] =
+                        (adoptedShares[delivery.uri] ?: 0) + 1
+                }
+                val taken = adopted || takePersistableIfOffered(delivery.uri)
                 IncomingFile(
                     delivery.uri,
                     delivery.isBundle,
@@ -316,12 +397,17 @@ class MainActivity : ComponentActivity() {
                     }
                 }.toIntArray(),
             )
+            outState.putIntArray(
+                KEY_INCOMING_GRANT_HELD,
+                live.map { if (it.grantHeld) 1 else 0 }.toIntArray(),
+            )
         }
     }
 
     private fun restoredDeliveries(state: Bundle): List<IncomingFile> {
         val uris = state.getStringArray(KEY_INCOMING_URIS) ?: return emptyList()
         val bundles = state.getIntArray(KEY_INCOMING_IS_BUNDLE)
+        val grantsHeld = state.getIntArray(KEY_INCOMING_GRANT_HELD)
         return uris.mapIndexed { index, uri ->
             IncomingFile(
                 Uri.parse(uri),
@@ -330,6 +416,10 @@ class MainActivity : ComponentActivity() {
                     0 -> false
                     else -> null
                 },
+                // The predecessor's take outcome (absent in a
+                // bundle saved before the key existed: reads as
+                // not held, and the restore re-takes).
+                grantHeld = grantsHeld?.getOrNull(index) == 1,
             )
         }
     }
@@ -378,36 +468,19 @@ class MainActivity : ComponentActivity() {
     // The once-only release of one delivery's share: the first
     // run spends the share (see releasePersistableShare); every
     // later run -- a consumer re-running it at an input reset
-    // after a drop already ran it -- does nothing.
+    // after a drop already ran it -- does nothing. Built from
+    // the application context, never this instance: a
+    // transferred share's callback lives in a retained
+    // ViewModel across recreations, and a callback holding the
+    // creating Activity would leak it for the input's lifetime
+    // and spend a dead instance's count.
     private fun grantReleaseCallback(uri: Uri, grantHeld: Boolean): () -> Unit {
+        val resolver = applicationContext.contentResolver
         val released = AtomicBoolean(false)
         return {
             if (released.compareAndSet(false, true)) {
-                releasePersistableShare(uri, grantHeld)
+                releasePersistableShare(resolver, uri, grantHeld)
             }
-        }
-    }
-
-    // Releases one holding delivery's share of its uri's
-    // persistable grant: the grant itself is released only when
-    // the last holding delivery of that uri releases (the same
-    // file opened twice while one delivery waited counts twice,
-    // and the second is still pending). A delivery whose take
-    // was refused releases nothing (grantHeld false, above); a
-    // release the system refuses (the grant already gone with a
-    // revoked provider) is swallowed like the take's refusal.
-    private fun releasePersistableShare(uri: Uri, grantHeld: Boolean) {
-        if (!grantHeld) return
-        val count = heldPersistableGrants[uri] ?: return
-        if (count > 1) {
-            heldPersistableGrants[uri] = count - 1
-            return
-        }
-        heldPersistableGrants.remove(uri)
-        runCatching {
-            contentResolver.releasePersistableUriPermission(
-                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
-            )
         }
     }
 
@@ -415,22 +488,17 @@ class MainActivity : ComponentActivity() {
     // delivery still pending when the user backs out of the root
     // screen (a job or input lock holding the tabs) leaks its
     // counted grant to the quota, since its save-state bundle is
-    // discarded with the finishing instance. Counts are
-    // irrelevant at teardown: one system release per held uri.
-    // A mere recreation (rotation, process death) must not
-    // release: the restored delivery re-takes in the next
+    // discarded with the finishing instance -- and so does a
+    // share transferred to a ViewModel pick, whose callback no
+    // onCleared runs on the way out. The sweep releases every
+    // held uri whoever took it. A mere recreation (rotation,
+    // process death) must not release: the restored delivery
+    // inherits its predecessor's counted share in the next
     // instance.
     override fun onDestroy() {
         super.onDestroy()
         if (isFinishing) {
-            for (uri in heldPersistableGrants.keys.toList()) {
-                runCatching {
-                    contentResolver.releasePersistableUriPermission(
-                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                    )
-                }
-            }
-            heldPersistableGrants.clear()
+            releaseAllPersistableShares(applicationContext.contentResolver)
         }
     }
 
