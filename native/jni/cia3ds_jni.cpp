@@ -675,32 +675,19 @@ void emit_metadata(const LogSink &sink, const CiaInfo &info) {
                info.title_version.empty() ? "0" : info.title_version.c_str());
 }
 
-/* Fill the sniff fields PreviewResult and CiaProfileResult share
- * (kind, alreadyDecrypted, isNcsd) from one sniff: nativePreview
- * and nativeCiaProfile both build their result objects this way,
- * so the field ids are looked up (and null-checked) exactly once
- * here instead of in two copies that drift apart. */
 void fill_sniff_fields(JNIEnv *env, jclass cls, jobject result,
                        const SniffedMetadata &sniffed, CiaKind kind) {
     jfieldID fk = env->GetFieldID(cls, "kind", "Ljava/lang/String;");
-    if (fk) {
-        jstring js = env->NewStringUTF(kind_to_suffix(kind));
-        env->SetObjectField(result, fk, js);
-        env->DeleteLocalRef(js);
-    }
+    jstring js = env->NewStringUTF(kind_to_suffix(kind));
+    env->SetObjectField(result, fk, js);
+    env->DeleteLocalRef(js);
     if (sniffed.already_decrypted) {
         jfieldID fa = env->GetFieldID(cls, "alreadyDecrypted", "Z");
-        if (fa) env->SetBooleanField(result, fa, JNI_TRUE);
+        env->SetBooleanField(result, fa, JNI_TRUE);
     }
-    /* isNcsd is the NCSD container only: a bare NCCH (container
-     * "ncch") is a 3DS title but not an NCSD image, and the Kotlin
-     * already-decrypted no-op compares this field against the
-     * produced container -- reporting true for an NCCH would skip
-     * the job (or misname the container) for a file this pipeline
-     * cannot take at all. */
     if (sniffed.container == "ncsd") {
         jfieldID fn = env->GetFieldID(cls, "isNcsd", "Z");
-        if (fn) env->SetBooleanField(result, fn, JNI_TRUE);
+        env->SetBooleanField(result, fn, JNI_TRUE);
     }
 }
 
@@ -716,23 +703,13 @@ std::string smdh_title_utf8(const uint8_t *title_struct) {
     for (size_t i = 0; i < kSmdhShortLen; ++i) {
         uint32_t c = (uint32_t)title_struct[i * 2] | ((uint32_t)title_struct[i * 2 + 1] << 8);
         if (c == 0) break;
-        if (c >= 0xD800 && c <= 0xDBFF) {
-            bool paired = false;
-            if (i + 1 < kSmdhShortLen) {
-                uint32_t lo = (uint32_t)title_struct[(i + 1) * 2]
-                            | ((uint32_t)title_struct[(i + 1) * 2 + 1] << 8);
-                if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                    c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
-                    ++i;
-                    paired = true;
-                }
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < kSmdhShortLen) {
+            uint32_t lo = (uint32_t)title_struct[(i + 1) * 2]
+                        | ((uint32_t)title_struct[(i + 1) * 2 + 1] << 8);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+                ++i;
             }
-            /* An unpaired surrogate must not reach NewStringUTF as
-             * CESU-8: encode it as U+FFFD like any other invalid
-             * scalar. */
-            if (!paired) c = 0xFFFD;
-        } else if (c >= 0xDC00 && c <= 0xDFFF) {
-            c = 0xFFFD;
         }
         if (c < 0x80) {
             out.push_back((char)c);
@@ -834,11 +811,6 @@ bool parse_exefs_icon(const std::string &exefs_path,
 
 namespace {
 
-/* The decrypt/preview/profile bodies below, factored out of their
- * JNI entries so each entry can run under catch(...): an exception
- * escaping across JNI (a bad_alloc from a copy buffer or a record
- * read) aborts the process, so the thin entries after this block
- * settle any escape as their ordinary failure result instead. */
 jint decrypt_cia_impl(
     JNIEnv *env, jobject /*thiz*/,
     jint inFd, jint outFd,
@@ -865,26 +837,10 @@ jint decrypt_cia_impl(
 
     sink.emitf("== cia3ds: decrypt %s (wantCci=%d) ==",
                orig_name.c_str(), (int)wantCci);
-    /* Name the AES backend actually in use: ARMv8 crypto extensions,
-     * AES-NI on x86_64 (mbedtls_aesni_has_support, as aes.c dispatches),
-     * or plain software otherwise. */
-    const char *aes_backend = "software";
-    if (cia3ds_aes_arm_available()) {
-        aes_backend = "ARMv8 crypto";
-    }
-#if defined(MBEDTLS_AESNI_C) && defined(MBEDTLS_HAVE_X86_64)
-    else if (mbedtls_aesni_has_support(MBEDTLS_AESNI_AES)) {
-        aes_backend = "AES-NI";
-    }
-#endif
-    sink.emitf("aes-backend: %s", aes_backend);
+    sink.emitf("aes-backend: %s",
+               cia3ds_aes_arm_available() ? "ARMv8 crypto" : "software");
 
-    /* The cancel flag is cleared by Kotlin in runNative, under
-     * nativeJobMutex before this call (see nativeClearCancel): a
-     * stop pressed while this job waits for g_process_mutex must
-     * survive into the poll below, so this entry point never clears
-     * it itself after taking the lock. */
-    std::function<bool()> cancelled = [&]() -> bool {
+    auto cancelled = [&]() -> bool {
         return g_cancel.load(std::memory_order_relaxed);
     };
 
@@ -929,14 +885,7 @@ jint decrypt_cia_impl(
 
     progress.post(2, "Reading metadata");
     SniffedMetadata sniffed;
-    /* The sniff polls this job's cancel token per CIA content (as
-     * the bundle lister polls its own): a crafted all-clear CIA
-     * would otherwise pread up to 65535 content headers before any
-     * poll point below. A poll that fires settles nothing
-     * (sniffed_ok false), so the cancelled outcome is taken here,
-     * before the seekable-refusal shortcut below could read the
-     * aborted sniff as a not-identified file (12, not 13). */
-    bool sniffed_ok = sniff_metadata_from_fd(inFd, sniffed, true, &cancelled);
+    bool sniffed_ok = sniff_metadata_from_fd(inFd, sniffed, true);
     if (!sniffed_ok && bail_if_cancelled()) return 13;
 
     CiaInfo info;
@@ -951,58 +900,18 @@ jint decrypt_cia_impl(
         emit_metadata(sink, info);
     }
 
-    /* This pipeline takes CIA and NCSD inputs only. A bare NCCH
-     * (container "ncch": a CXI/APP, however it was named) is
-     * refused here, before the already-decrypted exit and staging
-     * below could treat it as an NCSD -- the preview and bundle
-     * paths still sniff NCCHs through nativePreview and the bundle
-     * lister; only the Decrypt pipeline refuses them. The
-     * staged-file sniff below asks the same question for pipe
-     * inputs. */
     if (sniffed_ok && sniffed.container != "cia"
         && sniffed.container != "ncsd") {
         emit_not_identified();
         return 12;
     }
 
-    /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions: it is
-     * handled by the NDS path (nativeProcessNds extracts the title
-     * and decrypts/trims it like a cart dump). Never send it down
-     * the NCCH pipeline below. Refused here with its own code (25),
-     * not the NDS path's 24: nothing was attempted on this path, so
-     * the user is told to use the DS path, not that extraction
-     * failed. */
     if (sniffed_ok && sniffed.is_twl_cia) {
         sink.emit("ERR: this is a DSiWare CIA; it is decrypted as a DS/DSi title, not as a 3DS title.");
         return 25;
     }
 
-    /* Already-decrypted input: when the requested output is the
-     * container the input already is (CIA -> CIA, NCSD -> CCI/3DS --
-     * .cci and .3ds are the same NCSD image) there is nothing to
-     * write, so return 10 without touching the output fd. A
-     * container change is a real conversion: the partitions carved
-     * or extracted below are already final (ctrtool passes
-     * NoCrypto NCCH regions through plain -- the
-     * OtherFlag_NoEncryption branch in NcchProcess.cpp -- so the
-     * region pass is skipped for them, see converted_already_decrypted
-     * at the loop), and already_decrypted=1 reports it so the UI
-     * can say the input was already decrypted. The exit is asked
-     * at both sniff points (the fd sniff here and the staged-file
-     * sniff below); the guard keeps the conversion note to one
-     * line, and the truncated note latches the same way (below). */
     bool converted_already_decrypted = false;
-    /* The truncated note's latch, the claimed-extent arm's twin of
-     * converted_already_decrypted: that arm returns false without
-     * latching anything, so the ask at both sniff points below
-     * would emit the note against the fd size and again against
-     * the staged size (the same file, stat-ed twice on the direct
-     * fd path). Latched on first emission; the arm still refuses
-     * the exit on every ask, it only stops re-printing. */
-    bool truncated_note_emitted = false;
-    /* The actual input size at the fd ask (a regular file's fstat
-     * size; 0 when the fd carries none): the staged ask below
-     * passes the staged file's size instead. */
     uint64_t fd_actual_size = 0;
     {
         struct stat in_st;
@@ -1015,18 +924,10 @@ jint decrypt_cia_impl(
         if (!info.already_decrypted || converted_already_decrypted) {
             return false;
         }
-        /* Headers alone settled the verdict: a file (or a staged
-         * pipe copy) that ends after its NCCH/partition headers
-         * still reads already-decrypted. Claimed extents past the
-         * actual bytes are a truncated input, not a no-op -- fall
-         * through to the pipeline, whose own reads refuse it. */
         if (actual_size != 0 && info.claimed_size > actual_size) {
-            if (!truncated_note_emitted) {
-                truncated_note_emitted = true;
-                sink.emitf("the input's headers claim %llu bytes but the input holds %llu; treating it as truncated.",
-                           (unsigned long long)info.claimed_size,
-                           (unsigned long long)actual_size);
-            }
+            sink.emitf("the input's headers claim %llu bytes but the input holds %llu; treating it as truncated.",
+                       (unsigned long long)info.claimed_size,
+                       (unsigned long long)actual_size);
             return false;
         }
         if (produced_is_ncsd(wantCci, info.is_ncsd, info.kind) == info.is_ncsd) {
@@ -1047,17 +948,6 @@ jint decrypt_cia_impl(
         int dup_fd = -1;
         std::string p = try_fd_path(inFd, dup_fd);
         if (!sniffed_ok && fd_is_seekable_regular(inFd)) {
-            /* A seekable regular file the fd sniff already rejected:
-             * sniffing the same bytes again cannot identify them as
-             * a CIA/NCSD, so refuse here rather than staging a copy
-             * (a bare NCCH never reaches this branch -- the
-             * container gate above refused it). Decided on
-             * seekability alone, not on try_fd_path's reopenable
-             * path: a seekable fd whose /proc/self/fd path will not
-             * reopen still had an authoritative pread sniff, and
-             * staging it whole would only relearn the verdict at
-             * multi-gigabyte cost. Only a pipe (not seekable
-             * regular) stages below to be sniffed. */
             if (dup_fd >= 0) close(dup_fd);
             emit_not_identified();
             return 12;
@@ -1075,14 +965,6 @@ jint decrypt_cia_impl(
             copy_opts.progress = [&](int pct) {
                 progress.post(5 + pct * 5 / 100, "Staging input");
             };
-            /* The reported input size (the NDS shape): for a
-             * pipe-backed fd it is both the progress denominator
-             * and the expected count the staging copy verifies, so
-             * a provider ending its stream early fails here as a
-             * read error instead of staging a truncated file the
-             * staged sniff would happily read headers off. A
-             * regular source verifies against its fstat size
-             * regardless (copy_file.h). */
             uint64_t size_hint = inputSizeHint > 0
                                  ? (uint64_t)inputSizeHint : 0;
             if (!copy_fd_to_path(inFd, input_path, copy_out, copy_opts,
@@ -1105,10 +987,6 @@ jint decrypt_cia_impl(
 
     if (bail_if_cancelled()) return 13;
     if (!sniffed_ok) {
-        /* The fd sniff failed (a pipe cannot be pread), so the
-         * input was staged to a regular file above: sniff that
-         * staged file once. Anything it does not identify as a
-         * CIA/NCSD is refused with 12 here. */
         progress.post(10, "Reading metadata");
         SniffedMetadata staged;
         bool staged_ok = false;
@@ -1118,21 +996,15 @@ jint decrypt_cia_impl(
                                 O_RDONLY | O_LARGEFILE);
             if (staged_fd.fd >= 0) {
                 staged_ok = sniff_metadata_from_fd(staged_fd.fd, staged,
-                                                   true, &cancelled)
+                                                   true)
                          && staged.valid;
             }
         }
-        /* As at the fd sniff above: a cancel that aborted this
-         * sniff is the cancelled outcome (13), not the
-         * not-identified refusal below. */
         if (!staged_ok && bail_if_cancelled()) return 13;
         if (!staged_ok) {
             emit_not_identified();
             return 12;
         }
-        /* The staged counterpart of the fd-sniff container gate
-         * above: a pipe-delivered bare NCCH is refused the same
-         * way, before its fields can reach the pipeline. */
         if (staged.container != "cia" && staged.container != "ncsd") {
             emit_not_identified();
             return 12;
@@ -1146,21 +1018,12 @@ jint decrypt_cia_impl(
         info.kind = classify_kind(info.title_id);
         emit_metadata(sink, info);
 
-        /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions, so
-         * it must not enter the NCCH pipeline below either. */
         if (staged.is_twl_cia) {
             sink.emit("ERR: this is a DSiWare CIA; it is decrypted as a DS/DSi title, not as a 3DS title.");
             return 25;
         }
     }
 
-    /* Re-ask the already-decrypted exit before the seed fetch: when
-     * the fd sniff failed (a pipe cannot be pread) and the metadata
-     * came from the staged-file sniff, a same-container no-op
-     * must return 10 without the seed fetch's possible network work.
-     * The guard in already_decrypted_exit keeps this to one line
-     * when the first ask already ran -- the conversion latch and,
-     * for a truncated claim, the truncated note's latch. */
     uint64_t staged_actual_size = 0;
     {
         struct stat staged_st;
@@ -1171,18 +1034,8 @@ jint decrypt_cia_impl(
     }
     if (already_decrypted_exit(staged_actual_size)) return 10;
 
-    /* Poll before the seed fetch too: it can spend seconds in the
-     * Kotlin callback (bounded there by connect/read timeouts, but
-     * still under g_process_mutex), and a stop pressed during the
-     * staging above should not start it. The check after the fetch
-     * below covers a stop pressed while it runs. */
     if (bail_if_cancelled()) return 13;
 
-    /* Seed gating reads needs_seed off the sniff that filled info
-     * (the fd sniff above, or the staged-file sniff): -1 when no
-     * sniff settled it, which takes the same seeddb-first,
-     * CDN-fallback path inside fetch_cdn_seed_hex as a title known
-     * to need a seed. */
     std::string cdn_seed_hex = fetch_cdn_seed_hex(seedFetcher, &sink,
                                                   info.title_id,
                                                   info.already_decrypted,
@@ -1195,8 +1048,6 @@ jint decrypt_cia_impl(
         sink.emit("input is NCSD (.3ds/.cci); carving partitions directly");
         CopyOptions carve_opts;
         carve_opts.cancelled = cancelled;
-        /* A CIA output drops system-update partitions at carve time
-         * (see carve_ncsd_partitions); an NCSD rebuild keeps them. */
         bool skip_update_cfa = !produced_is_ncsd(wantCci, info.is_ncsd, info.kind);
         CopyOutcome carve_copy;
         if (!carve_ncsd_partitions(input_path_for_tools, contents_dir, partitions,
@@ -1204,16 +1055,6 @@ jint decrypt_cia_impl(
             if (cancelled() || carve_copy.cancelled) {
                 sink.emit("Cancelled by user.");
                 return 13;
-            }
-            /* A copy failure (full cache, refused size, lost write
-             * access) names its own errno via emit_copy_error, like
-             * every other copy path; only a carve that never copied
-             * (bad header, extent past the input) is blamed on the
-             * dump below. */
-            if (carve_copy.error != 0) {
-                emit_copy_error(sink, "carve of an NCSD partition to the working file",
-                                carve_copy, false);
-                return 5;
             }
             sink.emit("ERR: could not carve NCCH partitions from this NCSD (.3ds/.cci) file.");
             sink.emit("Most common reasons:");
@@ -1295,13 +1136,6 @@ jint decrypt_cia_impl(
     };
 
     if (bail_if_cancelled()) return 13;
-    /* Already-decrypted conversion: every NCCH is NoCrypto and no
-     * content is encrypted (the sniff verdict), and ctrtool passes
-     * NoCrypto regions through plain, so the partitions extracted
-     * above are already final. Running the region pass would copy
-     * every region out with ctrtool and splice the same bytes
-     * back for nothing; go straight to the rebuild. The flag
-     * marking below still runs (one byte per partition). */
     if (converted_already_decrypted) {
         sink.emit("already decrypted: skipping NCCH region pass");
     } else {
@@ -1313,9 +1147,6 @@ jint decrypt_cia_impl(
         NcchRegions reg;
         NcchRegionsResult regions = read_ncch_regions(p, reg);
         if (regions == NcchRegionsResult::NotNcch) {
-            /* A manual/data content carries no NCCH header: it
-             * passes through the region pass unmodified (the
-             * marking stage below passes it the same way). */
             sink.emitf("partition slot=%d is not an NCCH; leaving it as extracted", p.slot);
             continue;
         }
