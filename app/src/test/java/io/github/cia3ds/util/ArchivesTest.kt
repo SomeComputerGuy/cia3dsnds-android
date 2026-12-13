@@ -448,6 +448,59 @@ class ArchivesTest {
     }
 
     @Test
+    fun realZipScanCarriesInstalledFolderPaths() {
+        val dump = zipBytesOf(
+            "Dump/code/app.xml" to byteArrayOf(1),
+            "Dump/content/00000000.app" to byteArrayOf(2),
+            "Dump/meta/meta.xml" to byteArrayOf(3),
+        )
+        val streamed = runBlocking { scanZipEntries(ByteArrayInputStream(dump)) }
+        assertEquals(
+            listOf("Dump/code/app.xml", "Dump/content/00000000.app", "Dump/meta/meta.xml"),
+            streamed.map { it.name },
+        )
+        assertEquals(
+            WiiuArchiveTitle.Installed("Dump"),
+            wiiuArchiveTitle(streamed.map { it.name }),
+        )
+        assertEquals(
+            listOf("Dump/code/app.xml", "Dump/content/00000000.app", "Dump/meta/meta.xml"),
+            scanSeekable(dump).map { it.name },
+        )
+        val mirrored = zipBytesOf(
+            "Dump/code/app.xml" to byteArrayOf(1),
+            "Dump/content/00000000.app" to byteArrayOf(2),
+            "Dump/meta/meta.xml" to byteArrayOf(3),
+            "__MACOSX/Dump/code/app.xml" to byteArrayOf(4),
+            "__MACOSX/Dump/content/00000000.app" to byteArrayOf(5),
+            "__MACOSX/Dump/meta/meta.xml" to byteArrayOf(6),
+        )
+        val scannedMirrored =
+            runBlocking { scanZipEntries(ByteArrayInputStream(mirrored)) }
+        assertEquals(
+            WiiuArchiveTitle.Installed("Dump"),
+            wiiuArchiveTitle(scannedMirrored.map { it.name }),
+        )
+    }
+
+    @Test
+    fun realZipScanCarriesNusTitlePaths() {
+        val nus = zipBytesOf(
+            "Title/title.tmd" to byteArrayOf(1),
+            "Title/00000000.app" to byteArrayOf(2),
+        )
+        val scanned = runBlocking { scanZipEntries(ByteArrayInputStream(nus)) }
+        assertEquals(listOf("Title/title.tmd", "Title/00000000.app"), scanned.map { it.name })
+        assertEquals(WiiuArchiveTitle.Title("Title"), wiiuArchiveTitle(scanned.map { it.name }))
+        assertEquals("title.tmd", wiiuArchiveRelPath("Title/title.tmd", "Title"))
+        assertEquals("00000000.app", wiiuArchiveRelPath("Title/00000000.app", "Title"))
+        assertEquals(
+            listOf("Title/title.tmd", "Title/00000000.app"),
+            scanSeekable(nus).map { it.name },
+        )
+    }
+
+    @Test
     fun encryptedZipRefusesAsEncryptedInsteadOfReadingEmpty() {
         val bytes = requireNotNull(javaClass.getResourceAsStream("/zip/encrypted.zip")) {
             "encrypted zip fixture missing"

@@ -460,7 +460,7 @@ internal suspend fun scanZipEntries(
                         if (entry.method != ZipEntry.STORED && entry.method != ZipEntry.DEFLATED) {
                             throw ZipScanRefusal(ArchiveRefusal.Unsupported)
                         }
-                        val name = sanitizeArchiveEntryName(entry.name, fallbackBase)
+                        val name = sanitizeArchiveEntryPath(entry.name, fallbackBase)
                         var size = 0L
                         var prefix: ByteArray? = null
                         val keepBytes = keepBytesFor(name)
@@ -682,7 +682,7 @@ internal suspend fun scanSeekableZipEntries(
         if (entry.method != ZipEntry.STORED && entry.method != ZipEntry.DEFLATED) {
             throw ZipScanRefusal(ArchiveRefusal.Unsupported)
         }
-        val name = sanitizeArchiveEntryName(entry.name, fallbackBase)
+        val name = sanitizeArchiveEntryPath(entry.name, fallbackBase)
         val index = out.size
         val keepBytes = keepBytesFor(name)
         val prefix = try {
@@ -866,7 +866,7 @@ internal suspend fun extractSeekableZipEntry(
         return SeekableZipExtract.Refused(ArchiveRefusal.Unreadable)
     }
     if (expectedName != null &&
-        sanitizeArchiveEntryName(entry.name, fallbackBase) != expectedName
+        sanitizeArchiveEntryPath(entry.name, fallbackBase) != expectedName
     ) {
         return SeekableZipExtract.Refused(ArchiveRefusal.Unreadable)
     }

@@ -167,6 +167,20 @@ fun sanitizeArchiveEntryName(rawName: String, fallbackBase: String): String {
     return stem.takeUtf8Bytes(255 - extBytes) + ext
 }
 
+fun sanitizeArchiveEntryPath(rawName: String, fallbackBase: String): String {
+    val isDirectory = rawName.endsWith('/') || rawName.endsWith('\\')
+    val segments = rawName.replace('\\', '/')
+        .split('/')
+        .filter { it.isNotBlank() && it != "." && it != ".." }
+        .map { sanitizeArchiveEntryName(it, fallbackBase) }
+    if (segments.isEmpty()) {
+        val fallback = sanitizeArchiveEntryName(rawName, fallbackBase)
+        return if (isDirectory) "$fallback/" else fallback
+    }
+    val path = segments.joinToString("/")
+    return if (isDirectory) "$path/" else path
+}
+
 enum class PickFileKind { Archive, Supported, Unsupported, WiiuImage }
 
 fun classifyPickedName(name: String?): PickFileKind = when {

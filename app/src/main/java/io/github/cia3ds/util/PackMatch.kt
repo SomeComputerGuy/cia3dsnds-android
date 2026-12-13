@@ -318,6 +318,7 @@ fun wiiuWuaIdentityMismatch(
 sealed interface WiiuArchiveTitle {
     data object None : WiiuArchiveTitle
     data class Title(val prefix: String) : WiiuArchiveTitle
+    data class Installed(val prefix: String) : WiiuArchiveTitle
     data object MultiTitle : WiiuArchiveTitle
     data object DuplicateTmd : WiiuArchiveTitle
 }
@@ -326,13 +327,44 @@ fun wiiuArchiveTitle(entryNames: List<String>): WiiuArchiveTitle {
     val tmds = entryNames.filter { name ->
         name.substringAfterLast('/').lowercase(Locale.ROOT) == "title.tmd"
     }
-    if (tmds.isEmpty()) return WiiuArchiveTitle.None
+    if (tmds.isEmpty()) return wiiuInstalledArchiveTitle(entryNames)
     val prefixes = tmds.mapTo(HashSet()) { name ->
         name.substringBeforeLast('/', "").lowercase(Locale.ROOT)
     }
     if (prefixes.size > 1) return WiiuArchiveTitle.MultiTitle
     if (tmds.size > 1) return WiiuArchiveTitle.DuplicateTmd
     return WiiuArchiveTitle.Title(tmds.single().substringBeforeLast('/', ""))
+}
+
+private fun wiiuInstalledArchiveTitle(entryNames: List<String>): WiiuArchiveTitle {
+    val kindsByPrefix = mutableMapOf<String, MutableSet<String>>()
+    val prefixByLower = mutableMapOf<String, String>()
+    for (name in entryNames) {
+        if (name.endsWith("/")) continue
+        val parts = name.split('/')
+        if (parts.first().equals("__MACOSX", ignoreCase = true)) continue
+        for (i in parts.indices) {
+            val seg = parts[i].lowercase(Locale.ROOT)
+            if (seg != "code" && seg != "content" && seg != "meta") continue
+            if (i < parts.size - 1) {
+                val prefix = parts.subList(0, i).joinToString("/")
+                val lower = prefix.lowercase(Locale.ROOT)
+                prefixByLower.putIfAbsent(lower, prefix)
+                kindsByPrefix.getOrPut(lower) { mutableSetOf() } += seg
+            }
+            break
+        }
+    }
+    val complete = kindsByPrefix.filterValues { kinds ->
+        "meta" in kinds && ("code" in kinds || "content" in kinds)
+    }
+    return when {
+        complete.isEmpty() -> WiiuArchiveTitle.None
+        complete.size > 1 -> WiiuArchiveTitle.MultiTitle
+        else -> WiiuArchiveTitle.Installed(
+            prefixByLower.getValue(complete.keys.single()),
+        )
+    }
 }
 
 fun wiiuArchiveRelPath(entryName: String, prefix: String): String? {

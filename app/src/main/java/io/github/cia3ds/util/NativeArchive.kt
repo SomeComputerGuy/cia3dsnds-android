@@ -21,7 +21,7 @@ private fun sanitizedNativeEntryName(nameBytes: ByteArray, archiveName: String?)
     } else {
         String(nameBytes, Charsets.UTF_8)
     }
-    return sanitizeArchiveEntryName(
+    return sanitizeArchiveEntryPath(
         decoded,
         archiveGroupedBaseName(archiveName ?: "archive"),
     )
