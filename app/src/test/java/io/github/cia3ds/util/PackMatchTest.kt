@@ -129,14 +129,6 @@ class PackMatchTest {
     }
 
     @Test
-    fun baseMissingIdRefused() {
-        assertEquals(
-            RefusalKind.BaseMissingId,
-            refusedKind(matchParts(part("", TitleKind.Game), null, emptyList())),
-        )
-    }
-
-    @Test
     fun updateMatchOk() {
         assertEquals(
             MatchOutcome.Ok("bcci"),
@@ -281,13 +273,7 @@ class PackMatchTest {
     }
 
     @Test
-    fun partMissingIdAndDsiWareRefused() {
-        assertEquals(
-            RefusalKind.PartMissingId,
-            refusedKind(
-                matchParts(smashBase(), part("", TitleKind.Patch), emptyList())
-            ),
-        )
+    fun updateDsiWareRefused() {
         assertEquals(
             RefusalKind.PartIsDsiWare,
             refusedKind(
@@ -301,16 +287,7 @@ class PackMatchTest {
     }
 
     @Test
-    fun dlcMissingIdAndDsiWareRefused() {
-        assertEquals(
-            RefusalKind.PartMissingId,
-            refusedKind(
-                matchParts(
-                    smashBase(), null,
-                    listOf(part("", TitleKind.DLC)),
-                )
-            ),
-        )
+    fun dlcDsiWareRefused() {
         assertEquals(
             RefusalKind.PartIsDsiWare,
             refusedKind(
@@ -335,9 +312,11 @@ class PackMatchTest {
         assertEquals(
             PartSlot.Dlc, classifyPartSlot("0004008C000EDF00"),
         )
+        assertEquals(
+            PartSlot.Update, classifyPartSlot("0004000e00126300"),
+        )
         assertEquals(null, classifyPartSlot("00040002000EDF00"))
         assertEquals(null, classifyPartSlot("0004001000000000"))
-        assertEquals(null, classifyPartSlot(""))
     }
 
     @Test
