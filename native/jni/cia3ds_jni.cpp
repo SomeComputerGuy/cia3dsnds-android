@@ -1543,14 +1543,6 @@ jint decrypt_cia_impl(
         if (!build_ncsd && info.kind == CiaKind::DLC) {
             argv.push("-dlc");
         }
-        /* Stock card-info data for a CCI build: without -devcci
-         * makerom seeds its card-seed block from rand() (srand(time(0))),
-         * so the same CIA decrypts to a different .cci every run; the
-         * stock variant (fixed title key, zero nonce) keeps the output
-         * byte-reproducible like every other transform here. */
-        if (build_ncsd) {
-            argv.push("-devcci");
-        }
         for (auto &p : partitions) {
             argv.push("-i");
             if (build_ncsd) {
