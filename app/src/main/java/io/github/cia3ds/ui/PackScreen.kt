@@ -929,9 +929,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         // A refused pick's reason goes to the log
                         // once, here where it happens; the slot error
                         // keeps the state the verdict reads.
+                        // A null outcome is only the catch above:
+                        // the cause is logged there, and a throw
+                        // that escaped the resolve is a file that
+                        // could not be read, never a settled
+                        // unsupported verdict on its bytes.
                         null -> {
                             val msg = appContext.getString(
-                                R.string.pack_refuse_unsupported,
+                                R.string.pack_refuse_unreadable,
                             )
                             refusalErrorSlot(slot).error = msg
                             appendPackLogLine(msg)
@@ -1567,6 +1572,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                             ),
                         )
                     }
+                    return refused(R.string.pack_refuse_unreadable)
                 }
                 return refused(R.string.pack_refuse_unsupported)
             }
