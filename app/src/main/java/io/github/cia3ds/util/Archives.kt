@@ -522,6 +522,7 @@ suspend fun stageWiiuArchiveTitle(
             }
             tmp = file
             withContext(Dispatchers.IO) {
+                dest.parentFile?.mkdirs()
                 if (!file.renameTo(dest)) {
                     file.copyTo(dest, overwrite = true)
                     file.delete()

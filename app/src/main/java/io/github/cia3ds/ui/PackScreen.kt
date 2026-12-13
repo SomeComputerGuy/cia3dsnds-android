@@ -1556,6 +1556,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 "$ARCHIVE_TMP_DIR_NAME/wiiu-${UUID.randomUUID()}",
             ).apply { mkdirs() }
             stagedDir = dir
+            session.trackTempFile(dir)
             fun stagedBytes(fileName: String): ByteArray? {
                 val file = dir.listFiles()?.firstOrNull {
                     it.isFile &&
@@ -1760,7 +1761,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 name,
             )
         } finally {
-            stagedDir?.let { runCatching { it.deleteRecursively() } }
+            stagedDir?.let {
+                runCatching { it.deleteRecursively() }
+                session.untrackTempFile(it)
+            }
             if (!handedOff) session.close()
         }
     }
