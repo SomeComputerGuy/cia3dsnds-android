@@ -884,10 +884,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             // The finally always clears this slot's loading flag
             // for its own job (the Decrypt archive-scan rule): a
             // CancellationException rethrown out of the loop --
-            // this job cancelled, or a native error 13 from
-            // another job's stop surfacing through listBundle as
-            // a cancellation (listBundle converts it without
-            // asking whose stop it was) -- must not strand the
+            // this job cancelled (listBundle's error 13 converts
+            // to one only when its own caller job is cancelled:
+            // its walk polls that job's token, never the global
+            // flag, so another job's stop cannot surface here)
+            // -- must not strand the
             // spinner and the anyLoading gate forever. Guarded
             // by job identity: a newer job for this slot owns
             // the flag now and keeps it.

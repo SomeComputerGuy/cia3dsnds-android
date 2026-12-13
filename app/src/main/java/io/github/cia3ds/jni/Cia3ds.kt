@@ -635,8 +635,14 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 throw t
             } catch (t: Throwable) {
                 Log.e("Cia3ds", "listBundle: cannot open input", t)
-                null
-            } ?: return@withContext null
+                return@withContext null
+            } ?: run {
+                // A provider serving no fd at all (null, no
+                // throw) is the same cannot-open, logged the
+                // same way preview logs its null fd.
+                Log.e("Cia3ds", "listBundle: cannot open input")
+                return@withContext null
+            }
             pfd.use { opened ->
                 // The held fd's own stat decides regular-ness
                 // (Os.fstat + S_ISREG, the inputNeedsStaging

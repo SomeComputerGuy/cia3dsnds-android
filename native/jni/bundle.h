@@ -409,6 +409,13 @@ inline bool bundle_parse_header(const uint8_t raw[512],
  * read in Azahar (mtar_read_header short-reads) and rejects the
  * bundle as corrupt. On any error `listed` is cleared,
  * as Azahar's Fail() clears its list. *fd must be seekable.
+ * A header read that fails outright is the one exception to
+ * the short-read verdicts above: pread_full leaves errno set
+ * on a genuine read failure and 0 on a clean EOF, so an
+ * errno-set failure rejects as BUNDLE_IO_ERROR however far
+ * the walk got -- bytes that could not be got at all settle
+ * nothing about the bundle, and the layers above must not
+ * read a dead provider as a corrupt or not-a-bundle file.
  * `cancelled`, when given, stops the walk with BUNDLE_CANCELLED
  * (listed cleared) whenever it fires: polled at every walk step
  * and inside each header read, which runs poll-sliced over a
@@ -475,13 +482,20 @@ inline int bundle_list_fd(int fd, uint64_t file_size,
              * iteration; an EAGAIN after its ready answer sleeps
              * briefly so a ready-at-once fd cannot busy-spin here
              * (copy_file.h's EAGAIN backoff). A fired token settles
-             * BUNDLE_CANCELLED; any other failure keeps the plain
-             * pread_full failure shape below. */
+             * BUNDLE_CANCELLED; a genuine read failure settles
+             * BUNDLE_IO_ERROR (the contract exception above); a
+             * clean EOF short read keeps the plain pread_full
+             * failure shape below. */
             CopyOptions wait_opts;
             wait_opts.cancelled = cancelled;
             size_t got = 0;
             bool header_cancelled = false;
             bool header_failed = false;
+            /* The failure's own errno word, captured where the
+             * read fails (wait_ready's poll errno, or pread's --
+             * 0 on a clean EOF): anything else can overwrite
+             * errno before the settle below reads it. */
+            int header_errno = 0;
             while (got < sizeof(raw)) {
                 if (cancelled()) {
                     header_cancelled = true;
@@ -493,6 +507,7 @@ inline int bundle_list_fd(int fd, uint64_t file_size,
                                                   CopyPhase::Read)) {
                     header_cancelled = wait_out.cancelled;
                     header_failed = !header_cancelled;
+                    if (header_failed) header_errno = wait_out.error;
                     break;
                 }
                 ssize_t r = pread(fd, raw + got, sizeof(raw) - got,
@@ -505,6 +520,10 @@ inline int bundle_list_fd(int fd, uint64_t file_size,
                 }
                 if (r <= 0) {
                     header_failed = true;
+                    /* A genuine failure's errno; a clean EOF
+                     * (r == 0) reports none, as pread_full's
+                     * short read does. */
+                    header_errno = r < 0 ? errno : 0;
                     break;
                 }
                 got += (size_t)r;
@@ -515,10 +534,21 @@ inline int bundle_list_fd(int fd, uint64_t file_size,
             }
             if (header_failed || got < sizeof(raw)) {
                 listed.clear();
+                if (header_errno != 0) {
+                    return BUNDLE_IO_ERROR;
+                }
                 return first ? BUNDLE_NOT_BUNDLE : BUNDLE_CORRUPT;
             }
         } else if (!pread_full(fd, raw, sizeof(raw), offset)) {
+            /* Errno is pread_full's own failure word (set on a
+             * genuine read failure, cleared on a clean EOF
+             * short read): capture it before anything else
+             * can overwrite it. */
+            const int read_errno = errno;
             listed.clear();
+            if (read_errno != 0) {
+                return BUNDLE_IO_ERROR;
+            }
             return first ? BUNDLE_NOT_BUNDLE : BUNDLE_CORRUPT;
         }
         BundleListEntry entry;
