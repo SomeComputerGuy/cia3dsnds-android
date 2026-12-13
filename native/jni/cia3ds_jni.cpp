@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -247,7 +248,16 @@ bool pread_full_polled(int fd, void *dst, size_t n, uint64_t off,
         }
         ssize_t r = pread(fd, p + got, n - got, (off_t)(off + got));
         if (r < 0 && errno == EINTR) continue;
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            /* A ready-at-once fd (a proxy polls ready while pread
+             * answers EAGAIN) loops straight back to wait_ready,
+             * which returns at once -- sleep briefly so the retry
+             * cannot busy-spin a core under g_process_mutex until
+             * bytes move or the user cancels (the token is still
+             * polled every iteration), as in copy_file.h. */
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
         if (r <= 0) return false;
         got += (size_t)r;
     }
@@ -1532,6 +1542,14 @@ jint decrypt_cia_impl(
         });
         if (!build_ncsd && info.kind == CiaKind::DLC) {
             argv.push("-dlc");
+        }
+        /* Stock card-info data for a CCI build: without -devcci
+         * makerom seeds its card-seed block from rand() (srand(time(0))),
+         * so the same CIA decrypts to a different .cci every run; the
+         * stock variant (fixed title key, zero nonce) keeps the output
+         * byte-reproducible like every other transform here. */
+        if (build_ncsd) {
+            argv.push("-devcci");
         }
         for (auto &p : partitions) {
             argv.push("-i");
