@@ -405,7 +405,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     if (regular) {
         SniffedInput in = sniff_input_fd((int)inFd, 0, cancelled);
         meta = in.meta;
-        info = in.info;
         is_twl = in.is_twl;
         if (int rc = reject_sniff(sink, in.rc, in.info, false); rc != 0) {
             return rc;
