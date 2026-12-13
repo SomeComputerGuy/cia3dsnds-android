@@ -267,4 +267,54 @@ class DecryptUiStateTest {
         assertSame(other, otherSlot.value?.uri)
         assertFalse(otherReleased)
     }
+
+    // --- a failed bundle probe drops its delivery identity-
+    // checked: the slot's own delivery is released and cleared,
+    // a successor in the slot is left alone (the fx-sk10-ui R69
+    // drop the tab effects run on an unsettled probe) ---
+
+    @Test
+    fun dropIncomingIfCurrentReleasesOnlyTheSlotHolder() {
+        val mine = IncomingFile(FakeUri(), releaseGrant = {})
+        var released = false
+        val dropping = IncomingFile(
+            mine.uri, releaseGrant = { released = true },
+        )
+        val slot = mutableStateOf<IncomingFile?>(dropping)
+        assertTrue(dropIncomingIfCurrent(slot, dropping))
+        assertNull(slot.value)
+        assertTrue(released)
+
+        var successorReleased = false
+        val successor = IncomingFile(
+            FakeUri(), releaseGrant = { successorReleased = true },
+        )
+        val held = mutableStateOf<IncomingFile?>(successor)
+        assertFalse(dropIncomingIfCurrent(held, dropping))
+        assertSame(successor, held.value)
+        assertFalse(successorReleased)
+    }
+
+    // --- every multi-pick removal bumps inputChangeGeneration,
+    // including the partial ones that reset nothing: MainActivity's
+    // restored-delivery probe snapshots the counter, and a survivor
+    // must not publish over a selection shrunk while it ran
+    // (fx-sk10-ui R70) ---
+
+    @Test
+    fun partialMultiPickRemovalBumpsTheInputChangeCounter() {
+        val state = DecryptUiState(Application())
+        state.inputMode = InputMode.MultiPick
+        val first = MultiPickEntryInfo(FakeUri(), "a.cia", 1L)
+        val second = MultiPickEntryInfo(FakeUri(), "b.cia", 2L)
+        val third = MultiPickEntryInfo(FakeUri(), "c.cia", 3L)
+        state.multiPickEntries = listOf(first, second, third)
+        val before = state.inputChangeGeneration
+
+        state.removeMultiPickEntry(first)
+
+        assertEquals(2, state.multiPickEntries.size)
+        assertEquals(InputMode.MultiPick, state.inputMode)
+        assertEquals(before + 1, state.inputChangeGeneration)
+    }
 }

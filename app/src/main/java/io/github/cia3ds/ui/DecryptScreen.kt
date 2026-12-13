@@ -504,7 +504,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var inputGeneration by mutableStateOf(0)
     // Bumped on every user input change (every resetForNewInput --
     // a pick installing, a clear -- plus acceptAdditionalUris'
-    // gather entry, whose append never resets): MainActivity's
+    // gather entry, whose append never resets, and every
+    // multi-pick removal, whose partial case never resets
+    // either): MainActivity's
     // restored-delivery probe snapshots it (and the Pack twin's
     // selectionGeneration) before its IO runs and drops its
     // survivors when it moved, so a delivery restored across a
@@ -2358,6 +2360,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     }
 
     private fun afterMultiPickRemoval() {
+        // Every removal changes the input selection, including
+        // the partial ones the else branch below leaves otherwise
+        // untouched (no reset): bump the counter MainActivity's
+        // restored-delivery probe snapshots, so a survivor cannot
+        // publish over the shrunk selection. The reset branches
+        // bump again through resetForNewInput; the probe only
+        // compares for change.
+        inputChangeGeneration++
         when {
             multiPickEntries.isEmpty() && multiPickSkipped.isEmpty() -> {
                 resetForNewInput()

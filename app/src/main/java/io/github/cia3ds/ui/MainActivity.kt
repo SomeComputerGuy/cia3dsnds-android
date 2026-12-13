@@ -659,7 +659,7 @@ class MainActivity : ComponentActivity() {
     // installed (or resurrect a file a Clear just took away).
     // Both tabs' input counters are snapshotted here, before
     // the probe (DecryptUiState.inputChangeGeneration, bumped
-    // on every reset and append entry; PackUiState's
+    // on every reset, append entry and multi-pick removal; PackUiState's
     // selectionGeneration, bumped on every selection change;
     // a pick still gathering at publish reads in the accepting
     // / loading flags, whose install has not bumped its counter
