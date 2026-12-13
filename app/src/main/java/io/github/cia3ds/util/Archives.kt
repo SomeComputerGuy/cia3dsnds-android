@@ -34,191 +34,37 @@ import java.util.UUID
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 
-// The one archive abstraction: every picked archive is scanned,
-// settled and extracted through here, so the UI, batch prep and
-// the service all read the same entries and refusals whichever
-// reader served them. ZipArchive and NativeArchive are the two
-// readers behind it; nothing here knows which one served an entry
-// beyond the head-bytes choice in detectArchiveKind.
-
-// Leading bytes of a .cia entry kept during the pick-time scan for
-// the DSiWare test: the CIA header, cert chain and ticket plus the
-// TMD title id (tmd_off + sig size + 0x0C, title id 8 bytes --
-// native sniff_cia_twl_prefix) fit well inside this for ordinary
-// cert chains, which are a few KiB; a prefix that does not settle it
-// falls back to the full sniff of the extracted entry. The prefix is
-// dropped once the entry's verdict settles (see scanSettledArchive);
-// only an unsettled entry keeps its bytes for a later re-check.
 const val CIA_PREFIX_BYTES = 16 * 1024
 
-// Leading bytes of a plain-ROM (.nds/.dsi/.srl) entry kept for the
-// header-only ROM test: the logo CRC and unitcode the sniff checks
-// first live inside the first 0x160 bytes (native nds_core.h).
 const val NDS_HEADER_PREFIX_BYTES = 0x160
 
-// The banner block a per-entry tile reads (native nds_core.cpp
-// sniff_banner: icon needs 0x240, title 0x440 at the header's banner
-// offset): the window a scan captures for a plain-ROM entry beyond
-// its retained header prefix.
 const val NDS_BANNER_BYTES = 0x440
 
-// The furthest banner end (offset + NDS_BANNER_BYTES) a tile capture
-// reads to: real dumps end within ~3.1 MiB (measured on the project
-// dumps), so 16 MiB bounds a pathological offset's read-ahead while
-// never refusing an ordinary ROM. Past it the entry keeps a
-// header-only tile.
-const val MAX_TILE_BANNER_END_BYTES = 16 * 1024 * 1024
-
-// Aggregate decompressed bytes one scan reads for tile captures
-// beyond what the scan itself reads (a seekable entry re-read to its
-// banner end, a native scan's read-ahead to its window end): ~20
-// ordinary ROMs' worth (the dumps' banner ends sum ~7.8 MiB for
-// four), and well under a second of local decompression. Captures
-// during a pass the scan already makes (streaming read-through,
-// solid skip) charge nothing here -- they read no extra bytes.
 const val MAX_TILE_EXTRA_BYTES = 64L * 1024 * 1024
 
-// Case-B (proxy fd) capture time budgets, from the measured cost of
-// reaching a banner end over 64 KiB round trips (23-48 trips/entry
-// on the dumps): a first prefix read past the limit is one round
-// trip that slow, so every capture would cost seconds per entry and
-// all are refused; cumulative measured capture time past the total
-// refuses the rest.
 const val TILE_FIRST_READ_LIMIT_MS = 50L
 const val TILE_PROXY_TIME_BUDGET_MS = 1000L
 
-// The most entries one archive scan indexes, whichever reader serves
-// it: past this the whole archive refuses TooManyEntries instead of
-// materialising an unbounded index from an untrusted file. Both
-// readers count every entry against it -- directories included,
-// as the native core counts every header -- and the native reader
-// receives this value on every call (ArchiveNative.nativeScan /
-// nativeExtract), so both readers refuse hostile indexes the
-// same way from this one constant.
 const val MAX_ARCHIVE_ENTRIES = 10000
 
-// The most uncompressed bytes one archive entry may hold, whichever
-// reader serves it: past this the whole archive refuses
-// EntryTooLarge. The zip reader enforces it here -- declared size
-// in the seekable scan, counted size in the streaming scan, and
-// the same bound again at extraction -- and the native reader
-// receives this value on every call, so both readers refuse a
-// bomb entry the same way.
 const val MAX_ARCHIVE_ENTRY_BYTES = 16L * 1024 * 1024 * 1024
 
-// The most decompressed bytes one archive scan may inflate across
-// every entry it reads through, whichever reader serves it: the
-// per-entry cap above bounds one entry, but a small highly
-// compressed archive of 10,000 entries could otherwise burn
-// unbounded pick-time CPU inflating entry after entry just to
-// count sizes (Stop is the only brake on a scan the user already
-// abandoned). The budget matches the per-entry cap -- one scan
-// inflates at most as much as one maximum entry -- and refuses
-// the whole archive EntryTooLarge past it, the same refusal a
-// single over-cap entry gets. Only the reads a scan actually
-// inflates count against it: the streaming zip scan reads every
-// entry through, and the native scan reads through each entry it
-// counts or keeps a prefix (or a transient head) of -- and
-// charges the declared remainder of a sized entry whose
-// next-header advance must inflate through it on a stacked
-// filter, a non-seekable source, or in the 7zip/RAR5 format
-// readers (whose skips decode inside the reader -- see
-// archive_core's remainder_must_be_inflated), where libarchive
-// cannot seek past it; a seekable zip scan inflates only
-// retained prefixes, whose reads the retained-prefix budget
-// already bounds in aggregate, and extraction is a job-time read
-// under the per-entry cap, not a pick-time scan. The native
-// reader receives this value on every scan (ArchiveNative.nativeScan).
 const val MAX_ARCHIVE_TOTAL_BYTES = 16L * 1024 * 1024 * 1024
 
-// Aggregate budget for the prefix bytes one scan retains across all
-// entries (each entry's own keeping is keepBytesFor's): an entry
-// keeps its prefix only when the full ask fits what remains of the
-// budget (no partial prefixes), so past that, later entries are
-// kept without a prefix and their verdict settles from the
-// extracted entry instead -- or from the transient head the
-// sequential scans classify in their one pass (see
-// classifyArchiveEntryHead), which retains nothing. Without it, 10,000 .cia-named entries
-// would hold ~160 MiB of prefixes at pick time.
 const val MAX_RETAINED_PREFIX_BYTES = 4 * 1024 * 1024
 
-// Aggregate budget for the entry-name bytes one native scan retains
-// across all entries, the name twin of MAX_RETAINED_PREFIX_BYTES:
-// the native core keeps its two budgets as independent counters
-// (archive_core.h), each capped at its own limit, so past this a
-// scan's later entries keep only the leaf capped at 255 bytes in
-// this file's sanitiser form (stem plus extension -- the form
-// sanitizeArchiveEntryName caps the extracted name to, so the
-// scanned and extracted names agree) instead of the whole name.
-// Passed on every native scan
-// (ArchiveNative.nativeScan) like the prefix budget.
 const val MAX_RETAINED_NAME_BYTES = 4 * 1024 * 1024
 
-// The cache directory every archive temp lives in: extracted-entry
-// temps (one at a time per service item, deleted by their owner)
-// and the staged copy a pipe-backed archive is scanned/extracted
-// from (held by the one StagedArchiveSession a pick owns from its scan
-// through batch prep and into its service job, deleted when the
-// pick is replaced/cleared or the job ends). The session likewise
-// holds each uri's one open seekable zip (ZipArchive's reader) for
-// the same span, so a scan's central-directory parse serves every
-// extract of the pick instead of one parse per entry.
 const val ARCHIVE_TMP_DIR_NAME = "cia3ds-archive-tmp"
 
-// The same cache dir under its pre-archive name: when the zip-only
-// reader's temps joined the other archive formats the dir was
-// renamed, and older versions' orphaned temps stayed behind in the
-// old one, outside every sweep of the new one. A sweep takes this
-// dir too (its contents, then the dir itself).
 const val LEGACY_ARCHIVE_TMP_DIR_NAME = "cia3ds-zip-tmp"
 
-// One entry's display tile, built at settle from the bytes the scan
-// retained (see buildArchiveEntryTile): an NDS tile's info is
-// display-only when it came from the retained header/banner bytes
-// (its area fields are unknown -- the verdict's carried info, from
-// the full sniff, is the one process decisions read), marked by a
-// blank banner title and no icon when only the header was captured.
-// A 3DS tile carries the prefix preview's title fields and no icon
-// (the SMDH is not in a retained prefix). Placeholder is the
-// file-list tile (name + suffix family) for an entry whose bytes no
-// capture read; the UI replaces it when a later sniff settles the
-// entry with real info.
 sealed interface ArchiveEntryTile {
     data class Nds(val info: NdsInfo) : ArchiveEntryTile
     data class ThreeDs(val preview: GamePreview) : ArchiveEntryTile
     data object Placeholder : ArchiveEntryTile
 }
 
-// One non-directory archive entry from a pick-time scan: its name,
-// its uncompressed size in bytes (from the reader's header where it
-// has one, counted while reading where it has not, so entries
-// without a header size still report their true size when counted),
-// its index among the archive's non-directory entries in scan
-// order -- the identity extraction uses, so entries with duplicate
-// names stay distinct and entries the UI filters out keep the index
-// extraction counts to -- and, for .cia entries CIA_PREFIX_BYTES of
-// leading bytes, for plain-ROM entries NDS_HEADER_PREFIX_BYTES,
-// otherwise null; banner is the NDS banner window a scan captured
-// for the tile (see TileCaptureBudget), dropped with the prefix once
-// the tile is built, and tile is that built tile (null on a raw scan).
-// verdict is the classification the pick-time settle
-// stamps on the entry (see scanSettledArchive); the raw scan leaves
-// it Unknown, as does any prefix that settles nothing. The entry
-// keeps the prefix bytes only while the verdict is Unknown, for a
-// later re-settle's prefix test. kind is the reader detectArchiveKind
-// picked for this archive, stamped by the reader that produced the
-// entry, so extraction dispatches on it without re-reading head
-// bytes. settleTried/settleRefused carry that settle's outcome: tried marks
-// that a settle already ran for this entry, and refused is the
-// settling extraction's refusal when it refused, so batch prep
-// records the outcome the scan already found instead of extracting
-// the entry again to rediscover it. headTried marks a transient
-// head a sequential scan already classified for this entry (see
-// classifyArchiveEntryHead) without settling it: the settle then
-// skips its bounded-head extract, which would re-read the identical
-// head bytes from the archive start, and goes straight to the
-// whole-entry sniff. Both settle markers default to untried: an
-// entry no settle stamped is settled on demand.
 class ArchiveEntryInfo(
     val name: String,
     val size: Long,
@@ -231,19 +77,9 @@ class ArchiveEntryInfo(
     val settleTried: Boolean = false,
     val settleRefused: ArchiveExtract.Refused? = null,
     val headTried: Boolean = false,
-    // The zip entry's own unsanitised name, where the reader has
-    // one: the extract identity guard compares the entry it picks
-    // against this (carried on the entry, and recorded into the
-    // session at scan time as the same-session fallback, see
-    // StagedArchiveSession.recordZipEntryRawNames), so a same-leaf
-    // entry under another directory cannot pass under the scanned
-    // name when the extract's order and the scan's disagree.
     val rawName: String? = null,
 )
 
-// Why a whole archive was refused, one plain user message each (see
-// the archive_refused_* strings): the refusal replaces any partial
-// entry list, so the tile shows the reason instead of guessing.
 enum class ArchiveRefusal {
     Encrypted,
     MultiVolume,
@@ -256,15 +92,6 @@ enum class ArchiveRefusal {
     NotEnoughSpace,
 }
 
-// One archive scan's outcome: the entries (with the staged-archive
-// bytes a pipe staging copy occupied during this scan, 0 when none
-// did -- the cache-side space charge for a batch item built from
-// these entries), or the one refusal that stopped the scan. A
-// settled scan also carries the names it dropped as unsupported
-// (see scanSettledArchive) beside any names its reader already
-// skipped (the native scan's hardlink/symlink names), so the pick
-// can say what it skipped instead of quietly counting fewer files
-// than the archive holds; a raw reader scan leaves that list empty.
 sealed interface ArchiveScan {
     data class Entries(
         val entries: List<ArchiveEntryInfo>,
@@ -279,16 +106,6 @@ sealed interface ArchiveScan {
     ) : ArchiveScan
 }
 
-// One entry extraction's outcome, the extract twin of ArchiveScan:
-// the temp file (owned by the caller, deleted by it), or the one
-// refusal that stopped the extract -- the same ArchiveRefusal
-// taxonomy the scan reports, so a refusal that only appears at
-// extract time (an oversized dictionary, mid-data corruption)
-// reaches the user with its plain message and, for
-// DictionaryTooLarge, its needed/limit figures. No temp file is
-// left behind on a refusal. Throwing is reserved for the caller's
-// own cancellation, which propagates after the partial temp is
-// deleted.
 sealed interface ArchiveExtract {
     data class Extracted(val file: File) : ArchiveExtract
 
@@ -299,28 +116,14 @@ sealed interface ArchiveExtract {
     ) : ArchiveExtract
 }
 
-// The reader a picked archive goes to: the platform zip reader, or
-// the native libarchive reader for every other supported format.
 enum class ArchiveKind { Zip, Native }
 
-// How many leading bytes of one entry a scan retains: the prefix
-// its verdict can settle from (see the two constants), 0 for any
-// name the verdict does not read.
 internal fun keepBytesFor(entryName: String): Int = when {
-    entryName.isCiaName() -> CIA_PREFIX_BYTES
-    // An NCSD's title id sits in its first 0x200 bytes (the NCSD
-    // header at 0x100), inside the same retained span a CIA's TMD
-    // fields take: kept so its tile can show them. The verdict
-    // classification is unchanged (only .cia names take the TWL
-    // prefix test).
-    entryName.isThreeDsRomName() -> CIA_PREFIX_BYTES
+    entryName.isCiaName() || entryName.isThreeDsRomName() -> CIA_PREFIX_BYTES
     entryName.isNdsRomName() -> NDS_HEADER_PREFIX_BYTES
     else -> 0
 }
 
-// The banner offset in a plain-ROM header prefix (little-endian at
-// 0x68, the field native sniff_banner reads), or null when the
-// prefix is short or carries no banner (offset 0).
 internal fun ndsBannerOffset(headerPrefix: ByteArray): Int? {
     if (headerPrefix.size < NDS_HEADER_PREFIX_BYTES) return null
     val offset = (headerPrefix[0x68].toInt() and 0xFF) or
@@ -330,37 +133,15 @@ internal fun ndsBannerOffset(headerPrefix: ByteArray): Int? {
     return offset.takeIf { it > 0 }
 }
 
-// How a picked archive's fd serves reads, for the tile-capture
-// budgets: a local regular file (random reads are cheap), a proxy
-// fd (StorageManager.openProxyFileDescriptor: a regular-looking fd
-// under an appfuse mount whose every read is a provider round trip),
-// or a pipe (non-seekable: streaming scans and staged copies serve
-// it, never random reads).
-internal enum class PickFdKind { Local, Proxy, Pipe }
+internal enum class PickFdKind { Local, Proxy }
 
-// The kind of an open picked fd, from its /proc/self/fd target: a
-// non-regular target (a pipe) is Pipe; a regular target under an
-// appfuse mount is Proxy; anything else regular is Local. An
-// unreadable target reads Local -- the byte budgets still bound
-// every capture, only the proxy time budget goes ungated.
 internal fun classifyPickFd(pfd: ParcelFileDescriptor): PickFdKind {
     val file = File("/proc/self/fd/${pfd.fd}")
-    if (!file.isFile) return PickFdKind.Pipe
+    if (!file.isFile) return PickFdKind.Local
     val target = runCatching { file.canonicalPath }.getOrNull() ?: return PickFdKind.Local
     return if (target.contains("appfuse")) PickFdKind.Proxy else PickFdKind.Local
 }
 
-// One scan's tile-capture budget: which banner windows may still be
-// captured, under the byte and (proxy only) time caps at the
-// MAX_TILE_* constants. windowFor asks for one entry (its retained
-// header prefix and declared size, -1 when the reader has none) and
-// charges the read-ahead past the prefix unless chargeExtra is
-// false (a capture inside a pass the scan already makes). A refusal
-// is sticky: once any cap trips, no later entry in the scan
-// captures either, so a slow provider costs one bounded look, not
-// one per entry. One budget serves one scan on one thread (the
-// readers' own), so no synchronisation: the native callback is
-// polled from the scan thread that owns the budget.
 internal class TileCaptureBudget(
     val proxy: Boolean,
     private val extraBytesCap: Long = MAX_TILE_EXTRA_BYTES,
@@ -370,27 +151,14 @@ internal class TileCaptureBudget(
     private var captureMs = 0L
     private var refused = false
 
-    // The {offset, length} banner window to capture for one entry,
-    // or null when no capture is allowed (no sane banner offset, a
-    // cap tripped, or already refused).
     fun windowFor(
         headerPrefix: ByteArray,
         entrySize: Long,
         chargeExtra: Boolean = true,
     ): IntArray? {
         if (refused) return null
-        if (proxy && captureMs > timeBudgetMs) {
-            refused = true
-            return null
-        }
         val offset = ndsBannerOffset(headerPrefix) ?: return null
-        // A window starting inside the retained prefix cannot be
-        // collected whole from the chunks after it (the streaming
-        // readers ask only once the prefix is in hand; a banner
-        // never legitimately sits inside the header span).
-        if (offset < headerPrefix.size) return null
         val end = offset.toLong() + NDS_BANNER_BYTES
-        if (end > MAX_TILE_BANNER_END_BYTES) return null
         if (entrySize >= 0 && offset >= entrySize) return null
         if (chargeExtra) {
             val extra = (end - headerPrefix.size).coerceAtLeast(0L)
@@ -403,55 +171,33 @@ internal class TileCaptureBudget(
         return intArrayOf(offset, NDS_BANNER_BYTES)
     }
 
-    // One capture's measured duration (proxy scans only charge
-    // time): past the total budget, the rest of the scan captures
-    // nothing.
     fun noteCaptureTime(ms: Long) {
         if (!proxy) return
         captureMs += ms
         if (captureMs > timeBudgetMs) refused = true
     }
 
-    // Refuse every later capture (the proxy first-read latency gate).
     fun refuseAll() {
         refused = true
     }
-
-    internal fun extraBytes(): Long = extraBytesUsed
 }
 
-// The reader for a picked file, from its first bytes and its name:
-// magic bytes decide (a ".zip" that is really RAR goes native, a
-// ".rar" that is really zip goes to the zip reader), and the name
-// only covers what magic cannot -- it first marks the file an
-// archive candidate, and alone it selects zip by ".zip" suffix,
-// native for everything else (v7 tar and .lzma alone have no
-// reliable magic). A ROM name keeps priority over every magic: a
-// ".nds" is a ROM. Null when neither bytes nor name say archive.
 fun detectArchiveKind(head: ByteArray, name: String?): ArchiveKind? {
     if (name != null && name.isSupportedInputName()) return null
     fun startsWith(vararg bytes: Int, offset: Int = 0): Boolean {
         if (head.size < offset + bytes.size) return false
         return bytes.indices.all { (head[offset + it].toInt() and 0xFF) == bytes[it] }
     }
-    // A spanned/split zip's first segment opens with PK\x07\x08 (the
-    // spanning marker), never a local header: no reader here can
-    // serve a lone first segment, so it picks no reader (null) --
-    // scanArchive refuses it MultiVolume by these bytes whatever
-    // the name, ".zip" included.
     if (startsWith(0x50, 0x4B, 0x07, 0x08)) return null
-    // zip: local-file header, or the empty-archive end record alone.
     if (startsWith(0x50, 0x4B, 0x03, 0x04) || startsWith(0x50, 0x4B, 0x05, 0x06)) {
         return ArchiveKind.Zip
     }
-    // 7z, RAR (4 and 5 share this prefix), gzip, bzip2, xz, zstd.
     if (startsWith(0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C)) return ArchiveKind.Native
     if (startsWith(0x52, 0x61, 0x72, 0x21, 0x1A, 0x07)) return ArchiveKind.Native
     if (startsWith(0x1F, 0x8B)) return ArchiveKind.Native
     if (startsWith(0x42, 0x5A, 0x68)) return ArchiveKind.Native
     if (startsWith(0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00)) return ArchiveKind.Native
     if (startsWith(0x28, 0xB5, 0x2F, 0xFD)) return ArchiveKind.Native
-    // tar: "ustar" at 257 (ustar/pax/GNU; v7 tar has no magic).
     if (startsWith(0x75, 0x73, 0x74, 0x61, 0x72, offset = 257)) return ArchiveKind.Native
     if (name != null && (name.isArchiveName() || name.isMultiVolumeArchiveName())) {
         return if (name.substringAfterLast('/').substringAfterLast('\\')
@@ -465,37 +211,18 @@ fun detectArchiveKind(head: ByteArray, name: String?): ArchiveKind? {
     return null
 }
 
-// Whether these head bytes carry the 7z signature: the one format
-// the native reader cannot serve from a stream (it answers
-// NEEDS_SEEK on a pipe, archive_core.cpp's is7zSignature), so the
-// one format a refused staging copy refuses outright instead of
-// falling back to streaming reads.
 internal fun isSevenZipHead(head: ByteArray): Boolean {
     val signature = byteArrayOf(0x37, 0x7A, 0xBC.toByte(), 0xAF.toByte(), 0x27, 0x1C)
     return head.size >= signature.size &&
         signature.indices.all { head[it] == signature[it] }
 }
 
-// Whether these head bytes open a spanned/split zip (PK\x07\x08, the
-// spanning marker): the first segment of a split zip, which carries
-// no central directory. scanArchive refuses MultiVolume by these
-// bytes whatever the file is named.
 internal fun isSpannedZipHead(head: ByteArray): Boolean {
     val signature = byteArrayOf(0x50, 0x4B, 0x07, 0x08)
     return head.size >= signature.size &&
         signature.indices.all { head[it] == signature[it] }
 }
 
-// Whether a streamable (non-7z) pipe-backed archive may be staged
-// at all: staging one is only an optimisation (it reads in place
-// by stream either way), so it must never cost the job -- a copy
-// that merely fits can leave too little room for the job the
-// archive was picked for, which the space preflight then refuses
-// (it charges the staged bytes) though the job streamed fine
-// unstaged. Stage only with twice the provider-reported size
-// free (the copy plus at least an archive's worth left for the
-// job); no reported size, or free space that cannot be measured,
-// never stages. Written overflow-free (free >= size twice over).
 internal fun streamableArchiveStageHasRoom(
     reportedSize: Long,
     freeBytes: Long?,
@@ -503,14 +230,6 @@ internal fun streamableArchiveStageHasRoom(
     reportedSize > 0 && freeBytes != null &&
         freeBytes >= reportedSize && freeBytes - reportedSize >= reportedSize
 
-// Whether these head bytes carry the archive magic of the family a
-// bare ".rNN" / ".zNN" name claims (see hasBareMultiVolumeSuffix):
-// RAR's "Rar!" signature for ".rNN", a full 4-byte PK signature
-// (local-file header, empty-archive end record or the split-zip
-// PK\x07\x08 marker) for ".zNN" -- a bare 2-byte "PK" is not
-// enough, any PK-prefixed file would pass. A bare volume name alone is
-// ambiguous -- ".z64" is an N64 ROM -- so the scan refuses such a
-// name as multi-volume only when its bytes confirm the family.
 internal fun bareVolumeMagicMatches(head: ByteArray, name: String?): Boolean {
     if (name == null) return false
     fun startsWith(vararg bytes: Int): Boolean {
@@ -535,14 +254,6 @@ internal fun bareVolumeMagicMatches(head: ByteArray, name: String?): Boolean {
     }
 }
 
-// The refusal one native status maps to, or null where the status
-// is not a refusal the caller reports that way: OK (entries ride
-// along) and CANCELLED (the caller's own cancellation, re-thrown
-// as such) stay with the caller. NEEDS_SEEK reads Unreadable, never
-// a retry: the session's sourceFor decision staged every archive
-// the native reader can only serve from seek (or refused it) before
-// the reader ran, so a NEEDS_SEEK here can no longer be retried.
-// An unknown code reads Unreadable, never a guessed success.
 internal fun refusalForArchiveStatus(status: Int): ArchiveRefusal? = when (status) {
     ArchiveStatus.OK, ArchiveStatus.CANCELLED -> null
     ArchiveStatus.NOT_ARCHIVE, ArchiveStatus.UNSUPPORTED -> ArchiveRefusal.Unsupported
@@ -557,16 +268,6 @@ internal fun refusalForArchiveStatus(status: Int): ArchiveRefusal? = when (statu
     else -> ArchiveRefusal.Unreadable
 }
 
-// Whole mebibytes of a byte count, for the dictionary-too-large
-// message's needed/limit figures.
-internal fun archiveMiB(bytes: Long): Long = bytes / (1024L * 1024L)
-
-// The one plain message per archive refusal (see the
-// archive_refused_* strings): the dictionary refusal carries its
-// needed/limit figures in MiB when the reader reported them. A
-// plain (non-composable) mapping so the scan tile, the service's
-// extract failures, batch prep's skipped entries and the
-// single-entry retry all read it the same way.
 fun archiveRefusalText(
     ctx: Context,
     reason: ArchiveRefusal,
@@ -579,8 +280,8 @@ fun archiveRefusalText(
         if (neededBytes > 0 && limitBytes > 0) {
             ctx.getString(
                 R.string.archive_refused_dictionary_too_large,
-                archiveMiB(neededBytes),
-                archiveMiB(limitBytes),
+                neededBytes / (1024L * 1024L),
+                limitBytes / (1024L * 1024L),
             )
         } else {
             ctx.getString(R.string.archive_refused_dictionary_too_large_unknown)
@@ -593,14 +294,9 @@ fun archiveRefusalText(
     ArchiveRefusal.NotEnoughSpace -> ctx.getString(R.string.archive_refused_not_enough_space)
 }
 
-// One entry's extraction temp identity, shared by both readers: a
-// UUID plus the entry's sanitised extension. The raw entry name can
-// exceed the 255-byte filename limit (a long CJK name from a
-// Windows archiver), and the name is only ever shown in logs, never
-// needed at this path. Null-to-empty extension means the bare UUID.
 internal fun archiveEntryTempFile(tmpRoot: File, entryName: String): File {
     val extension = sanitizeArchiveEntryName(entryName, "archive")
-        .substringAfterLast('/').substringAfterLast('.', "")
+        .substringAfterLast('.', "")
         .filter { it.isLetterOrDigit() }.take(10)
     return File(
         tmpRoot,
@@ -608,39 +304,15 @@ internal fun archiveEntryTempFile(tmpRoot: File, entryName: String): File {
     )
 }
 
-// The first bytes of a picked file, for detectArchiveKind: up to
-// maxBytes (512 covers tar's "ustar" at 257) from a fresh stream.
-// Throws IOException when the uri cannot be opened at all;
-// CancellationException propagates.
 internal suspend fun readArchiveHeadBytes(ctx: Context, uri: Uri, maxBytes: Int = 512): ByteArray {
-    // Cancellable open (openInputStreamCancellable): the close-on-
-    // cancel handler readHeadBytes installs covers only the reads,
-    // so a cancel during a blocked provider open would otherwise
-    // land only once the open returned.
     val input = openInputStreamCancellable(ctx, uri)
         ?: throw IOException("could not open archive: $uri")
     return input.use { stream -> readHeadBytes(stream, maxBytes) }
 }
 
-// The same head bytes from a session's staged copy: a local file
-// read, opening no provider uri.
 internal suspend fun readArchiveHeadBytesFromFile(file: File, maxBytes: Int = 512): ByteArray =
     file.inputStream().use { stream -> readHeadBytes(stream, maxBytes) }
 
-// Runs block with stream closed on cancellation: the blocking
-// reads it makes cannot be interrupted by ensureActive() between
-// chunks while a provider stalls, so the close is registered on a
-// bare child Job(parent) -- the child completes promptly when the
-// parent is cancelled, and its completion handler fires then and
-// breaks the blocked read (a handler on the caller's own job would
-// fire only at that job's completion, after the read returns).
-// The reader's IOException from the close is re-checked against
-// the job, so a cancel surfaces as CancellationException, never as
-// a copy/read failure; a normal finish disposes the handler before
-// cancelling the child, so the stream stays the caller's to close.
-// Internal so ZipArchive's streaming and seekable-entry reads wrap
-// their streams the same way instead of polling only between
-// blocking reads.
 internal suspend fun <T> withStreamCloseOnCancel(stream: InputStream, block: suspend () -> T): T {
     val parent = currentCoroutineContext()[Job] ?: return block()
     val closer = Job(parent)
@@ -656,22 +328,6 @@ internal suspend fun <T> withStreamCloseOnCancel(stream: InputStream, block: sus
     }
 }
 
-// Opens uri's stream so a cancellation lands even while the
-// provider's own open is blocked: openInputStream blocks its
-// thread inside the provider with no stream yet for a close to
-// break, so a cancellation can only take effect once the open
-// returns (ensureActive between reads never runs). The open runs
-// on its own detached async (NonCancellable replaces the Job, as
-// SeedFetcher's DNS lookup does: a child Job of this coroutine
-// cannot be abandoned, because the parent cannot complete until
-// it does) and this call awaits it -- a cancel throws
-// CancellationException at the await while the blocked open keeps
-// its thread until the provider answers. An abandoned open closes
-// its stream on arrival (the completion handler below), never
-// handing it to the dead caller; a delivered stream is the
-// caller's to close, exactly as a direct openInputStream, and a
-// provider refusal (null) or an open failure (IOException)
-// passes through unchanged.
 internal suspend fun openInputStreamCancellable(
     ctx: Context,
     uri: Uri,
@@ -693,17 +349,6 @@ internal suspend fun openInputStreamCancellable(
     }
 }
 
-// The descriptor twin of openInputStreamCancellable, for the
-// reads that need an fd rather than a stream (the native scan and
-// extract, the seekable zip open, the space probes): the same
-// detached NonCancellable async + cancellable await + close on
-// arrival, so a cancellation lands while the provider's own
-// openFileDescriptor is still blocked in binder -- a plain open
-// there parks the calling thread past Stop with no stream or fd
-// yet existing for any close handler to break. A delivered
-// descriptor is the caller's to close, exactly as a direct
-// openFileDescriptor; a provider refusal (null) or an open
-// failure (the fd open's own exception) passes through unchanged.
 internal suspend fun openFileDescriptorCancellable(
     ctx: Context,
     uri: Uri,
@@ -726,7 +371,6 @@ internal suspend fun openFileDescriptorCancellable(
     }
 }
 
-// Up to maxBytes from stream, checking cancellation between reads.
 private suspend fun readHeadBytes(stream: InputStream, maxBytes: Int): ByteArray =
     withStreamCloseOnCancel(stream) {
         val buf = ByteArray(maxBytes)
