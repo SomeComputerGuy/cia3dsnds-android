@@ -416,7 +416,7 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
                                               vol.fst.key, zeroIv)) {
                     return kWiiuIo;
                 }
-                const size_t entryIdx = (size_t)((group / 4096) % 16);
+                const size_t entryIdx = (size_t)(group / 4096);
                 if (h3.size() < entryIdx * 20 + 20) {
                     if (env.log) env.log->emitf("content %08x: %s", c.contentId, ".h3 file too short");
                     return kWiiuCorrupt;
