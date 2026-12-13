@@ -1169,9 +1169,15 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     // budget to inflate again. A sizeless entry has no declared
     // size to charge: it charges what remained (the archive
     // total in an unbounded settle, where the charge is never
-    // read). A not-enough-space refusal inflates nothing (the
-    // space precheck refuses before a byte is written) and
-    // charges nothing.
+    // read). The one refusal that charges nothing is a sized
+    // entry's not-enough-space: its space precheck refuses
+    // before a byte is written, so nothing inflated. A sizeless
+    // entry's precheck cannot refuse (no size is known ahead --
+    // see archiveExtractSpaceRefusal), so its not-enough-space
+    // is the readers' mid-write ENOSPC mapping, after inflating
+    // up to the fill: it charges like any other refusal, or
+    // every sizeless entry would fill the volume in turn
+    // against the same remaining budget.
     val wholeRefusalCharge = if (entry.size >= 0) {
         entry.size
     } else {
@@ -1197,7 +1203,9 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
         return SettledArchiveEntry(
             NdsVerdict.Unknown, extracted,
             extractedBytes = extractedBytes +
-                if (extracted.reason == ArchiveRefusal.NotEnoughSpace) {
+                if (extracted.reason == ArchiveRefusal.NotEnoughSpace &&
+                    entry.size >= 0
+                ) {
                     0L
                 } else {
                     wholeRefusalCharge
