@@ -134,11 +134,11 @@ internal fun ndsBannerOffset(headerPrefix: ByteArray): Int? {
     return offset.takeIf { it > 0 }
 }
 
-internal enum class PickFdKind { Local, Proxy, Pipe }
+internal enum class PickFdKind { Local, Proxy }
 
 internal fun classifyPickFd(pfd: ParcelFileDescriptor): PickFdKind {
     val file = File("/proc/self/fd/${pfd.fd}")
-    if (!file.isFile) return PickFdKind.Pipe
+    if (!file.isFile) return PickFdKind.Local
     val target = runCatching { file.canonicalPath }.getOrNull() ?: return PickFdKind.Local
     return if (target.contains("appfuse")) PickFdKind.Proxy else PickFdKind.Local
 }
