@@ -1820,7 +1820,6 @@ class DecryptionService : Service() {
         }
         fun failStart(t: Throwable): BatchStart {
             try {
-                if (t is CancellationException) throw t
                 try {
                     settleStartFailed()
                 } catch (s: Throwable) {
