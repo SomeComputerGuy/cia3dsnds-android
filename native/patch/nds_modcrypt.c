@@ -524,9 +524,16 @@ static int binary_digest_matches(int fd, const uint8_t *header,
  * Cartridge Header": usually min(4000h,ARM9iSize+Fh AND not Fh)), so
  * a retail area can end up to 15 bytes past its binary, inside the
  * block the binary's last bytes already vouched for. That padding
- * counts as covered when the area size is a multiple of 16 and the
- * covered prefix reaches into the final block; a whole extra block
- * (16 or more uncovered bytes) or an interior gap still fails. */
+ * counts as covered only under that exact correspondence: the
+ * matched binary that ends at the covered prefix must start at the
+ * area offset and its size rounded up to a multiple of 16 must
+ * equal the area size. Checking only the tail length would credit
+ * up to 15 in-area bytes past a binary that merely ends near the
+ * area end -- one starting before the area, or a second binary
+ * extending the union -- none of which is the retail padding the
+ * correspondence describes, so those settle UNKNOWN. A whole extra
+ * block (16 or more uncovered bytes) or an interior gap still
+ * fails. */
 static int area_spanned(int use_stored, const struct NdsModcryptArea *area,
                         const uint32_t region_offs[2],
                         const uint32_t region_sizes[2],
@@ -534,23 +541,39 @@ static int area_spanned(int use_stored, const struct NdsModcryptArea *area,
                         const int bin_decrypted[2]) {
     uint64_t end = (uint64_t)area->offset + area->size;
     uint64_t covered = area->offset;
+    int covered_by = -1;
     for (int iter = 0; iter < 2; iter++) {
         uint64_t best = covered;
+        int best_by = covered_by;
         for (int i = 0; i < 2; i++) {
             if (use_stored ? !bin_stored[i] : !bin_decrypted[i]) continue;
             uint64_t begin = region_offs[i];
             uint64_t bin_end = begin + region_sizes[i];
-            if (begin <= covered && bin_end > best) best = bin_end;
+            if (begin <= covered && bin_end > best) {
+                best = bin_end;
+                best_by = i;
+            }
         }
         if (best == covered) break;
         covered = best;
+        covered_by = best_by;
     }
     if (covered >= end) return 1;
     /* end - covered < 16 means the covered prefix reaches into the
      * area's final 16-byte block (and, area->size being a nonzero
      * multiple of 16 here, at least one byte of that block is
-     * covered): the uncovered tail is that block's padding only. */
-    return area->size % 16 == 0 && end - covered < 16;
+     * covered): the uncovered tail can only be that block's padding
+     * when the binary ending at covered is the area's own binary --
+     * it starts at the area offset and the area size is its size
+     * rounded up to a multiple of 16. Anything else leaves the tail
+     * unverified and reports UNKNOWN. */
+    if (area->size % 16 != 0 || end - covered >= 16 || covered_by < 0) {
+        return 0;
+    }
+    uint64_t rounded =
+        ((uint64_t)region_sizes[covered_by] + 15) & ~(uint64_t)15;
+    return region_offs[covered_by] == area->offset &&
+           rounded == area->size;
 }
 
 int nds_modcrypt_detect_state(int fd, const uint8_t *header,
