@@ -481,6 +481,48 @@ class DecryptionService : Service() {
             stillStopping()
             return BatchStart.Busy
         }
+        // The wake lock taken so far in this start's prologue
+        // (assigned once acquired, below), released by failStart
+        // when the prologue fails before the completion handler
+        // owns it.
+        var lock: PowerManager.WakeLock? = null
+        // Settles a start that failed before its job's completion
+        // handler was installed (past that point the handler owns
+        // the token and the settle): publishes the failed Done
+        // like the startForeground refusal below, and releases
+        // the wake lock taken so far and the process-wide token
+        // in a finally, so no prologue failure between the claim
+        // and the handler (a null PowerManager, a throwing
+        // settle, a refused launch) can leak the token and refuse
+        // every later start Busy until process death. A settle
+        // that itself throws is logged and still releases; a
+        // CancellationException rethrows after the release.
+        fun failStart(t: Throwable): BatchStart {
+            try {
+                if (t is CancellationException) throw t
+                val msg = getString(R.string.error_service_start_failed)
+                val failedResults = items.map {
+                    BatchResult(it.displayName, DecryptResult.Failure(msg))
+                }
+                val batchLog = BatchLog(SessionInfo.header())
+                try {
+                    settleDone(
+                        batchLog, failedResults,
+                        writeLogFile = false, notify = false,
+                    )
+                } catch (s: Throwable) {
+                    if (s is CancellationException) throw s
+                    android.util.Log.e(TAG, "settling a failed start failed", s)
+                }
+                return BatchStart.StartFailed
+            } finally {
+                lock?.let { held ->
+                    runCatching { if (held.isHeld) held.release() }
+                    if (wakeLock === held) wakeLock = null
+                }
+                releaseActiveJob(activeJob)
+            }
+        }
         try {
             startForegroundCompat(items.size, 0, 0)
         } catch (e: Exception) {
@@ -498,7 +540,14 @@ class DecryptionService : Service() {
             val msg = getString(R.string.error_service_start_failed)
             val failedResults = items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) }
             val batchLog = BatchLog(SessionInfo.header())
-            settleDone(batchLog, failedResults, writeLogFile = false, notify = false)
+            try {
+                settleDone(batchLog, failedResults, writeLogFile = false, notify = false)
+            } catch (t: Throwable) {
+                // failStart releases the token (settling again)
+                // where a throwing settleDone would leak it: the
+                // release line below never runs.
+                return failStart(t)
+            }
             releaseActiveJob(activeJob)
             return BatchStart.StartFailed
         }
@@ -507,33 +556,43 @@ class DecryptionService : Service() {
         // here, not at entry, so a refused start cannot clear the
         // mark -- or overwrite a foreground-time-limit reason --
         // under the job that is still stopping.
-        stopping = false
-        cancelReason = CancelReason.User
-        // Claim the log for this job (see claimJobLog): from here
-        // a previous job's late stop can no longer close this
-        // job's writer, nor its late start truncate this log.
-        batchLogToken = claimJobLog()
-        // Hold the CPU for the job: a foreground service alone does
-        // not stop the device suspending with the screen off, which
-        // would freeze a long batch mid-item. Released when the job
-        // completes (or in onDestroy).
-        val lock = getSystemService(PowerManager::class.java)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:batch")
-        lock.setReferenceCounted(false)
-        lock.acquire(WAKE_LOCK_TIMEOUT_MS)
-        wakeLock = lock
-        _state.value = BatchState.Running(
-            0, items.size, "",
-            requestedFormat = format,
-            requestedNdsFormat = ndsFormat,
-            isBatch = isBatch,
-        )
         // Items whose result has landed, counted outside the job
         // body so the completion backstop below can tell (for a
         // job cancelled before its body ever ran) how many leading
         // outputs are already settled and take back only the rest.
         val completedCount = AtomicInteger(0)
-        val job = scope.launch(start = CoroutineStart.LAZY) {
+        try {
+            stopping = false
+            cancelReason = CancelReason.User
+            // Claim the log for this job (see claimJobLog): from here
+            // a previous job's late stop can no longer close this
+            // job's writer, nor its late start truncate this log.
+            batchLogToken = claimJobLog()
+            // Hold the CPU for the job: a foreground service alone does
+            // not stop the device suspending with the screen off, which
+            // would freeze a long batch mid-item. Released when the job
+            // completes (or in onDestroy).
+            val newLock = getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:batch")
+            newLock.setReferenceCounted(false)
+            newLock.acquire(WAKE_LOCK_TIMEOUT_MS)
+            wakeLock = newLock
+            lock = newLock
+            _state.value = BatchState.Running(
+                0, items.size, "",
+                requestedFormat = format,
+                requestedNdsFormat = ndsFormat,
+                isBatch = isBatch,
+            )
+        } catch (t: Throwable) {
+            android.util.Log.e(TAG, "job start failed", t)
+            return failStart(t)
+        }
+        // Taken (the catch above returned otherwise): the
+        // completion handler below releases this job's own lock.
+        val heldLock = lock!!
+        val job = try {
+            scope.launch(start = CoroutineStart.LAZY) {
             val thisJob = coroutineContext[Job]!!
             // The job's staged archive session: the pick's own
             // session when its archive items carry one (the stage
@@ -1624,12 +1683,16 @@ class DecryptionService : Service() {
                 }
             }
         }
+        } catch (t: Throwable) {
+            android.util.Log.e(TAG, "job start failed", t)
+            return failStart(t)
+        }
         batchJob = job
         job.invokeOnCompletion {
             // Release this job's own lock only: a new job may
             // already have taken the field.
-            runCatching { if (lock.isHeld) lock.release() }
-            if (wakeLock === lock) wakeLock = null
+            runCatching { if (heldLock.isHeld) heldLock.release() }
+            if (wakeLock === heldLock) wakeLock = null
             // Backstop terminal cleanup for the paths that never
             // reach the job body's finally: a LAZY job cancelled
             // before the dispatcher ran its body (the body, and
@@ -1742,7 +1805,17 @@ class DecryptionService : Service() {
         }
         // LAZY above: the field and handler are in place before the
         // body can run or complete.
-        job.start()
+        try {
+            job.start()
+        } catch (t: Throwable) {
+            // The handler above owns the token and the settle from
+            // here: cancelling the never-started job completes it,
+            // so the handler runs its backstop (which publishes
+            // Cancelled and takes back the outputs) instead of the
+            // token leaking on a job nobody will ever start.
+            job.cancel()
+            android.util.Log.e(TAG, "job start failed", t)
+        }
         return BatchStart.Started
     }
 
@@ -1765,10 +1838,14 @@ class DecryptionService : Service() {
             stillStopping()
             return BatchStart.Busy
         }
-        try {
-            startForegroundCompat(1, 0, 0, 0, packRunningTitle(request.mode))
-        } catch (e: Exception) {
-            android.util.Log.e(TAG, "startForeground failed", e)
+        // The wake lock taken so far in this start's prologue
+        // (assigned once acquired, below), released by failStart
+        // when the prologue fails before the completion handler
+        // owns it. The startBatch twin's terms.
+        var lock: PowerManager.WakeLock? = null
+        // The StartFailed settle (the failed Done publish), shared
+        // by the startForeground refusal below and failStart.
+        fun settleStartFailed() {
             val msg = getString(R.string.error_service_start_failed)
             val failure = DecryptResult.Failure(msg)
             val header = SessionInfo.header()
@@ -1782,6 +1859,46 @@ class DecryptionService : Service() {
             _batchLog.value = batchLog
             _packState.value = PackState.Done(failure, request.mode, request.displayName)
             stopSelfIfOwner()
+        }
+        // Settles a start that failed before its job's completion
+        // handler was installed (past that point the handler owns
+        // the token and the settle), on startBatch's terms: the
+        // failed Done above, and the wake lock taken so far and
+        // the process-wide token released in a finally, so no
+        // prologue failure between the claim and the handler can
+        // leak the token. A settle that itself throws is logged
+        // and still releases; a CancellationException rethrows
+        // after the release.
+        fun failStart(t: Throwable): BatchStart {
+            try {
+                if (t is CancellationException) throw t
+                try {
+                    settleStartFailed()
+                } catch (s: Throwable) {
+                    if (s is CancellationException) throw s
+                    android.util.Log.e(TAG, "settling a failed start failed", s)
+                }
+                return BatchStart.StartFailed
+            } finally {
+                lock?.let { held ->
+                    runCatching { if (held.isHeld) held.release() }
+                    if (wakeLock === held) wakeLock = null
+                }
+                releaseActiveJob(activeJob)
+            }
+        }
+        try {
+            startForegroundCompat(1, 0, 0, 0, packRunningTitle(request.mode))
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "startForeground failed", e)
+            try {
+                settleStartFailed()
+            } catch (t: Throwable) {
+                // failStart releases the token (settling again)
+                // where a throwing settle would leak it: the
+                // release line below never runs.
+                return failStart(t)
+            }
             releaseActiveJob(activeJob)
             return BatchStart.StartFailed
         }
@@ -1789,20 +1906,34 @@ class DecryptionService : Service() {
         // clear the previous job's stopping mark and cancel reason
         // here, on the same terms as startBatch, so a refused
         // start cannot clear either under the job still stopping.
-        stopping = false
-        cancelReason = CancelReason.User
-        val lock = acquireWakeLock("pack")
-        // Claim the log for this job (see claimJobLog), on the same
-        // terms as startBatch.
-        val packLogToken = claimJobLog()
-        _packState.value = PackState.Running(0, "", request.mode)
-        val job = scope.launch(start = CoroutineStart.LAZY) {
-            runPackJob(request, coroutineContext[Job]!!, packLogToken)
+        val packLogToken: Any
+        try {
+            stopping = false
+            cancelReason = CancelReason.User
+            lock = acquireWakeLock("pack")
+            // Claim the log for this job (see claimJobLog), on the same
+            // terms as startBatch.
+            packLogToken = claimJobLog()
+            _packState.value = PackState.Running(0, "", request.mode)
+        } catch (t: Throwable) {
+            android.util.Log.e(TAG, "job start failed", t)
+            return failStart(t)
+        }
+        // Taken (the catch above returned otherwise): the
+        // completion handler below releases this job's own lock.
+        val heldLock = lock!!
+        val job = try {
+            scope.launch(start = CoroutineStart.LAZY) {
+                runPackJob(request, coroutineContext[Job]!!, packLogToken)
+            }
+        } catch (t: Throwable) {
+            android.util.Log.e(TAG, "job start failed", t)
+            return failStart(t)
         }
         packJob = job
         job.invokeOnCompletion {
-            runCatching { if (lock.isHeld) lock.release() }
-            if (wakeLock === lock) wakeLock = null
+            runCatching { if (heldLock.isHeld) heldLock.release() }
+            if (wakeLock === heldLock) wakeLock = null
             // Backstop for a LAZY job cancelled before its body
             // ran (the body's own settle never runs): a state
             // still Running is this job's alone to settle. The
@@ -1867,7 +1998,16 @@ class DecryptionService : Service() {
                 releaseActiveJob(activeJob)
             }
         }
-        job.start()
+        try {
+            job.start()
+        } catch (t: Throwable) {
+            // The handler above owns the token and the settle from
+            // here: cancelling the never-started job completes it,
+            // so the handler runs its backstop instead of the
+            // token leaking (startBatch's terms).
+            job.cancel()
+            android.util.Log.e(TAG, "job start failed", t)
+        }
         return BatchStart.Started
     }
 
