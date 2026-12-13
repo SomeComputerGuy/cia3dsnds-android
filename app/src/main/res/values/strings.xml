@@ -302,6 +302,7 @@
     <string name="pack_error_position_output">Could not position the bundle output.</string>
     <string name="pack_error_read_position">Could not read the bundle output position.</string>
     <string name="pack_error_truncate_output">Could not truncate the bundle output.</string>
+    <string name="pack_error_close_output">Could not close the bundle output file.</string>
     <plurals name="pack_unpack_cancelled_kept">
         <item quantity="one">Cancelled — %1$d finished file kept</item>
         <item quantity="other">Cancelled — %1$d finished files kept</item>
