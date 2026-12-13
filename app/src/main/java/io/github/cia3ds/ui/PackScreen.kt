@@ -1632,8 +1632,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // NDS entry renamed .cia/.cci in-archive (the
                 // only way NDS reaches this branch) is refused
                 // from the head's own sniff, and a head temp
-                // short of the cap IS the whole entry, whose
-                // preview verdict (null, just taken) already
+                // short of the cap -- or a known-size entry
+                // within it, whose temp IS the whole entry even
+                // at exactly the cap -- already carries the
+                // preview verdict (null, just taken), which
                 // reads unsupported. Re-extracting either whole
                 // would only repeat both answers at full size.
                 // Only a truncated head settling neither falls
@@ -1646,7 +1648,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 if (headNds is NdsSniffResult.Nds) {
                     return refused(R.string.pack_refuse_nds)
                 }
-                if (headTmp.length() < PACK_ARCHIVE_HEAD_BYTES) {
+                if (headTmp.length() < PACK_ARCHIVE_HEAD_BYTES ||
+                    (entry.size >= 0 && entry.size <= PACK_ARCHIVE_HEAD_BYTES)
+                ) {
                     return refused(R.string.pack_refuse_unsupported)
                 }
                 val wholeResult = runCatchingCancellable {
