@@ -1464,10 +1464,6 @@ internal sealed interface ArchiveSource {
 
 // Every StagedArchiveSession not yet closed, held weakly so a
 // session its owner dropped without closing stops sparing its
-// stage at the next sweep instead of forever: a sweep
-// (sweepArchiveTmpDir) spares every live session's staged copies,
-// whichever tab or job owns the session, while close()
-// unregisters here and deletes its own copies.
 private object LiveStagedArchiveSessions {
     private val sessions: MutableSet<StagedArchiveSession> =
         Collections.newSetFromMap(WeakHashMap<StagedArchiveSession, Boolean>())
@@ -1480,171 +1476,40 @@ private object LiveStagedArchiveSessions {
         synchronized(sessions) { sessions.remove(session) }
     }
 
-    fun stagedFiles(): Set<File> = synchronized(sessions) {
-        sessions.flatMap { it.stagedFiles() }.toSet()
-    }
-
-    // Every file a live session must keep a sweep from deleting:
-    // its staged copies plus the entry/head temps it produced
-    // (trackTempFile). Which tab or job owns the session does not
-    // matter -- a sweep on any screen spares all of them.
     fun liveFiles(): Set<File> = synchronized(sessions) {
         sessions.flatMap { it.sparedFiles() }.toSet()
     }
-
-    // Whether any live session spares this file right now, asked
-    // per file by a sweep's recheck: membership against the
-    // sessions' own sets, so the recheck builds nothing (see
-    // StagedArchiveSession.spares).
-    fun spares(file: File): Boolean = synchronized(sessions) {
-        sessions.any { it.spares(file) }
-    }
 }
 
-// The one staged copy a pipe-backed archive needs for one pick:
-// owned by the caller from its scan through batch prep's settle
-// retry and handed into the service job (on the job's archive
-// items), so the archive is copied to cache once per pick, not
-// once per phase. Staging runs once per archive uri
-// (a refusal is memoized with it, so a dozen entries never
-// re-copy or re-refuse the same archive), every scan/extract in
-// the pick reads the same staged file, and close() deletes it
-// when the pick is replaced/cleared or the job ends. close() is
-// idempotent (the pick still holds the reference after its job
-// has closed it, and resets after that must stay harmless).
-//
-// sourceFor is where the per-uri decision is made, once: a
-// regular, seekable fd is read in place; a pipe-backed 7z (the
-// one format only seek can read) is staged once under
-// stageArchiveToCache's full-space cap; a pipe-backed streamable
-// format (zip, tar family, single-stream compressed --
-// everything but the 7z signature) is staged once only with
-// twice its reported size free, so the copy reads its provider
-// once per pick instead of reopening it for every settle and
-// entry without ever consuming the room the job needs (see
-// streamableArchiveStageHasRoom) -- otherwise it reads in place
-// by stream, memoized, exactly as it did before staging
-// existed. A refused stage memoizes with the decision: a
-// streamable format then streams in place, while a 7z keeps the
-// refusal, reported without reopening the pipe to re-peek for
-// NEEDS_SEEK. The head bytes behind that classification are
-// read before staging (headFor, at most 512 per uri) and kept,
-// so later calls classify from the session, not from a fresh
-// provider open.
-//
-// The session is shared between threads by design -- the UI reads
-// stagedBytesFor on the main thread (space preflight), close()
-// runs there (pick reset / scan relaunch) and on the service
-// thread (job end), while stageFor copies on IO coroutines -- so
-// the map is a ConcurrentHashMap and the copy itself runs outside
-// any lock (it can take minutes on a whole archive; holding one
-// across it would block the main-thread reads). Install is
-// putIfAbsent after the copy: the loser of a concurrent stage
-// deletes its duplicate and returns the winner. close() sets the
-// closed flag and snapshots+clears the map under a short lock
-// that only serialises the flag with install/snapshot (never the
-// copy); a stageFor that finishes copying after close() sees the
-// flag, deletes its own copy and refuses instead of resurrecting
-// an entry no map owns. A closed session refuses every later stage
-// as Unreadable without copying again: its pick is over, and the
-// caller reports the same unreadable archive a failed stage does
-// instead of reading a stage file close() already deleted.
 class StagedArchiveSession {
     private val byUri = ConcurrentHashMap<String, ArchiveStaging>()
-
-    // Each staged file's length, recorded once when its stage is
-    // installed (a staged copy never changes size): stagedBytesFor
-    // reads this instead of statting the same file once per item.
-    private val stagedBytesByUri = ConcurrentHashMap<String, Long>()
-
-    // Uris sourceFor probed regular and seekable, read in place for
-    // the rest of this pick/job without probing again.
     private val inPlaceByUri = ConcurrentHashMap.newKeySet<String>()
-
-    // The head bytes (at most 512) first read for each uri, kept so
-    // a memoized refusal classifies its format (7z signature, see
-    // isSevenZipHead) and a scan detects its reader without
-    // reopening the provider.
     private val headByUri = ConcurrentHashMap<String, ByteArray>()
-
-    // Guards only closed + install/snapshot below, held for map
-    // operations alone -- never across a staging copy.
-    private val installLock = Any()
-
-    // The seekable zip readers opened for this pick/job, one per
-    // uri, held open until close() (or eviction when a seekable
-    // scan falls back to streaming, so extracts keep the scan's
-    // streaming order): a batch extraction reuses the one
-    // central-directory parse the scan paid for instead of
-    // re-opening (re-parsing) the directory per entry, and the
-    // held enumeration is the very order the scan indexed, so
-    // scan order and extract order cannot diverge between the
-    // two probes. Sequential scan/extract callers per pick/job,
-    // as every caller here already is.
     private val seekableZipByUri = ConcurrentHashMap<String, SeekableZip>()
-
-    // Uris whose seekable zip could not be opened, or was evicted
-    // when its scan fell back to streaming (see evictSeekableZip):
-    // streaming-only for the rest of this pick/job, so no later
-    // extract re-opens the descriptor to relearn the same verdict
-    // -- or, after an eviction, re-caches the central-directory
-    // reader the fallback exists to keep extracts off (the scan
-    // indexed local-header order; a re-cached reader would extract
-    // in directory order under those indexes).
     private val streamingOnlyByUri = ConcurrentHashMap.newKeySet<String>()
+    private val zipRawEntryNamesByUri = ConcurrentHashMap<String, List<String?>>()
+    private val liveTempFiles = ConcurrentHashMap.newKeySet<File>()
 
-    // Whether this uri is streaming-only (see streamingOnlyByUri):
-    // the seekable opener is not worth re-running for it.
+    init {
+        LiveStagedArchiveSessions.register(this)
+    }
+
     internal fun isStreamingOnly(uri: Uri): Boolean =
         uri.toString() in streamingOnlyByUri
 
-    // Records this uri streaming-only (see streamingOnlyByUri).
     internal fun recordStreamingOnly(uri: Uri) {
         streamingOnlyByUri.add(uri.toString())
     }
 
-    // The held seekable zip for this uri, null when none is open.
     internal fun cachedSeekableZip(uri: Uri): SeekableZip? =
         seekableZipByUri[uri.toString()]
 
-    // Holds zip as this uri's seekable reader and returns the held
-    // one (an already-held winner when another thread installed
-    // first; the loser is closed here). A closed session refuses
-    // the install, closes zip and returns null -- its pick is
-    // over, and the caller falls back as it would with no reader.
-    internal fun cacheSeekableZip(uri: Uri, zip: SeekableZip): SeekableZip? {
-        var refusedClosed = false
-        val installed = synchronized(installLock) {
-            if (closed) {
-                refusedClosed = true
-                null
-            } else {
-                seekableZipByUri.putIfAbsent(uri.toString(), zip) ?: zip
-            }
-        }
-        if (refusedClosed) {
-            runCatching { zip.close() }
-            return null
-        }
-        if (installed !== zip) {
-            runCatching { zip.close() }
-        }
-        return installed
+    internal fun cacheSeekableZip(uri: Uri, zip: SeekableZip): SeekableZip {
+        val existing = seekableZipByUri.putIfAbsent(uri.toString(), zip)
+        if (existing == null) return zip
+        runCatching { zip.close() }
+        return existing
     }
-
-    // The raw (unsanitised) zip entry names this pick's scans
-    // recorded per uri, in scan order (list position is the entry
-    // index both zip scans assign): the extract identity guard
-    // (extractZipEntryToTemp) compares the entry it is about to
-    // copy against the name its scan indexed at that index, so a
-    // fresh seekable extract in directory order under a scan that
-    // indexed local-header order refuses instead of copying a
-    // same-leaf entry's bytes under the scanned one's name. A uri
-    // never scanned through this session records nothing here, and
-    // its extracts then verify against the raw name the caller
-    // carries on the entry instead (extractArchiveEntryToTemp's
-    // entryRawName).
-    private val zipRawEntryNamesByUri = ConcurrentHashMap<String, List<String?>>()
 
     internal fun recordZipEntryRawNames(uri: Uri, entries: List<ArchiveEntryInfo>) {
         zipRawEntryNamesByUri[uri.toString()] = entries.map { it.rawName }
@@ -1653,12 +1518,6 @@ class StagedArchiveSession {
     internal fun zipEntryRawName(uri: Uri, entryIndex: Int): String? =
         zipRawEntryNamesByUri[uri.toString()]?.getOrNull(entryIndex)
 
-    // Drops (and closes) this uri's held seekable zip: the scan
-    // that opened it fell back to the streaming order, so extracts
-    // must stream too instead of indexing the central directory.
-    // The uri is recorded streaming-only with the eviction, so a
-    // later extract consults that record instead of re-opening
-    // (and re-caching) the reader this eviction just dropped.
     internal fun evictSeekableZip(uri: Uri) {
         recordStreamingOnly(uri)
         seekableZipByUri.remove(uri.toString())?.let { held ->
@@ -1666,110 +1525,36 @@ class StagedArchiveSession {
         }
     }
 
-    @Volatile
-    private var closed = false
-
     internal suspend fun stageFor(
         ctx: Context,
         uri: Uri,
         reportedSize: Long,
         freeBytes: Long?,
-    ): ArchiveStaging =
-        stageForKey(uri.toString()) {
-            stageArchiveToCache(ctx, uri, reportedSize, freeBytes, session = this)
-        }
-
-    // stageFor's shape over a bare key and stager, so the
-    // close-vs-late-stage and duplicate-stage races are unit
-    // testable without a Context: one shared outcome per key (a
-    // refusal memoizes with its copy), the copy computed outside
-    // any lock and installed with putIfAbsent (the loser deletes
-    // its duplicate stage), and a closed session refusing a late
-    // stage after deleting the copy it just made.
-    internal suspend fun stageForKey(
-        key: String,
-        stager: suspend () -> ArchiveStaging,
     ): ArchiveStaging {
-        if (closed) return ArchiveStaging.Refused(ArchiveRefusal.Unreadable)
+        val key = uri.toString()
         byUri[key]?.let { return it }
-        val fresh = stager()
-        var winner: ArchiveStaging? = null
-        synchronized(installLock) {
-            if (!closed) {
-                val existing = byUri.putIfAbsent(key, fresh)
-                winner = existing ?: fresh
-                if (existing == null && fresh is ArchiveStaging.Staged) {
-                    stagedBytesByUri[key] = fresh.file.length()
-                }
-            }
+        val fresh = stageArchiveToCache(ctx, uri, reportedSize, freeBytes, session = this)
+        val existing = byUri.putIfAbsent(key, fresh)
+        if (existing == null) {
+            if (fresh is ArchiveStaging.Staged) untrackTempFile(fresh.file)
+            return fresh
         }
-        val installed = winner
-        if (installed == null || closed) {
-            // Closed while the copy ran (or just after we installed
-            // it, before close()'s snapshot): our copy is the
-            // session's to delete no longer -- close() owns any
-            // winner another thread installed; ours is deleted
-            // here, whoever else may also delete it.
-            if (fresh is ArchiveStaging.Staged) {
-                dropTempFile(fresh.file)
-            }
-            return ArchiveStaging.Refused(ArchiveRefusal.Unreadable)
-        }
-        if (installed !== fresh && fresh is ArchiveStaging.Staged) {
-            dropTempFile(fresh.file)
-        }
-        if (installed === fresh && fresh is ArchiveStaging.Staged) {
-            // Installed: stagedFiles() spares the copy from here
-            // on, so its pre-copy tracking is done.
-            untrackTempFile(fresh.file)
-        }
-        return installed
+        if (fresh is ArchiveStaging.Staged) dropTempFile(fresh.file)
+        return existing
     }
 
-    // The staged copy's length for this uri, 0 when this session
-    // holds none for it (never staged, staging refused, or already
-    // closed): the service's cue that the job's stage does not
-    // exist yet and still has to be charged for, and batch prep's
-    // anticipatory charge for a stage the settle retry just made.
-    internal fun stagedBytesFor(uri: Uri): Long = stagedBytesForKey(uri.toString())
+    internal fun stagedBytesFor(uri: Uri): Long =
+        (byUri[uri.toString()] as? ArchiveStaging.Staged)?.file?.length() ?: 0L
 
-    internal fun stagedBytesForKey(key: String): Long =
-        stagedBytesByUri[key] ?: 0L
+    internal fun stagedFileFor(uri: Uri): File? =
+        (byUri[uri.toString()] as? ArchiveStaging.Staged)?.file
 
-    // The staged copy itself for this uri, null when this session
-    // holds none for it (never staged, staging refused, or already
-    // closed): a reader that would otherwise reopen the provider
-    // uri and re-ask whether it needs seek can read the copy the
-    // session already holds instead.
-    internal fun stagedFileFor(uri: Uri): File? = stagedFileForKey(uri.toString())
-
-    internal fun stagedFileForKey(key: String): File? =
-        (byUri[key] as? ArchiveStaging.Staged)?.file
-
-    // The memoized staging refusal for this uri, null when this
-    // session holds a staged copy for it, holds no outcome yet, or
-    // is already closed: the refusal half of stagedFileFor, so the
-    // session's decision (sourceFor) can report (7z) or stream
-    // around (streamable formats) a refusal stageFor already
-    // reached instead of re-staging.
-    internal fun stagedRefusalForKey(key: String): ArchiveRefusal? =
-        (byUri[key] as? ArchiveStaging.Refused)?.reason
-
-    // The head bytes first read for this uri (see headByUri), null
-    // when none were read yet in this session.
     internal fun headFor(uri: Uri): ByteArray? = headByUri[uri.toString()]
 
-    // Keeps this uri's head bytes for the rest of the session (see
-    // headByUri). The bytes are never mutated by their readers.
     internal fun recordHeadFor(uri: Uri, head: ByteArray) {
         headByUri[uri.toString()] = head
     }
 
-    // This uri's head bytes, read from the provider and memoized
-    // on first use (see headByUri), or null when they cannot be
-    // read at all -- the caller decides what an unreadable head
-    // means for its uri (sourceFor reads in place and lets the
-    // caller's own read fail). CancellationException propagates.
     internal suspend fun headBytesFor(ctx: Context, uri: Uri): ByteArray? {
         val key = uri.toString()
         headByUri[key]?.let { return it }
@@ -1782,38 +1567,17 @@ class StagedArchiveSession {
         }
     }
 
-    // How this uri is read for the rest of the pick/job, decided
-    // once per uri and then only read back: the staged copy when
-    // one is held, the memoized refusal (Refused for a 7z, whose
-    // head signature isSevenZipHead reads, InPlace for a streamable
-    // format) when staging already refused, in place when the fd
-    // probed regular and seekable, and otherwise one stageFor --
-    // gated up front for a streamable format (its kind decided
-    // from the head bytes before any copy): staged only when
-    // streamableArchiveStageHasRoom holds, otherwise memoized
-    // InPlace and read by stream as it always was, so the
-    // optimisation can never consume the room the job itself
-    // needs. A 7z stages under stageArchiveToCache's full-space
-    // cap as before. A refused stage classifies by those same
-    // head bytes: 7z refuses with the stage's reason, every other
-    // format falls back to the streaming reads it always had. A
-    // head that cannot be read at all decides InPlace: the
-    // caller's own read then fails as it did before staging
-    // existed. The provider-reported size and the cache volume's
-    // free bytes are measured once here and passed into the
-    // stager, which caps its copy by the same figures.
-    // Cancellation propagates.
     internal suspend fun sourceFor(
         ctx: Context,
         uri: Uri,
         archiveName: String? = null,
     ): ArchiveSource {
         val key = uri.toString()
-        stagedFileForKey(key)?.let { return ArchiveSource.Staged(it) }
-        stagedRefusalForKey(key)?.let { reason ->
+        stagedFileFor(uri)?.let { return ArchiveSource.Staged(it) }
+        (byUri[key] as? ArchiveStaging.Refused)?.let { refused ->
             val head = headBytesFor(ctx, uri) ?: return ArchiveSource.InPlace
             return if (isSevenZipHead(head)) {
-                ArchiveSource.Refused(reason)
+                ArchiveSource.Refused(refused.reason)
             } else {
                 ArchiveSource.InPlace
             }
@@ -1823,15 +1587,7 @@ class StagedArchiveSession {
             inPlaceByUri.add(key)
             return ArchiveSource.InPlace
         }
-        // The kind decides the staging gate below, so read the head
-        // bytes (kept for the session, see headByUri) before any
-        // copy; unreadable decides InPlace (see the doc above).
         val head = headBytesFor(ctx, uri) ?: return ArchiveSource.InPlace
-        // The multi-volume refusals these head bytes settle are
-        // checked before any staging copy: a retried head that
-        // only reads now (the scan's first head read failed
-        // transiently) must not stage the whole segment only for
-        // the scan to refuse it after.
         multiVolumeHeadRefusal(head, archiveName)?.let { refusal ->
             return ArchiveSource.Refused(refusal)
         }
@@ -1858,36 +1614,8 @@ class StagedArchiveSession {
         }
     }
 
-    // The staged files this session currently holds, for a sweep
-    // that must spare a live stage (the service job's start sweep
-    // would otherwise delete the pick's stage from under the
-    // session that is about to read it).
     internal fun stagedFiles(): Set<File> =
         byUri.values.filterIsInstance<ArchiveStaging.Staged>().map { it.file }.toSet()
-
-    // Entry/head temps this session produced and its owner has
-    // not finished with yet: extracted entries (registered by
-    // each reader before it starts writing, see
-    // extractZipEntryToTemp / extractNativeEntryToTemp), settle
-    // head temps written from retained prefixes, and the stage
-    // file of a staging copy still running (registered by
-    // stageArchiveToCache before its copy starts, installed in
-    // byUri only when the copy lands). Owners drop the tracking
-    // (dropTempFile) where they delete the file, so the set
-    // holds only temps still in use; tracking spares them from
-    // a sweep on another tab/job while that owner is still
-    // using them (a stale path after the owner's delete is
-    // harmless: temp names are UUIDs, and close() clears the
-    // set).
-    private val liveTempFiles = ConcurrentHashMap.newKeySet<File>()
-
-    // Registered last, after every property above exists: a
-    // cross-tab sweep can reach this session (sparedFiles ->
-    // stagedFiles) the moment registration publishes it, and a
-    // half-built session would hand it null maps.
-    init {
-        LiveStagedArchiveSessions.register(this)
-    }
 
     internal fun trackTempFile(file: File) {
         liveTempFiles.add(file)
@@ -1897,200 +1625,51 @@ class StagedArchiveSession {
         liveTempFiles.remove(file)
     }
 
-    // Deletes a tracked temp and drops its tracking together:
-    // the one spelling of an owner finishing with a temp, so a
-    // sweep's spared set never carries paths whose files are
-    // already gone. Untracking after the delete keeps a sweep
-    // racing the pair sparing the path until the file is gone.
-    // True when the file is gone (a temp that never came to exist
-    // counts as gone): the checked-delete callers that must log a
-    // refused delete in their own log read it instead of deleting
-    // again to learn the outcome.
     internal fun dropTempFile(file: File): Boolean {
         val deleted = runCatching { file.delete() }.getOrDefault(false) == true ||
             !file.exists()
-        if (!deleted) {
-            Log.w(TAG, "could not delete archive temp ${file.name}")
-        }
         untrackTempFile(file)
         return deleted
     }
 
-    // Whether a sweep must spare this file for this session:
-    // membership only, never a set built for the answer, so a
-    // per-file recheck during a sweep stays O(1) in the tracked
-    // temps (the staged copies are the session's few, tested
-    // against byUri's values directly).
-    internal fun spares(file: File): Boolean =
-        file in liveTempFiles ||
-            byUri.values.any { (it as? ArchiveStaging.Staged)?.file == file }
-
-    // Everything a sweep must spare for this session: staged
-    // copies and live entry/head temps alike.
     internal fun sparedFiles(): Set<File> = stagedFiles() + liveTempFiles
 
     internal fun close() {
         LiveStagedArchiveSessions.unregister(this)
-        var snapshot: List<ArchiveStaging> = emptyList()
-        var zipSnapshot: List<SeekableZip> = emptyList()
-        synchronized(installLock) {
-            if (!closed) {
-                closed = true
-                snapshot = byUri.values.toList()
-                byUri.clear()
-                stagedBytesByUri.clear()
-                inPlaceByUri.clear()
-                headByUri.clear()
-                zipSnapshot = seekableZipByUri.values.toList()
-                seekableZipByUri.clear()
-                streamingOnlyByUri.clear()
-                liveTempFiles.clear()
-            }
+        val staged = byUri.values.toList()
+        byUri.clear()
+        inPlaceByUri.clear()
+        headByUri.clear()
+        val zips = seekableZipByUri.values.toList()
+        seekableZipByUri.clear()
+        streamingOnlyByUri.clear()
+        zipRawEntryNamesByUri.clear()
+        liveTempFiles.clear()
+        staged.forEach { staging ->
+            if (staging is ArchiveStaging.Staged) staging.file.delete()
         }
-        snapshot.forEach { staging ->
-            if (staging is ArchiveStaging.Staged) {
-                if (runCatching { staging.file.delete() }.getOrDefault(false) != true &&
-                    staging.file.exists()
-                ) {
-                    Log.w(TAG, "could not delete staged archive ${staging.file.name}")
-                }
-            }
-        }
-        zipSnapshot.forEach { held -> runCatching { held.close() } }
+        zips.forEach { held -> runCatching { held.close() } }
     }
 }
 
-// Deletes every archive temp (staged copies and entry temps) left
-// in ARCHIVE_TMP_DIR_NAME, and every leftover of the pre-rename
-// LEGACY_ARCHIVE_TMP_DIR_NAME the same way, deleting that dir
-// itself once empty. The session that owned a live stage
-// deletes it in close() and entry temps in their owners' finally,
-// so a temp still here at a sweep is orphaned by a process
-// death mid-scan/prep/job -- files nothing else will ever delete,
-// occupying cache across picks. Swept when a new archive scan
-// starts and again at service job start as the backstop. Every
-// live session's staged copies and tracked entry/head temps are
-// always spared (the registry in LiveStagedArchiveSessions,
-// whose sessions track the temps they produce), on top of the
-// caller's own
-// spare set: a pick landed on one tab keeps its session -- and
-// its stage -- across a tab switch, so the other tab's pick-time
-// sweep must not delete the file under the landed pick; only a
-// session nobody holds any more (closed, or dropped without a
-// close and garbage-collected) stops being spared. The explicit
-// spare set remains for a caller whose live stage the registry
-// cannot know (a session this process did not create cannot
-// exist here, but the job sweeps spell their own out regardless).
 internal fun sweepArchiveTmpDir(ctx: Context, spare: Set<File> = emptySet()) {
     val sparedPaths = (spare + LiveStagedArchiveSessions.liveFiles())
         .map { it.absolutePath }.toSet()
     for (dirName in listOf(ARCHIVE_TMP_DIR_NAME, LEGACY_ARCHIVE_TMP_DIR_NAME)) {
         val tmpRoot = File(ctx.cacheDir, dirName)
         tmpRoot.listFiles()?.forEach { file ->
-            // The snapshot above is taken once; a temp registered
-            // after it (another tab's live temp between the
-            // snapshot and this file's turn) is rechecked by
-            // membership against the live sessions themselves,
-            // never by rebuilding their file set per file, and
-            // must not be unlinked under its writer.
-            if (file.absolutePath !in sparedPaths &&
-                !LiveStagedArchiveSessions.spares(file)
-            ) {
-                // Checked: a refused delete strands the stale
-                // temp silently otherwise.
-                if (runCatching { file.delete() }.getOrDefault(false) != true) {
-                    Log.w(TAG, "could not delete stale archive temp ${file.name}")
-                }
+            if (file.absolutePath !in sparedPaths) {
+                runCatching { file.delete() }
             }
         }
         if (dirName == LEGACY_ARCHIVE_TMP_DIR_NAME) {
-            if (runCatching { tmpRoot.delete() }.getOrDefault(false) != true &&
-                tmpRoot.exists()
-            ) {
-                Log.w(TAG, "could not delete legacy archive temp dir ${tmpRoot.name}")
-            }
+            runCatching { tmpRoot.delete() }
         }
     }
 }
 
-// A bounded staging copy stopped past its cap -- the chunk that
-// crossed it unwritten, or a write that filled the volume anyway
-// (the ENOSPC mapping in copyArchiveStage folds both into this
-// stop). The caller refuses NotEnoughSpace for it either way.
 internal class ArchiveStageCapExceeded : Exception("archive staging exceeds its space cap")
 
-// Copies input to out in chunks under capBytes, checking for
-// cancellation between chunks (a pipe-backed archive can copy for
-// minutes; the caller's job owns the cancel). Stops with
-// ArchiveStageCapExceeded before writing a chunk that would take
-// the total past capBytes -- a write past the free space measured
-// at the start fails ENOSPC inside write itself, before any
-// post-write check could run -- and likewise when a write fails
-// ENOSPC anyway (the volume shrank after the measurement). Every
-// other failure propagates as itself, CancellationException
-// included; the caller deletes the partial stage and picks the
-// refusal. Returns the bytes copied. The stream half of
-// stageArchiveToCache, split out so the cap behaviour is unit
-// testable without a Context.
-internal suspend fun copyArchiveStage(
-    input: InputStream,
-    out: OutputStream,
-    capBytes: Long,
-): Long = withStreamCloseOnCancel(input) {
-    val buf = ByteArray(DEFAULT_BUFFER_SIZE)
-    var written = 0L
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        val read = input.read(buf)
-        if (read <= 0) break
-        if (written + read > capBytes) throw ArchiveStageCapExceeded()
-        try {
-            out.write(buf, 0, read)
-        } catch (t: Throwable) {
-            if (isNoSpaceError(t)) throw ArchiveStageCapExceeded()
-            throw t
-        }
-        written += read
-    }
-    written
-}
-
-// A pipe-backed archive is staged to one cache file for its
-// session: a 7z can only be served from seek, and a streamable
-// kind stages only when its pick has twice its reported size
-// free (see StagedArchiveSession.sourceFor, the sole caller),
-// so its pick reads the provider once instead of per
-// scan/settle/entry. Copied under ARCHIVE_TMP_DIR_NAME and kept
-// by the StagedArchiveSession until it closes. The provider-
-// reported size and the cache volume's free bytes, measured
-// once by the caller for its staging gate, are passed in here
-// and cap the copy: providers that hand out pipes commonly
-// report no size, so the reported-size check alone would let
-// the copy fill the volume --
-// and a copy that does not fit refuses NotEnoughSpace instead of
-// reading as a generic unreadable archive. When the provider
-// does report a size, the cap sits near it (the reported size
-// plus 1 MiB of slack for a report that rounds or stales a
-// little) instead of at the whole free volume: a provider
-// lying about its size -- 1 KiB reported, gigabytes streamed --
-// then refuses after ~1 MiB copied instead of filling the cache
-// volume before the cap stops it. Only an unreported size
-// (reportedSize <= 0) keeps the free-volume cap. An unmeasured free
-// space (freeBytes null) refuses the same way before the input is
-// opened -- the streamable gate above never stages unmeasured,
-// and the mandatory 7z stage must not either: with no measured
-// cap the copy would stop only at ENOSPC, filling the volume
-// first. The cap is checked
-// before each chunk is written (a chunk crossing it would fail
-// ENOSPC inside the write instead, copyArchiveStage), and an
-// ENOSPC write anyway (the volume shrank after the measurement)
-// maps to the same refusal. CancellationException
-// propagates (and the partial stage is deleted first). The
-// stage file is registered with session (when given) before the
-// copy starts: the copy can run for minutes while the session's
-// map holds nothing for this uri yet, and a sweep on another tab
-// spares only registered files -- registering on install left
-// the whole in-flight stage deletable under its writer.
 internal suspend fun stageArchiveToCache(
     ctx: Context,
     uri: Uri,
@@ -2110,9 +1689,6 @@ internal suspend fun stageArchiveToCache(
         return ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
     }
     val capBytes = if (reportedSize > 0) {
-        // Near the reported size (plus slack), never the whole
-        // volume: see the doc above. Saturating so a reported
-        // size near Long.MAX_VALUE cannot overflow the add.
         val slack = 1024L * 1024L
         val nearReported =
             if (reportedSize > Long.MAX_VALUE - slack) Long.MAX_VALUE
@@ -2124,26 +1700,30 @@ internal suspend fun stageArchiveToCache(
     val stage = File(tmpRoot, UUID.randomUUID().toString() + ".stage")
     session?.trackTempFile(stage)
     return try {
-        // Cancellable open (openInputStreamCancellable): the
-        // close-on-cancel handler copyArchiveStage installs covers
-        // only the reads, so a cancel during a blocked provider
-        // open would otherwise land only once the open returned.
         val input = openInputStreamCancellable(ctx, uri)
             ?: throw IOException("could not open archive: $uri")
-        val copied = input.use { stream ->
-            stage.outputStream().use { out ->
-                copyArchiveStage(stream, out, capBytes)
+        val copied = withStreamCloseOnCancel(input) {
+            input.use { stream ->
+                stage.outputStream().use { out ->
+                    val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+                    var written = 0L
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        if (written + read > capBytes) throw ArchiveStageCapExceeded()
+                        try {
+                            out.write(buf, 0, read)
+                        } catch (t: Throwable) {
+                            if (isNoSpaceError(t)) throw ArchiveStageCapExceeded()
+                            throw t
+                        }
+                        written += read
+                    }
+                    written
+                }
             }
         }
-        // A provider that ends early under its reported size
-        // stages a short copy: installing it as the whole archive
-        // would scan a truncated file as complete (the cap above
-        // bounds a lying-large provider; this bounds a dying one).
-        // A copy ending past the reported size, still under the
-        // cap, is by construction the provider's complete stream
-        // (the file grew or finished downloading between the size
-        // measure and this copy): only the short direction reads
-        // as a truncated stage.
         if (reportedSize > 0 && copied < reportedSize) {
             session?.dropTempFile(stage)
             Log.w(
@@ -2165,10 +1745,6 @@ internal suspend fun stageArchiveToCache(
         throw t
     } catch (t: Throwable) {
         session?.dropTempFile(stage)
-        // Free space can still shrink between the measurement at
-        // the start and a write (another app, a concurrent temp):
-        // a write that then fails ENOSPC is the same not-enough-
-        // space refusal, never a generic Unreadable.
         if (isNoSpaceError(t)) {
             Log.w(TAG, "archive staging refused: cache volume full", t)
             ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
@@ -2179,13 +1755,6 @@ internal suspend fun stageArchiveToCache(
     }
 }
 
-// Whether this failure is a volume filling up (ENOSPC): an
-// ErrnoException carrying ENOSPC at any depth of the cause chain,
-// or the ENOSPC / "No space left" message text at any depth (case
-// insensitive -- providers and streams wrap and word it
-// differently). The one helper beside this file so every caller
-// (archive staging here, pack staging in service/PackJob) reads
-// the same failure the same way instead of drifting apart.
 internal fun isNoSpaceError(t: Throwable): Boolean =
     generateSequence(t as Throwable?) { it.cause }.any { cause ->
         if (cause is ErrnoException && cause.errno == OsConstants.ENOSPC) {
