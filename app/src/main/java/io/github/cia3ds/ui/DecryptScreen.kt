@@ -2221,17 +2221,20 @@ fun DecryptScreen(
             ) {
                 Column(
                     modifier = Modifier
-                        .fillMaxSize()
+                        .then(if (singleColumn) Modifier.fillMaxWidth() else Modifier.fillMaxSize())
                         .padding(8.dp),
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f)
+                            .weight(1f, fill = !singleColumn)
                             .verticalScroll(state.controlsScrollState),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         controlsContent()
+                    }
+                    if (singleColumn && showInputButton) {
+                        Spacer(Modifier.height(4.dp))
                     }
                     Column(
                         modifier = Modifier
@@ -2285,7 +2288,7 @@ fun DecryptScreen(
                 controlsCard(
                     Modifier
                         .fillMaxWidth()
-                        .weight(if (isBatch) 1.35f else 1f),
+                        .heightIn(max = windowHeight * 0.6f),
                 )
                 JobLogPanel(
                     state,
