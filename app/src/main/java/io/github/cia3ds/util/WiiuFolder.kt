@@ -119,9 +119,11 @@ private suspend fun buildWiiuFolderTitleFromListing(
             } ?: byLowerName["cetk"]?.let {
                 readTreeFile(ctx, treeUri, it.id, WIIU_FOLDER_TICKET_CAP)
             }
-            val size = root.filter { !it.isDir && it.size > 0 }
-                .filter { it.name.lowercase(Locale.ROOT).endsWith(".app") }
-                .sumOf { it.size }
+            val appFiles = root.filter {
+                !it.isDir && it.name.lowercase(Locale.ROOT).endsWith(".app")
+            }
+            val size = if (appFiles.any { it.size < 0 }) -1L
+            else appFiles.sumOf { it.size }
             WiiuFolderPrep.Title(WiiuFolderTitle.nus(access, tmd, ticket), kind, size)
         }
         WiiuFolderKind.Installed -> {
