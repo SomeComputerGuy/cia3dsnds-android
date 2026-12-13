@@ -1322,84 +1322,15 @@ class Cia3ds private constructor(private val appCtx: Context) {
         }
     }
 
-    // In noBackupFilesDir, not cacheDir and not filesDir: the
-    // system trims cacheDir under low storage (and the user can
-    // clear it) without killing the process, which would leave
-    // seedDbEnsured set while the file is gone and every native
-    // job failing on a missing --seeddb; but filesDir is swept
-    // into every cloud backup / device transfer (the backup rules
-    // exclude only cache), and this is vendored data re-created
-    // from the bundled asset on every install. noBackupFilesDir
-    // is neither trimmed nor backed up.
     private fun seedDbFile(): File =
         appCtx.noBackupFilesDir.resolve("seeddb.bin")
 
-    // Take back the pre-move home: seeddb.bin used to live in
-    // filesDir, where cloud backup / device transfer would carry
-    // this vendored data appliance-to-appliance for as long as the
-    // stale copy sat there. The copy in noBackupFilesDir above is
-    // the one native reads. Run on every path that verifies or
-    // installs the current copy, never only the install path: a
-    // process death between the install rename and this delete
-    // leaves the stale copy for the next process's verified-match
-    // return, which used to skip this cleanup and strand it in
-    // filesDir (backed up/transferred) forever.
-    private fun deleteLegacySeedDb() {
-        runCatching { appCtx.filesDir.resolve(SEEDDB_ASSET).delete() }
-    }
-
-    // One-time seed-db setup, safe under the overlapping IO jobs
-    // that call it (sniff, preview and engine entry points race on
-    // a freshly picked file): the lock serialises writers, the
-    // content comparison rejects a same-length corrupt file the old
-    // length-only check accepted forever, and writing to a temp
-    // file plus an atomic rename means a native reader opening
-    // seeddb.bin only ever sees the old file or the complete new
-    // one, never a half-written database. Once a process has
-    // verified (or written) the file, later calls return on the
-    // volatile flag instead of re-reading and re-comparing the
-    // asset on every decrypt and preview -- but the flag is only
-    // trusted while the file is still there, so even a removal the
-    // noBackupFilesDir home cannot prevent (storage surgery, a
-    // restore) re-runs the setup instead of handing native a
-    // missing path.
     private fun ensureSeedDb() {
-        val target = seedDbFile()
-        if (seedDbEnsured && target.exists()) return
         synchronized(seedDbLock) {
-            if (seedDbEnsured && target.exists()) return
+            val target = seedDbFile()
             val asset = appCtx.assets.open(SEEDDB_ASSET).use { it.readBytes() }
-            if (target.exists() && runCatching { target.readBytes().contentEquals(asset) }.getOrDefault(false)) {
-                seedDbEnsured = true
-                // The verified copy stands; the pre-move home is
-                // still taken back here, as on the install path
-                // below (see deleteLegacySeedDb).
-                deleteLegacySeedDb()
-                return
-            }
-            val tmp = File(target.parentFile, SEEDDB_TMP_NAME)
-            // A failed install fails the caller, exactly as a
-            // failed primary write above it always has: no
-            // in-place copy fallback (it would break the
-            // never-half-written guarantee the temp plus rename
-            // exists for -- the sibling writeCachedSeed in
-            // SeedFetcher throws on rename failure for the same
-            // reason), the staging file is dropped, and
-            // seedDbEnsured is set only once the rename has put
-            // the complete file in place, so a later call retries
-            // the setup instead of trusting the flag over a
-            // wrong-or-absent database.
-            try {
-                tmp.writeBytes(asset)
-                if (!tmp.renameTo(target)) {
-                    throw IOException("could not install seeddb.bin")
-                }
-            } catch (t: Throwable) {
-                runCatching { tmp.delete() }
-                throw t
-            }
-            seedDbEnsured = true
-            deleteLegacySeedDb()
+            if (target.exists() && target.length() == asset.size.toLong()) return
+            target.writeBytes(asset)
         }
     }
 
@@ -1411,10 +1342,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         @JvmField var iconRgba: ByteArray? = null
         @JvmField var alreadyDecrypted: Boolean = false
         @JvmField var isNcsd: Boolean = false
-        // The sniff the preview already ran, whole: container
-        // ("cia"/"ncsd"/"ncch"), the raw NCCH header version at
-        // +0x12 (the bundle-metadata field, never a display title
-        // version) and that NCCH's content size in bytes.
         @JvmField var container: String = ""
         @JvmField var ncchVersion: Int = 0
         @JvmField var contentSize: Long = 0
@@ -1424,25 +1351,17 @@ class Cia3ds private constructor(private val appCtx: Context) {
         @JvmField var kind: String = ""
         @JvmField var alreadyDecrypted: Boolean = false
         @JvmField var isNcsd: Boolean = false
-        // The sniffed container ("cia"/"ncsd"), carried whole like
-        // PreviewResult's: the no-op decision reads it so a bare
-        // NCCH can never settle as a same-container skip.
         @JvmField var container: String = ""
     }
 
     class NdsInfoResult {
         @JvmField var text: String = ""
         @JvmField var icon: IntArray? = null
-        // Set by the native side when the sniff itself failed (as
-        // opposed to settling "not NDS", which returns null).
         @JvmField var failed: Boolean = false
     }
 
     class BundleListResult {
         @JvmField var error: Int = 0
-        // True when the bundle holds more than 50 Azahar-visible
-        // entries: every one is still listed here (unpacking wants
-        // them all), but Azahar reads only the first 50 when booting.
         @JvmField var hasMoreThan50: Boolean = false
         @JvmField var names: Array<String>? = null
         @JvmField var sizes: LongArray? = null
@@ -1457,16 +1376,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     companion object {
         private const val SEEDDB_ASSET = "seeddb.bin"
-        private const val SEEDDB_TMP_NAME = "seeddb.bin.tmp"
         private val seedDbLock = Any()
 
-        // The engine version is the app version, so it cannot drift from
-        // the release the user installed. A companion function, not an
-        // instance method: reading it must not load the native engine
-        // (the instance init does System.loadLibrary).
         fun version(): String = "cia3ds ${BuildConfig.VERSION_NAME} (ctrtool+makerom+ndstool)"
-
-        @Volatile private var seedDbEnsured = false
 
         const val NDS_OP_SECURE_DECRYPT = 1
         const val NDS_OP_MODCRYPT_DECRYPT = 4
@@ -1479,14 +1391,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 instance ?: Cia3ds(context.applicationContext).also { instance = it }
             }
 
-        // The peek-only cancel signal: sets the native stop flag
-        // when the engine is already loaded, and does nothing when
-        // it is not -- a never-loaded engine has nothing to stop.
-        // Unlike get() this must never load the library: cancel
-        // reaches here on the main thread (the notification's
-        // Cancel action, a stop tap), and get-or-create would run
-        // System.loadLibrary there just to set a process-global
-        // flag, possibly before any job started.
         fun cancelIfLoaded() {
             instance?.cancel()
         }
@@ -1500,22 +1404,12 @@ data class GamePreview(
     val version: String,
     val icon: Bitmap?,
     val alreadyDecrypted: Boolean = false,
-    // The sniffed container is an NCSD image (.3ds/.cci), as
-    // opposed to a CIA: half of the already-decrypted same-type
-    // decision (see OutputFormat.isNoOp).
     val isNcsd: Boolean = false,
-    // The preview sniff's container ("cia"/"ncsd"/"ncch", empty
-    // when a caller built the preview without one), the raw NCCH
-    // header version at +0x12 and that NCCH's content size.
     val container: String = "",
     val ncchVersion: Int = 0,
     val contentSize: Long = 0,
 )
 
-// One listed bundle entry (Cia3ds.listBundle): the tar name/size and
-// data offset, plus the sniff enrichment (empty titleId and
-// container "none" when the entry sniffed as no ROM container;
-// container "metadata" for the bundle bookkeeping entry).
 data class BundleEntry(
     val name: String,
     val size: Long,
@@ -1528,25 +1422,14 @@ data class BundleEntry(
     val container: String,
 )
 
-// The listBundle verdict: entries when error is 0, else the native
-// empty list with the BUNDLE_* code (30/31/32/34/36) in error.
-// hasMoreThan50 is set on success when the bundle holds more than
-// 50 Azahar-visible entries (all of them are still in entries).
 data class BundleList(
     val entries: List<BundleEntry>,
     val error: Int,
     val hasMoreThan50: Boolean = false,
 )
 
-// listBundle's Kotlin-originated refusal for a pipe-backed input:
-// the next free value in the native table (native/jni/bundle.h),
-// returned instead of staging a full copy of the bundle just to
-// list it. Native never returns it; callers map it to the same
-// not-a-regular-file refusal the unpack job gives.
 const val BUNDLE_LIST_NOT_REGULAR_ERROR = 37
 
-// Where one pack part's bytes come from: a picked document, or a
-// cache temp the job produced (a decrypted part, a staged copy).
 sealed interface PackPartSource {
     data class UriSource(val uri: Uri) : PackPartSource
     data class FileSource(val file: File) : PackPartSource
@@ -1558,29 +1441,13 @@ data class PackPart(
     val size: Long,
 )
 
-// The header-only 3DS profile ciaProfile settles: the same fields
-// preview carries for the decision, without the icon/name work.
 data class CiaProfile(
     val kind: TitleKind = TitleKind.Unknown,
     val alreadyDecrypted: Boolean = false,
     val isNcsd: Boolean = false,
-    // The sniffed container ("cia"/"ncsd"/"ncch", empty when a
-    // caller built the profile without one): a bare NCCH is
-    // refused by the decrypt pipeline, so it must never read as a
-    // same-container no-op on isNcsd alone (see OutputFormat.isNoOp
-    // and alreadyDecryptedNoOp).
     val container: String = "",
 )
 
-// The tri-state of a carried 3DS header profile (the 3DS twin of
-// NdsVerdict's carrying of NdsInfo): not tried yet, or settled --
-// including settled to null, which is a legitimate result (a pipe
-// fd the header sniff cannot pread, or a file that is not a
-// CIA/NCSD) that a second sniff on the same uri would only repeat.
-// Callers unwrap with (attempt as? Settled)?.profile for the
-// already-decrypted decision, which reads null either way, and
-// use the Settled arm itself to tell "already sniffed" from
-// "sniff it now".
 sealed interface CiaProfileAttempt {
     data object NotTried : CiaProfileAttempt
     data class Settled(val profile: CiaProfile?) : CiaProfileAttempt
@@ -1598,10 +1465,6 @@ fun interface NativeSeedFetcherCallback {
     fun onFetch(titleIdHex: String): ByteArray?
 }
 
-// Polled by nativeNdsInfo's slow paths between chunks, by
-// nativePreview's icon run, and by nativeListBundle's walk alike:
-// the call's own token polls the caller job's cancellation, never
-// g_cancel.
 fun interface NativeSniffCancelCallback {
     fun isCancelled(): Boolean
 }
@@ -1620,8 +1483,6 @@ data class DecryptMetadata(
     val actualFormat: ActualFormat? = null,
     val ndsFamily: NdsFamily? = null,
     val trimFallback: Boolean = false,
-    // The input was already decrypted and this run only converted
-    // its container (native "META: already_decrypted=1").
     val alreadyDecrypted: Boolean = false,
 ) {
     fun mergedWith(line: String): DecryptMetadata {
@@ -1691,19 +1552,6 @@ enum class OutputFormat(val extension: String, val useNcsdRebuild: Boolean) {
     Cci("cci", true),
     ThreeDs("3ds", true);
 
-    // The 3DS twin of NdsOutputFormat.isNoOp: true when this
-    // format would only reproduce the input container -- the
-    // input is already decrypted and the container this format
-    // produces is the container the input already is. Mirrors
-    // the native produced_is_ncsd rule (cia3ds_jni.cpp) exactly:
-    // an NCSD is produced for a rebuild format when the input
-    // already is an NCSD or the title is a Game, and a CIA
-    // otherwise (a non-Game title asked for CCI/3DS is rebuilt
-    // as a CIA, so its same-type exit is CIA -> CCI/3DS too).
-    // .cci and .3ds are the same NCSD container here -- both
-    // rebuild formats carry useNcsdRebuild and the native side
-    // writes the same image for either name -- so either one
-    // against an NCSD input is a no-op.
     fun isNoOp(inputIsNcsd: Boolean, kind: TitleKind, alreadyDecrypted: Boolean): Boolean {
         if (!alreadyDecrypted) return false
         val producedIsNcsd = useNcsdRebuild && (inputIsNcsd || kind == TitleKind.Game)
@@ -1737,9 +1585,6 @@ enum class NdsAreaState {
     companion object {
         fun fromNative(s: String): NdsAreaState = when (s) {
             "encrypted" -> Encrypted
-            // DSi digests match neither form, so the modcrypt state
-            // cannot be verified: opsFor never requests the modcrypt
-            // op for it, and the engine refuses it (21) if asked.
             "unknown" -> Unknown
             "decrypted" -> Decrypted
             "none" -> None
@@ -1748,33 +1593,18 @@ enum class NdsAreaState {
     }
 }
 
-// The tri-state result of Cia3ds.preview, the 3DS twin of
-// NdsSniffResult below: a settled preview, a settled not-3DS
-// verdict, or a sniff that failed to settle either way. Callers
-// cache the settled two and must re-sniff or surface Failed --
-// never treat it as Not3ds.
 sealed interface PreviewSniffResult {
     data class Preview(val preview: GamePreview) : PreviewSniffResult
     data object Not3ds : PreviewSniffResult
     data class Failed(val reason: String) : PreviewSniffResult
 }
 
-// The tri-state result of Cia3ds.ndsInfo: a settled NDS verdict
-// (with its info), a settled not-NDS verdict, or a sniff that
-// failed to settle either way. Callers cache the settled two and
-// must re-sniff or surface Failed -- never treat it as NotNds.
 sealed interface NdsSniffResult {
     data class Nds(val info: NdsInfo) : NdsSniffResult
     data object NotNds : NdsSniffResult
     data class Failed(val reason: String) : NdsSniffResult
 }
 
-// The one stored NDS verdict, shared by the UI state, the pick-time
-// archive index and batch items: Unknown until a classification has
-// settled it, then Nds or NotNds. A prefix classification (an archive
-// entry's retained header bytes) settles Nds with no info; a full
-// sniff carries the NdsInfo it produced. A Failed sniff never lands
-// here -- callers surface it and the next classification retries.
 sealed interface NdsVerdict {
     data object Unknown : NdsVerdict
     data object NotNds : NdsVerdict
@@ -1790,23 +1620,9 @@ data class NdsInfo(
     val secure: NdsAreaState = NdsAreaState.Unknown,
     val modcrypt: NdsAreaState = NdsAreaState.Unknown,
     val trimAvailable: Boolean = false,
-    // True when the ROM came out of a DSiWare CIA container
-    // (native "container=twl-cia"): the native job then holds the
-    // staged CIA and the extracted SRL next to the output, which
-    // the space check charges for.
     val isTwlCia: Boolean = false,
     val icon: Bitmap? = null,
 ) {
-    // The secure area is decrypted and, for a DSi family, its
-    // modcrypt areas are absent. Modcrypt Decrypted does not
-    // count as done: that state exists only with header 0x1C bit1
-    // still set over plain areas, which bit-keyed readers would
-    // re-encrypt; opsFor requests the modcrypt op for it so the
-    // flag gets cleared (the output then re-sniffs modcrypt None,
-    // which does count). An unknown anywhere applicable is no
-    // finding of decrypted, and a DSi ROM with no secure area and
-    // no modcrypt areas is treated like homebrew -- not "already
-    // decrypted": it has no decryptable area at all.
     val alreadyDecrypted: Boolean
         get() = secure == NdsAreaState.Decrypted &&
             (!family.isDsi || modcrypt == NdsAreaState.None)
@@ -1821,16 +1637,6 @@ data class NdsInfo(
                 kv[line.substring(0, cut).trim()] = line.substring(cut + 1).trim()
             }
             val family = NdsFamily.fromNative(kv["family"] ?: return null) ?: return null
-            // Native flags a ROM shorter than the 0x4000 header
-            // truncated=1: its secure/modcrypt fields are the
-            // provisional defaults (none / not-checked), not
-            // findings, so report them unknown instead of a real
-            // "no secure area". A DS-mode dump (dsi_area_missing=1)
-            // keeps its native verdict as-is: not-checked when its
-            // header describes areas this file does not hold (the
-            // fromNative default below maps it to Unknown), or the
-            // checked none when the header alone proves there are
-            // no areas.
             val truncated = kv["truncated"] == "1"
             return NdsInfo(
                 family = family,
@@ -1868,11 +1674,6 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
         if (info.secure != NdsAreaState.None && info.secure != NdsAreaState.Decrypted) {
             ops = ops or Cia3ds.NDS_OP_SECURE_DECRYPT
         }
-        // Encrypted needs the area XOR; Decrypted (plain areas with
-        // 0x1C bit1 still set) needs only the header-flag clear the
-        // native side runs for that state. An unknown state cannot
-        // be verified from the header digests, so its areas must
-        // not be toggled.
         if (info.family.isDsi &&
             (info.modcrypt == NdsAreaState.Encrypted ||
                 info.modcrypt == NdsAreaState.Decrypted)) {
@@ -1882,21 +1683,9 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
         return ops
     }
 
-    // True when processing this (already decrypted) ROM into this
-    // format would only reproduce the input: no decrypt op applies,
-    // the requested trim (if any) cannot actually trim this ROM, and
-    // the output extension is the input's own. A trimmed output whose
-    // trim is available, or an extension change (.nds -> .dsi), is a
-    // conversion the user asked for and still runs. A DSiWare CIA
-    // input never qualifies: its extension is the container's, not
-    // the ROM's.
     fun isNoOp(info: NdsInfo, inputExtension: String): Boolean {
-        // A DSiWare CIA never qualifies, whatever name it arrived
-        // under: renamed to the ROM's own extension (game.nds) the
-        // extension test below would pass, and the already-decrypted
-        // SRL inside still has to be extracted from its container.
         if (info.isTwlCia) return false
-        if (!info.alreadyDecrypted || extension != inputExtension.lowercase(Locale.ROOT)) {
+        if (!info.alreadyDecrypted || extension != inputExtension) {
             return false
         }
         val decryptOps = opsFor(info) and
@@ -1905,18 +1694,6 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
     }
 }
 
-// The one already-decrypted decision, shared by batch prep (no
-// output file is created for a no-op item), the service (no
-// extraction beyond the deciding sniff, no space charge and no
-// engine run), the single-file UI (no output picker for a no-op)
-// and the pick-time space preflights (a no-op charges nothing):
-// processing this input into the requested formats would only
-// reproduce the input. An NDS verdict decides from its carried
-// info (null info -- a prefix-settled verdict -- decides
-// nothing); a NotNds verdict decides from the 3DS profile when
-// one has been sniffed (null profile decides nothing, and the
-// service's authoritative sniff gets the last word). Anything
-// undecidable returns false and runs, exactly as before.
 fun alreadyDecryptedNoOp(
     verdict: NdsVerdict,
     inputName: String,
@@ -1928,11 +1705,6 @@ fun alreadyDecryptedNoOp(
         ndsFormat.isNoOp(info, inputExtensionOf(inputName))
     } ?: false
     NdsVerdict.NotNds -> profile?.let { p ->
-        // A bare NCCH is refused by the decrypt pipeline (native
-        // rc 12), however NoCrypto it reads: it is never a
-        // same-container no-op, whatever format was asked for.
-        // Deciding isNoOp from isNcsd alone read a decrypted NCCH
-        // to .cia as same-container and skipped it with no output.
         if (p.container == "ncch") {
             false
         } else {
