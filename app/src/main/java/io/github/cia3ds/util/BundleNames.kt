@@ -116,12 +116,27 @@ fun suggestedBundleFileName(displayStem: String, extension: String): String {
 // The file name an unpacked entry is written under in the chosen
 // folder: the entry's own name with the sanitise set replaced by
 // '_' (Azahar's extractor does the same), leading dots stripped
-// (so no hidden file and no ".." can be formed), and "file" when
-// nothing usable remains. No subfolders are ever created: a '/'
+// (so no hidden file and no ".." can be formed), "file" when
+// nothing usable remains, and the whole name capped at the 255
+// UTF-8 byte provider limit, stem-truncated beside its extension,
+// so createFile never refuses a long bundled entry name. No
+// subfolders are ever created: a '/'
 // in a foreign entry name already became '_' above.
 fun sanitiseUnpackFileName(entryName: String): String {
     val cleaned = sanitiseTitleForEntry(entryName).trimStart('.')
-    return cleaned.ifBlank { "file" }
+    val name = cleaned.ifBlank { "file" }
+    if (name.toByteArray(Charsets.UTF_8).size <= 255) return name
+    // Past the cap: the stem gives way beside the extension, like
+    // sanitizeArchiveEntryName and suggestedBundleFileName above;
+    // an extension that alone fills the cap takes the whole name's
+    // first 255 bytes instead.
+    val dot = name.lastIndexOf('.')
+    val stem = if (dot > 0) name.substring(0, dot) else name
+    val ext = if (dot > 0) name.substring(dot) else ""
+    val extBytes = ext.toByteArray(Charsets.UTF_8).size
+    if (extBytes >= 255) return truncateUtf8(name, 255).ifBlank { "file" }
+    return (truncateUtf8(stem, (255 - extBytes).coerceAtLeast(0)) + ext)
+        .ifBlank { "file" }
 }
 
 // Azahar's Z3DSMetadata binary (zstd_compression.cpp AsBinary):
