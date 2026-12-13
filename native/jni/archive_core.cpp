@@ -564,8 +564,60 @@ std::string leaf_tail_255(const std::string &name) {
     return tail;
 }
 
+/* The leaf with the caller's unsafe set removed (util/FileNames.kt
+ * isUnsafeFileNameChar: the FAT set and the C0/C1/DEL controls with
+ * the line-separator and bidi overrides), so the cap below cuts the
+ * same bytes the caller's sanitiser cuts: stripping there first
+ * (sanitizeArchiveEntryName) lets stem characters the raw cut spent
+ * its 255 bytes on survive, and the two forms then disagree -- the
+ * scanned name would refuse the extracted one. Byte-level for the
+ * ASCII members (the '/' and '\\' members cannot occur: the leaf
+ * already starts past the last one); the C1 controls and the
+ * U+2028/U+2029/bidi overrides are their UTF-8 forms. Other bytes,
+ * including invalid sequences the caller reads as replacement
+ * characters, pass through untouched. */
+std::string leaf_stripped_unsafe(const std::string &leaf) {
+    std::string out;
+    out.reserve(leaf.size());
+    for (size_t i = 0; i < leaf.size();) {
+        unsigned char c = (unsigned char)leaf[i];
+        if (c < 0x20 || c == 0x7F || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '<' || c == '>' || c == '|') {
+            ++i;
+            continue;
+        }
+        /* U+0080..U+009F as C2 80..C2 9F. */
+        if (c == 0xC2 && i + 1 < leaf.size() &&
+            (unsigned char)leaf[i + 1] >= 0x80 &&
+            (unsigned char)leaf[i + 1] <= 0x9F) {
+            i += 2;
+            continue;
+        }
+        /* U+2028/U+2029 and U+202A..U+202E as E2 80 A8..AE;
+         * U+2066..U+2069 as E2 81 A6..A9. */
+        if (c == 0xE2 && i + 2 < leaf.size() &&
+            (unsigned char)leaf[i + 1] == 0x80 &&
+            (unsigned char)leaf[i + 2] >= 0xA8 &&
+            (unsigned char)leaf[i + 2] <= 0xAE) {
+            i += 3;
+            continue;
+        }
+        if (c == 0xE2 && i + 2 < leaf.size() &&
+            (unsigned char)leaf[i + 1] == 0x81 &&
+            (unsigned char)leaf[i + 2] >= 0xA6 &&
+            (unsigned char)leaf[i + 2] <= 0xA9) {
+            i += 3;
+            continue;
+        }
+        out.push_back(leaf[i]);
+        ++i;
+    }
+    return out;
+}
+
 /* The leaf capped at 255 bytes in the caller's sanitiser form
- * (util/FileNames.kt sanitizeArchiveEntryName): the stem's first
+ * (util/FileNames.kt sanitizeArchiveEntryName): the unsafe set
+ * stripped first (leaf_stripped_unsafe above), then the stem's first
  * bytes beside the extension, the excess off the stem's end, and
  * an extension filling the cap takes the whole leaf's first 255
  * bytes -- never the leaf's last 255 bytes above. The
@@ -576,9 +628,8 @@ std::string leaf_tail_255(const std::string &name) {
  * character: a trailing sequence the cut broke is dropped. */
 std::string leaf_capped_255(const std::string &name) {
     size_t slash = name.find_last_of("/\\");
-    std::string leaf = slash == std::string::npos
-                           ? name
-                           : name.substr(slash + 1);
+    std::string leaf = leaf_stripped_unsafe(
+        slash == std::string::npos ? name : name.substr(slash + 1));
     if (leaf.size() <= 255) return leaf;
     auto unsplit = [](std::string part) {
         size_t i = part.size();
