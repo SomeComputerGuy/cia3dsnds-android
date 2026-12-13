@@ -325,7 +325,8 @@ sealed interface WiiuArchiveTitle {
 
 fun wiiuArchiveTitle(entryNames: List<String>): WiiuArchiveTitle {
     val tmds = entryNames.filter { name ->
-        name.substringAfterLast('/').lowercase(Locale.ROOT) == "title.tmd"
+        name.substringAfterLast('/').lowercase(Locale.ROOT) == "title.tmd" &&
+            !name.substringBefore('/').equals("__MACOSX", ignoreCase = true)
     }
     if (tmds.isEmpty()) return wiiuInstalledArchiveTitle(entryNames)
     val prefixes = tmds.mapTo(HashSet()) { name ->
