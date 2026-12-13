@@ -35,6 +35,12 @@ import javax.net.ssl.SSLSocketFactory
 
 class UrlFetchTest {
 
+    // A fake HttpsURLConnection: canned status, headers and body,
+    // recording the request headers the fetcher sets. Basic auth
+    // goes through the injected encoder seam (production encodes
+    // with android.util.Base64, which a plain JVM test cannot
+    // run; the test encoder is java.util.Base64, an independent
+    // oracle for the same bytes).
     private class FakeConnection(
         url: URL,
         private val code: Int,
@@ -104,6 +110,8 @@ class UrlFetchTest {
         }
     }
 
+    // Reads a fetched stream whole, as a test double for a caller
+    // that consumes bytes directly.
     private fun Result<InputStream>.bodyBytes(): ByteArray =
         getOrThrow().use { it.readBytes() }
 
@@ -290,9 +298,16 @@ class UrlFetchTest {
         val expected = java.util.Base64.getEncoder()
             .encodeToString("user:p@ss".toByteArray(Charsets.UTF_8))
         assertEquals("Basic $expected", only.requestHeaders["Authorization"])
+        // The mutable credential copy is wiped once encoded.
         assertTrue(captured!!.all { it == 0.toByte() })
     }
 
+    // The URL import path's second half, streaming: fetched bytes
+    // go to the same content-sniffing importer as the key-file
+    // picker, which refuses an over-cap text body while streaming
+    // (its 1 MiB text cap), instead of the fetcher buffering the
+    // whole body first. The importer closes the stream, which
+    // disconnects the connection.
     @Test
     fun oversizedTextStreamIsRefusedByTheImporter() = runBlocking {
         var disconnected = false
@@ -330,6 +345,10 @@ class UrlFetchTest {
         assertFalse(error.message.orEmpty().contains("first.test"))
     }
 
+    // Cancelling must disconnect the connection: cancelling the
+    // coroutine alone cannot interrupt a blocking read, so a
+    // trickling server would hold it open indefinitely. The fake
+    // body blocks until disconnect() releases it (10 s failsafe).
     @Test
     fun cancellationDisconnectsTheConnection() = runBlocking {
         val latch = CountDownLatch(1)
@@ -351,12 +370,16 @@ class UrlFetchTest {
             disconnected = true
             latch.countDown()
         }
+        // On IO, like the real importer's read: the blocking
+        // read must not sit on the cancelling thread.
         val job = async(Dispatchers.IO) {
             fetchUrlStream(
                 "https://first.test/keys.txt",
                 UrlAuth.None,
                 opener(mutableListOf(), fake),
             ).getOrThrow().use { it.readBytes() }
+            // A caller that checks cancellation after its read
+            // (the importer and the URL-import path both do).
             currentCoroutineContext().ensureActive()
         }
         delay(300)
@@ -373,6 +396,11 @@ class UrlFetchTest {
         assertTrue(disconnected)
     }
 
+    // Cancel lands after the redirect response but before the
+    // next request: the previous connection is already cleared
+    // from `active`, so the completion handler disconnects
+    // nothing; the loop-top recheck is what stops the next
+    // request from being issued at all.
     @Test
     fun cancellationBetweenRedirectsIssuesNoNextRequest() = runBlocking {
         val seen = mutableListOf<FakeConnection>()
@@ -406,6 +434,14 @@ class UrlFetchTest {
         assertEquals(1, seen.size)
     }
 
+    // Cancel lands while the body stream is being obtained, and
+    // the getter fails because the cancel disconnected the
+    // connection: that is a cancellation, not a fetch failure,
+    // so it must propagate as CancellationException instead of
+    // coming back as a Failed result. The fold mirrors the URL
+    // import caller, whose onFailure reports the failure (as
+    // "Download failed.") for what was the user's own Cancel:
+    // a cancelled download must report nothing.
     @Test
     fun cancellationWhileBodyStreamGetterFailsPropagatesCancellation() = runBlocking {
         var disconnected = false
@@ -438,6 +474,9 @@ class UrlFetchTest {
         assertTrue(disconnected)
     }
 
+    // The same getter failure without a cancel is an ordinary
+    // fetch failure: the cancellation recheck must not turn a
+    // live job's failure into anything else.
     @Test
     fun bodyStreamGetterFailureWithoutCancellationIsFailed() = runBlocking {
         var disconnected = false
@@ -460,6 +499,10 @@ class UrlFetchTest {
         assertTrue(disconnected)
     }
 
+    // The URL import path's second half: fetched bytes go to the
+    // same content-sniffing importer as the key-file picker, and
+    // the fetcher does not decode gzip — a gzipped text key file
+    // arrives still gzipped and the importer handles it.
     @Test
     fun gzippedFetchedBytesGoThroughTheKeyFileImporter() = runBlocking {
         val keyOne = "000102030405060708090a0b0c0d0e0f"
@@ -480,6 +523,7 @@ class UrlFetchTest {
             UrlAuth.None,
             opener(mutableListOf(), rawFake),
         ).bodyBytes()
+        // Still gzipped on arrival: decoding is the importer's job.
         assertArrayEquals(gzipped, rawFetched)
 
         val fake = FakeConnection(

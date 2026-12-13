@@ -8,10 +8,17 @@ import org.json.JSONException
 import java.io.IOException
 import java.io.InputStream
 
+// What a picked key file turned out to be, decided from its first
+// bytes alone, never from its name: a gzip archive, a plain tar
+// archive, the backup tool's loose `json` file, or a Wii U ticket.
 enum class VaultKind { GzipTar, Tar, Json, Ticket }
 
 enum class VaultImportError { TooLarge, Corrupt }
 
+// A vault import that cannot be stored at all: past a size cap, or
+// an archive that is truncated or does not parse. The message is a
+// fixed string (which cap, in words) and never carries entry names,
+// file contents or key material, so a caller may show it as-is.
 class VaultImportException(val error: VaultImportError) : IOException(
     when (error) {
         VaultImportError.TooLarge -> "vault import is too large"
@@ -19,6 +26,10 @@ class VaultImportException(val error: VaultImportError) : IOException(
     },
 )
 
+// What one vault source (a package, a loose json file, one ticket)
+// yielded: the title-key rows it held, in the same shape a keys.txt
+// title-ID line parses to, plus the counts the result line reports.
+// toString() prints counts only: the rows hold secrets.
 data class VaultParseResult(
     val keys: List<ParsedKey> = emptyList(),
     val ignoredEntries: Int = 0,
@@ -29,6 +40,19 @@ data class VaultParseResult(
             "skippedPersonalized=$skippedPersonalized)"
 }
 
+// The backup-tool package format: a gzipped (or plain) tar holding
+// one `json` file (a JSON array of {titleID, titleKey, name, region}
+// rows whose titleKeys are already decrypted) and a `ticket/` folder
+// of .tik files, beside junk (html, rss, css, js). Everything is
+// read here by streaming; entry paths are only matched (last path
+// component `json`, or a `*.tik` name under any directory) and are
+// never used to create a file, so there is no extraction surface:
+// an entry whose path is absolute or contains a `..` component is
+// ignored and counted, like every other non-matching entry. Caps
+// bound the whole import (64 MiB of decompressed data read, 16 MiB
+// for the json entry, 64 KiB for a .tik entry, 20000 tar headers);
+// past a cap the import stops with VaultImportException(TooLarge)
+// and the caller stores nothing from it.
 object WiiuVaultParser {
 
     internal const val MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
@@ -36,27 +60,49 @@ object WiiuVaultParser {
     internal const val MAX_TICKET_BYTES = 64 * 1024
 
     private const val MAX_ENTRIES = 20000
+    // A long-name / pax record past this is not a path anyone
+    // wrote on purpose; the import stops as too large.
     private const val MAX_LINK_BYTES = 64 * 1024
     private const val HEADER_BYTES = 512
+    // A valid gzip member is at least this long (10 header bytes,
+    // a deflate stream and the 8-byte trailer), so a shorter
+    // payload starting with the magic is not one.
     private const val MIN_GZIP_BYTES = 20
 
+    // Ticket layout (Cemu ncrypto.cpp ETicket): the
+    // header through accountId is 0x220 bytes, with the encrypted
+    // title key at 0x1BF, the device id at 0x1D8 (non-zero means the
+    // ticket is personalized to one console) and the title ID at
+    // 0x1DC. Files may carry a cert chain appended after the ticket.
     private const val TICKET_MIN_BYTES = 0x220
     private const val TICKET_KEY_OFFSET = 0x1BF
     private const val TICKET_DEVICE_OFFSET = 0x1D8
     private const val TICKET_TITLE_ID_OFFSET = 0x1DC
     private const val KEY_BYTES = 16
 
+    // Decides from the first bytes of a file alone whether it is a
+    // vault source. `firstBytes` is a peek of up to 512 bytes (one
+    // tar header); `count` says how many of them are real. Anything
+    // else returns null and belongs to the text key parser.
     fun sniff(firstBytes: ByteArray, count: Int = firstBytes.size): VaultKind? {
         val n = count.coerceIn(0, firstBytes.size)
         if (n >= MIN_GZIP_BYTES && firstBytes[0] == 0x1f.toByte() && firstBytes[1] == 0x8b.toByte()) {
             return VaultKind.GzipTar
         }
+        // A ticket needs a full peek too: its header is at least
+        // 0x220 bytes, and a 16-byte binary key file that happens
+        // to start with the signature bytes must stay one key.
         if (n >= HEADER_BYTES && isTicketSignature(firstBytes)) {
             return VaultKind.Ticket
         }
         if (n >= HEADER_BYTES && isTarHeader(firstBytes)) {
             return VaultKind.Tar
         }
+        // A JSON object array (the loose `json` backup file): a BOM
+        // and whitespace may precede '[', and the next non-whitespace
+        // byte must be '{' (an object row) or ']' (an empty array).
+        // A '[' that opens neither — a keys.txt "[section]" header —
+        // is not claimed as JSON here and goes to the text parser.
         var i = 0
         if (n >= 3 && firstBytes[0] == 0xEF.toByte() &&
             firstBytes[1] == 0xBB.toByte() && firstBytes[2] == 0xBF.toByte()
@@ -84,10 +130,22 @@ object WiiuVaultParser {
         bytes[0] == 0x00.toByte() && bytes[1] == 0x01.toByte() &&
             bytes[2] == 0x00.toByte() && bytes[3] == 0x04.toByte()
 
+    // A ticket by content: signature type 0x00010004 and a plausible
+    // size (at least the fixed header, at most the archive cap for
+    // one .tik entry, cert chain included).
     fun isTicket(bytes: ByteArray): Boolean =
         bytes.size in TICKET_MIN_BYTES..MAX_TICKET_BYTES &&
             bytes.size >= 4 && isTicketSignature(bytes)
 
+    // Streams one plain-tar package (a gzipped package is unwrapped
+    // by the caller: see readKeyFiles). The caller owns `input`;
+    // `unwrapTitleKey` unwraps
+    // one ticket's title key (sixteen encrypted bytes and the title
+    // ID as eight big-endian bytes in, the decrypted key out) and
+    // is only called when a ticket entry actually needs it, so an
+    // import holding no tickets never unwraps. An
+    // archive that ends before its zero-block terminator is
+    // truncated, however cleanly: Corrupt, nothing usable in it.
     suspend fun parseArchive(
         input: InputStream,
         unwrapTitleKey: (encryptedKey: ByteArray, titleId: ByteArray) -> ByteArray?,
@@ -98,6 +156,9 @@ object WiiuVaultParser {
         var skippedPersonalized = 0
         val header = ByteArray(HEADER_BYTES)
         var entries = 0
+        // A GNU long-name ('L') or pax ('x') record carries the next
+        // entry's real path (its header field holds only a truncated
+        // name); held here until that entry consumes it.
         var pendingName: String? = null
         var sawEndOfArchive = false
         while (true) {
@@ -126,6 +187,11 @@ object WiiuVaultParser {
             val type = header[156].toInt().toChar()
             val padding = (HEADER_BYTES - (size % HEADER_BYTES)) % HEADER_BYTES
             when {
+                // GNU long-name and pax records belong to the next
+                // entry and are not entries of their own: hold the
+                // path they carry for that entry. A global pax record
+                // ('g') carries headers for every entry and no path
+                // of its own; its data is simply consumed.
                 type == 'L' -> {
                     val longName = counted.readLongName(size.toInt())
                     if (longName.isNotEmpty()) pendingName = longName
@@ -174,16 +240,27 @@ object WiiuVaultParser {
                     }
                 }
                 else -> {
+                    // Links and every other type: data consumed,
+                    // entry ignored.
                     pendingName = null
                     ignored++
                     counted.skipExactly(size + padding)
                 }
             }
         }
+        // EOF before the zero-block terminator is a truncated
+        // archive, even at a clean entry boundary: its later
+        // entries are missing, so nothing in it may be stored.
         if (!sawEndOfArchive) throw VaultImportException(VaultImportError.Corrupt)
         return VaultParseResult(keys, ignored, skippedPersonalized)
     }
 
+    // The loose `json` file (and the package's json entry): a JSON
+    // array whose rows carry a 16-hex titleID and a 32-hex titleKey.
+    // A valid row is a title-key row exactly like a keys.txt
+    // `<TID> <key>` line, labelled with the name plus the region when
+    // present. Null or invalid titleKeys (and any other unusable
+    // row) are ignored and counted, never echoed anywhere.
     fun parseJson(text: String): VaultParseResult {
         val array = try {
             JSONArray(text)
@@ -226,6 +303,17 @@ object WiiuVaultParser {
         return VaultParseResult(keys, ignoredEntries = ignored)
     }
 
+    // One ticket: personalized tickets are skipped (their title key
+    // is wrapped for one console); otherwise `unwrapTitleKey`
+    // unwraps the encrypted title key (AES-128-CBC under the Wii U
+    // common key, IV = title ID as eight big-endian bytes plus
+    // eight zero bytes; the app's bundled key lives in native and
+    // never reaches this parser) and the result is handed back as
+    // a title-key row for its title ID. The decrypted key bytes are
+    // wiped once their hex form exists; the hex string itself is
+    // stored by design, like every other key. A ticket that is not a
+    // ticket by content counts as ignored, and a ticket whose
+    // unwrap yields the wrong size is corrupt.
     fun parseTicket(
         bytes: ByteArray,
         unwrapTitleKey: (encryptedKey: ByteArray, titleId: ByteArray) -> ByteArray?,
@@ -270,15 +358,23 @@ object WiiuVaultParser {
         }
     }
 
+    // Absolute paths and `..` components are ignored entries: the
+    // import never writes entry paths anywhere, but a hostile or
+    // damaged archive gets no matching either.
     private fun unsafePath(path: String): Boolean =
         path.startsWith("/") || path.split('/').any { it == ".." }
 
+    // Internal: the key-file importer peeks a gzip stream's
+    // first block to tell a package from a gzipped text file.
     internal fun isTarHeader(header: ByteArray): Boolean {
         if (header.size < HEADER_BYTES) return false
+        // ustar magic at 257 ("ustar\0" POSIX, "ustar " GNU).
         val magic = "ustar"
         for (i in magic.indices) {
             if (header[257 + i] != magic[i].code.toByte()) return false
         }
+        // Checksum at 148: the unsigned sum of all 512 header bytes
+        // with the checksum field itself counted as spaces.
         val stored = header.parseOctalOrNull(148, 8) ?: return false
         var sum = 0L
         for (i in 0 until HEADER_BYTES) {
@@ -295,6 +391,10 @@ object WiiuVaultParser {
         return String(this, offset, end - offset, Charsets.UTF_8)
     }
 
+    // Tar numbers are octal ASCII (NUL/space terminated); a size
+    // whose first byte has the 0x80 bit set is GNU base-256 instead.
+    // Sizes past every cap saturate to a value over the total cap,
+    // which the caller refuses as too large.
     private fun ByteArray.parseOctalOrBase256(offset: Int, length: Int): Long {
         if (this[offset].toInt() and 0x80 != 0) {
             var value = (this[offset].toInt() and 0x7F).toLong()
@@ -330,6 +430,10 @@ object WiiuVaultParser {
         return value
     }
 
+    // Counts every decompressed byte the tar reader pulls (headers,
+    // entry data and padding) against the import cap, so a gzip
+    // bomb or a header claiming a huge entry stops the import
+    // instead of being read to its end.
     private class CountingInputStream(
         private val inner: InputStream,
         private val maxBytes: Long,
@@ -365,6 +469,9 @@ object WiiuVaultParser {
             }
         }
 
+        // Reads until `buffer` is full or the stream ends; returns
+        // how many bytes arrived. A short read is the caller's
+        // truncated-archive signal at header and entry boundaries.
         suspend fun readUpTo(buffer: ByteArray): Int {
             var read = 0
             while (read < buffer.size) {
@@ -388,6 +495,8 @@ object WiiuVaultParser {
             return out
         }
 
+        // A GNU long-name record: the next entry's path, NUL
+        // terminated, past every cap a header name fits in.
         suspend fun readLongName(size: Int): String {
             if (size > MAX_LINK_BYTES) {
                 throw VaultImportException(VaultImportError.TooLarge)
@@ -396,6 +505,9 @@ object WiiuVaultParser {
             return bytes.toString(Charsets.UTF_8).substringBefore('\u0000')
         }
 
+        // A pax extended header: records of the form
+        // "<length> <key>=<value>\n". Only the path record matters
+        // here; null when the header carries none.
         suspend fun readPaxPath(size: Int): String? {
             if (size > MAX_LINK_BYTES) {
                 throw VaultImportException(VaultImportError.TooLarge)

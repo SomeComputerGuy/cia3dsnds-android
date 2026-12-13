@@ -1,11 +1,17 @@
 package io.github.cia3ds.wiiu
 
+// Keys, as pasted or read from a key file, are 128-bit values written
+// as 32 hex characters. All keys here are stored in that normalised
+// form (lowercase, no separators) so lines written in different
+// styles compare equal.
 data class ParsedKey(
     val key: String,
     val label: String = "",
     val titleId: String? = null,
     val productCode: String? = null,
 ) {
+    // A parsed key holds a secret; keep its toString() from ever
+    // printing the whole value into a log or a state dump.
     override fun toString(): String =
         "ParsedKey(key=${key.take(4)}…, label=$label, titleId=$titleId, productCode=$productCode)"
 }
@@ -22,6 +28,13 @@ object WiiuKeyParser {
     private val PRODUCT_CODE = Regex("[A-Z]{3}-[A-Z]-[A-Z0-9]{4}")
     private val SEPARATORS = Regex("[\\s,;=|:]+")
 
+    // Accepts the line styles people actually have: Cemu's keys.txt,
+    // "0005000010101C00 <key> Name", "WUP-P-ARPP <key>", "name = <key>",
+    // CSV "titleid,key,name" and tab-separated rows. Anything after
+    // '#' or ';' is a comment; the comment and any leftover words
+    // become the label. Lines with no 32-hex key are counted as
+    // ignored (blank and comment-only lines are not), and their text
+    // is never returned, logged or shown anywhere: it may be a key.
     fun parseText(text: String): ParseResult {
         val keys = ArrayList<ParsedKey>()
         var ignored = 0
@@ -36,6 +49,11 @@ object WiiuKeyParser {
         return ParseResult(keys, ignored)
     }
 
+    // The binary treatments are for payloads that are not text:
+    // a 1024-byte file of key text is a key file that happens to
+    // be that size, and a 16-byte text snippet is not a binary
+    // key. Content decides first; only a non-text payload of
+    // exactly the game.key size gets that meaning.
     fun parseFile(bytes: ByteArray, name: String): ParseResult {
         decodeTextOrNull(bytes)?.let { return parseText(it) }
         if (bytes.size == KEY_SIZE) {
@@ -44,6 +62,11 @@ object WiiuKeyParser {
         return parseText(bytes.toString(Charsets.UTF_8))
     }
 
+    // Strict UTF-8 with no control characters besides tab and
+    // line endings (a leading BOM is fine): what key text looks
+    // like, and what a binary key does not. Null when the bytes
+    // are not that; the one strict decode, whose result the text
+    // path parses directly.
     private fun decodeTextOrNull(bytes: ByteArray): String? {
         val text = try {
             Charsets.UTF_8.newDecoder()
@@ -88,6 +111,9 @@ object WiiuKeyParser {
                 titleId == null && TITLE_ID_HEX.matches(token) -> titleId = token.lowercase()
                 productCode == null && PRODUCT_CODE.matches(token.uppercase()) ->
                     productCode = token.uppercase()
+                // Later 32-hex tokens are not the key, but they are
+                // not label text either; drop them rather than
+                // showing a second key as a name.
                 KEY_HEX.matches(token) -> Unit
                 else -> leftover += token
             }
@@ -105,6 +131,8 @@ object WiiuKeyParser {
             )
         }
 
+        // Cemu's rule: with spaces, tabs, '-' and '_' removed, a
+        // 32-hex pre-comment part is a key written in spaced groups.
         val compact = body.filterNot { it == ' ' || it == '\t' || it == '-' || it == '_' }
         if (compact.isHexOfLength(32)) {
             return LineResult.Key(ParsedKey(key = compact.lowercase(), label = comment))

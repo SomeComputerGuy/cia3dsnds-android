@@ -1,5 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 
+/* Title-folder inputs for WUA export (RESEARCH.md section 10):
+ * encrypted NUS folders and installed (decrypted) folders. The
+ * NUS path reuses the disc FST/cluster code through
+ * WiiuClusterSource: cluster i is the .app file of the TMD content
+ * with index i, read at offset 0 inside its own file (Cemu
+ * FSTDataSourceApp, src-cache FST.cpp:73-119; its folder open at
+ * FST.cpp:404-461 reads the FST from content 0). The installed
+ * path is a plain byte copy of the enumerated files. Both end in
+ * the one WUA writer in wiiu_ops.cpp, once per title. */
+
 #include "wiiu_folders.h"
 
 #include "wiiu_wua.h"
@@ -22,6 +32,11 @@
 
 namespace {
 
+/* Poll fd readable-with-cancel before one sequential read, so a
+ * stalled pipe-backed SAF fd cannot park the read past Stop (the
+ * between-chunk cancel check is only reached once a read returns).
+ * No-op when the env carries no cancel callback. Returns 0, 13 when
+ * cancelled while waiting, 33 on a poll failure. */
 int waitReadable(int fd, const WiiuEnv &env) {
     if (!env.cancelled) return 0;
     CopyOptions opts = wiiuEnvCopyOptions(env);
@@ -33,6 +48,9 @@ int waitReadable(int fd, const WiiuEnv &env) {
     return 0;
 }
 
+/* Sequential whole-file read of one opened fd into memory, bounded
+ * by maxBytes: 34 past the bound, 33 on a read error, 13 when
+ * cancelled between chunks. */
 int readFdWhole(int fd, size_t maxBytes, const WiiuEnv &env,
                 std::vector<uint8_t> &out, uint64_t limitBytes = UINT64_MAX) {
     out.clear();
@@ -56,6 +74,8 @@ int readFdWhole(int fd, size_t maxBytes, const WiiuEnv &env,
 }
 
 bool parseMetaVersion(const std::string &text, uint32_t &out) {
+    /* meta.xml title_version is a decimal unsignedInt on real
+     * titles (app.xml's is hex; see resolvePlainIds). */
     size_t b = 0, e = text.size();
     while (b < e && (text[b] == ' ' || text[b] == '\t' || text[b] == '\n' ||
                      text[b] == '\r')) b++;
@@ -72,6 +92,14 @@ bool parseMetaVersion(const std::string &text, uint32_t &out) {
     return true;
 }
 
+/* ---------------- NUS volumes ---------------- */
+
+/* Per-content .app reader with one fd open at a time: opening a
+ * different content closes the previous one. A content the opener
+ * cannot open is corrupt data (the TMD names it; the dump is
+ * incomplete), a short tail past the file end reads as zeros (the
+ * last raw sector of a content is only padded to 16 bytes in its
+ * .app, and the bytes past the plaintext are never sliced out). */
 class NusContentSource {
 public:
     NusContentSource(std::function<int(uint32_t)> openContent,
@@ -98,8 +126,13 @@ public:
         return source;
     }
 
+    /* True once an opener reported a provider/IO failure (-2)
+     * rather than a merely missing .app (-1): reads then surface
+     * as I/O (33), not corrupt (34). */
     bool ioFailed() const { return ioFailed_; }
 
+    /* Stored byte size of one content's .app; 0 when there is no
+     * such content or it cannot be opened. */
     uint64_t discSize(uint32_t clusterIndex) {
         if (clusterIndex >= ids_.size()) return 0;
         if (fdFor(clusterIndex) < 0) return 0;
@@ -198,10 +231,18 @@ struct NusVolume {
     std::unique_ptr<NusContentSource> sourceImpl;
     WiiuClusterSource source;
     WiiuFst fst;
-    std::string keySource;
+    std::string keySource; /* "titlekey" | "common" */
     int keyIndex = -1;
 };
 
+/* Open a NUS title: parse the TMD (contents by index) and ticket,
+ * match the title key (TID-matched candidate first, then the
+ * common key unwrapping the ticket; RESEARCH.md sections 9/10.2),
+ * and load the FST from content 0. Each key is proven by the FST
+ * first block, read raw (content 0 as one IV-0 CBC stream, Cemu's
+ * OpenFST) and, when the TMD marks content 0 hashed and the raw
+ * read shows no magic, as a hashed first block. Returns 0, 32 (no
+ * title key), 13/33/34. */
 int openNusVolume(const WiiuNusTitle &title,
                   const std::vector<WiiuCandidate> &candidates,
                   const WiiuKey &commonKey, const WiiuEnv &env,
@@ -237,6 +278,8 @@ int openNusVolume(const WiiuNusTitle &title,
         title.openContent, title.contentOffset, title.contentSize, ids);
     vol.source = vol.sourceImpl->clusterSource();
 
+    /* 0 = key proven raw, 2 = proven hashed, 32 = no magic under
+     * this key; 33/34 are read failures, never wrong-key results. */
     auto tryKey = [&](const WiiuKey &key, int &modeOut) -> int {
         uint8_t plain[16];
         int rc = wiiuClusterFirstBlock(vol.source, 0, 0, key, plain);
@@ -293,6 +336,11 @@ int openNusVolume(const WiiuNusTitle &title,
     }
     if (!haveKey) return kWiiuNoTitleKey;
 
+    /* The FST is content 0 read as one file through a synthetic
+     * one-cluster volume, so raw CBC chaining and hashed-block
+     * decryption (with H0 checks) are exactly the disc code. For
+     * a hashed content the plaintext is at most blocks*0xFC00 of
+     * its stored size; the TMD size may name either number. */
     uint64_t readSize = c0.size;
     if (mode == 2) {
         uint64_t stored = vol.sourceImpl->discSize(0);
@@ -337,16 +385,37 @@ int openNusVolume(const WiiuNusTitle &title,
                 return false;
             }
             if (cluster.sizeSectors == 0) return true;
+            /* Validate against the TMD record, not by opening the
+             * .app: opening every content here costs a provider
+             * round-trip each to learn nothing the TMD does not
+             * say, and a missing .app surfaces as corrupt on the
+             * read that needs it. (An exact stored-size check
+             * would also reject real folders: an .app raw tail is
+             * padded to 16 bytes, not to a disc sector.) */
             return vol.byIndex[clusterIndex]->size > 0;
         },
         0, vol.fst);
     wiiuZeroize(titleKey);
     if (rc == kWiiuBadFstMagic) return kWiiuNoTitleKey;
     if (rc != 0) return rc;
+    /* One FST cluster per TMD content (Cemu OpenFST). */
     if (vol.fst.clusters.size() != count) return kWiiuCorrupt;
     return 0;
 }
 
+
+/* Verify every content of an opened NUS volume against its TMD
+ * (Bundle inputs only; the Decrypt folder path keeps its probe-
+ * level proof). Hashed contents (type 0x0002): the .h3 file must
+ * be present, its digest must equal the TMD content hash (SHA-1
+ * when type 0x2000 is set, SHA-256 otherwise -- JNUSLib
+ * DataProviderUtils.saveContentH3Hash, Cemu FST.cpp OpenFST), and
+ * every H3 entry must cover its H2 block: SHA-1 of the 16 H2
+ * hashes in the first hashed block of each 4096-block group
+ * (JNUSLib HashUtil.checkFileChunkHashes). Raw contents: SHA-1 /
+ * SHA-256 over the decrypted content in order (Cemu FST.cpp
+ * GetDecryptedRawBlock). Any absence or mismatch refuses the
+ * title (34) with the content ID in the log. */
 int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
                       const WiiuEnv &env) {
     if (!vol.fst.hasKey) return kWiiuCorrupt;
@@ -362,6 +431,7 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
         }
         const bool useSha1 = (c.type & 0x2000) != 0;
         if ((c.type & 0x0002) != 0) {
+            /* Hashed: .h3 present, digest, then H3 covers H2. */
             if (!nus.openH3) {
                 if (env.log) env.log->emitf("content %08x: %s", c.contentId, "missing .h3 file");
                 return kWiiuCorrupt;
@@ -414,6 +484,9 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
                                               vol.fst.key, zeroIv)) {
                     return kWiiuIo;
                 }
+                /* H2[16] at +640 of this block's hash area hash to
+                 * the group's H3 entry (JNUSLib checkFileChunkHashes:
+                 * H3 index ((block/4096)%16) into the .h3 file). */
                 const size_t entryIdx = (size_t)((group / 4096) % 16);
                 if (h3.size() < entryIdx * 20 + 20) {
                     if (env.log) env.log->emitf("content %08x: %s", c.contentId, ".h3 file too short");
@@ -428,6 +501,14 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
             }
             continue;
         }
+        /* Raw: hash the decrypted content in order. */
+        /* Read through a synthetic one-cluster volume sized by
+         * the TMD, as the FST load reads content 0: a real FST
+         * cluster row's sector count need not cover the TMD size
+         * (Smash's FST content names 0x10000 in the TMD over a
+         * smaller FST row), and the capacity check would refuse
+         * the tail the hash must cover. The cluster index stays
+         * the content index, which the .app source maps. */
         WiiuFst tmpFst;
         tmpFst.offsetFactor = 1;
         tmpFst.partitionByteOffset = 0;
@@ -532,6 +613,8 @@ int probeNus(const WiiuNusTitle &title,
     t.dataBytes = wiiuFstDataBytes(vol.fst, &count);
     t.fileCount = count;
 
+    /* Same rule as the disc probe: a present but corrupt
+     * meta/icon extract past a proven key is corrupt, not ready. */
     std::vector<uint8_t> metaData;
     bool found = false;
     int erc = wiiuExtractFile(vol.source, vol.fst, "meta/meta.xml",
@@ -569,6 +652,8 @@ int probeNus(const WiiuNusTitle &title,
     return 0;
 }
 
+/* ---------------- installed (plain) volumes ---------------- */
+
 std::string lowerOf(const std::string &s) {
     std::string out = s;
     for (char &c : out) {
@@ -605,6 +690,10 @@ bool pathComponentsOk(const std::string &path, bool isDir) {
     return isDir || comps >= 2;
 }
 
+/* Structural validation of an installed folder's enumeration:
+ * component-safe paths under code/ content/ meta/, no duplicate
+ * files, and the RESEARCH.md 10.1 shape (meta/ plus code/ or
+ * content/). Dirs may name the three roots themselves. */
 int validatePlain(const WiiuPlainTitle &title) {
     bool hasMeta = false, hasCodeOrContent = false;
     auto noteRoot = [&](const std::string &path) {
@@ -646,6 +735,8 @@ int findPlainFile(const WiiuPlainTitle &title, const char *path) {
     return -1;
 }
 
+/* Read one enumerated file whole (bounded). found=false when the
+ * path is not in the enumeration. */
 int readPlainFile(const WiiuPlainTitle &title, const char *path,
                   size_t maxBytes, const WiiuEnv &env,
                   std::vector<uint8_t> &out, bool &found) {
@@ -669,6 +760,15 @@ int readPlainFile(const WiiuPlainTitle &title, const char *path,
                        title.files[index].size);
 }
 
+/* Title identity for the WUA root: code/app.xml (title_id and
+ * title_version as hex, Cemu TitleInfo.cpp), falling back to
+ * meta/meta.xml (title_id hex, title_version decimal), then to
+ * the caller-supplied fallback. Supplied-ness is tracked per
+ * field: `version` is -1 when the caller supplied none (0 is a
+ * real version), so a supplied title ID alone still lets
+ * meta.xml supply the version. When the meta fallback read
+ * meta/meta.xml, its bytes are handed back through metaOut /
+ * metaFound so the probe does not open the same file twice. */
 int resolvePlainIds(const WiiuPlainTitle &title, const WiiuEnv &env,
                     uint64_t &folderId, uint32_t &folderVersion,
                     std::vector<uint8_t> &metaOut, bool &metaFound) {
@@ -713,6 +813,9 @@ int resolvePlainIds(const WiiuPlainTitle &title, const WiiuEnv &env,
             uint32_t parsedVer = 0;
             if (wiiuXmlTag(xml, "title_version", verText) &&
                 parseMetaVersion(verText, parsedVer)) {
+                /* A title version is a u16 everywhere else (TMD,
+                 * app.xml masked in wiiuParseAppXml); mask the
+                 * decimal meta value the same way. */
                 folderVersion = parsedVer & 0xFFFF;
                 haveVer = true;
             }
@@ -721,6 +824,9 @@ int resolvePlainIds(const WiiuPlainTitle &title, const WiiuEnv &env,
     return 0;
 }
 
+/* Stream one enumerated plain file to the WUA sink: sequential
+ * reads (the fd need not be seekable), at most the enumerated
+ * size when one is known. */
 int streamPlainFile(const WiiuPlainTitle &title, size_t index,
                     const WiiuEnv &env,
                     const std::function<bool(const uint8_t *, size_t)> &sink) {
@@ -754,11 +860,17 @@ int streamPlainFile(const WiiuPlainTitle &title, size_t index,
     return 0;
 }
 
+/* Prepare every folder title into the bundle (the loop the
+ * folders-to-WUA export and the Bundle writer share). With
+ * `verify`, each NUS title's contents are checked against its
+ * TMD before anything is written. */
 int prepareFolderTitles(const std::vector<WiiuFolderTitle> &titles,
                         const std::vector<WiiuCandidate> &candidates,
                         const WiiuKey &commonKey, const WiiuEnv &env,
                         bool verify, WiiuPreparedBundle &out) {
 
+    /* NUS volumes stay alive in the bundle until the write
+     * finishes; the prepared stream callbacks reference them. */
     std::vector<std::unique_ptr<NusVolume>> nusVolumes;
     out.titles.reserve(titles.size());
 
@@ -780,6 +892,8 @@ int prepareFolderTitles(const std::vector<WiiuFolderTitle> &titles,
                 vol->source, vol->fst, env, preparedTitle.folderId,
                 preparedTitle.folderVersion);
             if (erc != 0) return erc;
+            /* Each file's stream binds its FST entry here; the
+             * writer never searches by path. */
             NusVolume *volPtr = vol.get();
             for (const WiiuFileEntry *entry : wiiuSortedFiles(vol->fst)) {
                 WiiuPreparedFile file;
@@ -814,6 +928,11 @@ int prepareFolderTitles(const std::vector<WiiuFolderTitle> &titles,
         preparedTitle.folderId = folderId;
         preparedTitle.folderVersion = folderVersion;
         preparedTitle.dirs = plain.dirs;
+        /* One shared copy of the plain title serves every file's
+         * stream (capturing it by value per file would copy the
+         * whole file list once per file). Each stream binds its
+         * enumerated index here; the writer never searches the
+         * list by path. */
         auto plainPtr = std::make_shared<WiiuPlainTitle>(plain);
         for (size_t i = 0; i < plain.files.size(); i++) {
             const WiiuPlainFile &f = plain.files[i];
@@ -837,7 +956,7 @@ int prepareFolderTitles(const std::vector<WiiuFolderTitle> &titles,
     return 0;
 }
 
-}
+} // namespace
 
 int wiiuProbeFolder(const WiiuFolderTitle &title,
                     const std::vector<WiiuCandidate> &candidates,
@@ -846,6 +965,12 @@ int wiiuProbeFolder(const WiiuFolderTitle &title,
     if (const WiiuNusTitle *nus = std::get_if<WiiuNusTitle>(&title)) {
         return probeNus(*nus, candidates, commonKey, env, out);
     }
+    /* An installed folder is probed in Kotlin only (a shallow read
+     * of its three identity files; RESEARCH.md 10.4, one path):
+     * reaching the native probe with a plain title therefore
+     * settles as not a title, never as a second probe. The plain
+     * prepare path below (validatePlain/resolvePlainIds) still
+     * validates and resolves identity at job time. */
     out = WiiuProbeInfo{};
     out.container = "folder";
     out.state = "notwiiu";
@@ -868,6 +993,9 @@ int wiiuBundleToWua(int outFd,
                     const std::vector<WiiuCandidate> &candidates,
                     const WiiuKey &commonKey, const WiiuEnv &env) {
     if (sources.empty()) return kWiiuNotWiiu;
+    /* Every source prepared first (NUS verification included), so
+     * a refused title fails before the writer touches the output;
+     * then the one WUA writer over the whole list, in order. */
     WiiuPreparedBundle bundle;
     for (const auto &source : sources) {
         if (env.isCancelled()) return kWiiuCancelled;

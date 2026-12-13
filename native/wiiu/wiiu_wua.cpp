@@ -1,5 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 
+/* Reading .wua archives back (Pack mode): one ZArchive holds a
+ * root folder per title, `<tid:016x>_v<ver>/` (Cemu
+ * ParseWuaTitleFolderName). The reader seeks by pread over a dup
+ * of the caller's fd through a small istream adapter, so the same
+ * code serves host files and Android descriptors. Prepared files
+ * bind their reader node at prepare time, like every other title
+ * source; the reader rides in the bundle keep-alive until the
+ * write finishes. */
+
 #include "wiiu_wua.h"
 
 #include <algorithm>
@@ -14,6 +23,14 @@
 
 namespace {
 
+/* pread-backed streambuf over an owned dup of the archive fd.
+ * One fixed read-ahead window [winStart_, winStart_ + winLen_):
+ * egptr is always buf_ + winLen_, and the logical position is
+ * derived from gptr (winStart_ + (gptr() - buf_)), never tracked
+ * separately, so consumption by xsgetn, underflow/sbumpc, or a
+ * seek cannot desynchronise the window from the cursor. Large
+ * reads bypass the window with a direct pread at the logical
+ * position. */
 class FdStreamBuf : public std::streambuf {
 public:
     explicit FdStreamBuf(int fd) : fd_(dup(fd)) { setg(buf_, buf_, buf_); }
@@ -110,9 +127,13 @@ public:
     bool valid() const { return buf_.valid(); }
 
 private:
+    /* Declared first so it is constructed before the base keeps
+     * its address (the base only stores it) and destroyed last. */
     FdStreamBuf buf_;
 };
 
+/* The reader plus the stream under it. Declaration order is the
+ * destruction order in reverse: reader first, then its stream. */
 struct WuaKeeper {
     std::unique_ptr<std::istream> streamOwner;
     std::unique_ptr<ZArchiveReader> reader;
@@ -154,7 +175,7 @@ WuaKeeper *openKeeper(int fd) {
 }
 
 struct WuaFileRef {
-    std::string path;
+    std::string path; /* archive path under the title root */
     ZArchiveNodeHandle node = ZARCHIVE_INVALID_NODE;
     uint64_t size = 0;
 };
@@ -223,7 +244,7 @@ std::vector<std::string> titleRoots(ZArchiveReader *reader) {
     return roots;
 }
 
-}
+} // namespace
 
 int wiiuListWua(int fd, std::vector<WiiuWuaTitleInfo> &out,
                 const WiiuEnv &env) {
@@ -259,6 +280,9 @@ int wiiuListWua(int fd, std::vector<WiiuWuaTitleInfo> &out,
             info.shortName = wiiuMetaField(meta, "shortname_en");
             if (info.name.empty()) info.name = info.shortName;
         }
+        /* app.xml identity, as prepare reads it: the title ID and
+         * version Cemu mounts by, surfaced so the caller can refuse
+         * a root folder that names a different title. */
         std::vector<uint8_t> appData;
         bool appFound = false;
         rc = readWuaWhole(reader, root + "/code/app.xml", kWiiuMetaMaxBytes,
@@ -298,6 +322,9 @@ int wiiuPrepareWuaTitle(int fd, const std::string &root,
     title.folderId = tid;
     title.folderVersion = ver;
 
+    /* Identity from code/app.xml when present, as on disc: Cemu
+     * takes the title ID/version it mounts from there, not from
+     * the folder name. */
     std::vector<uint8_t> appData;
     bool found = false;
     int rc = readWuaWhole(reader, wanted + "/code/app.xml", kWiiuMetaMaxBytes,

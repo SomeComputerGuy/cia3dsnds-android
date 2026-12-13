@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT AND GPL-3.0-only */
+/* Moved from upstream cia3ds-android's native/jni/cia3ds_jni.cpp (MIT); this fork's changes GPL-3.0. */
 
 #pragma once
 

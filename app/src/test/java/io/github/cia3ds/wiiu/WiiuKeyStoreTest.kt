@@ -16,6 +16,7 @@ class WiiuKeyStoreTest {
     @get:Rule
     val tmp = TemporaryFolder()
 
+    // Random test values, not real keys.
     private val keyA = "00112233445566778899aabbccddeeff"
     private val keyB = "ffeeddccbbaa99887766554433221100"
     private val keyC = "0123456789abcdef0123456789abcdef"
@@ -39,6 +40,7 @@ class WiiuKeyStoreTest {
         assertEquals(2, result.added)
         assertEquals(0, result.alreadyStored)
 
+        // A fresh instance reads the same rows back from keys.json.
         val reloaded = store(dir).keys()
         assertEquals(2, reloaded.size)
         val a = reloaded.first { it.key == keyA }
@@ -60,6 +62,7 @@ class WiiuKeyStoreTest {
         assertFalse(stored.label.contains('‮'))
         assertTrue(stored.label.startsWith("Ga me x"))
         assertEquals("fi le.txt", stored.source)
+        // A fresh instance reads the capped form back.
         assertEquals(200, store(dir).keys().single().label.length)
     }
 
@@ -70,6 +73,8 @@ class WiiuKeyStoreTest {
         val store = store(dir)
 
         assertEquals(emptyList<WiiuKey>(), store.keys())
+        // The empty database is not served silently: loadError
+        // says the file on disk could not be loaded.
         assertTrue(store.loadError.value)
         assertTrue(store.revision.value > 0)
         val bad = File(dir, "keys.json.bad")
@@ -77,6 +82,8 @@ class WiiuKeyStoreTest {
         assertEquals("this is not json", bad.readText())
         assertFalse(File(dir, "keys.json").exists())
 
+        // The database then starts fresh beside the quarantine,
+        // and a successful persist clears the load-error state.
         store.add(listOf(parsed(keyA, label = "Game A")), source = "pasted")
         assertEquals(listOf(keyA), store.keys().map { it.key })
         assertFalse(store.loadError.value)
@@ -89,6 +96,8 @@ class WiiuKeyStoreTest {
     fun unreadableKeysFileIsCachedUntilAnExplicitStoreAction() = runBlocking {
         val dir = tmp.newFolder()
         File(dir, "keys.json").writeText("this is not json")
+        // Quarantine is blocked: the .bad slot is a non-empty
+        // directory, so it can neither be deleted nor replaced.
         val badDir = File(dir, "keys.json.bad")
         assertTrue(badDir.mkdir())
         File(badDir, "child").writeText("x")
@@ -98,6 +107,9 @@ class WiiuKeyStoreTest {
         assertTrue(store.loadError.value)
         assertTrue(store.candidates().keys.isEmpty())
 
+        // Repair the file underneath the store (a valid database
+        // holding keyA). Reads still serve the cached failure: no
+        // re-read, no re-quarantine, no new revision transition.
         val repaired =
             "[{\"key\":\"$keyA\",\"label\":\"Game A\",\"source\":\"pasted\",\"addedAt\":1}]"
         File(dir, "keys.json").writeText(repaired)
@@ -108,6 +120,8 @@ class WiiuKeyStoreTest {
         assertEquals(revisionBefore, store.revision.value)
         assertEquals(repaired, File(dir, "keys.json").readText())
 
+        // An explicit store action retries the load, finds the
+        // repaired database, and persists alongside it.
         store.add(listOf(parsed(keyB, label = "Game B")), source = "pasted")
         assertEquals(setOf(keyA, keyB), store.keys().map { it.key }.toSet())
         assertFalse(store.loadError.value)
@@ -132,6 +146,7 @@ class WiiuKeyStoreTest {
         assertEquals("0005000010101c00", row.titleId)
         assertEquals("WUP-P-ARPP", row.productCode)
 
+        // Re-adding the identical row changes nothing: no bump.
         store.add(
             listOf(parsed(keyA, label = "Game A", titleId = "0005000010101C00", productCode = "WUP-P-ARPP")),
             source = "pasted",
@@ -169,6 +184,7 @@ class WiiuKeyStoreTest {
         assertEquals("WUP-P-ARPP", rows[keyA]?.matchedProduct)
         assertEquals(KeyRole.Title, rows[keyB]?.role)
 
+        // The same matches again: no write, no bump.
         store.recordMatches(matches)
         assertEquals(bumped + 1, store.revision.value)
 
@@ -182,6 +198,8 @@ class WiiuKeyStoreTest {
         File(dir, "otp.bin").writeBytes(ByteArray(1024))
         File(dir, "seeprom.bin").writeBytes(ByteArray(512))
         val store = store(dir)
+        // Construction does no file IO; the cleanup runs with the
+        // first store operation instead.
         assertTrue(File(dir, "otp.bin").exists())
         store.keys()
         assertFalse(File(dir, "otp.bin").exists())

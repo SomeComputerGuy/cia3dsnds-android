@@ -5,6 +5,10 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import kotlinx.coroutines.CancellationException
 
+// One direct child of a tree document, from the single child query
+// below: display name, document id (for rebuilding a child uri
+// without a second query), whether it is a directory, and its
+// size (-1 when the provider reports none).
 data class SafChild(
     val name: String,
     val id: String,
@@ -12,6 +16,15 @@ data class SafChild(
     val size: Long,
 )
 
+// The children of parentId under treeUri in ONE DocumentsContract
+// query on its child-documents uri, projecting only the columns
+// the listings need. DocumentFile.listFiles() instead issues a
+// separate resolver query per child just to read each property --
+// thousands of binder calls on a big folder before any work
+// starts. Null means the query itself failed (provider error, no
+// cursor); an empty list means the directory is empty. Callers
+// must keep those two apart: a failed listing is never an empty
+// folder. CancellationException always propagates.
 fun listSafChildren(
     ctx: Context,
     treeUri: Uri,

@@ -23,6 +23,7 @@ class WiiuVaultTest {
     @get:Rule
     val tmp = TemporaryFolder()
 
+    // Random test values, not real keys.
     private val random = Random(42)
 
     private fun randomBytes(count: Int): ByteArray =
@@ -32,6 +33,8 @@ class WiiuVaultTest {
 
     private val commonKey = randomBytes(16)
 
+    // The test stand-in for the app's bundled-key unwrap: AES-128-CBC
+    // under the random commonKey above (IV = title ID + zero bytes).
     private val unwrapTicketKey: (ByteArray, ByteArray) -> ByteArray? =
         { encrypted, titleId ->
             val iv = ByteArray(16)
@@ -61,6 +64,8 @@ class WiiuVaultTest {
             hex.substring(2 * i, 2 * i + 2).toInt(16).toByte()
         }
 
+    // One ticket carrying `titleKeyHex` encrypted under `common`,
+    // padded (with any cert-chain bytes past the ticket) to `size`.
     private fun ticket(
         titleId: String,
         titleKeyHex: String,
@@ -102,7 +107,7 @@ class WiiuVaultTest {
             val digits = "%0${length - 1}o".format(value).toByteArray(Charsets.US_ASCII)
             digits.copyInto(header, offset, 0, digits.size)
         }
-        octal(420, 100, 8)
+        octal(420, 100, 8) // 0644
         octal(size, 124, 12)
         octal(0, 136, 12)
         header[156] = type.code.toByte()
@@ -151,6 +156,10 @@ class WiiuVaultTest {
         ]
     """.trimIndent()
 
+    // The package from the task: junk, a json with null/invalid
+    // rows, an absolute-path and a `..` entry carrying valid-looking
+    // json, a GNU long-name record, and tickets of several sizes
+    // (one personalized, one duplicating a json row's key).
     private fun sampleTar(): ByteArray {
         val longName = "host/ticket/" + "x".repeat(150) + ".tik"
         val longLinkData = (longName + "\u0000").toByteArray(Charsets.UTF_8)
@@ -162,6 +171,8 @@ class WiiuVaultTest {
             tarEntry("host/json", jsonText().toByteArray(Charsets.UTF_8)),
             tarEntry("../evil/json", evilJson.toByteArray(Charsets.UTF_8)),
             tarEntry("/abs/json", evilJson.toByteArray(Charsets.UTF_8)),
+            // The GNU long-name record names the next entry, whose
+            // own header field holds only the first 100 bytes.
             tarEntry("././@LongLink", longLinkData, type = 'L'),
             tarEntry(longName.take(100), ticket(tidLong, ticketKeyLong)),
             tarEntry("host/ticket/", ByteArray(0), type = '5'),
@@ -184,6 +195,7 @@ class WiiuVaultTest {
             GZIPInputStream(ByteArrayInputStream(gzip(sampleTar()))),
             unwrapTitleKey = unwrapTicketKey,
         )
+        // 2 json rows + 4 unwrapped tickets (one repeats a json key).
         assertEquals(6, result.keys.size)
         assertEquals(listOf(ticketKeyLong), result.keys.filter { it.titleId == tidLong }.map { it.key })
         val byTitleId = result.keys.groupBy { it.titleId }
@@ -194,8 +206,11 @@ class WiiuVaultTest {
         assertEquals(listOf(ticketKeyBig), byTitleId[tidTicketBig]?.map { it.key })
         assertNull(byTitleId[tidPersonalized])
         assertNull(byTitleId["0005000010999900"])
+        // Labels: name plus region, region alone when there is no name.
         assertEquals("Game One (USA)", byTitleId[tidOne]?.first()?.label)
         assertEquals("EUR", byTitleId[tidFive]?.first()?.label)
+        // Ignored: index.html, the 3 dir entries, the 2 unsafe
+        // entries, and the 3 unusable json rows.
         assertEquals(9, result.ignoredEntries)
         assertEquals(1, result.skippedPersonalized)
         assertFalse(result.toString().contains(jsonKeyOne))
@@ -214,6 +229,9 @@ class WiiuVaultTest {
 
     @Test
     fun paxPathRecordNamesTheNextEntry() = runBlocking {
+        // Python tarfile's default PAX format: a pax header carrying
+        // path= for a >100-char name, then an entry whose own name
+        // field is truncated and does not end in .tik at all.
         val longPath = "host/ticket/" + "y".repeat(150) + ".tik"
         fun paxRecord(body: String): ByteArray {
             val record = " $body\n"
@@ -261,6 +279,7 @@ class WiiuVaultTest {
         assertTrue(personalized.keys.isEmpty())
         assertEquals(1, personalized.skippedPersonalized)
 
+        // Not a ticket by content: an ignored entry, not a skip.
         val garbage = WiiuVaultParser.parseTicket(ByteArray(848) { 0x61 }, unwrapTicketKey)
         assertEquals(1, garbage.ignoredEntries)
         assertFalse(WiiuVaultParser.isTicket(ByteArray(848) { 0x61 }))
@@ -269,6 +288,9 @@ class WiiuVaultTest {
 
     @Test
     fun sniffDecidesByContent() {
+        // A valid gzip member is at least 20 bytes, so a shorter
+        // payload behind the magic (e.g. a 16-byte binary key whose
+        // bytes start 1f 8b) is not claimed as gzip.
         assertNull(WiiuVaultParser.sniff(byteArrayOf(0x1f, 0x8b.toByte(), 0)))
         assertEquals(
             VaultKind.GzipTar,
@@ -285,14 +307,18 @@ class WiiuVaultTest {
                 byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte(), '['.code.toByte(), '{'.code.toByte()),
             ),
         )
+        // An empty JSON array is still JSON; a '[' opening neither
+        // an object row nor the empty array is a text file.
         assertEquals(VaultKind.Json, WiiuVaultParser.sniff("[]".toByteArray()))
         assertEquals(VaultKind.Json, WiiuVaultParser.sniff("[ \n ]".toByteArray()))
         assertNull(WiiuVaultParser.sniff("[section]\n$tidOne $jsonKeyOne".toByteArray()))
         assertNull(WiiuVaultParser.sniff("[not json".toByteArray()))
         assertEquals(VaultKind.Ticket, WiiuVaultParser.sniff(ticket(tidTicketOne, ticketKeyOne)))
+        // Signature bytes in a 16-byte file are a binary key, not a ticket.
         assertNull(WiiuVaultParser.sniff(byteArrayOf(0x00, 0x01, 0x00, 0x04) + ByteArray(12)))
         assertNull(WiiuVaultParser.sniff("$tidOne $jsonKeyOne # a keys.txt line".toByteArray()))
         assertNull(WiiuVaultParser.sniff(ByteArray(0)))
+        // A tar header with a broken checksum is not a tar.
         val broken = tarHeader("host/json", 3)
         broken[10] = (broken[10].toInt() xor 1).toByte()
         assertNull(WiiuVaultParser.sniff(broken))
@@ -309,9 +335,11 @@ class WiiuVaultTest {
             }
             assertEquals(VaultImportError.TooLarge, error?.error)
         }
+        // json entry past its 16 MiB cap (declared size decides).
         expectTooLarge(
             tarOf(tarEntry("host/json", ByteArray(0), declaredSize = WiiuVaultParser.MAX_JSON_BYTES + 1)),
         )
+        // .tik entry past its 64 KiB cap.
         expectTooLarge(
             tarOf(
                 tarEntry(
@@ -321,9 +349,11 @@ class WiiuVaultTest {
                 ),
             ),
         )
+        // One entry past the whole-import decompressed cap.
         expectTooLarge(
             tarOf(tarEntry("host/big.bin", ByteArray(0), declaredSize = WiiuVaultParser.MAX_DECOMPRESSED_BYTES + 1)),
         )
+        // Past 20000 tar headers.
         val many = ByteArrayOutputStream()
         val dir = tarHeader("host/", 0, type = '5')
         repeat(20001) { many.write(dir) }
@@ -334,6 +364,9 @@ class WiiuVaultTest {
     @Test
     fun truncatedAndGarbageArchivesAreCorrupt() = runBlocking {
         suspend fun expectCorrupt(bytes: ByteArray, gzipped: Boolean) {
+            // The gzip header is read at construction: garbage
+            // behind the magic fails there, which in production is
+            // the reader's Corrupt (see readKeyFiles).
             val error = try {
                 val stream = if (gzipped) {
                     GZIPInputStream(ByteArrayInputStream(bytes))
@@ -349,11 +382,16 @@ class WiiuVaultTest {
             }
             assertEquals(VaultImportError.Corrupt, error?.error)
         }
+        // Truncated mid-entry: header promises 100 bytes, 10 arrive.
         expectCorrupt(
             tarHeader("host/index.html", 100) + ByteArray(10),
             gzipped = false,
         )
+        // Truncated mid-header.
         expectCorrupt(tarHeader("host/json", 3).copyOf(100), gzipped = false)
+        // Truncated exactly at an entry boundary: a whole entry,
+        // then EOF where the zero-block terminator belongs. The
+        // keys parsed so far must not be importable.
         expectCorrupt(
             tarEntry("host/json", jsonText().toByteArray(Charsets.UTF_8)),
             gzipped = false,
@@ -362,9 +400,12 @@ class WiiuVaultTest {
             gzip(tarEntry("host/json", jsonText().toByteArray(Charsets.UTF_8))),
             gzipped = true,
         )
+        // An empty stream has no terminator either.
         expectCorrupt(ByteArray(0), gzipped = false)
+        // Non-gzip garbage behind a gzip magic, and plain garbage.
         expectCorrupt(byteArrayOf(0x1f, 0x8b.toByte()) + ByteArray(100) { 0x61 }, gzipped = true)
         expectCorrupt(ByteArray(512) { 0x61 }, gzipped = false)
+        // Malformed json text (a loose json starting '[' but not JSON).
         val error = assertThrows(VaultImportException::class.java) {
             WiiuVaultParser.parseJson("[not json")
         }

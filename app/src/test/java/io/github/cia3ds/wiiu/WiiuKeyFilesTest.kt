@@ -9,6 +9,12 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.zip.GZIPOutputStream
 
+// readKeyFiles' content dispatch (the gzip package-vs-text decision
+// and the JSON-to-text fallback included), over plain streams: the
+// reader takes (name, opener) sources, so no content resolver is
+// involved. The vault pieces it dispatches to are covered by
+// WiiuVaultTest; these tests pin which piece each file shape
+// reaches, and that a batch stores nothing when one file fails.
 class WiiuKeyFilesTest {
 
     private val keyOne = "000102030405060708090a0b0c0d0e0f"
@@ -26,6 +32,9 @@ class WiiuKeyFilesTest {
         return read as KeyFilesRead.Success
     }
 
+    // Minimal tar writer (same layout WiiuVaultTest builds):
+    // 512-byte headers with a valid ustar checksum, zero padding,
+    // and the two zero blocks that end an archive.
     private fun tarHeader(name: String, size: Int): ByteArray {
         val header = ByteArray(512)
         name.toByteArray(Charsets.UTF_8)
@@ -103,6 +112,8 @@ class WiiuKeyFilesTest {
 
     @Test
     fun jsonThatDoesNotParseFallsBackToTextKeys() = runBlocking {
+        // Sniffs as JSON ('[' then '{') but is not one: the text
+        // parser takes the same bytes instead of failing the batch.
         val bytes = "[{ $keyOne\n".toByteArray(Charsets.UTF_8)
         val result = success(readKeyFiles(listOf(source("odd", bytes)), noTickets))
         assertEquals(listOf(keyOne), result.items.map { it.parsed.key })
@@ -127,6 +138,8 @@ class WiiuKeyFilesTest {
 
     @Test
     fun binarySixteenByteFileStartingWithGzipMagicIsOneKey() = runBlocking {
+        // A 16-byte binary key whose bytes start 1f 8b must stay one
+        // key: no valid gzip member is that short.
         val bytes = ByteArray(16) { (it * 37 + 1).toByte() }
         bytes[0] = 0x1f
         bytes[1] = 0x8b.toByte()
@@ -136,6 +149,9 @@ class WiiuKeyFilesTest {
 
     @Test
     fun truncatedGzippedTextIsCorruptNotReadFailed() = runBlocking {
+        // Decompressed text past the 512-byte peek, compressed
+        // stream cut short: corruption surfacing in the text read
+        // is Corrupt, like everywhere else in the gzip path.
         val text = buildString {
             var state = 123456789
             repeat(400) {
@@ -170,6 +186,8 @@ class WiiuKeyFilesTest {
 
     @Test
     fun oneBadFileStopsTheWholeBatch() = runBlocking {
+        // Good text, then garbage behind a gzip magic: the batch
+        // fails as corrupt and stores nothing (no Success at all).
         val good = "$keyOne\n".toByteArray(Charsets.UTF_8)
         val bad = byteArrayOf(0x1f, 0x8b.toByte()) + ByteArray(100) { 0x61 }
         val read = readKeyFiles(

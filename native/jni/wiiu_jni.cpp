@@ -1,5 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 
+/* JNI surface for Wii U disc images. The transforms live in
+ * native/wiiu/; this file is the staging/progress/log plumbing
+ * around them, mirroring nds_jni.cpp. Return codes are
+ * RESEARCH.md 6.1's (30 not a Wii U image, 31 disc key, 32 no title
+ * key, 33 I/O, 34 corrupt, 35 output not seekable, 13 cancelled).
+ * Candidate key bytes are copied out of the Java arrays together
+ * with their parallel title IDs, used by the shared matching in
+ * wiiu_ops.cpp (the same matching the probe runs), and wiped; they
+ * never appear in a log line. */
+
 #include <jni.h>
 
 #include <deque>
@@ -34,6 +44,15 @@ bool readKey(JNIEnv *env, jbyteArray array, WiiuKey &out) {
     return true;
 }
 
+/* Copy the caller's candidate keys into native memory. The keys
+ * arrive as one flat blob (16 bytes per candidate, in list order)
+ * plus the parallel title-ID array, so staging is two bulk region
+ * reads however many candidates there are (a full key database is
+ * ~5,400 rows, probed and again processed). Indices must stay
+ * aligned with the caller's lists: a trailing partial key is
+ * dropped, and a missing/short title-ID array pads with 0 (no
+ * title ID), which can only lose the direct title-key trial,
+ * never the common-key one. */
 std::vector<WiiuCandidate> readCandidates(JNIEnv *env,
                                           jbyteArray flatKeys,
                                           jlongArray candidateTitleIds) {
@@ -53,6 +72,8 @@ std::vector<WiiuCandidate> readCandidates(JNIEnv *env,
             tidCount = 0;
         }
     }
+    /* The flat blob is a copy of every candidate key: it wipes
+     * itself on every exit from here, failure or success. */
     WiiuWipedBuffer blob;
     blob.bytes.assign((size_t)flatLen, 0);
     if (flatLen > 0) {
@@ -85,6 +106,9 @@ std::vector<WiiuCandidate> readCandidates(JNIEnv *env,
     return candidates;
 }
 
+/* Staged candidate keys wipe on destruction, so an exception
+ * escaping an entry's impl (settled by its catch(...) wrapper)
+ * still leaves no key copy unwiped in freed memory. */
 struct CandidateGuard {
     std::vector<WiiuCandidate> candidates;
     ~CandidateGuard() {
@@ -146,6 +170,9 @@ jobject makeWiiuResult(JNIEnv *env, const std::string &text,
     return obj;
 }
 
+/* The one done/total -> percent adapter both process entries
+ * share (100 when total is 0 or done reaches it), so the two
+ * cannot drift. The reporter must outlive the returned lambda. */
 std::function<void(uint64_t, uint64_t, const std::string &)>
 makeWiiuProgress(ProgressReporter &progress) {
     return [&progress](uint64_t done, uint64_t total, const std::string &msg) {
@@ -164,6 +191,17 @@ void clearJniException(JNIEnv *env) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
+/* The Kotlin WiiuFolderAccess callback surface (proguard-kept in
+ * app/proguard-rules.pro): native calls these methods on the
+ * caller's access object, one file at a time. Every call is
+ * exception-checked and cleared: a throwing provider reads as
+ * -2 (openers) / -1 (counts) with `failed` set, so native maps a
+ * provider failure to rc 33 instead of mistaking it for a missing
+ * file (-1 / corrupt) or an empty folder; a CancellationException
+ * also sets the shared cancel flag so the job stops as cancelled.
+ * No pending exception ever crosses into further JNI work.
+ * Implementations must be thread-safe (they run on the native job
+ * thread) and must return detached fds that native closes. */
 bool consumeCallbackException(JNIEnv *env, bool &failed) {
     if (!env->ExceptionCheck()) return false;
     failed = true;
@@ -189,10 +227,10 @@ bool consumeCallbackException(JNIEnv *env, bool &failed) {
 
 struct FolderAccessAdapter {
     JNIEnv *env = nullptr;
-    jobject access = nullptr;
-    bool failed = false;
+    jobject access = nullptr; /* kept alive by the titles array */
+    bool failed = false;      /* a callback threw (provider/IO) */
     jmethodID openContent = nullptr;
-    jmethodID openH3 = nullptr;
+    jmethodID openH3 = nullptr; /* optional: accesses predating it */
     jmethodID contentOffset = nullptr;
     jmethodID contentSize = nullptr;
     jmethodID h3Offset = nullptr;
@@ -288,6 +326,10 @@ bool initFolderAdapter(JNIEnv *env, jobject access,
     adapter.env = env;
     adapter.access = access;
     if (!access) return false;
+    /* Method IDs are looked up on the object's own class, the
+     * pattern progress_reporter/log_sink in jni_util.h use for
+     * every other callback: the concrete class is what Call*
+     * Method dispatches on, and it is the class proguard keeps. */
     jclass cls = env->GetObjectClass(access);
     if (!cls) {
         clearJniException(env);
@@ -331,6 +373,11 @@ bool copyByteArray(JNIEnv *env, jbyteArray array,
     return true;
 }
 
+/* Read one Kotlin WiiuFolderTitle (fields kept by proguard) into
+ * the native folder input: the access adapter is primed, the TMD
+ * and ticket bytes copied, and for an installed folder the file
+ * list enumerated through the callback. The adapter must outlive
+ * the title's use; callers keep adapters in a deque. */
 bool readFolderTitle(JNIEnv *env, jobject titleObj,
                      FolderAccessAdapter &adapter, WiiuFolderTitle &out) {
     if (!titleObj) return false;
@@ -357,6 +404,10 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
     jobject access = env->GetObjectField(titleObj, fAccess);
     clearJniException(env);
     bool adapterOk = initFolderAdapter(env, access, adapter);
+    /* The access object stays reachable through the title (itself
+     * held by the caller's titles array), so this local ref can go
+     * once the adapter has it: keeping one ref per title in the
+     * local table is what overflows it on multi-title calls. */
     if (access) env->DeleteLocalRef(access);
     if (!adapterOk) return false;
 
@@ -426,6 +477,8 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
         env->DeleteLocalRef(dirs);
     }
     int count = adapter.callFileCount();
+    /* -1 is the adapter's provider-failure signal, distinct from
+     * a folder that genuinely listed no files (0). */
     if (count < 0) return false;
     if (count > 0) {
         plain.files.reserve((size_t)count);
@@ -449,8 +502,11 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
     return true;
 }
 
-}
+} // namespace
 
+/* The failed WiiuProbeResult a probe/list escape settles as,
+ * built under its own catch(...): null only if even this fails
+ * (Kotlin reads null as the same failure). */
 jobject probe_failed_result(JNIEnv *env) {
     try {
         return makeWiiuResult(env, "", {}, true);
@@ -460,9 +516,24 @@ jobject probe_failed_result(JNIEnv *env) {
     }
 }
 
+/* The entry bodies above, factored out of their JNI entries so
+ * each entry can run under catch(...): an exception escaping
+ * across JNI (a bad_alloc from a header-sized copy buffer, the
+ * ZArchive reader's name-table resizes) aborts the process, so
+ * the thin entries settle any escape as their ordinary failure
+ * result instead (33 for process entries, a failed probe result
+ * for probes/list, null for unwrap) -- the shape cia3ds_jni.cpp
+ * and archive_jni.cpp already use. CandidateGuard above wipes
+ * staged keys on the escape path. */
 static jobject wiiu_probe_impl(
     JNIEnv *env, jobject thiz, jint inFd, jbyteArray candidateKeys,
     jlongArray candidateTitleIds) {
+    /* Pure pread probing (headers, SI files, FSTs, two meta files):
+     * touches none of the shared job state, so it stays lock-free
+     * like nativeNdsInfo's regular-file sniff. Kotlin clears the
+     * cancel flag under nativeJobMutex before calling, the one
+     * cancel rule every entry point follows; this probe polls it
+     * between key trials and returns a failed result when aborted. */
     CandidateGuard guard;
     guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
@@ -514,6 +585,9 @@ static jint wiiu_process_impl(
     };
     wenv.progress = makeWiiuProgress(progress);
 
+    /* The entry point never clears g_cancel itself: Kotlin clears
+     * it in runNative under nativeJobMutex immediately before this
+     * call, so a stop pressed while queued on the lock survives. */
     int rc = wiiuProcess((int)inFd, (int)outFd, (int)op, guard.candidates,
                          wiiuBundledCommonKey(), wenv);
 
@@ -533,6 +607,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProcess(
     }
 }
 
+
+/* Unwrap one ticket's title key under the bundled common key (the
+ * vault importer's per-ticket step, the same AES-128-CBC unwrap the
+ * disc matching runs): the caller hands over the ticket's encrypted
+ * title key (16 bytes) and title ID (8 bytes, big-endian), and gets
+ * the decrypted title key back. Null on any malformed input. The
+ * bundled key itself never leaves native. */
 static jbyteArray wiiu_unwrap_ticket_key_impl(
     JNIEnv *env, jobject thiz, jbyteArray encryptedKey,
     jbyteArray titleId) {
@@ -577,6 +658,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnwrapTicketKey(
     }
 }
 
+
+/* Probe one title folder (NUS or installed) through its
+ * WiiuFolderAccess callback. Lock-free like the disc probe: pure
+ * reads through the callback, Kotlin clears the cancel flag under
+ * nativeJobMutex before calling, and this probe polls it between
+ * key trials. */
 static jobject wiiu_probe_folder_impl(
     JNIEnv *env, jobject thiz, jobject title, jbyteArray candidateKeys,
     jlongArray candidateTitleIds) {
@@ -618,6 +705,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbeFolder(
     }
 }
 
+
+/* Write one WUA holding every title folder in `titles` (one or
+ * many; the multi-title shape is Pack mode's entry point). Same
+ * staging, progress, cancel and key-wiping rules as the disc
+ * process entry point. */
 static jint wiiu_folders_to_wua_impl(
     JNIEnv *env, jobject thiz, jint outFd, jobjectArray titles,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
@@ -666,6 +758,8 @@ static jint wiiu_folders_to_wua_impl(
         rc = wiiuFoldersToWua((int)outFd, folderTitles, guard.candidates,
                               wiiuBundledCommonKey(), wenv);
     } else {
+        /* A callback that threw while staging (provider failure)
+         * is rc 33, not "not a title folder". */
         for (const auto &adapter : adapters) {
             if (adapter.failed) {
                 rc = kWiiuIo;
@@ -690,6 +784,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
     }
 }
 
+
+/* List one .wua's titles (Bundle unpack rows) in the probe's
+ * key=value text shape. Lock-free like the probes: pure reads
+ * over the input fd, Kotlin clears the cancel flag under
+ * nativeJobMutex before calling. A file that is no ZArchive is
+ * a settled empty list, never a failure. */
 static jobject wiiu_list_wua_impl(JNIEnv *env,
                                                    jobject thiz,
                                                    jint inFd) {
@@ -757,6 +857,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuListWua(JNIEnv *env,
     }
 }
 
+
+/* Write one .wua holding every source in `sources` (disc, folder
+ * and single-title .wua sources mixed, in list order): the
+ * Bundle job's one engine call. Same staging/progress/cancel and
+ * key-wiping rules as the folders entry point; source fds stay
+ * the caller's (native never closes them). */
 static jint wiiu_bundle_to_wua_impl(
     JNIEnv *env, jobject thiz, jint outFd, jobjectArray sources,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
@@ -787,6 +893,8 @@ static jint wiiu_bundle_to_wua_impl(
             env->ExceptionClear();
             ok = false;
         } else {
+            /* WiiuBundleSource field IDs, looked up once on the
+             * concrete class (proguard-kept). */
             jfieldID fKind = nullptr;
             jfieldID fFd = nullptr;
             jfieldID fFolder = nullptr;
@@ -868,6 +976,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuBundleToWua(
     }
 }
 
+
+/* Unpack one .wua title into its own single-title .wua. Same
+ * staging rules as the disc process entry point. */
 static jint wiiu_unpack_wua_impl(
     JNIEnv *env, jobject thiz, jint inFd, jint outFd, jstring root,
     jobject progressCallback, jobject logCallback) {

@@ -1,5 +1,9 @@
 package io.github.cia3ds.wiiu
 
+// Lowercase hex, the form keys are stored and compared in. The one
+// spelling in this package: the key store, the key parser and the
+// vault all encode, decode and validate hex through these three
+// helpers instead of keeping their own digit sets.
 internal fun ByteArray.toHex(): String {
     val sb = StringBuilder(size * 2)
     for (b in this) {
@@ -9,6 +13,8 @@ internal fun ByteArray.toHex(): String {
     return sb.toString()
 }
 
+// Decodes a hex string of exactly byteCount bytes (either case),
+// or null when it is not that.
 internal fun String.hexToBytesOrNull(byteCount: Int): ByteArray? {
     if (length != byteCount * 2) return null
     val out = ByteArray(byteCount)
@@ -21,6 +27,8 @@ internal fun String.hexToBytesOrNull(byteCount: Int): ByteArray? {
     return out
 }
 
+// True when this string is exactly `length` hex characters (either
+// case).
 internal fun String.isHexOfLength(length: Int): Boolean =
     this.length == length && all { it in HEX_CHARS }
 

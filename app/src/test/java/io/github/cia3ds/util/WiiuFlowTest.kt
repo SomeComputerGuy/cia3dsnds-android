@@ -47,23 +47,39 @@ class WiiuFlowTest {
 
     @Test
     fun wiiuSpaceChargeIsDestinationOnly() {
+        // WUA: the data padded to whole 64 KiB blocks (each block
+        // stores at most its input size), plus one 40-byte offset
+        // record, the 144-byte footer and at most 7 bytes of
+        // alignment padding: 65536 + 40 + 144 + 7.
         assertEquals(65727L, wiiuSpaceDestBytes(WiiuOp.Wua, 1000L, 25_000L))
+        // The stated per-file allowance (273 bytes) rides on top.
         assertEquals(
             65727L + 2 * 273L,
             wiiuSpaceDestBytes(WiiuOp.Wua, 1000L, 25_000L, fileCount = 2),
         )
+        // An installed title folder's few thousand files: the
+        // allowance the run-time build's enumerated fileCount
+        // charges (see WiiuFolderPrep.Title.fileCount).
         assertEquals(
             65727L + 3000 * 273L,
             wiiuSpaceDestBytes(WiiuOp.Wua, 1000L, 25_000L, fileCount = 3000),
         )
         assertEquals(0L, wiiuSpaceDestBytes(WiiuOp.Wua, 0L, 25_000L))
+        // WUX: header+index aligned up to the 0x8000 sector array
+        // start, plus one full sector per disc sector (every
+        // sector unique): align_up(0x20 + 4, 0x8000) + 0x8000 for a
+        // one-sector image, whatever the picked file's own size.
         assertEquals(65536L, wiiuSpaceDestBytes(WiiuOp.Wux, 1000L, 25_000L))
         assertEquals(98304L, wiiuSpaceDestBytes(WiiuOp.Wux, 1000L, 32769L))
+        // WUD: exactly the uncompressed image size.
         assertEquals(25_000L, wiiuSpaceDestBytes(WiiuOp.Wud, 1000L, 25_000L))
     }
 
     @Test
     fun wiiuProbeInputRouting() {
+        // A disc image by name, and a folder input (which never
+        // has a single-file name) both route to the Wii U probe;
+        // anything else takes the sniff.
         assertTrue(isWiiuProbeInput("game.wud", isFolderInput = false))
         assertTrue(isWiiuProbeInput("game.wux", isFolderInput = false))
         assertTrue(isWiiuProbeInput(null, isFolderInput = true))
@@ -103,7 +119,10 @@ class WiiuFlowTest {
         val keys = listOf("aa".repeat(16), "bb".repeat(16))
         val tids = longArrayOf(0L, 0x1234L)
         val hash = wiiuCandidatesFingerprint(keys, tids)
+        // Same candidates again (a match recording changed no
+        // key or title ID): the same fingerprint.
         assertEquals(hash, wiiuCandidatesFingerprint(keys.toList(), tids.copyOf()))
+        // A key added, deleted or re-titled moves it.
         assertNotEquals(
             hash,
             wiiuCandidatesFingerprint(keys + "cc".repeat(16), tids + 0L),
@@ -117,7 +136,10 @@ class WiiuFlowTest {
 
     @Test
     fun wiiuChargedDestBytesFallsBackToInputSize() {
+        // A real estimate charges itself at both space checks.
         assertEquals(1010L, wiiuChargedDestBytes(1010L, 25_000L))
+        // A zero estimate means unknown: charge the input size, the
+        // fallback both layers share (never a silent zero charge).
         assertEquals(25_000L, wiiuChargedDestBytes(0L, 25_000L))
         assertEquals(25_000L, wiiuChargedDestBytes(-1L, 25_000L))
         assertEquals(0L, wiiuChargedDestBytes(0L, 0L))
@@ -167,6 +189,7 @@ class WiiuFlowTest {
         assertEquals(WiiuContainer.Wud, info?.container)
         assertEquals(WiiuProbeState.Corrupt, info?.state)
         assertFalse(info!!.ready)
+        // An unrecognized key source is None, never a Common match.
         assertEquals(WiiuKeySource.None, info.titles[0].keySource)
 
         val notWiiu = WiiuInfo.fromNative("state=notwiiu")
@@ -174,12 +197,15 @@ class WiiuFlowTest {
         assertEquals(WiiuProbeState.NotWiiu, notWiiu?.state)
         assertFalse(notWiiu!!.isWiiu)
 
+        // No state line at all: no info, as before.
         assertEquals(null, WiiuInfo.fromNative("container=wud"))
     }
 
     @Test
     fun wiiuFailureKindDerivation() {
         val disc = "game.wud"
+        // A failed disc probe is the Disc kind; a failed or
+        // no-title folder settle is the Folder kind.
         assertEquals(
             WiiuFailureKind.Disc,
             wiiuFailureKindOf(
@@ -200,6 +226,7 @@ class WiiuFlowTest {
                 InputMode.WiiuFolder, null, null, null, "Not a Wii U title folder",
             ),
         )
+        // Settled, pending and non-Wii U inputs derive nothing.
         val ready = WiiuInfo(container = WiiuContainer.Wud, state = WiiuProbeState.Ready)
         assertEquals(
             null,
@@ -222,6 +249,11 @@ class WiiuFlowTest {
 
     @Test
     fun wiiuUnsupportedMarkDerivation() {
+        // NotDisc always marks; a folder that settled as no title
+        // (its folderError is set) marks; a pending folder or disc
+        // (no failure, no folder error yet) never marks -- still
+        // probing is not settled-not-a-title; an unreadable/
+        // corrupt disc or folder and a settled info do not.
         assertTrue(
             wiiuUnsupportedMarkOf(
                 InputMode.SingleFile, null, WiiuProbeFailure.NotDisc, null,
@@ -269,6 +301,10 @@ class WiiuFlowTest {
 
     @Test
     fun wiiuFailureTextDerivation() {
+        // One mapping for card and pill: a corrupt settle keeps its
+        // own line per input kind, an unreadable settle keeps its
+        // own, NotDisc is the unsupported line, and a folder's own
+        // settle message wins over the probe failure kinds.
         assertEquals(
             WiiuFailureText.DiscCorrupt,
             wiiuFailureTextOf(WiiuFailureKind.Disc, WiiuProbeFailure.Corrupt, null),
@@ -295,6 +331,7 @@ class WiiuFlowTest {
                 WiiuFailureKind.Folder, null, "Not a Wii U title folder",
             ),
         )
+        // Pending and settled inputs derive no failure line.
         assertEquals(null, wiiuFailureTextOf(null, null, null))
         assertEquals(
             null,
@@ -307,18 +344,22 @@ class WiiuFlowTest {
         val installed = WiiuInfo(
             container = WiiuContainer.Folder, state = WiiuProbeState.Ready,
         )
+        // A settled installed folder needs no keys.
         assertTrue(
             wiiuSettleKeyIndependent(
                 InputMode.WiiuFolder, installed, null, null,
                 WiiuFolderKind.Installed,
             ),
         )
+        // An installed folder still pending or failed: its kind
+        // is known and it needs no keys either way.
         assertTrue(
             wiiuSettleKeyIndependent(
                 InputMode.WiiuFolder, null, WiiuProbeFailure.Engine, null,
                 WiiuFolderKind.Installed,
             ),
         )
+        // Structural verdicts no key change can alter.
         assertTrue(
             wiiuSettleKeyIndependent(
                 InputMode.SingleFile, null, WiiuProbeFailure.NotDisc, null, null,
@@ -330,11 +371,15 @@ class WiiuFlowTest {
                 WiiuFolderKind.Nus,
             ),
         )
+        // A folder that settled as no title.
         assertTrue(
             wiiuSettleKeyIndependent(
                 InputMode.WiiuFolder, null, null, "Not a Wii U title folder", null,
             ),
         )
+        // Key-dependent settles still re-probe: a disc awaiting
+        // keys, an engine failure, a NUS folder awaiting a title
+        // key, a pending probe with no settle yet.
         val noKey = WiiuInfo(
             container = WiiuContainer.Wud, state = WiiuProbeState.NoDiscKey,
         )
