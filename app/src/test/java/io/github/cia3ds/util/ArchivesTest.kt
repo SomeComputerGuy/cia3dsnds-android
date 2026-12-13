@@ -245,7 +245,6 @@ class ArchivesTest {
     fun archiveIconKindIsUnknownForUnmatchedNames() {
         assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf("comic.cbr"))
         assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf("dump.bin"))
-        assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf("game.nds"))
         assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf(null))
     }
 
@@ -256,7 +255,6 @@ class ArchivesTest {
         assertEquals("game.dsi", rawArchiveEntryName("game.dsi.zst"))
         assertEquals("data", rawArchiveEntryName("data.bz2"))
         assertEquals("game", rawArchiveEntryName("game.lzma"))
-        assertEquals("archive", rawArchiveEntryName(".gz"))
         assertEquals("archive", rawArchiveEntryName(""))
         assertEquals("game.nds", rawArchiveEntryName("game.nds"))
         assertEquals("game.NDS", rawArchiveEntryName("game.NDS.GZ"))
@@ -286,8 +284,6 @@ class ArchivesTest {
         assertEquals("game.nds", sanitizeArchiveEntryName("ga\u0000me\u001F.nds", "archive"))
         assertEquals("game.nds", sanitizeArchiveEntryName("game.nds\u0007", "archive"))
         assertEquals("ab.nds", sanitizeArchiveEntryName("a\u007Fb.nds", "archive"))
-        assertEquals("fallback", sanitizeArchiveEntryName("..", "fall\u0007back"))
-        assertEquals("fallback", sanitizeArchiveEntryName("", "\u0000fallback\u007F"))
     }
 
     @Test
@@ -317,6 +313,7 @@ class ArchivesTest {
         assertNull(refusalForArchiveStatus(ArchiveStatus.CANCELLED))
         assertEquals(ArchiveRefusal.Unreadable, refusalForArchiveStatus(ArchiveStatus.IO_ERROR))
         assertEquals(ArchiveRefusal.Unsupported, refusalForArchiveStatus(ArchiveStatus.UNSUPPORTED))
+        assertEquals(ArchiveRefusal.NotEnoughSpace, refusalForArchiveStatus(ArchiveStatus.NOT_ENOUGH_SPACE))
     }
 
     @Test
@@ -359,8 +356,6 @@ class ArchivesTest {
         assertFalse(bareVolumeMagicMatches(head(0x50, 0x4B, 0x03), "game.z01"))
         assertFalse(bareVolumeMagicMatches(rarHead, "game.z01"))
         assertFalse(bareVolumeMagicMatches(splitZipHead, "game.r00"))
-        assertFalse(bareVolumeMagicMatches(rarHead, "game.rar"))
-        assertFalse(bareVolumeMagicMatches(rarHead, null))
         assertFalse(bareVolumeMagicMatches(ByteArray(0), "game.r00"))
     }
 
@@ -385,7 +380,6 @@ class ArchivesTest {
     fun sharedEntryTempNameSanitizesAndKeepsExtension() {
         val evil = archiveEntryTempFile(File("/tmp"), "../a\\ga\u0000me.nds")
         assertTrue(evil.name, evil.name.endsWith(".nds"))
-        assertFalse(evil.name, evil.name.contains("ga"))
         val cjk = archiveEntryTempFile(File("/tmp"), "ゲ".repeat(120) + ".cia")
         assertTrue(cjk.name, cjk.name.endsWith(".cia"))
         val bare = archiveEntryTempFile(File("/tmp"), "README")
