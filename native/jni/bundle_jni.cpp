@@ -171,10 +171,6 @@ bool set_bundle_array_field(JNIEnv *env, jclass cls, jobject result,
     return true;
 }
 
-}
-
-namespace {
-
 int bundle_session_fail(const LogSink &sink, const CopyOutcome &out,
                         int rc) {
     if (rc == BUNDLE_CANCELLED) {
