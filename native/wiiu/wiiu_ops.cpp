@@ -1,17 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 
-/* Wii U probe and process ops: WUA export through ZArchive, and the
- * WUD <-> WUX container conversions. Formats per RESEARCH.md
- * sections 1.4/1.5/5/6.1, verified against Cemu's wud.cpp/FST.cpp,
- * JNUSLib's WUDService (WUX writing order) and ZArchive's writer API.
- *
- * Page-cache hygiene follows copy_file.h: every 64 MiB written to the
- * output is synced and dropped behind the writer, and the image
- * reader drops consumed input windows the same way. The cancel flag
- * is polled at least once per MiB everywhere (per 32 KiB sector or
- * 64 KiB chunk in practice). Key material lives in WiiuKey copies
- * that are wiped on every exit path and never reaches a log line. */
-
 #include "wiiu_ops.h"
 
 #include <algorithm>
@@ -54,9 +42,6 @@ std::string siPath(int partitionIndex, const char *file) {
     return buf;
 }
 
-/* One GM partition fully opened for the keyed paths. The FST owns a
- * copy of the title key and wipes it; `ticketKey` scratch copies are
- * wiped by the opener right after each load. */
 struct GmVolume {
     int partitionIndex = -1;
     std::string partitionName;
@@ -83,13 +68,6 @@ struct OpenDisc {
     }
 };
 
-/* Load the SI volume and collect each GM partition's ticket (and
- * TMD when present) into an OpenDisc whose image has already been
- * opened and detected and whose disc key has already been proven by
- * findDiscKey (`partitions` is that proof's table). The title key
- * itself is matched by the caller through matchGmTitle below,
- * shared by probe and process. One image and one detection/proof
- * per operation: nothing here reopens or re-proves anything. */
 int loadProvenDisc(OpenDisc &disc, const WiiuKey &discKey,
                    std::vector<WiiuPartition> partitions,
                    const WiiuEnv &env) {
@@ -101,7 +79,7 @@ int loadProvenDisc(OpenDisc &disc, const WiiuKey &discKey,
 
     for (size_t i = 0; i < disc.partitions.size(); i++) {
         if (startsWith(disc.partitions[i].name, "SI")) {
-            if (disc.siIndex >= 0) return kWiiuCorrupt; /* two SI partitions */
+            if (disc.siIndex >= 0) return kWiiuCorrupt;
             disc.siIndex = (int)i;
         }
     }
@@ -129,8 +107,6 @@ int loadProvenDisc(OpenDisc &disc, const WiiuKey &discKey,
         rc = wiiuReadPartitionHeader(image, part, gm.header);
         if (rc != 0) return rc;
 
-        /* Ticket bytes (incl. the encrypted title key) wipe on
-         * scope exit, whichever way this iteration leaves. */
         WiiuWipedBuffer ticketData;
         bool found = false;
         rc = wiiuExtractFile(siSource, disc.siFst, siPath((int)i, "title.tik"),
@@ -157,19 +133,6 @@ int loadProvenDisc(OpenDisc &disc, const WiiuKey &discKey,
     return 0;
 }
 
-/* ---------------- candidate key matching ----------------
- * The one matching path shared by probe and process (RESEARCH.md
- * section 9), so the two can never disagree about which key a disc
- * or title uses. Trials run against single blocks read once: the
- * partition table's first block for the disc key, and each GM
- * title's first FST block for its title key. The winning candidate
- * is always re-proven by the full parse before use. */
-
-/* The title ID in a GM partition's name: the 16 hex digits right
- * after the 2-letter prefix. Real discs pad the name past the ID
- * ("GM0005000010143500000000000000" measured on a Wind Waker HD
- * dump, as with the UP partition next to it); anything shorter or
- * non-hex carries no ID. */
 bool gmPartitionTitleId(const std::string &name, uint64_t &out) {
     if (!startsWith(name, "GM") || name.size() < 18) return false;
     uint64_t id = 0;
@@ -186,11 +149,6 @@ bool gmPartitionTitleId(const std::string &name, uint64_t &out) {
     return true;
 }
 
-/* The GM title ID a candidate's stored TID is matched against: the
- * ticket's title ID, plus the TMD's when one was read and the one in
- * the partition name (on a real disc all three agree; accepting any
- * of them only widens the direct trial, and the FST magic still
- * decides). */
 bool candidateMatchesGm(const WiiuCandidate &candidate,
                         const GmVolume &gm) {
     if (candidate.titleId == 0) return false;
@@ -201,12 +159,9 @@ bool candidateMatchesGm(const WiiuCandidate &candidate,
            candidate.titleId == partitionTitleId;
 }
 
-/* One GM title's matched key. `titleKey` is a scratch copy owned by
- * the match; the FST made from it keeps its own (wiped) copy, and
- * this one is wiped when the match goes out of scope. */
 struct GmKeyMatch {
     int keyIndex = -1;
-    const char *source = "none"; /* "titlekey" | "common" */
+    const char *source = "none";
     WiiuKey titleKey{};
     bool hasTitleKey = false;
 
@@ -217,12 +172,6 @@ struct GmKeyMatch {
     }
 };
 
-/* Find the disc key among the candidates. The partition table's
- * first encrypted block is read once and every candidate is tested
- * on that copy (one AES block each); only a cheap pass goes through
- * the full table parse. Returns 0 (index+partitions filled), 31 no
- * candidate matched, 34 a candidate decrypted the head but the
- * table is malformed (index filled), 33 on I/O, 13 when cancelled. */
 int findDiscKey(WudImage &image,
                 const std::vector<WiiuCandidate> &candidates,
                 const WiiuEnv &env, int &indexOut,
@@ -251,20 +200,10 @@ int findDiscKey(WudImage &image,
             return rc;
         }
         if (rc == kWiiuIo) return rc;
-        /* 31 here cannot happen (the cheap test passed on the same
-         * bytes); keep trying the remaining candidates regardless. */
     }
     return kWiiuDiscKey;
 }
 
-
-/* Match one GM title's key (RESEARCH.md section 9 order): first the
- * candidates whose stored TID equals this title's ID, used directly
- * as the already-decrypted title key; then `commonKey` unwrapping
- * the ticket. Each attempt is tested on the FST's first encrypted
- * block, read once for the whole trial. Returns 0 with `out`
- * filled, 32 when neither matches, or 13/33/34 from reading the
- * block / cancellation. */
 int matchGmTitle(OpenDisc &disc, const GmVolume &gm,
                  const std::vector<WiiuCandidate> &candidates,
                  const WiiuKey &commonKey, const WiiuEnv &env,
@@ -303,25 +242,16 @@ int matchGmTitle(OpenDisc &disc, const GmVolume &gm,
     return kWiiuNoTitleKey;
 }
 
-/* Load a GM volume's FST under its matched title key. The trial
- * already proved the FST magic under this key, so a bad-magic here
- * is unreachable and mapped to 32 defensively; a structural failure
- * past the proven magic is corrupt data (34). */
 int loadMatchedGm(OpenDisc &disc, GmVolume &gm, const WiiuKey &titleKey) {
     int rc = wiiuLoadFst(disc.image, gm.header, titleKey, gm.fst);
     if (rc == kWiiuBadFstMagic) return kWiiuNoTitleKey;
     return rc;
 }
 
-/* ---------------- probe ---------------- */
-
 int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
               const WiiuKey &commonKey, const WiiuEnv &env,
               WiiuProbeInfo &out) {
     out = WiiuProbeInfo{};
-    /* One image for the whole probe: tier 0 detection, the disc-key
-     * trial and the tier 1/2 loads all read through disc.image. On a
-     * .wux that also means the sector index is loaded exactly once. */
     OpenDisc disc;
     WiiuReadStatus st = disc.image.open(fd);
     out.fileSize = disc.image.fileSize();
@@ -350,9 +280,6 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
     }
     out.isWiiu = true;
 
-    /* Tier 1: prove a disc key candidate against the partition
-     * table (the table's first block is read once for the whole
-     * trial; see findDiscKey). */
     std::vector<WiiuPartition> partitions;
     int discIdx = -1;
     int drc = findDiscKey(disc.image, candidates, env, discIdx, &partitions);
@@ -369,16 +296,13 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
         out.state = "corrupt";
         return 0;
     }
-    if (drc != 0) { /* kWiiuDiscKey: no candidate matched */
+    if (drc != 0) {
         out.state = "nodisckey";
         return 0;
     }
     out.discKeyIndex = discIdx;
     for (const auto &p : partitions) out.partitions.push_back(p.name);
 
-    /* Load SI + tickets through the same image, under the key and
-     * partition table findDiscKey just proved; failures at this
-     * point are corruption, not key problems. */
     int rc = loadProvenDisc(disc, candidates[discIdx].key,
                             std::move(partitions), env);
     if (rc != 0) {
@@ -397,11 +321,6 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
         return 0;
     }
 
-    /* Tier 2: match a title key for every GM title (TID-matched
-     * title key first, then the common key unwrapping the ticket;
-     * each proven by the GM FST magic -- see matchGmTitle). A title
-     * with no matching key makes the disc notitlekey; a structural
-     * FST failure past a proven key is corrupt. */
     bool anyMissing = false;
     for (size_t gi = 0; gi < disc.gms.size(); gi++) {
         GmVolume &gm = disc.gms[gi];
@@ -419,7 +338,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
             out.state = "corrupt";
             return 0;
         }
-        if (mrc != 0) { /* kWiiuNoTitleKey */
+        if (mrc != 0) {
             anyMissing = true;
             out.titles[gi].keySource = "none";
             out.titles[gi].keyIndex = -1;
@@ -452,11 +371,6 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
         totalData += bytes;
         WiiuClusterSource source = wiiuDiscClusterSource(disc.image, gm.fst);
 
-        /* meta/meta.xml is streamed into the WUA verbatim, so a
-         * corrupt extract past the proven title key (oversized, or
-         * an H0 mismatch on its hashed block) must not report
-         * ready: the export would fail mid-run. Only an absent
-         * file (rc 0, found=false) means "no name to show". */
         std::vector<uint8_t> metaData;
         bool found = false;
         int erc = wiiuExtractFile(source, gm.fst, "meta/meta.xml",
@@ -481,8 +395,6 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
                 out.titles[gi].name = out.titles[gi].shortName;
             }
         }
-        /* The icon gets the same treatment: a present-but-corrupt
-         * iconTex.tga is corrupt data, an absent one is fine. */
         if (gi == 0) {
             std::vector<uint8_t> iconData;
             bool iconFound = false;
@@ -509,8 +421,6 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
     return 0;
 }
 
-/* ---------------- WUA export ---------------- */
-
 struct WuaCtx {
     int fd = -1;
     bool error = false;
@@ -521,7 +431,6 @@ struct WuaCtx {
 };
 
 void wuaNewFile(int32_t partIndex, void *ctx) {
-    /* The writer only ever asks for part -1 (the single output). */
     if (partIndex != -1) static_cast<WuaCtx *>(ctx)->error = true;
 }
 
@@ -550,9 +459,6 @@ int processWua(int inFd, int outFd,
     if (rc != 0) return rc;
     return wiiuWriteWua(outFd, bundle.titles, env);
 }
-
-
-/* ---------------- WUD -> WUX ---------------- */
 
 struct Sha256Key {
     uint8_t digest[32];
@@ -593,8 +499,6 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
     if (det == WiiuDetect::Corrupt) return kWiiuCorrupt;
     if (image.isWux()) return kWiiuNotWiiu;
 
-    /* Writing the index table seeks back over the sector array, so
-     * the output must be seekable (a pipe-backed SAF fd is not). */
     errno = 0;
     if (lseek(outFd, 0, SEEK_CUR) < 0) return kWiiuNotSeekable;
 
@@ -607,7 +511,7 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
         (rawArrayStart + sectorSize - 1) / sectorSize * sectorSize;
 
     uint8_t header[0x20] = {};
-    storeU32Le(header + 0, 0x30585557u); /* "WUX0" */
+    storeU32Le(header + 0, 0x30585557u);
     storeU32Le(header + 4, 0x1099d02eu);
     storeU32Le(header + 8, sectorSize);
     storeU64Le(header + 16, imageSize);
@@ -617,8 +521,6 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
                                       sizeof(header), 0, ioOut)) {
         return (ioOut.error == ESPIPE) ? kWiiuNotSeekable : kWiiuIo;
     }
-    /* Zeroed index placeholder (JNUSLib writes the same, then seeks
-     * back); the gap up to the sector array reads as zeros. */
     {
         std::vector<uint8_t> zeros(1024 * 1024, 0);
         uint64_t at = 0x20;
@@ -641,12 +543,6 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
         }
     }
 
-    /* Dedup on the SHA-256 digest alone, one index per unique hash
-     * (JNUSLib's writer does the same): a 256-bit collision is not a
-     * realistic corruption mode, and re-reading the just-written
-     * sector back from the output fd would cost a flash read for
-     * every duplicate sector -- zero runs make those the common
-     * case on a full disc. */
     std::unordered_map<Sha256Key, uint32_t, Sha256KeyHash> seen;
     seen.reserve((size_t)std::min<uint64_t>(count, 1ull << 20));
     std::vector<uint32_t> index((size_t)count, 0);
@@ -698,7 +594,6 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
         }
     }
 
-    /* Seek back and write the real index table. */
     {
         std::vector<uint8_t> buf(8192 * 4);
         uint64_t entriesDone = 0;
@@ -722,8 +617,6 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
          (unsigned long long)appended, (unsigned long long)count);
     return 0;
 }
-
-/* ---------------- WUX -> WUD ---------------- */
 
 int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
     WudImage image;
@@ -774,7 +667,7 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
     return 0;
 }
 
-} // namespace
+}
 
 int wiiuPrepareDisc(int inFd,
                     const std::vector<WiiuCandidate> &candidates,
@@ -786,10 +679,6 @@ int wiiuPrepareDisc(int inFd,
     if (st == WiiuReadStatus::IoError) return kWiiuIo;
     if (st == WiiuReadStatus::Corrupt) return kWiiuCorrupt;
 
-    /* Match keys exactly as the probe does, on this one image:
-     * detect, prove a disc key candidate (keeping its partition
-     * table), then load SI + tickets and a title key for every GM
-     * title (32 when any title has none). */
     WiiuDetect det = wiiuDetect(disc.image, disc.productCode,
                                 disc.regionHint);
     if (det == WiiuDetect::NotWiiu) return kWiiuNotWiiu;
@@ -798,7 +687,7 @@ int wiiuPrepareDisc(int inFd,
     int discIdx = -1;
     std::vector<WiiuPartition> partitions;
     int rc = findDiscKey(disc.image, candidates, env, discIdx, &partitions);
-    if (rc != 0) return rc; /* 31 no disc key, 34 proven-but-malformed */
+    if (rc != 0) return rc;
 
     rc = loadProvenDisc(disc, candidates[discIdx].key,
                         std::move(partitions), env);
@@ -807,14 +696,11 @@ int wiiuPrepareDisc(int inFd,
         GmVolume &gm = disc.gms[gi];
         GmKeyMatch match;
         int mrc = matchGmTitle(disc, gm, candidates, commonKey, env, match);
-        if (mrc != 0) return mrc; /* 32 no key for this title, 13/33/34 */
+        if (mrc != 0) return mrc;
         int lrc = loadMatchedGm(disc, gm, match.titleKey);
         if (lrc != 0) return lrc;
     }
 
-    /* Prepare every GM title for the one WUA writer. The folder
-     * name comes from code/app.xml (title_id/title_version as hex,
-     * Cemu TitleInfo.cpp), falling back to TMD then ticket. */
     out.titles.reserve(disc.gms.size());
     for (auto &gm : disc.gms) {
         if (env.isCancelled()) return kWiiuCancelled;
@@ -830,8 +716,6 @@ int wiiuPrepareDisc(int inFd,
                                             title.folderVersion);
         if (erc != 0) return erc;
 
-        /* Each file's stream binds its FST entry here, where the
-         * entry is in hand; the writer never searches by path. */
         GmVolume *gmPtr = &gm;
         for (const WiiuFileEntry *entry : wiiuSortedFiles(gm.fst)) {
             WiiuPreparedFile file;
@@ -848,25 +732,16 @@ int wiiuPrepareDisc(int inFd,
         out.titles.push_back(std::move(title));
     }
 
-    /* The opened disc must outlive every stream callback bound
-     * above (each borrows its GmVolume by pointer); the bundle
-     * carries it until the write is done. */
     std::shared_ptr<OpenDisc> owned(discOwned.release());
     out.keepAlive.push_back([owned] {});
     return 0;
 }
 
-
-/* The one WUA writer (see wiiu_ops.h): every prepared title under
- * its own `<titleId>_v<version>/` root, files streamed in the
- * title's write order with progress over the total file bytes. */
 int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
                  const WiiuEnv &env) {
     uint64_t totalData = 0;
     for (const auto &t : titles) totalData += t.dataBytes;
 
-    /* Two titles under one root folder would collide in the
-     * archive; refuse instead of writing a corrupt tree. */
     {
         std::vector<std::string> roots;
         for (const auto &t : titles) {
@@ -908,9 +783,6 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
                       title.folderVersion);
         std::string folder(folderBuf);
         if (!writer.MakeDir(folder.c_str(), true)) return kWiiuIo;
-        /* Parent dirs already made (the root, the title's own
-         * dirs, and each file's parent once) are not re-made per
-         * file: MakeDir re-walks every component in the writer. */
         std::unordered_set<std::string> madeDirs;
         madeDirs.insert(folder);
         for (const auto &dir : title.dirs) {
@@ -960,8 +832,6 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
     return 0;
 }
 
-/* The bundled Wii U common key (see wiiu_ops.h for its public
- * origin). One constant, beside the matching that consumes it. */
 const WiiuKey &wiiuBundledCommonKey() {
     static const WiiuKey kWiiuCommonKey = {0xD7,0xB0,0x04,0x02,0x65,0x9B,0xA2,0xAB,0xD2,0xCB,0x0D,0xB2,0x7F,0xA2,0xB6,0x56};
     return kWiiuCommonKey;

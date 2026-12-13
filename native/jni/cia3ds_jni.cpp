@@ -1217,7 +1217,7 @@ jobject preview_impl(
 }
 
 jobject cia_tile_info_impl(
-    JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
+    JNIEnv *env, jobject, jbyteArray jPrefix) {
     ByteArrayGuard prefix(env, jPrefix);
     if (!prefix.ok()) return nullptr;
     SniffedMetadata sniffed;
@@ -1252,7 +1252,7 @@ jobject cia_tile_info_impl(
 }
 
 jobject cia_profile_impl(
-    JNIEnv *env, jobject /*thiz*/, jint inFd,
+    JNIEnv *env, jobject, jint inFd,
     jobject) {
 
     SniffedMetadata sniffed;
@@ -1350,6 +1350,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeCancel(JNIEnv * /*env*/, jobject /*thiz*/
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeClearCancel(JNIEnv * /*env*/, jobject /*thiz*/) {
+Java_io_github_cia3ds_jni_Cia3ds_nativeClearCancel(JNIEnv *, jobject) {
     g_cancel.store(false, std::memory_order_relaxed);
 }

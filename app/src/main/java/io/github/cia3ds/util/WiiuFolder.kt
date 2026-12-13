@@ -13,31 +13,12 @@ import io.github.cia3ds.jni.WiiuTreeFolderAccess
 import kotlinx.coroutines.CancellationException
 import java.util.Locale
 
-// One direct child of a picked Wii U title folder (or of a
-// subfolder of one): a name and whether it is a directory. The
-// shape detection below is a pure function over a listing of
-// these, so it is unit-tested without a provider.
 data class WiiuFolderChild(val name: String, val isDir: Boolean)
 
-// The two title-folder shapes (RESEARCH.md 10.1): an encrypted
-// NUS folder (title.tmd beside its contents) and an installed,
-// already-decrypted folder (code/ content/ meta/).
 enum class WiiuFolderKind { Nus, Installed }
 
-// What a picked folder is, by its direct children: one of the two
-// title shapes, a parent holding title folders one level down
-// (picking the parent is not supported in Decrypt), or anything
-// else.
 enum class WiiuFolderDetection { Nus, Installed, SeveralTitles, NotTitle }
 
-// The shape of one listing on its own, or null when it is neither
-// title shape. Names are case-insensitive (dumpers disagree on
-// hex and directory case). A NUS folder is recognised by its
-// title.tmd file alone: the ticket may be absent (the title key
-// can still come from a key-database row, RESEARCH.md 10.2) and a
-// missing .app file is the engine's corrupt case, not a reason to
-// call the folder something else. An installed folder needs meta/
-// plus code/ or content/ (10.1).
 private fun wiiuFolderShape(children: List<WiiuFolderChild>): WiiuFolderDetection? {
     val files = children.filter { !it.isDir }
         .mapTo(HashSet()) { it.name.lowercase(Locale.ROOT) }
@@ -50,11 +31,6 @@ private fun wiiuFolderShape(children: List<WiiuFolderChild>): WiiuFolderDetectio
     return null
 }
 
-// Detect what a picked folder is from its direct children.
-// subfolderListings carries the direct listing of each child
-// directory, gathered only when the folder itself is no title:
-// a title folder hidden one level down means the user picked its
-// parent, which Decrypt does not take ("Pick one title folder").
 fun detectWiiuFolder(
     children: List<WiiuFolderChild>,
     subfolderListings: Map<String, List<WiiuFolderChild>> = emptyMap(),
@@ -68,22 +44,11 @@ fun detectWiiuFolder(
     return WiiuFolderDetection.NotTitle
 }
 
-// The outcome of preparing a picked tree folder for a probe or a
-// job: a built title (with its kind and the size charged when the
-// probe has reported none), or the reason it is not one title
-// folder. Failed means the provider would not list or read the
-// folder at all -- the retryable case, distinct from a folder
-// that listed fine and simply is not a title.
 sealed interface WiiuFolderPrep {
     data class Title(
         val title: WiiuFolderTitle,
         val kind: WiiuFolderKind,
         val sizeBytes: Long,
-        // The files the build enumerated (an installed folder's
-        // whole tree): the WUA space charge's per-file allowance
-        // (wiiuSpaceDestBytes) on the run-time size. 0 for a NUS
-        // folder, whose files live inside its contents -- the
-        // probe's own file count rides on the item for those.
         val fileCount: Int = 0,
     ) : WiiuFolderPrep
 
@@ -92,12 +57,6 @@ sealed interface WiiuFolderPrep {
     data object Failed : WiiuFolderPrep
 }
 
-// Read one small root file of a NUS folder (its TMD or ticket)
-// through the tree, capped. The outcome keeps an oversized file
-// (corrupt data, the engine's verdict) apart from an unreadable
-// one (a provider failure): the installed-folder probe below
-// settles those two differently, exactly as the native probe
-// does (rc 34 past the bound, an IO failure past neither).
 internal sealed interface TreeFileRead {
     data class Ok(val bytes: ByteArray) : TreeFileRead
     data object TooLarge : TreeFileRead
@@ -128,9 +87,6 @@ internal fun readTreeFileCapped(
     TreeFileRead.Unreadable
 }
 
-// The same read as a plain nullable: bytes when the file read,
-// null when it did not (unreadable or over the cap). The NUS
-// build treats both alike, as it always has.
 private fun readTreeFile(
     ctx: Context,
     treeUri: Uri,
@@ -142,13 +98,6 @@ private fun readTreeFile(
 private const val WIIU_FOLDER_TMD_CAP = 1024 * 1024
 private const val WIIU_FOLDER_TICKET_CAP = 1024 * 1024
 
-// Build the title for a folder already detected as `kind`, from
-// its root listing (the caller listed it once and reuses the
-// listing here for the NUS bytes and size): the built title, or
-// the reason it no longer builds as that kind -- a NUS folder
-// whose title.tmd is gone reads as no title, one whose TMD
-// cannot be read as a provider failure. Call on an IO thread:
-// the installed enumeration walks the tree.
 private fun buildWiiuFolderTitleFromListing(
     ctx: Context,
     treeUri: Uri,
@@ -167,16 +116,12 @@ private fun buildWiiuFolderTitleFromListing(
             val ticket = ticketChild?.let {
                 readTreeFile(ctx, treeUri, it.id, WIIU_FOLDER_TICKET_CAP)
             }
-            // The size charged when the probe reports none: its
-            // contents' bytes (the .app files), as listed.
             val size = root.filter { !it.isDir && it.size > 0 }
                 .filter { it.name.lowercase(Locale.ROOT).endsWith(".app") }
                 .sumOf { it.size }
             WiiuFolderPrep.Title(WiiuFolderTitle.nus(access, tmd, ticket), kind, size)
         }
         WiiuFolderKind.Installed -> {
-            // titleId/version stay 0: native prefers code/app.xml,
-            // then meta/meta.xml (RESEARCH.md 10.4, one path).
             val title = WiiuFolderTitle.plain(access, dirs = access.dirs())
             var size = 0L
             var files = 0
@@ -190,15 +135,8 @@ private fun buildWiiuFolderTitleFromListing(
     }
 }
 
-// How many child directories the not-a-title path lists while
-// looking for the parent-of-titles case: the verdict must stay
-// cheap on the error path (one provider query per subfolder of a
-// wrongly picked downloads root would be hundreds).
 private const val WIIU_FOLDER_PARENT_SCAN_CAP = 16
 
-// What a picked tree folder is, with the root listing the verdict
-// was taken from (so the caller builds or probes from the listing
-// it already paid for, never a second root query).
 private sealed interface WiiuFolderDetect {
     data class TitleShape(
         val kind: WiiuFolderKind,
@@ -210,9 +148,6 @@ private sealed interface WiiuFolderDetect {
     data object Failed : WiiuFolderDetect
 }
 
-// Detect a picked tree folder: one root listing, plus at most
-// WIIU_FOLDER_PARENT_SCAN_CAP child listings only when the
-// folder itself is no title. Call on an IO thread.
 private fun detectWiiuFolderTree(ctx: Context, treeUri: Uri): WiiuFolderDetect {
     val appCtx = ctx.applicationContext
     val rootId = try {
@@ -231,18 +166,11 @@ private fun detectWiiuFolderTree(ctx: Context, treeUri: Uri): WiiuFolderDetect {
             WiiuFolderKind.Installed, root,
         )
         else -> {
-            // No title shape of its own: look one level down for
-            // the parent-of-titles case before calling it nothing,
-            // within the scan cap above (a parent whose title
-            // folders sit past the cap reports as not a title).
             val subListings = mutableMapOf<String, List<WiiuFolderChild>>()
             for (child in root.filter { it.isDir }.take(WIIU_FOLDER_PARENT_SCAN_CAP)) {
                 val listing = listSafChildren(appCtx, treeUri, child.id) ?: continue
                 subListings[child.name] =
                     listing.map { WiiuFolderChild(it.name, it.isDir) }
-                // One nested title is enough for the verdict, and
-                // detectWiiuFolder stops at the first it finds:
-                // stop listing here too.
                 if (wiiuFolderShape(subListings.getValue(child.name)) != null) break
             }
             when (detectWiiuFolder(children, subListings)) {
@@ -253,10 +181,6 @@ private fun detectWiiuFolderTree(ctx: Context, treeUri: Uri): WiiuFolderDetect {
     }
 }
 
-// Detect and build the title for a picked tree folder. Call on
-// an IO thread. An installed folder's build enumerates its
-// whole code/ content/ meta/ tree (the run streams every file);
-// the Decrypt probe uses prepareWiiuFolderForProbe instead.
 fun prepareWiiuFolder(ctx: Context, treeUri: Uri): WiiuFolderPrep {
     val appCtx = ctx.applicationContext
     return when (val detect = detectWiiuFolderTree(appCtx, treeUri)) {
@@ -269,16 +193,6 @@ fun prepareWiiuFolder(ctx: Context, treeUri: Uri): WiiuFolderPrep {
     }
 }
 
-// Rebuild the title for a folder job at run time from the tree
-// Uri and the kind the UI detected at pick time (the service
-// re-reads candidates at run time; the folder is re-read the
-// same way, never carried as bytes), keeping the prep verdict:
-// which failure stopped the build (a folder that no longer
-// builds as that kind, or one the provider would not read) is
-// the caller's to name, not one collapsed message. A root
-// listing that no longer has the kind's shape is no title; the
-// bytes past that are the build's own verdict. Call on an IO
-// thread.
 fun buildWiiuFolderTitlePrep(
     ctx: Context,
     treeUri: Uri,
@@ -301,38 +215,12 @@ fun buildWiiuFolderTitlePrep(
     return buildWiiuFolderTitleFromListing(appCtx, treeUri, kind, root)
 }
 
-// The built title for a folder job at run time, null when the
-// folder no longer builds as that kind. Call on an IO thread.
 fun buildWiiuFolderTitle(ctx: Context, treeUri: Uri, kind: WiiuFolderKind): WiiuFolderTitle? =
     (buildWiiuFolderTitlePrep(ctx, treeUri, kind) as? WiiuFolderPrep.Title)?.title
 
-// ---- The installed-folder probe, in Kotlin (the one path) ----
-//
-// An installed (decrypted) folder's probe reads only its
-// identity files -- code/app.xml, meta/meta.xml and
-// meta/iconTex.tga -- so it stays headers-and-metadata like
-// every other probe here (RESEARCH.md 10.4, one path only):
-// a handful of queries along the code/ and meta/ paths from the
-// root listing, never the whole-tree enumeration the run
-// streams. Decrypt and Pack both probe this way (the folder
-// accesses in Cia3ds.kt list and read the three files, the
-// assembly below settles the info); the native engine never
-// probes an installed folder. What the shallow look cannot see
-// (a corrupt path or duplicate deep in the tree) the run still
-// validates before writing. The total data size and file count
-// stay unknown (0) here: only the run's full enumeration
-// measures them, and the service charges the run's own size then.
-
-// The engine's caps for the same files (kWiiuMetaMaxBytes /
-// kWiiuIconMaxBytes in wiiu_disc.h): past the cap is corrupt
-// data, not a read failure.
 internal const val WIIU_INSTALLED_META_CAP = 256 * 1024
 internal const val WIIU_INSTALLED_ICON_CAP = 4 * 1024 * 1024
 
-// One XML tag's text, unescaped: the open tag is "<tag" followed
-// by '>' or whitespace up to the closing '>' (real tags carry
-// attributes), then the text up to "</tag>". Pure over the
-// document text, so it is unit-tested.
 internal fun wiiuXmlTagValue(xml: String, tag: String): String? {
     val open = "<$tag"
     var from = 0
@@ -354,8 +242,6 @@ internal fun wiiuXmlTagValue(xml: String, tag: String): String? {
     }
 }
 
-// The five entities the native unescape knows, in one pass (an
-// escaped "&amp;lt;" stays "&lt;", never "<").
 internal fun wiiuXmlUnescape(text: String): String {
     if ('&' !in text) return text
     val out = StringBuilder(text.length)
@@ -386,8 +272,6 @@ internal fun wiiuXmlUnescape(text: String): String {
     return out.toString()
 }
 
-// A hex title ID or version: surrounding space/tab/CR/LF
-// ignored, 1..16 hex digits (the native wiiuParseHexU64 rule).
 internal fun wiiuParseHexU64(text: String): ULong? {
     val trimmed = text.trim(' ', '\t', '\r', '\n')
     if (trimmed.isEmpty() || trimmed.length > 16) return null
@@ -404,8 +288,6 @@ internal fun wiiuParseHexU64(text: String): ULong? {
     return value
 }
 
-// meta.xml's title_version is a decimal unsigned int (app.xml's
-// is hex): the native parseMetaVersion rule, overflow included.
 internal fun wiiuParseDecimalU32(text: String): UInt? {
     val trimmed = text.trim(' ', '\t', '\r', '\n')
     if (trimmed.isEmpty()) return null
@@ -418,13 +300,6 @@ internal fun wiiuParseDecimalU32(text: String): UInt? {
     return value.toUInt()
 }
 
-// The identity an installed folder settles (title ID, version),
-// or null when neither file supplies a nonzero title ID -- the
-// native corrupt case. code/app.xml first (both fields hex,
-// the version masked to 16 bits), then meta/meta.xml for
-// whichever field app.xml lacked (its ID hex, its version
-// decimal, masked the same way). Pure over the two documents'
-// texts (null when the file is absent), so it is unit-tested.
 internal fun wiiuInstalledIdentity(appXml: String?, metaXml: String?): Pair<ULong, Int>? {
     var titleId = 0UL
     var version = 0
@@ -461,9 +336,6 @@ internal fun wiiuInstalledIdentity(appXml: String?, metaXml: String?): Pair<ULon
     return if (titleId != 0UL) titleId to version else null
 }
 
-// One meta.xml field as the card's title carries it: the tag's
-// text with CR/LF/TAB flattened to spaces (the native
-// wiiuMetaField rule).
 internal fun wiiuMetaFieldValue(metaXml: String?, tag: String): String {
     val xml = metaXml ?: return ""
     return wiiuXmlTagValue(xml, tag)
@@ -471,9 +343,6 @@ internal fun wiiuMetaFieldValue(metaXml: String?, tag: String): String {
         ?.joinToString("") ?: ""
 }
 
-// The outcome of the Kotlin installed-folder probe: a settled
-// info (its state says ready or corrupt), or a provider failure
-// that settled nothing.
 internal sealed interface WiiuInstalledProbe {
     data class Settled(val info: WiiuInfo) : WiiuInstalledProbe
     data object Failed : WiiuInstalledProbe
@@ -484,12 +353,6 @@ private fun wiiuInstalledCorruptInfo(): WiiuInfo = WiiuInfo(
     state = WiiuProbeState.Corrupt,
 )
 
-// Settle the installed-folder probe from its three identity
-// files' capped reads (null = the file is absent from its
-// directory listing): oversized is corrupt, unreadable has
-// settled nothing, a missing identity is corrupt. The one
-// assembly both folder accesses (SAF tree, staged files) feed,
-// so their probes cannot drift apart.
 internal fun wiiuInstalledProbeFromReads(
     appXmlRead: TreeFileRead?,
     metaXmlRead: TreeFileRead?,
@@ -541,13 +404,6 @@ internal fun wiiuInstalledProbeFromReads(
     )
 }
 
-// What preparing a picked folder for the Decrypt probe settles:
-// a built NUS title (probed natively, its build reads only the
-// root files), a settled installed-folder info (the one Kotlin
-// shallow probe, no tree walk), or the reason the folder is no
-// title at all. Pack probes through the same shallow probe via
-// Cia3ds.wiiuProbeFolder and takes its charges from
-// prepareWiiuFolder's enumeration.
 internal sealed interface WiiuFolderProbePrep {
     data class Nus(val title: WiiuFolderTitle, val sizeBytes: Long) : WiiuFolderProbePrep
     data class Installed(val info: WiiuInfo) : WiiuFolderProbePrep
@@ -557,8 +413,6 @@ internal sealed interface WiiuFolderProbePrep {
     data object Failed : WiiuFolderProbePrep
 }
 
-// Detect and prepare a picked tree folder for the Decrypt
-// probe. Call on an IO thread.
 internal fun prepareWiiuFolderForProbe(
     ctx: Context,
     treeUri: Uri,
@@ -592,9 +446,6 @@ internal fun prepareWiiuFolderForProbe(
     }
 }
 
-// The picked folder's display name: the tree document's name,
-// or the picked directory's own name from its document id when
-// the provider gives none. One lookup, not an enumeration.
 fun wiiuTreeDisplayName(ctx: Context, treeUri: Uri): String {
     val fromDoc = try {
         DocumentFile.fromTreeUri(ctx.applicationContext, treeUri)?.name

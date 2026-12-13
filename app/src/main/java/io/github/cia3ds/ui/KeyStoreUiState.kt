@@ -31,24 +31,8 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-// One result message from a key-store operation, handed from the
-// view model to whichever screen is composed when it lands.
 data class KeyStoreMessage(val text: String, val isError: Boolean)
 
-// The Wii U key store's user-initiated writes (key imports, the
-// URL download, key deletion), held
-// at app level like DecryptUiState. These operations write a
-// persistent database on the user's say-so, so they run in
-// viewModelScope — which survives switching between the Settings
-// and Keys screens — not in a screen's rememberCoroutineScope,
-// which disposing the screen would cancel mid-import. Each call
-// is one coroutine, end to end (parse and store included); the
-// outcome is published on `messages`, a buffered one-shot channel
-// the composed screen collects and shows, including successes.
-// One operation at a time: `busy` (read by the screens to disable
-// their actions) is set for the whole coroutine and later calls
-// are dropped while it is up, so results cannot overwrite each
-// other. CancellationException always propagates.
 class KeyStoreUiState(application: Application) : AndroidViewModel(application) {
 
     private val appContext: Context
@@ -56,10 +40,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     private val store: WiiuKeyStore
         get() = WiiuKeyStore.get(appContext)
 
-    // Buffered one-shot results: a result landing while no
-    // collector is composed (the user switched screens, or is on
-    // the Decrypt screen) waits here until a screen collects it,
-    // instead of being conflated into a single state slot.
     private val _messages = Channel<KeyStoreMessage>(Channel.BUFFERED)
     val messages: Flow<KeyStoreMessage> = _messages.receiveAsFlow()
 
@@ -69,19 +49,12 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     private val _downloading = MutableStateFlow(false)
     val downloading: StateFlow<Boolean> = _downloading.asStateFlow()
 
-    // The download's own failure message for the URL dialog (the
-    // typed downloader error mapped to a string resource here), so
-    // a failed download can be reported in the dialog
-    // (which stays open, fields intact) instead of closing it.
     private val _urlError = MutableStateFlow<String?>(null)
     val urlError: StateFlow<String?> = _urlError.asStateFlow()
 
     private val _downloadSucceeded = MutableStateFlow(false)
     val downloadSucceeded: StateFlow<Boolean> = _downloadSucceeded.asStateFlow()
 
-    // The running download, so its Cancel can stop it: cancelling
-    // the job disconnects the connection (see fetchUrlStream),
-    // which is what unblocks a trickling server's read.
     private var downloadJob: Job? = null
 
     fun clearUrlError() {
@@ -104,10 +77,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         _messages.trySend(KeyStoreMessage(text, isError))
     }
 
-    // Runs one operation at a time: while `busy` is up, further
-    // calls are dropped (the screens also disable their actions,
-    // so this is the backstop, not the only guard). Returns the
-    // job, or null when the call was dropped.
     private fun launchOp(block: suspend () -> Unit): Job? {
         if (_busy.value) return null
         _busy.value = true
@@ -129,12 +98,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // Every picked file is read and parsed before anything is
-    // stored: a file past a vault cap, a damaged archive or a read
-    // failure stops the whole batch with nothing stored, so a
-    // multi-select never lands half of itself. Ticket title keys
-    // are unwrapped by native under the bundled common key, which
-    // never leaves the engine.
     fun importKeyFiles(uris: List<Uri>) {
         if (uris.isEmpty()) return
         launchOp {
@@ -145,10 +108,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                             appContext.contentResolver.openInputStream(uri)
                         }
                     }
-                    // The engine is resolved only if a ticket
-                    // actually needs unwrapping: a ticketless
-                    // import never loads native, and a failed load
-                    // folds into the ticket's corrupt result.
                     readKeyFiles(sources) { encrypted, titleId ->
                         try {
                             Cia3ds.get(appContext).wiiuUnwrapTicketKey(encrypted, titleId)
@@ -198,9 +157,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // Deletes on success only: the caller clears its selection in
-    // onResult, and a failed delete is reported here instead of
-    // looking done while the rows stay put.
     fun deleteKeys(keys: Collection<String>, onResult: (Boolean) -> Unit) {
         launchOp {
             val deleted = try {
@@ -219,19 +175,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // Fetches, parses and stores in this one coroutine. The
-    // fetched stream goes to the same content-sniffing reader as
-    // the key-file picker (text, gzip and vault packages alike),
-    // which caps each format while streaming (text at 1 MiB, a
-    // vault at its decompressed cap), so nothing is buffered
-    // whole here first. On any failure the dialog stays up with
-    // its fields intact:
-    // urlError carries the message there (the typed fetch error
-    // mapped to a string, or the store-failure text when the
-    // download worked but the keys could not be saved). Only a
-    // stored download sets downloadSucceeded, which tells the
-    // dialog to close and clear. Cancellable via cancelDownload
-    // while it runs.
     fun downloadKeys(url: String, auth: UrlAuth) {
         _urlError.value = null
         val host = try {
@@ -239,9 +182,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         } catch (e: Exception) {
             null
         } ?: appContext.getString(R.string.wiiu_source_url)
-        // Only a started download replaces downloadJob: launchOp
-        // returns null when dropped (busy), and overwriting with
-        // that null would strand the running download's Cancel.
         val job = launchOp {
             _downloading.value = true
             try {
@@ -268,11 +208,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                         } catch (e: Exception) {
                             KeyFilesRead.ReadFailed
                         }
-                        // A cancel that landed while the importer
-                        // was reading surfaces there as a failed
-                        // read (the disconnect ends its blocking
-                        // read); a cancelled download reports
-                        // nothing and stores nothing.
                         currentCoroutineContext().ensureActive()
                         when (read) {
                             is KeyFilesRead.Success -> {
@@ -324,9 +259,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // The typed fetch error as a user string: one fixed text
-    // per kind, the HTTP code kept as a formatted argument. No
-    // exception text ever reaches the screen.
     private fun downloadErrorText(e: Throwable): String {
         val error = e as? UrlFetchException
             ?: return appContext.getString(R.string.wiiu_download_failed)
@@ -346,8 +278,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // A failed key-file read as a user string, shared by the
-    // picker import and the URL import; null on success.
     private fun keyFilesReadErrorText(read: KeyFilesRead): String? =
         when (read) {
             is KeyFilesRead.Success -> null
@@ -361,10 +291,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                 appContext.getString(R.string.wiiu_key_file_read_failed)
         }
 
-    // True when the keys were stored (and the success result
-    // shown); false on a store failure, with no message sent —
-    // the caller reports it where it belongs (the settings card
-    // for pasted text, the URL dialog for a download).
     private suspend fun addParsedKeys(parsed: ParseResult, source: String): Boolean {
         val result = try {
             store.add(parsed.keys, source)
