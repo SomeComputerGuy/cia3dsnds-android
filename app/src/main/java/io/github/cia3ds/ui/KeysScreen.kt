@@ -86,7 +86,7 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
             }
         }
     }
-    val filteredKeys = remember(filtered) { filtered.mapTo(HashSet()) { it.key } }
+    val allKeys = remember(loadedKeys) { loadedKeys.mapTo(HashSet()) { it.key } }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Row(
@@ -111,15 +111,15 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             TextButton(
-                onClick = { selected = selected + filteredKeys },
-                enabled = filtered.isNotEmpty(),
+                onClick = { selected = selected + allKeys },
+                enabled = allKeys.isNotEmpty(),
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Text(stringResource(R.string.wiiu_select_all))
             }
             TextButton(
-                onClick = { selected = selected - filteredKeys },
-                enabled = selected.any { it in filteredKeys },
+                onClick = { selected = emptySet() },
+                enabled = selected.isNotEmpty(),
                 modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Text(stringResource(R.string.wiiu_select_none))
