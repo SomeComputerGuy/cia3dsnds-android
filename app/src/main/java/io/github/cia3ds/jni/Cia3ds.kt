@@ -1329,7 +1329,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         synchronized(seedDbLock) {
             val target = seedDbFile()
             val asset = appCtx.assets.open(SEEDDB_ASSET).use { it.readBytes() }
-            if (target.exists() && target.length() == asset.size.toLong()) return
+            if (target.exists() && runCatching { target.readBytes().contentEquals(asset) }.getOrDefault(false)) return
             target.writeBytes(asset)
         }
     }
