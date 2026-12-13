@@ -2641,16 +2641,6 @@ class DecryptionService : Service() {
                 // preflight is charged before its decrypt peak is
                 // written; after the last part, before the finish
                 // blocks, the destination charge is the two end
-                // blocks alone): only the work still ahead charged
-                // -- unresolved parts' temps/peaks plus the
-                // not-yet-written remainder of the bundle (the
-                // full archive at its now partly actual size minus
-                // archiveBytesWritten, already out of the free
-                // total). A Low here fails the job cleanly instead
-                // of ENOSPCing mid-write, which is what an
-                // unknown-size part charged 0 at preflight would
-                // otherwise do. Returns false when the job must
-                // stop (already settled).
                 suspend fun recheckRemainingSpace(inFlightSize: Long = -1L): Boolean {
                     val (cacheBytes, destBytes) = packRemainingSpaceCharges(
                         request.parts, resolvedSizes, request.metadata.size,
@@ -2686,26 +2676,11 @@ class DecryptionService : Service() {
                     return true
                 }
 
-                // One archive block (512 header + data padded to a
-                // 512 multiple), the slice a finished entry credits.
-                // Saturating like bundleArchiveSize's block: a
-                // forged size near Long.MAX_VALUE must not wrap
-                // the credit (or the percent over it) negative.
                 fun blockOf(size: Long): Long {
-                    val padded = if (size <= 0L) {
-                        0L
-                    } else {
-                        val rem = size % 512
-                        if (rem == 0L) size else saturatingAdd(size, 512 - rem)
-                    }
-                    return saturatingAdd(512L, padded)
+                    val rem = size % 512
+                    return 512 + if (rem == 0L) size else size + (512 - rem)
                 }
 
-                // A produced size just landed (a decrypt result, a
-                // streamed append): re-weigh the archive estimate
-                // onto it exactly as onPartSizeResolved re-weighs an
-                // input resolution, and let the percent correct
-                // downward once for the new denominator.
                 fun onProducedSizeResolved(index: Int, produced: Long) {
                     val oldArchive = bundleArchiveSize(
                         producedEst, request.metadata.size,
@@ -2715,16 +2690,11 @@ class DecryptionService : Service() {
                         producedEst, request.metadata.size,
                     ) - oldArchive
                     if (delta != 0L) {
-                        totalWeight = saturatingAdd(totalWeight, delta)
+                        totalWeight += delta
                         lastPercent = -1
                     }
                 }
 
-                // Settles one session step's result shape: true on
-                // Success, false once the failure is settled (the
-                // caller just returns), CancellationException on
-                // Cancelled (the job catch deletes the partial
-                // bundle document and every temp).
                 fun settleStepOk(result: DecryptResult): Boolean =
                     when (result) {
                         is DecryptResult.Success -> true
@@ -2744,27 +2714,6 @@ class DecryptionService : Service() {
                         }
                     }
 
-                // Open the bundle output ONCE ("rwt" truncates the
-                // fresh document) and hold it borrowed across the
-                // job: every session step and every direct decrypt
-                // writes through this one fd, positioned by this
-                // loop. Seekable (a regular-file provider fd), a
-                // part's decrypt streams straight into the bundle
-                // at its entry's data offset behind a placeholder
-                // header patched afterwards; not seekable (a pipe),
-                // parts decrypt to temps appended one at a time.
-                // Closed in the job finally on every exit, returns
-                // included; by then each step's collection has
-                // ended, so its native call has returned and
-                // closing cannot race it (the unpack bundlePfd
-                // pattern).
-                // Opened inline, on this job's IO thread (the
-                // service scope is IO, so a withContext hop buys
-                // nothing) and recorded in bundleOutPfd before the
-                // next suspension point: a cancel during the
-                // blocking open used to strand the fd it returned,
-                // because the assignment sat behind a withContext
-                // that threw CancellationException first.
                 val outPfd = runCatching {
                     contentResolver.openFileDescriptor(output, "rwt")
                 }.getOrNull()
@@ -2786,10 +2735,6 @@ class DecryptionService : Service() {
                 addLog(modeLine)
                 appendJobLog(modeLine)
 
-                // Append one produced entry to the open bundle:
-                // true on success, false once settled, cancel
-                // thrown. Percent is over this entry's archive
-                // block on top of the completed slices.
                 suspend fun appendEntry(
                     source: PackPartSource,
                     entryName: String,
@@ -2804,10 +2749,7 @@ class DecryptionService : Service() {
                     ) { pct, msg ->
                         publishPack(
                             slicePercent(
-                                saturatingMul(
-                                    blockOf(entrySize),
-                                    pct.coerceIn(0, 100).toLong(),
-                                ) / 100,
+                                blockOf(entrySize) * pct.coerceIn(0, 100) / 100,
                             ),
                             if (msg.isNotEmpty()) {
                                 getString(R.string.pack_packing_part, msg)
@@ -2822,10 +2764,6 @@ class DecryptionService : Service() {
                     return settleStepOk(result)
                 }
 
-                // The metadata entry opens the archive (the
-                // native step logs the bundle entry count, as the
-                // one-shot write did); its block credits once it
-                // is in.
                 val basePartForStatus = request.parts.firstOrNull()
                 publishPack(
                     slicePercent(0),
@@ -2841,13 +2779,9 @@ class DecryptionService : Service() {
                     ),
                 ) { _, _ -> }
                 if (!settleStepOk(beginResult)) return
-                weightsDone = saturatingAdd(
-                    weightsDone, blockOf(request.metadata.size.toLong()),
-                )
-                archiveBytesWritten = saturatingAdd(
-                    archiveBytesWritten,
-                    blockOf(request.metadata.size.toLong()),
-                )
+                weightsDone += blockOf(request.metadata.size.toLong())
+                archiveBytesWritten +=
+                    blockOf(request.metadata.size.toLong())
 
                 for ((partIndex, part) in request.parts.withIndex()) {
                     currentCoroutineContext().ensureActive()
@@ -2855,9 +2789,6 @@ class DecryptionService : Service() {
                         slicePercent(0),
                         getString(R.string.pack_preparing_part, part.displayName),
                     )
-                    // Resolve the part's input uri (extracting an
-                    // archive entry to its temp first), owning the temp
-                    // before the next cancellation point.
                     var resolvedUri: Uri
                     var resolvedIsTempFile = false
                     when (val src = part.source) {
@@ -2875,22 +2806,12 @@ class DecryptionService : Service() {
                                 kind = src.kind, session = src.session,
                                 entryRawName = src.entryRawName,
                             )
-                            // Own the temp before the next
-                            // cancellation point, as the decrypt job
-                            // does: a cancel during extraction deletes
-                            // it inside the extract call and throws.
                             if (extracted is ArchiveExtract.Extracted) {
                                 trackTemp(extracted.file)
                                 tempSessions[extracted.file] = src.session
                             }
                             currentCoroutineContext().ensureActive()
                             if (extracted is ArchiveExtract.Refused) {
-                                // The extract-time twin of the scan
-                                // refusals, as on the decrypt job: the
-                                // same plain message (with its
-                                // figures, for a too-large
-                                // dictionary) instead of one generic
-                                // extract failure.
                                 val msg = archiveRefusalText(
                                     this@DecryptionService, extracted.reason,
                                     extracted.neededBytes, extracted.limitBytes,
@@ -2910,13 +2831,8 @@ class DecryptionService : Service() {
                         part.sizeBytes
                     }
                     if (resolvedIsTempFile) {
-                        // The extract landed the archive part's actual
-                        // size: re-weigh it (see onPartSizeResolved).
                         onPartSizeResolved(partIndex, part, resolvedSize)
                     }
-                    // A direct part streamed as-is needs a known
-                    // size for its tar header: a pipe-backed fd
-                    // with none is staged to a sized temp first.
                     suspend fun stageIfUnknownSize(): Boolean {
                         if (resolvedSize >= 0L) return true
                         val staged = File(
@@ -2932,13 +2848,6 @@ class DecryptionService : Service() {
                             stageUriToTemp(
                                 this@DecryptionService, resolvedUri, staged,
                             ) { copied ->
-                                // The total is unknown -- that is why
-                                // the part is staged -- so percent
-                                // cannot advance; report the copied
-                                // bytes instead, throttled: onCopied
-                                // fires per read chunk, and a publish
-                                // per chunk would flood the state flow
-                                // with the same preparing status.
                                 if (copied - lastStagedReported >= 16L * 1024 * 1024) {
                                     lastStagedReported = copied
                                     publishPack(
@@ -2954,11 +2863,6 @@ class DecryptionService : Service() {
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: IOException) {
-                            // A copy failure settles like the
-                            // cannot-open -1 below it: cleanly,
-                            // with the reason -- never the raw
-                            // exception (a cache-internal path)
-                            // as the user-visible failure.
                             settleFailure(
                                 DecryptResult.Failure(
                                     if (isNoSpaceError(e)) {
@@ -2985,28 +2889,14 @@ class DecryptionService : Service() {
                         resolvedUri = Uri.fromFile(staged)
                         resolvedIsTempFile = true
                         resolvedSize = stagedSize
-                        // The staged size is the part's first known
-                        // size: re-weigh the job on it before the
-                        // decrypt slice starts (see
-                        // onPartSizeResolved).
                         onPartSizeResolved(partIndex, part, stagedSize)
                         return true
                     }
 
                     var producedSize = -1L
-                    // This part's source temp (archive extract or staged
-                    // copy), freed the moment its bytes are in the
-                    // bundle -- after its decrypt in the temp mode
-                    // (the append reads the decrypt output), after
-                    // its append everywhere else. Never held into
-                    // the next part.
                     fun freeResolvedTemp() {
                         if (resolvedIsTempFile) {
                             val sourceFile = File(resolvedUri.path!!)
-                            // Checked: a refused delete keeps the
-                            // temp tracked for the job finally's
-                            // sweep instead of untracking it here
-                            // and losing the retry (and the log).
                             if (deleteTempChecked(sourceFile)) {
                                 untrackTemp(sourceFile)
                             }
@@ -3020,20 +2910,13 @@ class DecryptionService : Service() {
                         } else {
                             PackPartSource.UriSource(resolvedUri)
                         }
-                    // Credits a finished entry's archive block and
-                    // re-weighs the estimate onto its produced size.
                     fun creditEntry(index: Int, produced: Long) {
-                        weightsDone = saturatingAdd(weightsDone, blockOf(produced))
-                        archiveBytesWritten =
-                            saturatingAdd(archiveBytesWritten, blockOf(produced))
+                        weightsDone += blockOf(produced)
+                        archiveBytesWritten += blockOf(produced)
                         onProducedSizeResolved(index, produced)
                     }
                     if (part.needsDecrypt) {
                         if (!stageIfUnknownSize()) return
-                        // The size is known now (staged above when
-                        // it was unknown): recheck at the actual
-                        // size before the decrypt peak is written,
-                        // instead of ENOSPCing mid-decrypt.
                         if (!recheckRemainingSpace(resolvedSize)) return
                         val decryptSlice = resolvedSize.coerceAtLeast(0L)
                         val format = part.decryptFormat
@@ -3050,13 +2933,6 @@ class DecryptionService : Service() {
                             getString(R.string.pack_decrypting_part, part.displayName),
                         )
                         if (directToBundle) {
-                            // Placeholder header, then the decrypt
-                            // streams its result straight into the
-                            // bundle at the data offset (the engine
-                            // writes sequentially from the fd's
-                            // current offset and never seeks it);
-                            // the produced size is the fd movement,
-                            // patched over the placeholder after.
                             val headerOffset = runCatching {
                                 bundleFdTell(outPfd)
                             }.getOrNull()
@@ -3097,7 +2973,7 @@ class DecryptionService : Service() {
                             ) { pct, _ ->
                                 publishPack(
                                     slicePercent(
-                                        saturatingMul(decryptSlice, pct.coerceIn(0, 100).toLong()) / 100,
+                                        decryptSlice * pct.coerceIn(0, 100) / 100,
                                     ),
                                     getString(
                                         R.string.pack_decrypting_part,
@@ -3107,10 +2983,8 @@ class DecryptionService : Service() {
                             }
                             when (result) {
                                 is DecryptResult.Success -> {
-                                    weightsDone = saturatingAdd(weightsDone, decryptSlice)
+                                    weightsDone += decryptSlice
                                     currentCoroutineContext().ensureActive()
-                                    // The base must really have become a
-                                    // CCI (see the temp mode below).
                                     if (part.label == "base") {
                                         if (decryptMetadata.actualFormat != ActualFormat.Ncsd) {
                                             settleFailure(
@@ -3150,18 +3024,7 @@ class DecryptionService : Service() {
                                     freeResolvedTemp()
                                 }
                                 is DecryptResult.AlreadyDecrypted -> {
-                                    // No decrypt work ran and the
-                                    // engine wrote nothing (rc 10
-                                    // returns before any output
-                                    // write): credit nothing, take
-                                    // the phantom slice back out of
-                                    // the total, rewind over the
-                                    // placeholder, and let the
-                                    // append write the real header
-                                    // there instead.
-                                    totalWeight = saturatingAdd(
-                                        totalWeight, -decryptSlice,
-                                    )
+                                    totalWeight -= decryptSlice
                                     lastPercent = -1
                                     val rewound = runCatching {
                                         bundleFdSeekTo(outPfd, headerOffset)
@@ -3182,45 +3045,6 @@ class DecryptionService : Service() {
                                             part.displayName,
                                         )
                                     ) return
-                                    // Nothing stands past this entry
-                                    // by construction (the append
-                                    // overwrote the placeholder
-                                    // exactly); truncate the fd at
-                                    // the entry end so no stale byte
-                                    // could survive into the finish
-                                    // blocks whatever a future
-                                    // engine change writes early.
-                                    val entryEnd = runCatching {
-                                        bundleFdTell(outPfd)
-                                    }.getOrNull()
-                                    if (entryEnd == null) {
-                                        // As on every neighbouring
-                                        // tell in this branch: an fd
-                                        // whose position cannot be
-                                        // read is not trusted with a
-                                        // success verdict, and the
-                                        // truncate below (which needs
-                                        // that position) is the only
-                                        // thing keeping a stale byte
-                                        // out of the finish blocks.
-                                        settleFailure(
-                                            DecryptResult.Failure(
-                                                getString(R.string.pack_error_read_position)
-                                            )
-                                        )
-                                        return
-                                    }
-                                    val entryTruncated = runCatching {
-                                        Os.ftruncate(outPfd.fileDescriptor, entryEnd)
-                                    }.isSuccess
-                                    if (!entryTruncated) {
-                                        settleFailure(
-                                            DecryptResult.Failure(
-                                                getString(R.string.pack_error_truncate_output)
-                                            )
-                                        )
-                                        return
-                                    }
                                     producedSize = resolvedSize
                                     creditEntry(partIndex, producedSize)
                                     freeResolvedTemp()
@@ -3250,7 +3074,7 @@ class DecryptionService : Service() {
                             ) { pct, _ ->
                                 publishPack(
                                     slicePercent(
-                                        saturatingMul(decryptSlice, pct.coerceIn(0, 100).toLong()) / 100,
+                                        decryptSlice * pct.coerceIn(0, 100) / 100,
                                     ),
                                     getString(
                                         R.string.pack_decrypting_part,
@@ -3260,17 +3084,8 @@ class DecryptionService : Service() {
                             }
                             when (result) {
                                 is DecryptResult.Success -> {
-                                    weightsDone = saturatingAdd(weightsDone, decryptSlice)
+                                    weightsDone += decryptSlice
                                     currentCoroutineContext().ensureActive()
-                                    // The base must really have become a
-                                    // CCI: a Game CIA asked as CCI always
-                                    // rebuilds NCSD, but never write a
-                                    // .cci entry that is not one. The
-                                    // decrypt's own format_actual says
-                                    // which container it produced (the
-                                    // keeping-CIA fallback for a non-Game
-                                    // title reports "cia" there), so no
-                                    // second probe of the temp is needed.
                                     if (part.label == "base") {
                                         if (decryptMetadata.actualFormat != ActualFormat.Ncsd) {
                                             settleFailure(
@@ -3281,15 +3096,6 @@ class DecryptionService : Service() {
                                             return
                                         }
                                     }
-                                    // The decrypt output replaces the
-                                    // source from here on: free the
-                                    // source temp (archive extract or staged
-                                    // copy) right away, instead of holding
-                                    // every part's source beside its
-                                    // output until the bundle write. The
-                                    // mirror image of the AlreadyDecrypted
-                                    // branch below, which frees the
-                                    // unused decrypt output instead.
                                     producedSize = tmp.length()
                                     freeResolvedTemp()
                                     if (!appendEntry(
@@ -3299,35 +3105,12 @@ class DecryptionService : Service() {
                                             part.displayName,
                                         )
                                     ) return
-                                    // Appended: this part's temp goes
-                                    // now, before the next part's
-                                    // decrypt peak is written -- the
-                                    // one-at-a-time rule that replaces
-                                    // the standing temps. Checked
-                                    // (deleteTempChecked): a refused
-                                    // delete keeps the temp tracked
-                                    // for the finally sweep.
                                     if (deleteTempChecked(tmp)) untrackTemp(tmp)
                                     creditEntry(partIndex, producedSize)
                                 }
                                 is DecryptResult.AlreadyDecrypted -> {
-                                    // No decrypt work ran (the native
-                                    // header sniff only): credit nothing
-                                    // and take this part's slice back out
-                                    // of the total, the onPartSizeResolved
-                                    // delta shape, so neither numerator
-                                    // nor denominator carries the phantom
-                                    // slice into the write phase.
-                                    totalWeight = saturatingAdd(
-                                        totalWeight, -decryptSlice,
-                                    )
+                                    totalWeight -= decryptSlice
                                     lastPercent = -1
-                                    // Already decrypted and the format
-                                    // asked for is its own: stream the
-                                    // resolved input instead (staging it
-                                    // first when its size is unknown).
-                                    // Checked: a refused delete keeps
-                                    // the temp tracked (see above).
                                     if (deleteTempChecked(tmp)) untrackTemp(tmp)
                                     if (!stageIfUnknownSize()) return
                                     if (!appendEntry(
@@ -3351,12 +3134,6 @@ class DecryptionService : Service() {
                         }
                     } else {
                         if (!stageIfUnknownSize()) return
-                        // Recheck at the resolved size before the
-                        // append writes it, like the decrypt
-                        // branch's pre-write recheck: an unknown-size
-                        // part charged 0 at preflight must refuse
-                        // cleanly here instead of filling the
-                        // destination mid-entry.
                         if (!recheckRemainingSpace(resolvedSize)) return
                         if (!appendEntry(
                                 resolvedPartSource(),
@@ -3370,20 +3147,10 @@ class DecryptionService : Service() {
                         freeResolvedTemp()
                     }
                     resolvedSizes += producedSize
-                    // Authoritative recheck with this part appended
-                    // (its temps are already deleted, so only the
-                    // parts still ahead charge cache); after the
-                    // last part this charges the exact archive size
-                    // before the finish blocks are written.
                     if (!recheckRemainingSpace()) return
                 }
 
-                // The finish blocks: percent finishes over the
-                // exact written bytes plus the two end blocks.
-                totalWeight = saturatingAdd(weightsDone, 1024L)
-                // The denominator just became exact: let the percent
-                // correct to it once instead of latching at the
-                // estimate-based one.
+                totalWeight = weightsDone + 1024
                 lastPercent = -1
                 publishPack(
                     slicePercent(0),
@@ -3395,7 +3162,7 @@ class DecryptionService : Service() {
                 )
                 val (writeResult, _) = collectFlow(
                     engine.bundleFinishAsFlow(
-                        outPfd, saturatingAdd(archiveBytesWritten, 1024L),
+                        outPfd, archiveBytesWritten + 1024,
                     ),
                 ) { _, _ -> }
                 when (writeResult) {
@@ -3416,10 +3183,6 @@ class DecryptionService : Service() {
                 return
             }
 
-            // Unpack. A pipe-backed (non-regular) bundle fd cannot
-            // be range-copied, and staging a multi-gigabyte bundle
-            // just to unpack it is never what the user asked for:
-            // refuse it with the reason instead.
             val bundleUri = request.bundleUri
             val treeUri = request.tree
             if (bundleUri == null || treeUri == null) {
@@ -3430,20 +3193,6 @@ class DecryptionService : Service() {
                 )
                 return
             }
-            // Open the bundle once for the whole job: this one fd
-            // is both the regular-file probe and every entry's
-            // native input (borrowed by unpackEntryAsFlow, never
-            // closed by the runner core), instead of a provider
-            // open per entry on top of the probe open, with its
-            // per-entry mutex/flow setup. Closed in the finally
-            // below on every exit, returns included; by then each
-            // entry's collection has ended, so its native call has
-            // returned and closing cannot race it.
-            // Opened inline, on this job's IO thread (see the pack
-            // output open above): no suspension point stands
-            // between this open and the try/finally that closes
-            // the fd, so a cancel during the blocking open cannot
-            // strand it behind a withContext that throws first.
             val bundlePfd = runCatching {
                 contentResolver.openFileDescriptor(bundleUri, "r")
             }.getOrNull()
@@ -3456,13 +3205,6 @@ class DecryptionService : Service() {
                 return
             }
             try {
-                // Regular-file probe on the held fd itself
-                // (Os.fstat + S_ISREG, the inputNeedsStaging
-                // pattern), not on a /proc/self/fd path string: a
-                // provider serving the bundle over an unlinked
-                // temp reads "(deleted)" through the path and
-                // would refuse a file this fd preads perfectly
-                // well. An fd that will not stat reads refused.
                 val regular = runCatching {
                     Os.fstat(bundlePfd.fileDescriptor)
                 }.getOrNull()?.let { OsConstants.S_ISREG(it.st_mode) } ?: false
@@ -3475,23 +3217,7 @@ class DecryptionService : Service() {
                     return
                 }
                 run {
-                    // A crafted bundle's u64 size past
-                    // Long.MAX_VALUE reads negative as a signed
-                    // Long (the native list casts its uint64 sizes
-                    // to jlong): refuse it outright here, rather
-                    // than charging it -- a coercion to 0 would
-                    // price the entry free and the unpack below
-                    // would settle Success over an empty file.
-                    if (request.unpackEntries.any { it.size < 0L }) {
-                        val msg = getString(R.string.pack_refuse_bundle_corrupt)
-                        addLog("ERR: $msg")
-                        appendJobLog("ERR: $msg")
-                        settleFailure(DecryptResult.Failure(msg))
-                        return
-                    }
-                    val selectedBytes = request.unpackEntries.fold(0L) { acc, entry ->
-                        saturatingAdd(acc, entry.size)
-                    }
+                    val selectedBytes = request.unpackEntries.sumOf { it.size }
                     val (cacheBytes, destBytes) = unpackSpaceCharges(
                         selectedBytes = selectedBytes,
                     )
