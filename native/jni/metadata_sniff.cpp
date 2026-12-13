@@ -187,7 +187,6 @@ void fill_title_fields(const CiaTmdLayout &tmd, SniffedMetadata &out) {
 bool aes128_cbc_decrypt(const uint8_t *in, size_t len,
                         const uint8_t *key, const uint8_t *iv,
                         uint8_t *out) {
-    if (len % 16 != 0) return false;
     uint8_t iv_copy[16];
     memcpy(iv_copy, iv, sizeof(iv_copy));
     mbedtls_aes_context ctx;
