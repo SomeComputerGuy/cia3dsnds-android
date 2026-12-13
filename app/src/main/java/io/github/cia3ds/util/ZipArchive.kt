@@ -660,36 +660,13 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
             }
         }
     } catch (e: ZipScanRefusal) {
-        // The sane-geometry walk failure above (Damaged): a
-        // settled refusal, never folded into the null count.
         throw e
     } catch (_: Throwable) {
         null
     }
 }
 
-// Opens a ZipFile over file, mapping a refusal the reader's own
-// error text names (an encrypted central directory, an unreadable
-// compression method -- both refused by the ZipFile constructor
-// itself, before any entry is read) to ZipScanRefusal. Any other
-// failure reads null: the caller falls back to the streaming scan,
-// which refuses a corrupt entry Damaged instead of indexing the
-// entries before it. This is
-// the one ZipFile-open path both the staged and seekable production
-// opens (and the unit tests) go through. Before the constructor
-// materializes the whole central directory, the entry count the
-// end record settles (declared total as the fast path, the
-// physical CEN walk past it -- see
-// zipCentralDirectoryEntryCount) is refused past
-// MAX_ARCHIVE_ENTRIES (the scans' own cap): a crafted directory
-// physically holding millions of entries, whatever its declared
-// total says, would otherwise allocate it all before
-// TooManyEntries could refuse.
 internal fun openZipFileOrRefuse(file: File): ZipFile? {
-    val entryCount = zipCentralDirectoryEntryCount(file)
-    if (entryCount != null && entryCount > MAX_ARCHIVE_ENTRIES) {
-        throw ZipScanRefusal(ArchiveRefusal.TooManyEntries)
-    }
     return try {
         ZipFile(file)
     } catch (e: ZipException) {
@@ -700,39 +677,8 @@ internal fun openZipFileOrRefuse(file: File): ZipFile? {
     }
 }
 
-private suspend fun openSeekableZip(ctx: Context, uri: Uri): SeekableZip? {
-    // The whole open -- the descriptor open, the CEN count and
-    // the ZipFile constructor (and seekableZipOf's enumeration) --
-    // runs on its own detached async under the cancellable-await
-    // pattern (openInputStreamCancellable): every step reads
-    // through /proc/self/fd/<fd> in a new open file description,
-    // so closing the descriptor on cancellation (the handler this
-    // replaced) breaks none of them -- the count and constructor
-    // keep parking in the provider past Stop, and the checks
-    // after them run only once a parked read returns. Awaiting
-    // the detached open settles a cancellation at once instead;
-    // the blocked open keeps its thread until the provider
-    // answers, and an abandoned open closes its reader on
-    // arrival, never handing it to the dead caller. A delivered
-    // reader is the caller's to close; a refusal
-    // (ZipScanRefusal) or an open failure propagates as the
-    // blocking open's did.
-    val opened = CoroutineScope(
-        currentCoroutineContext() + Dispatchers.IO + NonCancellable,
-    ).async {
-        openSeekableZipBlocking(ctx, uri)
-    }
-    try {
-        return opened.await()
-    } catch (t: CancellationException) {
-        opened.invokeOnCompletion { cause ->
-            if (cause == null) {
-                runCatching { runBlocking { opened.await() }?.close() }
-            }
-        }
-        throw t
-    }
-}
+private suspend fun openSeekableZip(ctx: Context, uri: Uri): SeekableZip? =
+    openSeekableZipBlocking(ctx, uri)
 
 private fun openSeekableZipBlocking(ctx: Context, uri: Uri): SeekableZip? {
     val pfd = runCatching { ctx.contentResolver.openFileDescriptor(uri, "r") }.getOrNull() ?: return null
@@ -757,61 +703,18 @@ private fun openSeekableZipBlocking(ctx: Context, uri: Uri): SeekableZip? {
         zip = null
         return seekable
     } catch (t: Throwable) {
-        // Any failure leaving the descriptor here (a throw out of
-        // the count/constructor past their own mapping, or out of
-        // seekableZipOf, which already closed both) closes both
-        // on the way out, never leaking either.
         zip?.let { runCatching { it.close() } }
         runCatching { pfd.close() }
         throw t
     }
 }
 
-// Runs block over entry's stream from zip with the stream closed
-// on cancellation, registering the close before getInputStream is
-// even called (the withStreamCloseOnCancel shape): getInputStream
-// itself reads the local header through the provider and can park
-// there, before any stream exists for a handler on the stream to
-// close. The holder is set the moment the stream exists, so a
-// cancel during the open closes it as soon as it lands (the use{}
-// below still closes it on the way out), and a cancel during
-// block's reads breaks them the same way. An IOException the close
-// causes is re-checked against the job, so a cancel surfaces as
-// CancellationException, never as a read failure.
 private suspend fun <T> withEntryStream(
     zip: ZipFile,
     entry: ZipEntry,
     block: suspend (InputStream) -> T,
-): T {
-    val parent = currentCoroutineContext()[Job]
-        ?: return zip.getInputStream(entry).use { block(it) }
-    val closer = Job(parent)
-    val holder = AtomicReference<InputStream?>(null)
-    val handle = closer.invokeOnCompletion { runCatching { holder.get()?.close() } }
-    try {
-        val stream = zip.getInputStream(entry)
-        holder.set(stream)
-        // A cancel that landed during getInputStream fired the
-        // handler above with an empty holder, so nothing closed
-        // this stream: settle it here instead of entering block
-        // (the probe's first read is a blocking one) behind the
-        // cancellation. Inside the use so the stream still closes.
-        return stream.use {
-            currentCoroutineContext().ensureActive()
-            block(it)
-        }
-    } catch (e: IOException) {
-        currentCoroutineContext().ensureActive()
-        throw e
-    } finally {
-        handle.dispose()
-        closer.cancel()
-    }
-}
+): T = zip.getInputStream(entry).use { block(it) }
 
-// Up to keepBytes from input, checking cancellation between
-// chunks and closing input on cancellation so a read blocked on a
-// stalled provider breaks instead of outliving Stop.
 internal suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteArray =
     withStreamCloseOnCancel(input) {
         val buf = ByteArrayOutputStream()
@@ -827,11 +730,6 @@ internal suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteAr
         buf.toByteArray()
     }
 
-// Reads one entry stream to a tile window: discards the bytes before
-// offset (the seekable scan's budgeted read-ahead to a banner end)
-// and keeps up to length bytes from there (short at the entry's
-// end). Cancellation checks between chunks and the stream closes
-// on cancellation, like readPrefixBytes.
 internal suspend fun readBannerWindow(
     input: InputStream,
     offset: Int,
@@ -857,10 +755,6 @@ internal suspend fun readBannerWindow(
     buf.toByteArray()
 }
 
-// The streaming scan below with input closed on cancellation: a
-// read blocked on a stalled provider (the head peek, an entry
-// read, or a nextEntry header read) breaks then instead of
-// outliving Stop while the caller joins the cancelled scan job.
 internal suspend fun scanZipEntries(
     input: InputStream,
     fallbackBase: String = "archive",
@@ -871,276 +765,152 @@ internal suspend fun scanZipEntries(
     tileBudget: TileCaptureBudget = TileCaptureBudget(proxy = false),
     onStreamingHead: ((name: String, head: ByteArray, size: Long, index: Int) -> NdsVerdict)? = null,
 ): List<ArchiveEntryInfo> = withStreamCloseOnCancel(input) {
-    scanZipEntriesUnwrapped(
-        input, fallbackBase, maxEntries, prefixBudgetBytes, maxEntryBytes,
-        maxTotalBytes, tileBudget, onStreamingHead,
-    )
-}
-
-// Single pass over a zip stream building the entry index. Every entry is
-// read through (ZipInputStream must decompress-skip skipped entries
-// anyway) so sizes are counted, not taken from local headers. Entry
-// names go through sanitizeArchiveEntryName (the native reader's
-// policy, fallbackBase its fallback), the index refuses past
-// maxEntries entries seen (directories included, as the native core
-// counts every header), past maxEntryBytes counted for one entry
-// (EntryTooLarge: the drain aborts there instead of inflating a
-// bomb entry to its end just to count it), and past maxTotalBytes
-// decompressed across the whole scan -- directory payloads drained
-// included -- the aggregate twin of the per-entry cap, so a bomb of
-// many under-cap entries cannot inflate unbounded at pick time
-// (EntryTooLarge likewise), and retained prefixes
-// stop once the aggregate
-// prefixBudgetBytes is spent (entries kept, prefix null then). A
-// corrupt entry refuses the whole archive Damaged (or the refusal
-// its error text names) instead of returning the entries gathered
-// so far as a complete index -- entries after a corrupt one would
-// vanish silently -- matching the native reader's whole-archive
-// CORRUPT refusal; an encrypted
-// entry or one whose compression method this reader cannot read
-// likewise refuse the whole archive (ZipScanRefusal). This is the
-// fallback for providers whose
-// descriptor cannot seek; scanZipArchive prefers the central
-// directory. Suspends so a pick-time scan of a pipe-hosted zip stays
-// cancellable between chunks, and closes the stream on
-// cancellation (see the wrapper above) so a read stalled on the
-// provider breaks at once: abandoning the pick must not keep
-// inflating the whole archive to its end. CancellationException
-// propagates (never folded into a refusal). The stream must open
-// with a zip signature (a local header, or the end record of an
-// empty archive): ZipInputStream stops at the first non-local
-// signature, so corruption at position 0 -- a text file renamed
-// .zip -- would otherwise scan as a valid empty index; it
-// refuses Unsupported instead, as the identical bytes get named
-// .tar. onStreamingHead, when given, is asked once per entry
-// whose retained prefix the budget kept none of, with the head
-// bytes this read-through already inflated: a settled verdict
-// stamps the entry (settleTried) so the pick-time settle reads
-// it instead of re-reading the stream from its start per entry,
-// and any classified head stamps headTried for the same reason
-// when it settles nothing.
-private suspend fun scanZipEntriesUnwrapped(
-    input: InputStream,
-    fallbackBase: String = "archive",
-    maxEntries: Int = MAX_ARCHIVE_ENTRIES,
-    prefixBudgetBytes: Int = MAX_RETAINED_PREFIX_BYTES,
-    maxEntryBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
-    maxTotalBytes: Long = MAX_ARCHIVE_TOTAL_BYTES,
-    tileBudget: TileCaptureBudget = TileCaptureBudget(proxy = false),
-    onStreamingHead: ((name: String, head: ByteArray, size: Long, index: Int) -> NdsVerdict)? = null,
-): List<ArchiveEntryInfo> {
-    val out = mutableListOf<ArchiveEntryInfo>()
-    var retainedPrefixBytes = 0
-    var headersSeen = 0
-    var totalDecompressed = 0L
-    try {
-        // The position-0 signature peek (see the doc above): the
-        // first four bytes decide empty-archive-vs-corrupt-stream
-        // before ZipInputStream can report either as alone.
-        val head = ByteArray(4)
-        var headLen = 0
-        while (headLen < head.size) {
-            currentCoroutineContext().ensureActive()
-            val read = input.read(head, headLen, head.size - headLen)
-            if (read <= 0) break
-            headLen += read
-        }
-        val opensZip = headLen == 4 &&
-            head[0] == 0x50.toByte() && head[1] == 0x4B.toByte() &&
-            ((head[2] == 0x03.toByte() && head[3] == 0x04.toByte()) ||
-                (head[2] == 0x05.toByte() && head[3] == 0x06.toByte()))
-        if (!opensZip) {
-            throw ZipScanRefusal(ArchiveRefusal.Unsupported)
-        }
-        val pushed = PushbackInputStream(input, headLen)
-        pushed.unread(head, 0, headLen)
-        // Closed explicitly below rather than use{}: on every
-        // early exit (a cap refusal, a corrupt entry) closing the
-        // ZipInputStream would inflate the current entry's unread
-        // remainder to its end on close -- past every cap and
-        // cancellation check above -- so an abort closes the
-        // underlying stream first (the closeEntry drain then reads
-        // a closed stream and fails fast instead of inflating)
-        // and still closes the zin under runCatching, so its
-        // inflater ends here rather than at GC finalization; only
-        // a scan that read to the end-of-central-directory closes
-        // the zin itself.
-        val zin = ZipInputStream(pushed)
-        var completed = false
+        val out = mutableListOf<ArchiveEntryInfo>()
+        var retainedPrefixBytes = 0
+        var headersSeen = 0
+        var totalDecompressed = 0L
         try {
-            val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
-            var entry = zin.nextEntry
-            while (entry != null) {
+            val head = ByteArray(4)
+            var headLen = 0
+            while (headLen < head.size) {
                 currentCoroutineContext().ensureActive()
-                // Every entry counts against the cap, directories
-                // included -- the native core counts every header
-                // the same way, so a million empty directories
-                // refuses TooManyEntries here too instead of
-                // spinning nextEntry unbounded.
-                headersSeen += 1
-                if (headersSeen > maxEntries) {
-                    throw ZipScanRefusal(ArchiveRefusal.TooManyEntries)
-                }
-                if (!entry.isDirectory) {
-                    if (entry.method != ZipEntry.STORED && entry.method != ZipEntry.DEFLATED) {
-                        throw ZipScanRefusal(ArchiveRefusal.Unsupported)
+                val read = input.read(head, headLen, head.size - headLen)
+                if (read <= 0) break
+                headLen += read
+            }
+            val opensZip = headLen == 4 &&
+                head[0] == 0x50.toByte() && head[1] == 0x4B.toByte() &&
+                ((head[2] == 0x03.toByte() && head[3] == 0x04.toByte()) ||
+                    (head[2] == 0x05.toByte() && head[3] == 0x06.toByte()))
+            if (!opensZip) {
+                throw ZipScanRefusal(ArchiveRefusal.Unsupported)
+            }
+            val pushed = PushbackInputStream(input, headLen)
+            pushed.unread(head, 0, headLen)
+            val zin = ZipInputStream(pushed)
+            var completed = false
+            try {
+                val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
+                var entry = zin.nextEntry
+                while (entry != null) {
+                    currentCoroutineContext().ensureActive()
+                    headersSeen += 1
+                    if (headersSeen > maxEntries) {
+                        throw ZipScanRefusal(ArchiveRefusal.TooManyEntries)
                     }
-                    val name = sanitizeArchiveEntryName(entry.name, fallbackBase)
-                    var size = 0L
-                    var prefix: ByteArray? = null
-                    val keepBytes = keepBytesFor(name)
-                    if (keepBytes > 0 && retainedPrefixBytes + keepBytes <= prefixBudgetBytes) {
-                        prefix = readPrefixBytes(zin, keepBytes)
-                        size += prefix.size
-                        retainedPrefixBytes += prefix.size
-                    }
-                    // Past the retained budget no prefix is kept,
-                    // but this pass reads the entry through anyway:
-                    // capture its head transiently for the
-                    // classifier (see onStreamingHead), charged to
-                    // nothing retained -- it drops with the entry.
-                    val transient = if (prefix == null && keepBytes > 0 &&
-                        onStreamingHead != null
-                    ) {
-                        ByteArrayOutputStream()
-                    } else {
-                        null
-                    }
-                    // The tile banner window, collected from this
-                    // same read-through (the scan drains every entry
-                    // to count it, so the capture reads no extra
-                    // bytes): asked against the retained header, kept
-                    // only while the aggregate retained budget still
-                    // holds its whole length.
-                    val window = prefix?.let {
-                        tileBudget.windowFor(it, -1L, chargeExtra = false)
-                    }
-                    val windowBytes = if (window != null &&
-                        retainedPrefixBytes + window[1] <= prefixBudgetBytes
-                    ) {
-                        ByteArrayOutputStream()
-                    } else {
-                        null
-                    }
-                    if (size > maxEntryBytes) {
-                        throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
-                    }
-                    // Charge the prefix bytes just inflated to the
-                    // scan total before reading the rest (the
-                    // subtraction form cannot overflow: the total
-                    // never passes the budget, we throw first).
-                    if (size > maxTotalBytes - totalDecompressed) {
-                        throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
-                    }
-                    totalDecompressed += size
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read = zin.read(scratch)
-                        if (read <= 0) break
-                        if (windowBytes != null && window != null) {
-                            val from = maxOf(size, window[0].toLong())
-                            val to = minOf(size + read, window[0].toLong() + window[1])
-                            if (to > from) {
-                                windowBytes.write(
-                                    scratch, (from - size).toInt(), (to - from).toInt(),
-                                )
-                            }
+                    if (!entry.isDirectory) {
+                        if (entry.method != ZipEntry.STORED && entry.method != ZipEntry.DEFLATED) {
+                            throw ZipScanRefusal(ArchiveRefusal.Unsupported)
                         }
-                        if (transient != null && transient.size() < keepBytes) {
-                            val take = minOf(
-                                read.toLong(),
-                                (keepBytes - transient.size()).toLong(),
-                            ).toInt()
-                            transient.write(scratch, 0, take)
+                        val name = sanitizeArchiveEntryName(entry.name, fallbackBase)
+                        var size = 0L
+                        var prefix: ByteArray? = null
+                        val keepBytes = keepBytesFor(name)
+                        if (keepBytes > 0 && retainedPrefixBytes + keepBytes <= prefixBudgetBytes) {
+                            prefix = readPrefixBytes(zin, keepBytes)
+                            size += prefix.size
+                            retainedPrefixBytes += prefix.size
                         }
-                        size += read
+                        val transient = if (prefix == null && keepBytes > 0 &&
+                            onStreamingHead != null
+                        ) {
+                            ByteArrayOutputStream()
+                        } else {
+                            null
+                        }
+                        val window = prefix?.let {
+                            tileBudget.windowFor(it, -1L, chargeExtra = false)
+                        }
+                        val windowBytes = if (window != null &&
+                            retainedPrefixBytes + window[1] <= prefixBudgetBytes
+                        ) {
+                            ByteArrayOutputStream()
+                        } else {
+                            null
+                        }
                         if (size > maxEntryBytes) {
                             throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
                         }
-                        if (read.toLong() > maxTotalBytes - totalDecompressed) {
+                        if (size > maxTotalBytes - totalDecompressed) {
                             throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
                         }
-                        totalDecompressed += read
-                    }
-                    val banner = windowBytes?.toByteArray()?.takeIf { it.isNotEmpty() }
-                    if (banner != null) retainedPrefixBytes += banner.size
-                    // The transient head settles this entry in
-                    // this pass when the classifier can (see
-                    // onStreamingHead): stamped settleTried so no
-                    // later settle re-reads the stream for it,
-                    // and headTried whenever a head was classified
-                    // at all, settled or not, so an Unknown head
-                    // is never re-read as a bounded-head extract.
-                    val headVerdict = if (transient != null && onStreamingHead != null) {
-                        onStreamingHead(name, transient.toByteArray(), size, out.size)
+                        totalDecompressed += size
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = zin.read(scratch)
+                            if (read <= 0) break
+                            if (windowBytes != null && window != null) {
+                                val from = maxOf(size, window[0].toLong())
+                                val to = minOf(size + read, window[0].toLong() + window[1])
+                                if (to > from) {
+                                    windowBytes.write(
+                                        scratch, (from - size).toInt(), (to - from).toInt(),
+                                    )
+                                }
+                            }
+                            if (transient != null && transient.size() < keepBytes) {
+                                val take = minOf(
+                                    read.toLong(),
+                                    (keepBytes - transient.size()).toLong(),
+                                ).toInt()
+                                transient.write(scratch, 0, take)
+                            }
+                            size += read
+                            if (size > maxEntryBytes) {
+                                throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
+                            }
+                            if (read.toLong() > maxTotalBytes - totalDecompressed) {
+                                throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
+                            }
+                            totalDecompressed += read
+                        }
+                        val banner = windowBytes?.toByteArray()?.takeIf { it.isNotEmpty() }
+                        if (banner != null) retainedPrefixBytes += banner.size
+                        val headVerdict = if (transient != null && onStreamingHead != null) {
+                            onStreamingHead(name, transient.toByteArray(), size, out.size)
+                        } else {
+                            NdsVerdict.Unknown
+                        }
+                        out.add(
+                            ArchiveEntryInfo(
+                                name, size, out.size, prefix, banner,
+                                verdict = headVerdict,
+                                kind = ArchiveKind.Zip,
+                                settleTried = headVerdict != NdsVerdict.Unknown,
+                                headTried = transient != null,
+                                rawName = entry.name,
+                            ),
+                        )
                     } else {
-                        NdsVerdict.Unknown
+                        val drained = zin.discardCancellable(
+                            minOf(maxEntryBytes, maxTotalBytes - totalDecompressed),
+                        )
+                        totalDecompressed += drained
                     }
-                    out.add(
-                        ArchiveEntryInfo(
-                            name, size, out.size, prefix, banner,
-                            verdict = headVerdict,
-                            kind = ArchiveKind.Zip,
-                            settleTried = headVerdict != NdsVerdict.Unknown,
-                            headTried = transient != null,
-                            rawName = entry.name,
-                        ),
-                    )
-                } else {
-                    // A directory's payload (a trailing-slash entry
-                    // carrying data) is drained under the same
-                    // per-entry cap and cancellation checks as any
-                    // skipped entry, never closeEntry()'s uncapped
-                    // inflate-skip: a crafted directory entry with a
-                    // huge deflated payload must not burn CPU past
-                    // Stop or the cap the entry cap exists to hold.
-                    // The drain is also charged to the scan total,
-                    // capped by what remains of it, so directory
-                    // payloads cannot inflate past the aggregate
-                    // budget the file entries are held to either.
-                    val drained = zin.discardCancellable(
-                        minOf(maxEntryBytes, maxTotalBytes - totalDecompressed),
-                    )
-                    totalDecompressed += drained
+                    zin.closeEntry()
+                    entry = zin.nextEntry
                 }
-                zin.closeEntry()
-                entry = zin.nextEntry
+                completed = true
+            } finally {
+                if (completed) {
+                    zin.close()
+                } else {
+                    runCatching { pushed.close() }
+                    runCatching { zin.close() }
+                }
             }
-            completed = true
-        } finally {
-            if (completed) {
-                zin.close()
-            } else {
-                runCatching { pushed.close() }
-                runCatching { zin.close() }
-            }
+        } catch (e: ZipCopyLimitExceeded) {
+            throw ZipScanRefusal(e.settledRefusal ?: ArchiveRefusal.EntryTooLarge)
+        } catch (e: ZipScanRefusal) {
+            throw e
+        } catch (e: ZipException) {
+            throw ZipScanRefusal(zipRefusalForMessage(e.message) ?: ArchiveRefusal.Damaged)
+        } catch (e: CancellationException) {
+            throw e
         }
-    } catch (e: ZipCopyLimitExceeded) {
-        // The directory drain past the per-entry cap: the archive
-        // refuses, never a partial index read past the cap.
-        throw ZipScanRefusal(e.settledRefusal ?: ArchiveRefusal.EntryTooLarge)
-    } catch (e: ZipScanRefusal) {
-        throw e
-    } catch (e: ZipException) {
-        // Corrupt entry or stream: refuse the whole archive
-        // instead of returning the gathered prefix as a complete
-        // index (entries past the corruption would vanish
-        // silently). The refusals the error text names stay
-        // themselves; every other corruption is Damaged, as the
-        // native reader's CORRUPT is.
-        throw ZipScanRefusal(zipRefusalForMessage(e.message) ?: ArchiveRefusal.Damaged)
-    } catch (e: CancellationException) {
-        throw e
-    }
-    // Any other failure (a provider stream dying mid-scan)
-    // propagates as itself: Archives maps it to Unreadable there,
-    // never to a silent partial index here.
-    return out
+        out
 }
 
-// The streaming extract below with input closed on cancellation:
-// a read blocked on a stalled provider (a header read or a
-// skipped-entry drain) breaks then instead of outliving Stop.
 internal suspend fun extractZipEntry(
     input: InputStream,
     entryIndex: Int,
@@ -1154,155 +924,45 @@ internal suspend fun extractZipEntry(
     maxEntries: Int = MAX_ARCHIVE_ENTRIES,
     maxTotalBytes: Long = MAX_ARCHIVE_TOTAL_BYTES,
 ): Long = withStreamCloseOnCancel(input) {
-    extractZipEntryUnwrapped(
-        input, entryIndex, out, limitBytes, maxBytes, maxEntryBytes,
-        expectedName, expectedRawName, fallbackBase, maxEntries, maxTotalBytes,
-    )
-}
-
-// Copies the uncompressed bytes of the non-directory entry at
-// entryIndex (scan order, counting the same entries scanZipEntries
-// counted) to out, stopping with ZipCopyLimitExceeded past
-// limitBytes (the entry's known size and the per-entry cap, see
-// extractZipEntryToTemp) and copying at most maxBytes of them when
-// the caller only needs a bounded head (the default copies the
-// whole entry). Entries skipped on the way to the target are
-// discarded under maxEntryBytes (the per-entry cap by default)
-// and charged in aggregate under maxTotalBytes (the scan's total
-// by default): a skipped entry past either stops the same way,
-// EntryTooLarge, even
-// when the archive changed since the capped scan counted it smaller.
-// Every header -- directories included, as the scans count them --
-// counts against maxEntries the same way, and cancellation is
-// checked per entry as well as per chunk, so a target behind
-// unbounded directory headers cannot spin nextEntry past Stop.
-// Returns the bytes copied, or -1 when the zip has no entry there
-// or (when expectedName is given) the entry at entryIndex is not
-// the scanned one: identity is the index, not the name -- two
-// entries under one name extract each their own bytes -- but the
-// name check is what catches a scan indexed in central-directory
-// order extracting through this local-header order (or the
-// reverse) when the two orders disagree, which would otherwise
-// copy the wrong entry out under the requested one's name (a
-// bounded head would accept any entry at least maxBytes long).
-// expectedRawName, when given, is that check's stronger form: the
-// entry's own unsanitised name, so two entries under different
-// directories sharing one leaf (a/game.nds, b/game.nds) cannot
-// pass under the scanned one's sanitised name when the orders
-// disagree and their sizes match.
-// Fallback for providers whose descriptor cannot seek.
-private suspend fun extractZipEntryUnwrapped(
-    input: InputStream,
-    entryIndex: Int,
-    out: OutputStream,
-    limitBytes: Long = Long.MAX_VALUE,
-    maxBytes: Long = Long.MAX_VALUE,
-    maxEntryBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
-    expectedName: String? = null,
-    expectedRawName: String? = null,
-    fallbackBase: String = "archive",
-    maxEntries: Int = MAX_ARCHIVE_ENTRIES,
-    maxTotalBytes: Long = MAX_ARCHIVE_TOTAL_BYTES,
-): Long {
-    // Closed explicitly rather than use{} (see the scan's twin):
-    // every early exit here -- the wrong-entry refusal, a bounded
-    // head stopped short, a copy limit -- would otherwise drain
-    // the current entry's unread remainder through the inflater
-    // on close, uncapped. An abort closes the underlying stream
-    // first (the closeEntry drain then reads a closed stream and
-    // fails fast instead of inflating) and still closes the zin
-    // under runCatching, so its inflater ends here rather than
-    // at GC finalization; only a copy that read its entry to the
-    // end (or the loop that reached the end entry) closes the
-    // zin itself.
-    val zin = ZipInputStream(input)
-    var completed = false
-    try {
-        var index = 0
-        var headersSeen = 0
-        // Aggregate decompressed bytes discarded on the run up to
-        // the target, charged like the scan charges them
-        // (MAX_ARCHIVE_TOTAL_BYTES): the per-entry cap alone would
-        // let ~10000 under-cap skipped entries inflate unbounded
-        // before the target byte is reached.
-        var skippedTotal = 0L
-        var entry = zin.nextEntry
-        while (entry != null) {
-            currentCoroutineContext().ensureActive()
-            headersSeen += 1
-            if (headersSeen > maxEntries) {
-                throw ZipCopyLimitExceeded(ArchiveRefusal.TooManyEntries)
-            }
-            if (!entry.isDirectory) {
-                if (index == entryIndex) {
-                    if (expectedRawName != null && entry.name != expectedRawName) {
-                        return -1L
-                    }
-                    if (expectedName != null &&
-                        sanitizeArchiveEntryName(entry.name, fallbackBase) != expectedName
-                    ) {
-                        return -1L
-                    }
-                    val copied = zin.copyToCancellable(out, limitBytes, maxBytes)
-                    // A whole copy read the entry to its end; a
-                    // bounded head stopped short of it (see above).
-                    completed = maxBytes == Long.MAX_VALUE
-                    return copied
+        val zin = ZipInputStream(input)
+        var completed = false
+        try {
+            var index = 0
+            var headersSeen = 0
+            var entry = zin.nextEntry
+            while (entry != null) {
+                currentCoroutineContext().ensureActive()
+                headersSeen += 1
+                if (headersSeen > maxEntries) {
+                    throw ZipCopyLimitExceeded(ArchiveRefusal.TooManyEntries)
                 }
-                index += 1
+                if (!entry.isDirectory) {
+                    if (index == entryIndex) {
+                        val copied = zin.copyToCancellable(out, limitBytes, maxBytes)
+                        completed = maxBytes == Long.MAX_VALUE
+                        return@withStreamCloseOnCancel copied
+                    }
+                    index += 1
+                }
+                zin.discardCancellable(maxEntryBytes)
+                entry = zin.nextEntry
             }
-            // Read through the skipped entry instead of
-            // closeEntry(): closeEntry/nextEntry inflate-skip it
-            // in one blocking call with no cancellation point, so
-            // a target behind gigabytes of earlier entries would
-            // keep inflating for minutes after a cancel. The
-            // discard loop checks between chunks, like the copy
-            // loop for the target entry itself. (nextEntry closes
-            // the current entry itself.) Directories take the same
-            // capped drain: their payload inflates on nextEntry
-            // just the same, uncapped, without it. The drain is
-            // bounded by what remains of the aggregate skipped
-            // budget as well as the per-entry cap, and charged to
-            // it, so skipped entries cannot inflate past the
-            // total the scan held the archive to. At zero
-            // remaining the drain still runs with limit 0: it
-            // throws only on a nonzero chunk, so a zero-payload
-            // skipped entry at the exact budget passes here as it
-            // does in the scan (which charges after reading).
-            val remainingSkipped =
-                (maxTotalBytes - skippedTotal).coerceAtLeast(0L)
-            skippedTotal += zin.discardCancellable(
-                minOf(maxEntryBytes, remainingSkipped),
-            )
-            entry = zin.nextEntry
+            completed = true
+        } finally {
+            if (completed) {
+                zin.close()
+            } else {
+                runCatching { input.close() }
+                runCatching { zin.close() }
+            }
         }
-        completed = true
-    } finally {
-        if (completed) {
-            zin.close()
-        } else {
-            runCatching { input.close() }
-            runCatching { zin.close() }
-        }
-    }
-    return -1L
+        -1L
 }
 
-// A bounded zip copy stopped past its limit, before the chunk that
-// crossed it was written -- the zip twin of the native reader
-// stopping at its declared size / size cap. The caller picks the
-// refusal (see zipCopyLimitRefusal), except where settledRefusal
-// already carries it: a skipped entry discarded past the per-entry
-// cap is EntryTooLarge whatever the target entry's known size is.
 internal class ZipCopyLimitExceeded(
     val settledRefusal: ArchiveRefusal? = null,
 ) : Exception("zip entry exceeds its size limit")
 
-// The refusal a bounded zip copy reports: data past the entry's
-// known size disagrees with its header, so Damaged (the native
-// reader's CORRUPT) while the known size itself is within the cap;
-// past the cap -- the known size was already over it, or none was
-// known -- EntryTooLarge.
 private fun zipCopyLimitRefusal(entrySize: Long): ArchiveRefusal =
     if (entrySize in 0..MAX_ARCHIVE_ENTRY_BYTES) {
         ArchiveRefusal.Damaged
@@ -1310,14 +970,9 @@ private fun zipCopyLimitRefusal(entrySize: Long): ArchiveRefusal =
         ArchiveRefusal.EntryTooLarge
     }
 
-// The bound one zip extraction may write: the entry's known size
-// when it has one, and never past the per-entry cap.
 private fun zipExtractLimit(entrySize: Long): Long =
     if (entrySize >= 0) minOf(entrySize, MAX_ARCHIVE_ENTRY_BYTES) else MAX_ARCHIVE_ENTRY_BYTES
 
-// Copies input to out in chunks, checking for cancellation between
-// chunks and closing input on cancellation so a chunk read blocked
-// on a stalled provider breaks instead of outliving Stop: a
 // multi-gigabyte entry inflates for minutes, and a plain
 // copyTo would keep it going (wake lock held, notification up) long
 // after the user cancelled. Stops with ZipCopyLimitExceeded before
