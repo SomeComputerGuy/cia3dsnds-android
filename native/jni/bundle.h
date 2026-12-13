@@ -30,7 +30,6 @@ enum BundleRc : int {
     BUNDLE_OUT_OF_BOUNDS = 32,
     BUNDLE_IO_ERROR = 34,
     BUNDLE_BAD_NAME = 35,
-    BUNDLE_TOO_MANY = 36,
 };
 
 inline uint64_t bundle_roundup512(uint64_t n) {
@@ -65,16 +64,6 @@ inline uint32_t bundle_header_checksum(const uint8_t raw[512]) {
         sum += (i >= 148 && i < 156) ? (uint32_t)' ' : raw[i];
     }
     return sum;
-}
-
-inline bool bundle_valid_entry_name(const std::string &name) {
-    if (name.empty() || name.size() > 99) return false;
-    if (name[0] == '.') return false;
-    if (name == "metadata") return false;
-    for (unsigned char c : name) {
-        if (c == '/' || c == '\\' || c < 0x20 || c == 0x7f) return false;
-    }
-    return true;
 }
 
 inline bool bundle_write_zero_pad(int out_fd, uint64_t pad,
@@ -243,10 +232,6 @@ inline int bundle_list_fd(int fd, uint64_t file_size,
             listed.clear();
             return BUNDLE_CANCELLED;
         }
-        if (offset > file_size) {
-            listed.clear();
-            return BUNDLE_OUT_OF_BOUNDS;
-        }
         uint64_t remaining = file_size - offset;
         if (remaining < 512) {
             listed.clear();
@@ -322,9 +307,6 @@ inline int bundle_append_fd_entry(int out_fd, int in_fd,
                                   CopyOutcome &out,
                                   const CopyOptions &opts) {
     if (out_fd < 0 || in_fd < 0) return BUNDLE_IO_ERROR;
-    if (!bundle_detail::bundle_valid_entry_name(name)) {
-        return BUNDLE_BAD_NAME;
-    }
     if (bundle_detail::bundle_cancelled_now(opts, out)) {
         return BUNDLE_CANCELLED;
     }
@@ -351,9 +333,6 @@ inline int bundle_patch_header_fd(int out_fd, uint64_t header_offset,
                                   const std::string &name,
                                   uint64_t size) {
     if (out_fd < 0) return BUNDLE_IO_ERROR;
-    if (!bundle_detail::bundle_valid_entry_name(name)) {
-        return BUNDLE_BAD_NAME;
-    }
     uint8_t hdr[512];
     if (!bundle_build_header(name, size, hdr)) return BUNDLE_BAD_NAME;
     size_t done = 0;
