@@ -46,6 +46,7 @@
     <string name="single_done">Done. Decrypted file ready.</string>
     <string name="single_done_trimmed">Done. Decrypted and trimmed file ready.</string>
     <string name="status_extracting_archive">Extracting from archive…</string>
+    <string name="status_extracting_entry">Extracting %1$s from archive…</string>
     <string name="single_cancelled">Cancelled.</string>
     <string name="log_cancelled_by_user">Cancelled by user.</string>
     <string name="single_format_fallback">Saved as .cia (cannot rebuild as .%1$s for this title type).</string>
@@ -279,6 +280,7 @@
     <string name="pack_preparing_part">Preparing %1$s…</string>
     <string name="pack_preparing_part_copied">Preparing %1$s… (%2$s copied)</string>
     <string name="pack_unpacking_entry">Unpacking %1$s…</string>
+    <string name="pack_unpack_kept_file">Kept: %1$s</string>
     <string name="pack_space_low_title">Low free space</string>
     <string name="pack_space_low_message">About %1$s is available, but creating the bundle may need around %2$s. Free space or choose another destination before starting.</string>
     <string name="pack_unpack_space_low_message">About %1$s is available, but unpacking may need around %2$s. Free space or choose another destination before starting.</string>

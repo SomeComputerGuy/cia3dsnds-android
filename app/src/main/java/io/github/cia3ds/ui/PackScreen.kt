@@ -2118,7 +2118,12 @@ fun PackScreen(
         if (inputSwitchDisabled) return@LaunchedEffect
         when (incoming.isBundle) {
             true -> {
-                incomingUriState.value = null
+                // Identity-checked: a delivery cleared or
+                // superseded since this effect read it must not
+                // be spent (nor a successor consumed unseen).
+                if (!consumeIncomingIfCurrent(incomingUriState, incoming)) {
+                    return@LaunchedEffect
+                }
                 state.resolvePick(
                     uri, state.baseSlot.id, knownBundle = true,
                     grantRelease = incoming.releaseGrant,
@@ -2156,11 +2161,21 @@ fun PackScreen(
             return@LaunchedEffect
         }
         if (!bundle) {
-            incomingUriState.value = incoming.copy(isBundle = false)
+            // Identity-checked stamp, as in the Decrypt twin:
+            // the probe suspended, and a cleared/superseded
+            // slot must not take the stale copy back.
+            if (!stampIncomingIfCurrent(
+                    incomingUriState, incoming, incoming.copy(isBundle = false),
+                )
+            ) {
+                return@LaunchedEffect
+            }
             onNonBundleIncoming()
             return@LaunchedEffect
         }
-        incomingUriState.value = null
+        if (!consumeIncomingIfCurrent(incomingUriState, incoming)) {
+            return@LaunchedEffect
+        }
         state.resolvePick(
             uri, state.baseSlot.id, knownBundle = true,
             grantRelease = incoming.releaseGrant,

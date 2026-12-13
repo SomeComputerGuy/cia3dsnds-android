@@ -580,9 +580,13 @@ class DecryptionService : Service() {
                 batchLog.append(errLine)
                 // Nothing ran for any item: take back every
                 // pre-created output (a deferred batch item
-                // created nothing yet, so there is none).
-                items.forEach { deleteOutput(it, logToken = batchLogToken) }
+                // created nothing yet, so there is none). The log
+                // writer opens first (the pack twin's order), so
+                // a take-back delete failure reaches the saved
+                // log instead of append silently no-opping on a
+                // writer that never started.
                 startJobLog(header, batchLogToken)
+                items.forEach { deleteOutput(it, logToken = batchLogToken) }
                 appendJobLog(errLine)
                 settleDone(batchLog, failedResults)
                 // The job ends here without running: its staged
@@ -990,8 +994,11 @@ class DecryptionService : Service() {
                                     )
                                 }
                                 currentStatus = getString(R.string.status_extracting_archive)
-                                addLog("extracting ${src.entryName} from archive…")
-                                appendJobLog("extracting ${src.entryName} from archive…")
+                                val extractingLine = getString(
+                                    R.string.status_extracting_entry, src.entryName,
+                                )
+                                addLog(extractingLine)
+                                appendJobLog(extractingLine)
                                 publish()
                                 val extracted = extractArchiveEntryToTemp(
                                     this@DecryptionService, src.archiveUri, src.archiveName,
@@ -1390,8 +1397,15 @@ class DecryptionService : Service() {
                                     )
                                 }.getOrNull()
                             dir != null && runCatching {
-                                partName.lowercase(Locale.ROOT) in
-                                    listedOutNames(this@DecryptionService, dir)
+                                // One-name check stopping at the
+                                // first match, not a whole-folder
+                                // re-list per renamed item: prep's
+                                // listing above is minutes stale by
+                                // now, but this question is only
+                                // about the reserved name.
+                                listedChildNameTaken(
+                                    this@DecryptionService, dir, partName,
+                                )
                             }.getOrDefault(false)
                         } ?: false
                         val renamed = if (nameTaken) null else partUri?.let { uri ->
@@ -1674,8 +1688,17 @@ class DecryptionService : Service() {
                     cleanupScope.launch {
                         try {
                             withContext(NonCancellable + Dispatchers.IO) {
+                                // This backstop is reached only by
+                                // a job cancelled before its body
+                                // ran, so its writer never started:
+                                // open it (and stop it after) so a
+                                // refused take-back delete reaches
+                                // the saved log instead of append
+                                // silently no-opping.
+                                startJobLog(SessionInfo.header(), batchLogToken)
                                 unfinishedItems(items, completedCount.get())
                                     .forEach { deleteOutput(it, logToken = batchLogToken) }
+                                stopJobLog(batchLogToken)
                             }
                         } finally {
                             // The staged archive copy ends here too:
@@ -1803,7 +1826,16 @@ class DecryptionService : Service() {
                         try {
                             withContext(NonCancellable + Dispatchers.IO) {
                                 if (request.mode == PackJobMode.Pack) {
+                                    // Opened (and stopped after)
+                                    // for the same reason as the
+                                    // batch backstop's: a job
+                                    // cancelled before its body
+                                    // never started its writer, so
+                                    // a refused delete would
+                                    // otherwise reach logcat only.
+                                    startJobLog(SessionInfo.header(), packLogToken)
                                     request.output?.let { deleteDocument(it, packLogToken) }
+                                    stopJobLog(packLogToken)
                                 }
                             }
                         } finally {
@@ -1915,10 +1947,14 @@ class DecryptionService : Service() {
             startJobLog(header, logToken)
             appendJobLog("ERR: failed to load native engine: ${t.message}")
             summary.forEach { appendJobLog(it) }
-            stopJobLog(logToken)
+            // The bundle document take-back runs before the
+            // writer stops, so a refused delete reaches the
+            // saved log instead of append silently no-opping on
+            // a stopped writer.
             if (request.mode == PackJobMode.Pack) {
                 request.output?.let { deleteDocument(it, logToken) }
             }
+            stopJobLog(logToken)
             _batchLog.value = batchLog
             _packState.value = PackState.Done(
                 failure, request.mode, request.displayName,
@@ -2095,8 +2131,9 @@ class DecryptionService : Service() {
 
         fun logKeptFiles() {
             for (name in completedUnpackNames) {
-                addLog("kept: $name")
-                appendJobLog("kept: $name")
+                val keptLine = getString(R.string.pack_unpack_kept_file, name)
+                addLog(keptLine)
+                appendJobLog(keptLine)
             }
         }
 
@@ -2619,8 +2656,11 @@ class DecryptionService : Service() {
                     when (val src = part.source) {
                         is BatchSource.Direct -> resolvedUri = src.uri
                         is BatchSource.ArchiveEntry -> {
-                            addLog("extracting ${src.entryName} from archive\u2026")
-                            appendJobLog("extracting ${src.entryName} from archive\u2026")
+                            val extractingLine = getString(
+                                R.string.status_extracting_entry, src.entryName,
+                            )
+                            addLog(extractingLine)
+                            appendJobLog(extractingLine)
                             val extracted = extractArchiveEntryToTemp(
                                 this@DecryptionService, src.archiveUri,
                                 src.archiveName, src.entryIndex,
@@ -3327,8 +3367,9 @@ class DecryptionService : Service() {
                     val actualName = outFile.name ?: fileName
                     actualName.lowercase(Locale.ROOT).let { usedNames.add(it) }
                     currentUnpackUri = outFile.uri
-                    addLog("unpacking $actualName")
-                    appendJobLog("unpacking $actualName")
+                    val unpackingLine = getString(R.string.pack_unpacking_entry, actualName)
+                    addLog(unpackingLine)
+                    appendJobLog(unpackingLine)
                     publishPack(
                         unpackPercent(0),
                         getString(R.string.pack_unpacking_entry, actualName),
