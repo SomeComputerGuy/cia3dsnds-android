@@ -231,8 +231,13 @@ struct FolderAccessAdapter {
     bool failed = false;      /* a callback threw (provider/IO) */
     jmethodID openContent = nullptr;
     jmethodID openH3 = nullptr; /* optional: accesses predating it */
+    jmethodID contentOffset = nullptr;
+    jmethodID contentSize = nullptr;
+    jmethodID h3Offset = nullptr;
+    jmethodID h3Size = nullptr;
 
     jmethodID openFile = nullptr;
+    jmethodID fileOffset = nullptr;
     jmethodID fileCount = nullptr;
     jmethodID filePath = nullptr;
     jmethodID fileSize = nullptr;
@@ -253,6 +258,36 @@ struct FolderAccessAdapter {
         jint r = env->CallIntMethod(access, openH3, (jint)contentId);
         if (consumeCallbackException(env, failed)) return -2;
         return (int)r;
+    }
+    int64_t callContentOffset(uint32_t contentId) {
+        if (!contentOffset) return 0;
+        jlong r = env->CallLongMethod(access, contentOffset, (jint)contentId);
+        if (consumeCallbackException(env, failed)) return 0;
+        return (int64_t)r;
+    }
+    int64_t callContentSize(uint32_t contentId) {
+        if (!contentSize) return -1;
+        jlong r = env->CallLongMethod(access, contentSize, (jint)contentId);
+        if (consumeCallbackException(env, failed)) return -1;
+        return (int64_t)r;
+    }
+    int64_t callH3Offset(uint32_t contentId) {
+        if (!h3Offset) return 0;
+        jlong r = env->CallLongMethod(access, h3Offset, (jint)contentId);
+        if (consumeCallbackException(env, failed)) return 0;
+        return (int64_t)r;
+    }
+    int64_t callH3Size(uint32_t contentId) {
+        if (!h3Size) return -1;
+        jlong r = env->CallLongMethod(access, h3Size, (jint)contentId);
+        if (consumeCallbackException(env, failed)) return -1;
+        return (int64_t)r;
+    }
+    int64_t callFileOffset(int index) {
+        if (!fileOffset) return 0;
+        jlong r = env->CallLongMethod(access, fileOffset, index);
+        if (consumeCallbackException(env, failed)) return 0;
+        return (int64_t)r;
     }
     int callOpenFile(int index) {
         if (!usable()) return -1;
@@ -302,8 +337,15 @@ bool initFolderAdapter(JNIEnv *env, jobject access,
     }
     adapter.openContent = env->GetMethodID(cls, "openContent", "(I)I");
     adapter.openH3 = env->GetMethodID(cls, "openH3", "(I)I");
+    adapter.contentOffset =
+        env->GetMethodID(cls, "contentOffset", "(I)J");
+    adapter.contentSize = env->GetMethodID(cls, "contentSize", "(I)J");
+    adapter.h3Offset = env->GetMethodID(cls, "h3Offset", "(I)J");
+    adapter.h3Size = env->GetMethodID(cls, "h3Size", "(I)J");
     clearJniException(env);
     adapter.openFile = env->GetMethodID(cls, "openFile", "(I)I");
+    adapter.fileOffset = env->GetMethodID(cls, "fileOffset", "(I)J");
+    clearJniException(env);
     adapter.fileCount = env->GetMethodID(cls, "fileCount", "()I");
     adapter.filePath =
         env->GetMethodID(cls, "filePath", "(I)Ljava/lang/String;");
@@ -390,6 +432,22 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
         nus.openH3 = [adapterPtr](uint32_t contentId) {
             return adapterPtr->callOpenH3(contentId);
         };
+        nus.contentOffset = [adapterPtr](uint32_t contentId) {
+            int64_t v = adapterPtr->callContentOffset(contentId);
+            return v > 0 ? (uint64_t)v : 0;
+        };
+        nus.contentSize = [adapterPtr](uint32_t contentId) {
+            int64_t v = adapterPtr->callContentSize(contentId);
+            return v < 0 ? UINT64_MAX : (uint64_t)v;
+        };
+        nus.h3Offset = [adapterPtr](uint32_t contentId) {
+            int64_t v = adapterPtr->callH3Offset(contentId);
+            return v > 0 ? (uint64_t)v : 0;
+        };
+        nus.h3Size = [adapterPtr](uint32_t contentId) {
+            int64_t v = adapterPtr->callH3Size(contentId);
+            return v < 0 ? UINT64_MAX : (uint64_t)v;
+        };
         out = std::move(nus);
         return true;
     }
@@ -435,6 +493,10 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
     FolderAccessAdapter *adapterPtr = &adapter;
     plain.openFile = [adapterPtr](size_t index) {
         return adapterPtr->callOpenFile((int)index);
+    };
+    plain.fileOffset = [adapterPtr](size_t index) {
+        int64_t v = adapterPtr->callFileOffset((int)index);
+        return v > 0 ? (uint64_t)v : 0;
     };
     out = std::move(plain);
     return true;

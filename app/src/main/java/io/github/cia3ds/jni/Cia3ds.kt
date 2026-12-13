@@ -1740,6 +1740,14 @@ interface WiiuFolderAccess {
 
     fun openH3(contentId: Int): Int = -1
 
+    fun contentOffset(contentId: Int): Long = 0L
+
+    fun contentSize(contentId: Int): Long = -1L
+
+    fun h3Offset(contentId: Int): Long = 0L
+
+    fun h3Size(contentId: Int): Long = -1L
+
     fun fileCount(): Int
 
     fun filePath(index: Int): String
@@ -1747,6 +1755,8 @@ interface WiiuFolderAccess {
     fun fileSize(index: Int): Long
 
     fun openFile(index: Int): Int
+
+    fun fileOffset(index: Int): Long = 0L
 }
 
 class WiiuFolderTitle(

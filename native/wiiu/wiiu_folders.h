@@ -30,6 +30,10 @@ struct WiiuNusTitle {
      * the caller cannot supply .h3 files, which the Bundle
      * verification then refuses for hashed contents. */
     std::function<int(uint32_t contentId)> openH3;
+    std::function<uint64_t(uint32_t contentId)> contentOffset;
+    std::function<uint64_t(uint32_t contentId)> contentSize;
+    std::function<uint64_t(uint32_t contentId)> h3Offset;
+    std::function<uint64_t(uint32_t contentId)> h3Size;
 };
 
 struct WiiuPlainFile {
@@ -44,6 +48,7 @@ struct WiiuPlainTitle {
     std::vector<std::string> dirs;
     /* Open the file at a files[] index (fd, or -1 on failure). */
     std::function<int(size_t fileIndex)> openFile;
+    std::function<uint64_t(size_t fileIndex)> fileOffset;
     /* Fallback identity when neither app.xml nor meta.xml carries
      * one (titleId 0 = none supplied). `version` is -1 when the
      * caller supplied none: 0 is a legitimate title version, so it

@@ -397,6 +397,46 @@ class ArchivesTest {
     }
 
     @Test
+    fun storedZipOffsetsPointAtEntryData() {
+        val storedData = ByteArray(300) { (it % 251).toByte() }
+        val deflatedData = ByteArray(120) { (it % 97).toByte() }
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            val stored = ZipEntry("dir/stored.bin")
+            stored.method = ZipEntry.STORED
+            stored.size = storedData.size.toLong()
+            stored.crc = CRC32().apply { update(storedData) }.value
+            zip.putNextEntry(stored)
+            zip.write(storedData)
+            zip.closeEntry()
+            val deflated = ZipEntry("dir/deflated.bin")
+            zip.putNextEntry(deflated)
+            zip.write(deflatedData)
+            zip.closeEntry()
+        }
+        val file = createTempFile("wiiu-zip-offsets", ".zip")
+        try {
+            file.writeBytes(out.toByteArray())
+            val offsets = zipStoredDataOffsets(file)
+            assertEquals(2, offsets?.size)
+            val at = offsets!![0]!!
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(at)
+                val back = ByteArray(storedData.size)
+                raf.readFully(back)
+                assertArrayEquals(storedData, back)
+            }
+            assertEquals(null, offsets[1])
+            val scanned = runBlocking {
+                scanZipEntries(ByteArrayInputStream(out.toByteArray()))
+            }
+            assertEquals(listOf(true, false), scanned.map { it.stored })
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun readableZipScansAsBeforeWithPrefixAndSize() {
         val entries = runBlocking { scanZipEntries(ByteArrayInputStream(plainZipBytes())) }
         assertEquals(1, entries.size)

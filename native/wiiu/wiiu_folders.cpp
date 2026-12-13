@@ -52,14 +52,19 @@ int waitReadable(int fd, const WiiuEnv &env) {
  * by maxBytes: 34 past the bound, 33 on a read error, 13 when
  * cancelled between chunks. */
 int readFdWhole(int fd, size_t maxBytes, const WiiuEnv &env,
-                std::vector<uint8_t> &out) {
+                std::vector<uint8_t> &out, uint64_t limitBytes = UINT64_MAX) {
     out.clear();
     uint8_t buf[64 * 1024];
     while (true) {
         if (env.isCancelled()) return kWiiuCancelled;
         int wrc = waitReadable(fd, env);
         if (wrc != 0) return wrc;
-        ssize_t n = read(fd, buf, sizeof(buf));
+        size_t want = sizeof(buf);
+        if (limitBytes != UINT64_MAX) {
+            if ((uint64_t)out.size() >= limitBytes) return 0;
+            want = (size_t)std::min<uint64_t>(want, limitBytes - out.size());
+        }
+        ssize_t n = read(fd, buf, want);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return kWiiuIo;
         if (n == 0) return 0;
@@ -98,8 +103,12 @@ bool parseMetaVersion(const std::string &text, uint32_t &out) {
 class NusContentSource {
 public:
     NusContentSource(std::function<int(uint32_t)> openContent,
+                     std::function<uint64_t(uint32_t)> contentOffset,
+                     std::function<uint64_t(uint32_t)> contentSize,
                      std::vector<uint32_t> contentIdByIndex)
         : openContent_(std::move(openContent)),
+          contentOffset_(std::move(contentOffset)),
+          contentSize_(std::move(contentSize)),
           ids_(std::move(contentIdByIndex)),
           sizes_(ids_.size(), UINT64_MAX) {}
 
@@ -127,7 +136,7 @@ public:
     uint64_t discSize(uint32_t clusterIndex) {
         if (clusterIndex >= ids_.size()) return 0;
         if (fdFor(clusterIndex) < 0) return 0;
-        if (sizes_[clusterIndex] == UINT64_MAX) {
+        if (sizes_[clusterIndex] == UINT64_MAX && base_ == 0) {
             struct stat st {};
             if (fstat(fd_, &st) == 0 && st.st_size >= 0) {
                 sizes_[clusterIndex] = (uint64_t)st.st_size;
@@ -148,9 +157,16 @@ private:
         if (fd < 0) return -1;
         fd_ = fd;
         fdIndex_ = clusterIndex;
-        struct stat st {};
-        if (fstat(fd, &st) == 0 && st.st_size >= 0) {
-            sizes_[clusterIndex] = (uint64_t)st.st_size;
+        base_ = contentOffset_ ? contentOffset_(ids_[clusterIndex]) : 0;
+        uint64_t declared =
+            contentSize_ ? contentSize_(ids_[clusterIndex]) : UINT64_MAX;
+        if (declared != UINT64_MAX) {
+            sizes_[clusterIndex] = declared;
+        } else if (base_ == 0) {
+            struct stat st {};
+            if (fstat(fd, &st) == 0 && st.st_size >= 0) {
+                sizes_[clusterIndex] = (uint64_t)st.st_size;
+            }
         }
         return fd_;
     }
@@ -176,7 +192,8 @@ private:
             if (knownSize != UINT64_MAX) {
                 want = std::min<uint64_t>(want, knownSize - (off + done));
             }
-            ssize_t n = pread(fd_, buf + done, want, (off_t)(off + done));
+            ssize_t n = pread(fd_, buf + done, want,
+                              (off_t)(base_ + off + done));
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) return WiiuReadStatus::IoError;
             if (n == 0) {
@@ -192,13 +209,17 @@ private:
         if (fd_ >= 0) close(fd_);
         fd_ = -1;
         fdIndex_ = UINT32_MAX;
+        base_ = 0;
     }
 
     std::function<int(uint32_t)> openContent_;
+    std::function<uint64_t(uint32_t)> contentOffset_;
+    std::function<uint64_t(uint32_t)> contentSize_;
     std::vector<uint32_t> ids_;
     std::vector<uint64_t> sizes_;
     int fd_ = -1;
     uint32_t fdIndex_ = UINT32_MAX;
+    uint64_t base_ = 0;
     bool ioFailed_ = false;
 };
 
@@ -253,8 +274,8 @@ int openNusVolume(const WiiuNusTitle &title,
     if (c0.size < 0x20 || c0.size > kWiiuFstMaxBytes) return kWiiuCorrupt;
     const bool hashedFlag = (c0.type & 0x0002) != 0;
 
-    vol.sourceImpl =
-        std::make_unique<NusContentSource>(title.openContent, ids);
+    vol.sourceImpl = std::make_unique<NusContentSource>(
+        title.openContent, title.contentOffset, title.contentSize, ids);
     vol.source = vol.sourceImpl->clusterSource();
 
     /* 0 = key proven raw, 2 = proven hashed, 32 = no magic under
@@ -423,7 +444,15 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
                 return kWiiuCorrupt;
             }
             std::vector<uint8_t> h3;
-            int rc = readFdWhole(guard.fd, 32 * 1024 * 1024, env, h3);
+            uint64_t h3Base = nus.h3Offset ? nus.h3Offset(c.contentId) : 0;
+            if (h3Base != 0 &&
+                lseek(guard.fd, (off_t)h3Base, SEEK_SET) < 0) {
+                return kWiiuIo;
+            }
+            uint64_t h3Limit =
+                nus.h3Size ? nus.h3Size(c.contentId) : UINT64_MAX;
+            int rc = readFdWhole(guard.fd, 32 * 1024 * 1024, env, h3,
+                                 h3Limit);
             if (rc != 0) return rc;
             uint8_t digest[32];
             if (useSha1) {
@@ -723,7 +752,12 @@ int readPlainFile(const WiiuPlainTitle &title, const char *path,
     FdGuard guard;
     guard.fd = title.openFile ? title.openFile((size_t)index) : -1;
     if (guard.fd < 0) return kWiiuIo;
-    return readFdWhole(guard.fd, maxBytes, env, out);
+    uint64_t base = title.fileOffset ? title.fileOffset((size_t)index) : 0;
+    if (base != 0 && lseek(guard.fd, (off_t)base, SEEK_SET) < 0) {
+        return kWiiuIo;
+    }
+    return readFdWhole(guard.fd, maxBytes, env, out,
+                       title.files[index].size);
 }
 
 /* Title identity for the WUA root: code/app.xml (title_id and
@@ -801,6 +835,10 @@ int streamPlainFile(const WiiuPlainTitle &title, size_t index,
     guard.fd = title.openFile ? title.openFile(index) : -1;
     if (guard.fd < 0) return kWiiuIo;
     const bool known = file.size != UINT64_MAX;
+    uint64_t base = title.fileOffset ? title.fileOffset(index) : 0;
+    if (base != 0 && lseek(guard.fd, (off_t)base, SEEK_SET) < 0) {
+        return kWiiuIo;
+    }
     uint64_t done = 0;
     uint8_t buf[64 * 1024];
     while (!known || done < file.size) {

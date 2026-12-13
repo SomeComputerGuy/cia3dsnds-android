@@ -149,6 +149,9 @@ import io.github.cia3ds.util.wiiuArchiveStageFailure
 import io.github.cia3ds.util.wiiuTmdContentIds
 import io.github.cia3ds.util.wiiuWuaIdentityMismatch
 import io.github.cia3ds.util.wiiuArchiveTitle
+import io.github.cia3ds.util.readWiiuArchiveRootBytes
+import io.github.cia3ds.util.WiiuZipFolderAccess
+import io.github.cia3ds.util.wiiuZipOffsetsFor
 import io.github.cia3ds.util.TreeFileRead
 import io.github.cia3ds.util.WIIU_INSTALLED_ICON_CAP
 import io.github.cia3ds.util.WIIU_INSTALLED_META_CAP
@@ -1484,6 +1487,16 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             val under = entries.filter {
                 wiiuArchiveRelPath(it.name, prefix) != null
             }
+            val zipOffsets = wiiuZipOffsetsFor(
+                appContext, uri, session, entries,
+            )
+            val storedRels = if (zipOffsets != null) {
+                entries.filter { it.stored }.mapNotNullTo(HashSet()) {
+                    wiiuArchiveRelPath(it.name, prefix)
+                }
+            } else {
+                emptySet()
+            }
             val dir = File(
                 appContext.cacheDir,
                 "$ARCHIVE_TMP_DIR_NAME/wiiu-${UUID.randomUUID()}",
@@ -1508,8 +1521,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             ): PickOutcome.Refused? {
                 val staged = stageWiiuArchiveTitle(
                     appContext, uri, name, session, entries, prefix, dir,
-                    include,
-                )
+                ) { rel -> include(rel) && rel !in storedRels }
                 if (staged is ArchiveExtract.Refused) {
                     return if (wiiuArchiveStageFailure(
                         staged.reason,
@@ -1571,18 +1583,43 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             var probedTicket: ByteArray? = null
             suspend fun probeStaged(): Boolean {
                 val tmdBytes = stagedBytes("title.tmd")
+                    ?: if (zipOffsets != null) {
+                        readWiiuArchiveRootBytes(
+                            appContext, uri, name, session, entries, prefix,
+                            "title.tmd", 1024 * 1024,
+                        )
+                    } else {
+                        null
+                    }
                 if (tmdBytes == null) {
                     probedInfo = null
                     return false
                 }
                 val ticketBytes = stagedBytes("title.tik")
                     ?: stagedBytes("cetk")
+                    ?: if (zipOffsets != null) {
+                        readWiiuArchiveRootBytes(
+                            appContext, uri, name, session, entries, prefix,
+                            "title.tik", 1024 * 1024,
+                        ) ?: readWiiuArchiveRootBytes(
+                            appContext, uri, name, session, entries, prefix,
+                            "cetk", 1024 * 1024,
+                        )
+                    } else {
+                        null
+                    }
                 probedTicket = ticketBytes
+                val access = if (zipOffsets != null) {
+                    WiiuZipFolderAccess(
+                        appContext, uri, session, entries, prefix, dir,
+                        zipOffsets,
+                    )
+                } else {
+                    WiiuFileFolderAccess(dir)
+                }
                 return when (
                     val probe = Cia3ds.get(appContext).wiiuProbeFolder(
-                        WiiuFolderTitle.nus(
-                            WiiuFileFolderAccess(dir), tmdBytes, ticketBytes,
-                        ),
+                        WiiuFolderTitle.nus(access, tmdBytes, ticketBytes),
                         candidates.keys, candidates.titleIds,
                     )
                 ) {
@@ -1643,7 +1680,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     treeUri = null,
                     folderKind = null,
                     archivePrefix = prefix,
-                    stagedBytes = staged,
+                    stagedBytes = if (zipOffsets != null) {
+                        under.filter { !it.stored }
+                            .sumOf { it.size.coerceAtLeast(0L) }
+                    } else {
+                        staged
+                    },
                     dataBytes = dataBytes,
                     fileCount = probed.fileCount,
                     inputSizeBytes = staged,
@@ -1733,6 +1775,15 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 first == "code" || first == "content" || first == "meta"
             }
             val staged = under.sumOf { it.size.coerceAtLeast(0L) }
+            val stagedCharge = if (wiiuZipOffsetsFor(
+                    appContext, uri, session, entries,
+                ) != null
+            ) {
+                under.filter { !it.stored }
+                    .sumOf { it.size.coerceAtLeast(0L) }
+            } else {
+                staged
+            }
             val dataBytes = plainEntries.sumOf { it.size.coerceAtLeast(0L) }
             handedOff = true
             return PickOutcome.Part(
@@ -1750,7 +1801,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     treeUri = null,
                     folderKind = WiiuFolderKind.Installed,
                     archivePrefix = prefix,
-                    stagedBytes = staged,
+                    stagedBytes = stagedCharge,
                     dataBytes = dataBytes,
                     fileCount = plainEntries.size,
                     inputSizeBytes = staged,

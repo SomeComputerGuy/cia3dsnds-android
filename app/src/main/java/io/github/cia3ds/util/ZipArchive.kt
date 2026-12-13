@@ -188,6 +188,142 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
     }
 }
 
+internal fun zipStoredDataOffsets(zip: File): List<Long?>? {
+    fun u16(b: ByteArray, at: Int): Int =
+        (b[at].toInt() and 0xFF) or ((b[at + 1].toInt() and 0xFF) shl 8)
+    fun u32(b: ByteArray, at: Int): Long {
+        var value = 0L
+        for (i in 3 downTo 0) {
+            value = (value shl 8) or (b[at + i].toInt() and 0xFF).toLong()
+        }
+        return value
+    }
+    fun u64(b: ByteArray, at: Int): Long {
+        var value = 0L
+        for (i in 7 downTo 0) {
+            value = (value shl 8) or (b[at + i].toInt() and 0xFF).toLong()
+        }
+        return value
+    }
+    fun signatureAt(bytes: ByteArray, at: Int, third: Int, fourth: Int): Boolean =
+        at + 3 < bytes.size &&
+            bytes[at] == 0x50.toByte() && bytes[at + 1] == 0x4B.toByte() &&
+            bytes[at + 2] == third.toByte() && bytes[at + 3] == fourth.toByte()
+    fun zip64LocalOffset(extra: ByteArray, uncomp32: Long, comp32: Long): Long? {
+        var pos = 0
+        while (pos + 4 <= extra.size) {
+            val id = u16(extra, pos)
+            val size = u16(extra, pos + 2)
+            pos += 4
+            if (pos + size > extra.size) return null
+            if (id == 0x0001) {
+                var at = pos
+                if (uncomp32 == 0xFFFFFFFFL) at += 8
+                if (comp32 == 0xFFFFFFFFL) at += 8
+                if (at + 8 > pos + size) return null
+                return u64(extra, at)
+            }
+            pos += size
+        }
+        return null
+    }
+    return try {
+        RandomAccessFile(zip, "r").use { raf ->
+            val length = raf.length()
+            if (length < 22) return null
+            val window = minOf(length, 22L + 65535L)
+            val start = length - window
+            val tail = ByteArray(window.toInt())
+            raf.seek(start)
+            raf.readFully(tail)
+            var eocd = -1
+            var at = tail.size - 22
+            while (at >= 0) {
+                if (signatureAt(tail, at, 0x05, 0x06) &&
+                    at + 22 + u16(tail, at + 20) <= tail.size
+                ) {
+                    eocd = at
+                    break
+                }
+                at -= 1
+            }
+            if (eocd < 0) return null
+            var total = u16(tail, eocd + 10).toLong()
+            var cdSize = u32(tail, eocd + 12)
+            var cdOffset = u32(tail, eocd + 16)
+            if (total == 0xFFFFL || cdSize == 0xFFFFFFFFL ||
+                cdOffset == 0xFFFFFFFFL
+            ) {
+                if (start + eocd < 20) return null
+                raf.seek(start + eocd - 20)
+                val locator = ByteArray(20)
+                raf.readFully(locator)
+                if (!signatureAt(locator, 0, 0x06, 0x07)) return null
+                val recordOffset = u64(locator, 8)
+                if (recordOffset < 0) return null
+                raf.seek(recordOffset)
+                val record = ByteArray(56)
+                raf.readFully(record)
+                if (!signatureAt(record, 0, 0x06, 0x06)) return null
+                if (total == 0xFFFFL) total = u64(record, 32)
+                if (cdSize == 0xFFFFFFFFL) cdSize = u64(record, 40)
+                if (cdOffset == 0xFFFFFFFFL) cdOffset = u64(record, 48)
+            }
+            if (total < 0 || total > MAX_ARCHIVE_ENTRIES) return null
+            if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > length) {
+                return null
+            }
+            val out = ArrayList<Long?>(total.toInt())
+            val central = ByteArray(46)
+            val local = ByteArray(30)
+            raf.seek(cdOffset)
+            var i = 0L
+            while (i < total) {
+                raf.readFully(central)
+                if (!signatureAt(central, 0, 0x01, 0x02)) return null
+                val method = u16(central, 10)
+                val nameLen = u16(central, 28)
+                val extraLen = u16(central, 30)
+                val commentLen = u16(central, 32)
+                val nameBytes = ByteArray(nameLen)
+                raf.readFully(nameBytes)
+                val extra = ByteArray(extraLen)
+                if (extraLen > 0) raf.readFully(extra)
+                if (commentLen > 0) raf.seek(raf.filePointer + commentLen)
+                val nextCentral = raf.filePointer
+                val isDirectory = nameLen > 0 &&
+                    nameBytes[nameLen - 1] == '/'.code.toByte()
+                if (!isDirectory) {
+                    if (method == ZipEntry.STORED) {
+                        var localOffset = u32(central, 42)
+                        if (localOffset == 0xFFFFFFFFL) {
+                            localOffset = zip64LocalOffset(
+                                extra, u32(central, 24), u32(central, 20),
+                            ) ?: return null
+                        }
+                        if (localOffset < 0 || localOffset + 30 > length) {
+                            return null
+                        }
+                        raf.seek(localOffset)
+                        raf.readFully(local)
+                        if (!signatureAt(local, 0, 0x03, 0x04)) return null
+                        out.add(
+                            localOffset + 30L + u16(local, 26) + u16(local, 28),
+                        )
+                    } else {
+                        out.add(null)
+                    }
+                }
+                raf.seek(nextCentral)
+                i++
+            }
+            out
+        }
+    } catch (_: Throwable) {
+        null
+    }
+}
+
 internal fun openZipFileOrRefuse(file: File): ZipFile? {
     return try {
         ZipFile(file)
@@ -397,6 +533,7 @@ internal suspend fun scanZipEntries(
                                 kind = ArchiveKind.Zip,
                                 settleTried = headVerdict != NdsVerdict.Unknown,
                                 headTried = transient != null,
+                                stored = entry.method == ZipEntry.STORED,
                             ),
                         )
                     }
@@ -595,6 +732,7 @@ internal suspend fun scanSeekableZipEntries(
         }
         out += ArchiveEntryInfo(
             name, entry.size, index, prefix, banner, kind = ArchiveKind.Zip,
+            stored = entry.method == ZipEntry.STORED,
         )
     }
     return out

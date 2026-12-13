@@ -13,6 +13,8 @@ import io.github.cia3ds.R
 import io.github.cia3ds.jni.ArchiveStatus
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.GamePreview
+import io.github.cia3ds.jni.WiiuFolderAccess
+import io.github.cia3ds.jni.WiiuFolderAccessException
 import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
@@ -78,6 +80,7 @@ class ArchiveEntryInfo(
     val settleTried: Boolean = false,
     val settleRefused: ArchiveExtract.Refused? = null,
     val headTried: Boolean = false,
+    val stored: Boolean = false,
 )
 
 enum class ArchiveRefusal {
@@ -542,6 +545,207 @@ suspend fun stageWiiuArchiveTitle(
     return ArchiveExtract.Extracted(destDir)
 }
 
+internal suspend fun wiiuZipEntryOffsets(
+    ctx: Context,
+    uri: Uri,
+    session: StagedArchiveSession,
+    entryCount: Int,
+): List<Long?>? = withContext(Dispatchers.IO) {
+    val staged = session.stagedFileFor(uri)
+    if (staged != null) {
+        zipStoredDataOffsets(staged)?.takeIf { it.size == entryCount }
+    } else {
+        val pfd = ctx.contentResolver.openFileDescriptor(uri, "r")
+            ?: return@withContext null
+        try {
+            zipStoredDataOffsets(File("/proc/self/fd/${pfd.fd}"))
+                ?.takeIf { it.size == entryCount }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { pfd.close() }
+        }
+    }
+}
+
+internal suspend fun wiiuZipOffsetsFor(
+    ctx: Context,
+    uri: Uri,
+    session: StagedArchiveSession,
+    entries: List<ArchiveEntryInfo>,
+): List<Long?>? {
+    if (entries.firstOrNull()?.kind != ArchiveKind.Zip) return null
+    return wiiuZipEntryOffsets(ctx, uri, session, entries.size)
+        ?.takeIf { offsets -> offsets.any { it != null } }
+}
+
+internal suspend fun readWiiuArchiveRootBytes(
+    ctx: Context,
+    archiveUri: Uri,
+    archiveName: String?,
+    session: StagedArchiveSession,
+    entries: List<ArchiveEntryInfo>,
+    prefix: String,
+    lowerName: String,
+    capBytes: Int,
+): ByteArray? {
+    val entry = entries.firstOrNull { entry ->
+        wiiuArchiveRelPath(entry.name, prefix)
+            ?.equals(lowerName, ignoreCase = true) == true
+    } ?: return null
+    if (entry.size > capBytes) return null
+    val extracted = extractArchiveEntryToTemp(
+        ctx, archiveUri, archiveName, entry.index, entry.name,
+        entrySize = entry.size, kind = entry.kind, session = session,
+        maxBytes = capBytes.toLong(),
+    )
+    return when (extracted) {
+        is ArchiveExtract.Extracted -> {
+            try {
+                if (extracted.file.length() > capBytes) {
+                    null
+                } else {
+                    extracted.file.readBytes()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            } finally {
+                session.dropTempFile(extracted.file)
+            }
+        }
+        is ArchiveExtract.Refused -> null
+    }
+}
+
+class WiiuZipFolderAccess(
+    private val ctx: Context,
+    private val uri: Uri,
+    private val session: StagedArchiveSession,
+    entries: List<ArchiveEntryInfo>,
+    prefix: String,
+    stagedDir: File?,
+    offsets: List<Long?>,
+) : WiiuFolderAccess {
+
+    private sealed interface Source {
+        data class Stored(val offset: Long, val size: Long) : Source
+        data class Staged(val file: File) : Source
+    }
+
+    private data class PlainEntry(
+        val path: String,
+        val size: Long,
+        val source: Source,
+    )
+
+    private val rootByLower = mutableMapOf<String, Source>()
+    private val plainEntries = mutableListOf<PlainEntry>()
+    private val plainDirs = mutableListOf<String>()
+
+    init {
+        val dirs = mutableSetOf<String>()
+        for (entry in entries) {
+            val rel = wiiuArchiveRelPath(entry.name, prefix) ?: continue
+            if (rel.isEmpty() || rel.endsWith("/")) continue
+            val stagedFile = stagedDir?.let { File(it, rel) }
+                ?.takeIf { it.isFile }
+            val source = when {
+                stagedFile != null -> Source.Staged(stagedFile)
+                else -> {
+                    val offset = offsets.getOrNull(entry.index) ?: continue
+                    Source.Stored(offset, entry.size)
+                }
+            }
+            if (!rel.contains('/')) {
+                rootByLower[rel.lowercase(java.util.Locale.ROOT)] = source
+            }
+            val first = rel.substringBefore('/')
+                .lowercase(java.util.Locale.ROOT)
+            if (first == "code" || first == "content" || first == "meta") {
+                plainEntries += PlainEntry(rel, entry.size, source)
+                val segments = rel.split('/')
+                for (i in 1 until segments.size) {
+                    dirs += segments.subList(0, i).joinToString("/")
+                }
+            }
+        }
+        plainEntries.sortBy { it.path }
+        plainDirs += dirs.sorted()
+    }
+
+    fun dirs(): Array<String> = plainDirs.toTypedArray()
+
+    private fun openZipFd(): Int {
+        val staged = session.stagedFileFor(uri)
+        return try {
+            if (staged != null) {
+                ParcelFileDescriptor.open(
+                    staged, ParcelFileDescriptor.MODE_READ_ONLY,
+                ).detachFd()
+            } else {
+                ctx.contentResolver.openFileDescriptor(uri, "r")
+                    ?.detachFd() ?: -1
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            throw WiiuFolderAccessException("cannot open zip", t)
+        }
+    }
+
+    private fun openSource(source: Source): Int = when (source) {
+        is Source.Stored -> openZipFd()
+        is Source.Staged -> try {
+            ParcelFileDescriptor.open(
+                source.file, ParcelFileDescriptor.MODE_READ_ONLY,
+            ).detachFd()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            throw WiiuFolderAccessException("cannot open staged file", t)
+        }
+    }
+
+    private fun rootSource(contentId: Int, suffix: String): Source? =
+        rootByLower["%08x$suffix".format(java.util.Locale.ROOT, contentId)]
+
+    override fun openContent(contentId: Int): Int =
+        rootSource(contentId, ".app")?.let { openSource(it) } ?: -1
+
+    override fun contentOffset(contentId: Int): Long =
+        (rootSource(contentId, ".app") as? Source.Stored)?.offset ?: 0L
+
+    override fun contentSize(contentId: Int): Long =
+        (rootSource(contentId, ".app") as? Source.Stored)?.size ?: -1L
+
+    override fun openH3(contentId: Int): Int =
+        rootSource(contentId, ".h3")?.let { openSource(it) } ?: -1
+
+    override fun h3Offset(contentId: Int): Long =
+        (rootSource(contentId, ".h3") as? Source.Stored)?.offset ?: 0L
+
+    override fun h3Size(contentId: Int): Long =
+        (rootSource(contentId, ".h3") as? Source.Stored)?.size ?: -1L
+
+    override fun fileCount(): Int = plainEntries.size
+
+    override fun filePath(index: Int): String =
+        plainEntries.getOrNull(index)?.path ?: ""
+
+    override fun fileSize(index: Int): Long =
+        plainEntries.getOrNull(index)?.size ?: -1L
+
+    override fun openFile(index: Int): Int =
+        plainEntries.getOrNull(index)?.let { openSource(it.source) } ?: -1
+
+    override fun fileOffset(index: Int): Long =
+        (plainEntries.getOrNull(index)?.source as? Source.Stored)?.offset ?: 0L
+}
+
 fun classifyArchiveEntryPrefix(ctx: Context, entry: ArchiveEntryInfo): NdsVerdict = when {
     entry.name.isNdsRomName() -> {
         val prefix = entry.prefix
@@ -775,6 +979,7 @@ suspend fun scanSettledArchive(
                     settleTried = true,
                     settleRefused = settled.refused,
                     headTried = entry.headTried,
+                    stored = entry.stored,
                 )
             }
             ArchiveScan.Entries(
