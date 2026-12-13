@@ -114,8 +114,9 @@ private suspend fun buildWiiuFolderTitleFromListing(
             val tmdChild = byLowerName["title.tmd"] ?: return WiiuFolderPrep.NotTitle
             val tmd = readTreeFile(ctx, treeUri, tmdChild.id, WIIU_FOLDER_TMD_CAP)
                 ?: return WiiuFolderPrep.Failed
-            val ticketChild = byLowerName["title.tik"] ?: byLowerName["cetk"]
-            val ticket = ticketChild?.let {
+            val ticket = byLowerName["title.tik"]?.let {
+                readTreeFile(ctx, treeUri, it.id, WIIU_FOLDER_TICKET_CAP)
+            } ?: byLowerName["cetk"]?.let {
                 readTreeFile(ctx, treeUri, it.id, WIIU_FOLDER_TICKET_CAP)
             }
             val size = root.filter { !it.isDir && it.size > 0 }
