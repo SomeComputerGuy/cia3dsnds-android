@@ -1,5 +1,6 @@
 package io.github.cia3ds.wiiu
 
+import io.github.cia3ds.util.withStreamCloseOnCancel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -92,96 +93,98 @@ object WiiuVaultParser {
         input: InputStream,
         unwrapTitleKey: (encryptedKey: ByteArray, titleId: ByteArray) -> ByteArray?,
     ): VaultParseResult {
-        val counted = CountingInputStream(input, MAX_DECOMPRESSED_BYTES.toLong())
-        val keys = ArrayList<ParsedKey>()
-        var ignored = 0
-        var skippedPersonalized = 0
-        val header = ByteArray(HEADER_BYTES)
-        var entries = 0
-        var pendingName: String? = null
-        var sawEndOfArchive = false
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            val read = counted.readUpTo(header)
-            if (read == 0) break
-            if (read < HEADER_BYTES) throw VaultImportException(VaultImportError.Corrupt)
-            if (header.all { it == 0.toByte() }) {
-                sawEndOfArchive = true
-                break
-            }
-            entries++
-            if (entries > MAX_ENTRIES) {
-                throw VaultImportException(VaultImportError.TooLarge)
-            }
-            if (!isTarHeader(header)) {
-                throw VaultImportException(VaultImportError.Corrupt)
-            }
-            val name = header.fieldString(0, 100)
-            val prefix = header.fieldString(345, 155)
-            val path = if (prefix.isNotEmpty()) "$prefix/$name" else name
-            val size = header.parseOctalOrBase256(124, 12)
-            if (size < 0 || size > MAX_DECOMPRESSED_BYTES) {
-                throw VaultImportException(VaultImportError.TooLarge)
-            }
-            val type = header[156].toInt().toChar()
-            val padding = (HEADER_BYTES - (size % HEADER_BYTES)) % HEADER_BYTES
-            when {
-                type == 'L' -> {
-                    val longName = counted.readLongName(size.toInt())
-                    if (longName.isNotEmpty()) pendingName = longName
-                    counted.skipExactly(padding)
+        return withStreamCloseOnCancel(input) {
+            val counted = CountingInputStream(input, MAX_DECOMPRESSED_BYTES.toLong())
+            val keys = ArrayList<ParsedKey>()
+            var ignored = 0
+            var skippedPersonalized = 0
+            val header = ByteArray(HEADER_BYTES)
+            var entries = 0
+            var pendingName: String? = null
+            var sawEndOfArchive = false
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val read = counted.readUpTo(header)
+                if (read == 0) break
+                if (read < HEADER_BYTES) throw VaultImportException(VaultImportError.Corrupt)
+                if (header.all { it == 0.toByte() }) {
+                    sawEndOfArchive = true
+                    break
                 }
-                type == 'x' -> {
-                    counted.readPaxPath(size.toInt())?.let { pendingName = it }
-                    counted.skipExactly(padding)
+                entries++
+                if (entries > MAX_ENTRIES) {
+                    throw VaultImportException(VaultImportError.TooLarge)
                 }
-                type == 'g' -> counted.skipExactly(size + padding)
-                type == '5' || unsafePath(pendingName ?: path) -> {
-                    pendingName = null
-                    ignored++
-                    counted.skipExactly(size + padding)
+                if (!isTarHeader(header)) {
+                    throw VaultImportException(VaultImportError.Corrupt)
                 }
-                type == '0' || type == '\u0000' -> {
-                    val last = (pendingName ?: path).trimEnd('/').substringAfterLast('/')
-                    pendingName = null
-                    when {
-                        last == "json" -> {
-                            if (size > MAX_JSON_BYTES) {
-                                throw VaultImportException(VaultImportError.TooLarge)
+                val name = header.fieldString(0, 100)
+                val prefix = header.fieldString(345, 155)
+                val path = if (prefix.isNotEmpty()) "$prefix/$name" else name
+                val size = header.parseOctalOrBase256(124, 12)
+                if (size < 0 || size > MAX_DECOMPRESSED_BYTES) {
+                    throw VaultImportException(VaultImportError.TooLarge)
+                }
+                val type = header[156].toInt().toChar()
+                val padding = (HEADER_BYTES - (size % HEADER_BYTES)) % HEADER_BYTES
+                when {
+                    type == 'L' -> {
+                        val longName = counted.readLongName(size.toInt())
+                        if (longName.isNotEmpty()) pendingName = longName
+                        counted.skipExactly(padding)
+                    }
+                    type == 'x' -> {
+                        counted.readPaxPath(size.toInt())?.let { pendingName = it }
+                        counted.skipExactly(padding)
+                    }
+                    type == 'g' -> counted.skipExactly(size + padding)
+                    type == '5' || unsafePath(pendingName ?: path) -> {
+                        pendingName = null
+                        ignored++
+                        counted.skipExactly(size + padding)
+                    }
+                    type == '0' || type == '\u0000' -> {
+                        val last = (pendingName ?: path).trimEnd('/').substringAfterLast('/')
+                        pendingName = null
+                        when {
+                            last == "json" -> {
+                                if (size > MAX_JSON_BYTES) {
+                                    throw VaultImportException(VaultImportError.TooLarge)
+                                }
+                                val bytes = counted.readEntryBytes(size.toInt())
+                                val parsed = parseJson(bytes.toString(Charsets.UTF_8))
+                                keys += parsed.keys
+                                ignored += parsed.ignoredEntries
+                                skippedPersonalized += parsed.skippedPersonalized
+                                counted.skipExactly(padding)
                             }
-                            val bytes = counted.readEntryBytes(size.toInt())
-                            val parsed = parseJson(bytes.toString(Charsets.UTF_8))
-                            keys += parsed.keys
-                            ignored += parsed.ignoredEntries
-                            skippedPersonalized += parsed.skippedPersonalized
-                            counted.skipExactly(padding)
-                        }
-                        last.lowercase().endsWith(".tik") -> {
-                            if (size > MAX_TICKET_BYTES) {
-                                throw VaultImportException(VaultImportError.TooLarge)
+                            last.lowercase().endsWith(".tik") -> {
+                                if (size > MAX_TICKET_BYTES) {
+                                    throw VaultImportException(VaultImportError.TooLarge)
+                                }
+                                val bytes = counted.readEntryBytes(size.toInt())
+                                val parsed = parseTicket(bytes, unwrapTitleKey)
+                                keys += parsed.keys
+                                ignored += parsed.ignoredEntries
+                                skippedPersonalized += parsed.skippedPersonalized
+                                counted.skipExactly(padding)
                             }
-                            val bytes = counted.readEntryBytes(size.toInt())
-                            val parsed = parseTicket(bytes, unwrapTitleKey)
-                            keys += parsed.keys
-                            ignored += parsed.ignoredEntries
-                            skippedPersonalized += parsed.skippedPersonalized
-                            counted.skipExactly(padding)
-                        }
-                        else -> {
-                            ignored++
-                            counted.skipExactly(size + padding)
+                            else -> {
+                                ignored++
+                                counted.skipExactly(size + padding)
+                            }
                         }
                     }
-                }
-                else -> {
-                    pendingName = null
-                    ignored++
-                    counted.skipExactly(size + padding)
+                    else -> {
+                        pendingName = null
+                        ignored++
+                        counted.skipExactly(size + padding)
+                    }
                 }
             }
+            if (!sawEndOfArchive) throw VaultImportException(VaultImportError.Corrupt)
+            VaultParseResult(keys, ignored, skippedPersonalized)
         }
-        if (!sawEndOfArchive) throw VaultImportException(VaultImportError.Corrupt)
-        return VaultParseResult(keys, ignored, skippedPersonalized)
     }
 
     fun parseJson(text: String): VaultParseResult {

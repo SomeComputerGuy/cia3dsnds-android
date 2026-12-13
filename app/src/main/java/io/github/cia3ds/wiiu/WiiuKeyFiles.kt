@@ -2,6 +2,7 @@ package io.github.cia3ds.wiiu
 
 import io.github.cia3ds.util.StreamTooLargeException
 import io.github.cia3ds.util.readBytesCapped
+import io.github.cia3ds.util.withStreamCloseOnCancel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -157,73 +158,75 @@ suspend fun readKeyFiles(
         } catch (e: Exception) {
             return KeyFilesRead.ReadFailed
         } ?: return KeyFilesRead.ReadFailed
-        val failure = raw.use { stream ->
-            val header = ByteArray(PEEK_BYTES)
-            val (peek, read) = try {
-                peek512(stream, header)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                return@use KeyFilesRead.ReadFailed
-            }
-            try {
-                when (WiiuVaultParser.sniff(header, read)) {
-                    VaultKind.GzipTar -> {
-                        val failure = readGzipped(peek, name)
-                        if (failure != null) return@use failure
-                    }
-                    VaultKind.Tar ->
-                        merge(WiiuVaultParser.parseArchive(peek, unwrapTitleKey), name)
-                    VaultKind.Json -> {
-                        val bytes = try {
-                            peek.readBytesCapped(WiiuVaultParser.MAX_JSON_BYTES)
-                        } catch (e: StreamTooLargeException) {
-                            return@use KeyFilesRead.TooLarge
+        val failure = withStreamCloseOnCancel(raw) {
+            raw.use { stream ->
+                val header = ByteArray(PEEK_BYTES)
+                val (peek, read) = try {
+                    peek512(stream, header)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return@use KeyFilesRead.ReadFailed
+                }
+                try {
+                    when (WiiuVaultParser.sniff(header, read)) {
+                        VaultKind.GzipTar -> {
+                            val failure = readGzipped(peek, name)
+                            if (failure != null) return@use failure
                         }
-                        try {
-                            merge(
-                                WiiuVaultParser.parseJson(bytes.toString(Charsets.UTF_8)),
-                                name,
-                            )
-                        } catch (e: VaultImportException) {
-                            if (e.error != VaultImportError.Corrupt ||
-                                bytes.size > MAX_KEY_FILE_BYTES
-                            ) {
-                                throw e
+                        VaultKind.Tar ->
+                            merge(WiiuVaultParser.parseArchive(peek, unwrapTitleKey), name)
+                        VaultKind.Json -> {
+                            val bytes = try {
+                                peek.readBytesCapped(WiiuVaultParser.MAX_JSON_BYTES)
+                            } catch (e: StreamTooLargeException) {
+                                return@use KeyFilesRead.TooLarge
+                            }
+                            try {
+                                merge(
+                                    WiiuVaultParser.parseJson(bytes.toString(Charsets.UTF_8)),
+                                    name,
+                                )
+                            } catch (e: VaultImportException) {
+                                if (e.error != VaultImportError.Corrupt ||
+                                    bytes.size > MAX_KEY_FILE_BYTES
+                                ) {
+                                    throw e
+                                }
+                                val failure = textKeys(bytes, name)
+                                if (failure != null) return@use failure
+                            }
+                        }
+                        VaultKind.Ticket -> {
+                            val bytes = try {
+                                peek.readBytesCapped(WiiuVaultParser.MAX_TICKET_BYTES)
+                            } catch (e: StreamTooLargeException) {
+                                return@use KeyFilesRead.TooLarge
+                            }
+                            merge(WiiuVaultParser.parseTicket(bytes, unwrapTitleKey), name)
+                        }
+                        null -> {
+                            val bytes = try {
+                                peek.readBytesCapped(MAX_KEY_FILE_BYTES)
+                            } catch (e: StreamTooLargeException) {
+                                return@use KeyFilesRead.TextTooLarge
                             }
                             val failure = textKeys(bytes, name)
                             if (failure != null) return@use failure
                         }
                     }
-                    VaultKind.Ticket -> {
-                        val bytes = try {
-                            peek.readBytesCapped(WiiuVaultParser.MAX_TICKET_BYTES)
-                        } catch (e: StreamTooLargeException) {
-                            return@use KeyFilesRead.TooLarge
-                        }
-                        merge(WiiuVaultParser.parseTicket(bytes, unwrapTitleKey), name)
+                } catch (e: VaultImportException) {
+                    return@use when (e.error) {
+                        VaultImportError.TooLarge -> KeyFilesRead.TooLarge
+                        VaultImportError.Corrupt -> KeyFilesRead.Corrupt
                     }
-                    null -> {
-                        val bytes = try {
-                            peek.readBytesCapped(MAX_KEY_FILE_BYTES)
-                        } catch (e: StreamTooLargeException) {
-                            return@use KeyFilesRead.TextTooLarge
-                        }
-                        val failure = textKeys(bytes, name)
-                        if (failure != null) return@use failure
-                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return@use KeyFilesRead.ReadFailed
                 }
-            } catch (e: VaultImportException) {
-                return@use when (e.error) {
-                    VaultImportError.TooLarge -> KeyFilesRead.TooLarge
-                    VaultImportError.Corrupt -> KeyFilesRead.Corrupt
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                return@use KeyFilesRead.ReadFailed
+                null
             }
-            null
         }
         if (failure != null) return failure
     }
