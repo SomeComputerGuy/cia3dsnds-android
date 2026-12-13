@@ -205,7 +205,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 tmpDir,
                 originalName,
                 format.useNcsdRebuild,
-                inputSizeBytes.takeIf { it > 0 } ?: -1L,
+                inputSizeBytes,
                 pcb,
                 lcb,
                 scb,
@@ -333,7 +333,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 val callerJob = currentCoroutineContext().job
                 nativeJobMutex.lock()
                 try {
-                    runCatching { nativeClearCancel() }
+                    nativeClearCancel()
                     if (callerJob.isCancelled) {
                         throw CancellationException()
                     }
@@ -354,9 +354,11 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 val info = NdsInfo.fromNative(result.text)
                     ?: return@use NdsSniffResult.Failed("native NDS sniff returned no info")
                 val icon = result.icon?.takeIf { it.size == 32 * 32 }?.let { px ->
-                    Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
-                        setPixels(px, 0, 32, 0, 0, 32, 32)
-                    }
+                    runCatching {
+                        Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+                            setPixels(px, 0, 32, 0, 0, 32, 32)
+                        }
+                    }.getOrNull()
                 }
                 NdsSniffResult.Nds(if (icon != null) info.copy(icon = icon) else info)
             }
@@ -402,7 +404,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
     ): DecryptResult {
-        val sizeHint = inputSizeBytes.takeIf { it > 0 } ?: -1L
         return runNative(
             input = input,
             output = output,
@@ -417,7 +418,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     tmpDir,
                     originalName,
                     ops,
-                    sizeHint,
+                    inputSizeBytes,
                     pcb,
                     lcb,
                 )
