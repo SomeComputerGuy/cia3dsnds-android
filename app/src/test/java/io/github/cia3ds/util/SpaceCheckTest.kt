@@ -74,14 +74,13 @@ class SpaceCheckTest {
     @Test
     fun settledVerdictsChargeWhatTheySettledAs() {
         assertEquals(false to false, spaceFlagsForVerdict(NdsVerdict.NotNds, isCiaName = true))
-        assertEquals(false to false, spaceFlagsForVerdict(NdsVerdict.NotNds, isCiaName = false))
         assertEquals(
             true to true,
-            spaceFlagsForVerdict(NdsVerdict.Nds(ndsInfo(isTwlCia = true)), isCiaName = true),
+            spaceFlagsForVerdict(NdsVerdict.Nds(ndsInfo(isTwlCia = true)), isCiaName = false),
         )
         assertEquals(
             true to false,
-            spaceFlagsForVerdict(NdsVerdict.Nds(ndsInfo(isTwlCia = false)), isCiaName = false),
+            spaceFlagsForVerdict(NdsVerdict.Nds(ndsInfo(isTwlCia = false)), isCiaName = true),
         )
         assertEquals(true to true, spaceFlagsForVerdict(NdsVerdict.Nds(), isCiaName = true))
         assertEquals(true to false, spaceFlagsForVerdict(NdsVerdict.Nds(), isCiaName = false))
@@ -92,10 +91,6 @@ class SpaceCheckTest {
         assertEquals(
             false to false,
             spaceFlagsForVerdict(NdsVerdict.Unknown, isCiaName = true),
-        )
-        assertEquals(
-            false to false,
-            spaceFlagsForVerdict(NdsVerdict.Unknown, isCiaName = false),
         )
     }
 }

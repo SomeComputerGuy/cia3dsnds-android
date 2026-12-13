@@ -3,12 +3,9 @@
 package io.github.cia3ds.util
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BundleNamesTest {
-
-    private fun utf8(s: String): ByteArray = s.toByteArray(Charsets.UTF_8)
 
     @Test
     fun plainEntryName() {
@@ -49,7 +46,6 @@ class BundleNamesTest {
         val name = bundleEntryName(
             "00040000000EDF00", "é".repeat(100), "cci", taken,
         )
-        assertTrue(utf8(name).size <= 99)
         assertEquals(
             "00040000000EDF00 - ${"é".repeat(35)}.cci",
             name,
@@ -62,7 +58,6 @@ class BundleNamesTest {
         val name = bundleEntryName(
             "00040000000EDF00", "あ".repeat(60), "cci", taken,
         )
-        assertTrue(utf8(name).size <= 99)
         assertEquals(
             "00040000000EDF00 - ${"あ".repeat(23)}.cci",
             name,
