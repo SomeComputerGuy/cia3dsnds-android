@@ -170,15 +170,23 @@ inline bool wait_ready(int fd, short events, const CopyOptions &opts,
             out.phase = phase;
             return false;
         }
-        if (ready > 0
-            && (pfd.revents & (events | POLLHUP | POLLERR)) != 0) {
-            return true;
-        }
+        /* Poll the cancel token on every iteration, ready or not:
+         * a provider that persistently polls ready while read() or
+         * write() answers EAGAIN loops straight back here
+         * (copy_loop's and write_all's EAGAIN retries), so checking
+         * the token only on a timeout slice would busy-spin past
+         * Stop forever with the process mutex held. Checking before
+         * the ready return settles such a retry as cancelled within
+         * one iteration. */
         if (opts.cancelled && opts.cancelled()) {
             out.cancelled = true;
             out.error = ECANCELED;
             out.phase = phase;
             return false;
+        }
+        if (ready > 0
+            && (pfd.revents & (events | POLLHUP | POLLERR)) != 0) {
+            return true;
         }
     }
 }
