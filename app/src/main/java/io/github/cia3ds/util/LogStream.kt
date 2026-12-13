@@ -71,6 +71,20 @@ object LogStream {
     private var droppedLogLines = 0L
     private var dropNoted = false
 
+    // The file the live writer writes to, so a failed writer can
+    // be reopened on it (see writeToWriterLocked); null with no
+    // writer. Guarded by this object's lock like the counters.
+    private var writerFile: File? = null
+
+    // The live writer failed and reopening it failed too (a full
+    // volume, say): lines drop while still counting against the
+    // byte cap, instead of throwing per line off the failed
+    // writer's sticky error latch. writeErrorNoted keeps the
+    // failure to one logcat line per episode; a successful write
+    // clears it. Both guarded by this object's lock.
+    private var writerFailed = false
+    private var writeErrorNoted = false
+
     // Whether the once-per-process rotation (rotateOnceLocked)
     // has succeeded (or found provably nothing to rotate).
     // Latched only then: a failed rotation is retried on the
@@ -254,6 +268,9 @@ object LogStream {
             runCatching { f.parentFile?.mkdirs() }
             val opened = runCatching { PrintWriter(FileWriter(f, keepUnrotated), false) }
             writer = opened.getOrNull()
+            writerFile = if (writer != null) f else null
+            writerFailed = false
+            writeErrorNoted = false
             val openFailure = opened.exceptionOrNull()
             if (openFailure != null) {
                 Log.e(
@@ -312,8 +329,10 @@ object LogStream {
     }
 
     // One line to the live writer under the byte cap. Returns
-    // false when the line dropped past it. Call only with this
-    // object's lock held.
+    // false when the line dropped past it, or when the writer
+    // failed and the line could not also land on the reopened
+    // writer (see below). Never throws for a failed write.
+    // Call only with this object's lock held.
     private fun writeToWriterLocked(w: PrintWriter, line: String): Boolean {
         val escaped = panelLine(line)
         val bytes = logLineBytes(escaped)
@@ -325,13 +344,67 @@ object LogStream {
             }
             return false
         }
+        if (writerFailed) {
+            // The writer failed and its reopen did too: drop the
+            // line but keep counting it, so the byte-cap
+            // accounting keeps moving instead of freezing at the
+            // failure while lines keep arriving.
+            loggedBytes += bytes
+            return false
+        }
         w.println(escaped)
         w.flush()
-        if (w.checkError()) {
-            error("log writer in error state")
+        if (!w.checkError()) {
+            loggedBytes += bytes
+            writeErrorNoted = false
+            return true
         }
+        // PrintWriter's trouble flag is sticky: once a write
+        // fails (ENOSPC, say) checkError() stays true for every
+        // later line however they fare, so throwing here would
+        // throw per line for the rest of the job while the byte
+        // accounting froze. Count the attempted line, reopen the
+        // log file on a fresh writer and retry the line once on
+        // it; if the reopen or the retry fails, drop counted
+        // (writerFailed above) until the next job starts a writer.
         loggedBytes += bytes
-        return true
+        val fresh = reopenWriterLocked(w)
+        var landed = false
+        if (fresh != null) {
+            fresh.println(escaped)
+            fresh.flush()
+            landed = !fresh.checkError()
+        }
+        if (!writeErrorNoted) {
+            writeErrorNoted = true
+            Log.e(
+                TAG,
+                if (landed) {
+                    "ERR: log writer failed; reopened the log file"
+                } else {
+                    "ERR: could not append log line to the log file; " +
+                        "further lines will be dropped instead of saved"
+                },
+            )
+        }
+        if (!landed) {
+            writerFailed = true
+        }
+        return landed
+    }
+
+    // The live log file reopened append on a fresh writer (a
+    // failed writer's sticky error latch clears only with a new
+    // writer), replacing writer. Null when no file is known or
+    // the reopen itself fails. Call only with this object's lock
+    // held.
+    private fun reopenWriterLocked(previous: PrintWriter): PrintWriter? {
+        val f = writerFile ?: return null
+        runCatching { previous.close() }
+        val fresh = runCatching { PrintWriter(FileWriter(f, true)) }.getOrNull()
+            ?: return null
+        writer = fresh
+        return fresh
     }
 
     // The current job generation (see jobGeneration): a direct
@@ -355,10 +428,12 @@ object LogStream {
             return
         }
         val w = writer ?: return
-        // PrintWriter swallows IO errors: checkError() is the
-        // only signal that a line (ENOSPC, a dead writer) never
-        // reached the file, so a failed write is logged instead
-        // of vanishing silently while the UI log looks complete.
+        // PrintWriter swallows IO errors: checkError() inside
+        // writeToWriterLocked is the only signal that a line
+        // (ENOSPC, a dead writer) never reached the file, and it
+        // logs the failure there (once per episode) instead of
+        // letting it vanish silently while the UI log looks
+        // complete.
         val failure = runCatching {
             writeToWriterLocked(w, line)
         }.exceptionOrNull()
@@ -494,9 +569,9 @@ object LogStream {
     private fun writeUiLineLocked(ctx: Context, line: String) {
         val w = writer
         if (w != null) {
-            // checkError(): PrintWriter swallows IO errors, so
-            // without it a failed line (ENOSPC, a dead writer)
-            // vanishes from the saved log silently (see append).
+            // checkError() inside writeToWriterLocked: without
+            // it a failed line (ENOSPC, a dead writer) vanishes
+            // from the saved log silently (see append).
             val failure = runCatching {
                 writeToWriterLocked(w, line)
             }.exceptionOrNull()
@@ -554,6 +629,9 @@ object LogStream {
         synchronized(this) {
             runCatching { writer?.flush(); writer?.close() }
             writer = null
+            writerFile = null
+            writerFailed = false
+            writeErrorNoted = false
             if (droppedLogLines > 0L) {
                 Log.e(
                     TAG,

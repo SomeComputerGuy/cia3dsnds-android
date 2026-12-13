@@ -621,7 +621,10 @@ internal suspend fun readArchiveHeadBytesFromFile(file: File, maxBytes: Int = 51
 // the job, so a cancel surfaces as CancellationException, never as
 // a copy/read failure; a normal finish disposes the handler before
 // cancelling the child, so the stream stays the caller's to close.
-private suspend fun <T> withStreamCloseOnCancel(stream: InputStream, block: suspend () -> T): T {
+// Internal so ZipArchive's streaming and seekable-entry reads wrap
+// their streams the same way instead of polling only between
+// blocking reads.
+internal suspend fun <T> withStreamCloseOnCancel(stream: InputStream, block: suspend () -> T): T {
     val parent = currentCoroutineContext()[Job] ?: return block()
     val closer = Job(parent)
     val handle = closer.invokeOnCompletion { runCatching { stream.close() } }
@@ -1675,7 +1678,11 @@ class StagedArchiveSession {
     // already gone. Untracking after the delete keeps a sweep
     // racing the pair sparing the path until the file is gone.
     internal fun dropTempFile(file: File) {
-        runCatching { file.delete() }
+        if (runCatching { file.delete() }.getOrDefault(false) != true &&
+            file.exists()
+        ) {
+            Log.w(TAG, "could not delete archive temp ${file.name}")
+        }
         untrackTempFile(file)
     }
 
@@ -1710,7 +1717,11 @@ class StagedArchiveSession {
         }
         snapshot.forEach { staging ->
             if (staging is ArchiveStaging.Staged) {
-                runCatching { staging.file.delete() }
+                if (runCatching { staging.file.delete() }.getOrDefault(false) != true &&
+                    staging.file.exists()
+                ) {
+                    Log.w(TAG, "could not delete staged archive ${staging.file.name}")
+                }
             }
         }
         zipSnapshot.forEach { held -> runCatching { held.close() } }
