@@ -366,13 +366,17 @@ class SeedFetcher(private val appCtx: Context) {
     // system resolver with no socket for the header watchdog's
     // disconnect to break, so a slow resolver would hold the
     // fetch (and a user's Stop, polled per country) past every
-    // budget below. The lookup runs on its own async child and
-    // this polls it -- isCancelled (the caller's Stop, inside the
-    // NonCancellable native callback where it has no other lever)
-    // and the SEED_DNS_BUDGET_NS deadline -- abandoning it at
-    // either: the abandoned thread stays in the resolver until
-    // the system lookup times out on its own, but the fetch stops
-    // waiting now. A timeout throws IOException, which the
+    // budget below. The lookup runs on its own detached async
+    // (NonCancellable replaces the Job, exactly as the header
+    // watchdog above: a child Job of this fetch cannot be
+    // abandoned, because the parent cannot complete until it
+    // does) and this polls it -- isCancelled (the caller's Stop,
+    // inside the NonCancellable native callback where it has no
+    // other lever) and the SEED_DNS_BUDGET_NS deadline --
+    // abandoning it at either: the abandoned thread stays in the
+    // resolver until the system lookup times out on its own, but
+    // the fetch stops waiting now. A timeout throws IOException,
+    // which the
     // caller's catch folds into its connection-failure path like
     // any other (CDN unreachable note and all); a cancel throws
     // CancellationException, which that catch rethrows untouched;
@@ -383,7 +387,7 @@ class SeedFetcher(private val appCtx: Context) {
     // no country pays it twice in one fetch.
     private suspend fun resolveCdnHost(isCancelled: () -> Boolean) {
         val lookup = CoroutineScope(
-            currentCoroutineContext() + Dispatchers.IO,
+            currentCoroutineContext() + Dispatchers.IO + NonCancellable,
         ).async {
             InetAddress.getAllByName(CDN_HOST)
         }
