@@ -82,10 +82,12 @@ enum NdsModcryptState {
  * rather than riding on another binary's verdict. The one
  * exception is the trailing padding of an area's final AES block:
  * an area size is the binary size rounded up to a multiple of 16
- * (GBATEK, "DSi Cartridge Header"), so when the area size is a
- * multiple of 16 and the matched binaries reach into that final
- * block, the fewer-than-16 bytes past their end count as covered
- * even though no digest covers them. progress, when non-NULL, is
+ * (GBATEK, "DSi Cartridge Header"), so when the matched binary
+ * ending at the covered prefix starts at the area offset and its
+ * size rounded up to a multiple of 16 equals the area size, the
+ * fewer-than-16 bytes past its end count as covered even though no
+ * digest covers them; a tail that reaches the same length without
+ * that exact correspondence reports UNKNOWN. progress, when non-NULL, is
  * called with a percentage 0..100 across the examined binaries
  * and may return nonzero to abort. Returns 0 with *state_out set
  * (UNKNOWN when the digests match neither form, or the evidence
