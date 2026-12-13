@@ -56,7 +56,7 @@ fun String.isArchiveName(): Boolean {
 }
 
 private val MULTI_VOLUME_SUFFIX = Regex(
-    """\.part\d+\.rar|\.r\d\d|\.(?:7z|zip|tar|rar)\.\d{3}|\.z\d\d""",
+    """\.part\d+\.rar|\.r\d\d|\.(?:7z|zip|tar|rar)\.\d{3}|\.z(?!64)\d\d""",
     RegexOption.IGNORE_CASE,
 )
 
@@ -66,7 +66,8 @@ fun String.isMultiVolumeArchiveName(): Boolean {
 }
 
 internal fun Char.isUnsafeFileNameChar(): Boolean =
-    this in "/\\:*?\"<>|"
+    code < 0x20 || code in 0x7F..0x9F ||
+        this in "/\\:*?\"<>|"
 
 fun archiveGroupedBaseName(archiveName: String): String {
     var base = archiveName.substringAfterLast('/').substringAfterLast('\\').trim()

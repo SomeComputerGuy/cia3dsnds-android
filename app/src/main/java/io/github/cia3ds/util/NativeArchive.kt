@@ -186,7 +186,7 @@ internal suspend fun extractNativeEntryToTemp(
     } catch (t: CancellationException) {
         session.dropTempFile(tmp)
         throw t
-    } catch (t: Exception) {
+    } catch (t: Throwable) {
         session.dropTempFile(tmp)
         return ArchiveExtract.Refused(
             if (isNoSpaceError(t)) ArchiveRefusal.NotEnoughSpace else ArchiveRefusal.Unreadable,
