@@ -1328,17 +1328,13 @@ internal suspend fun InputStream.copyToCancellable(
     var remaining = maxBytes
     while (true) {
         currentCoroutineContext().ensureActive()
-        val read = if (remaining == Long.MAX_VALUE) {
-            read(buf)
-        } else {
-            if (remaining <= 0L) break
-            read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
-        }
+        if (remaining <= 0L) break
+        val read = read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
         if (read <= 0) break
         if (copied + read > limitBytes) throw ZipCopyLimitExceeded()
         out.write(buf, 0, read)
         copied += read
-        if (remaining != Long.MAX_VALUE) remaining -= read
+        remaining -= read
     }
     copied
 }
@@ -1562,24 +1558,11 @@ internal suspend fun extractSeekableZipEntry(
     entrySize: Long,
     out: OutputStream,
     maxBytes: Long = Long.MAX_VALUE,
-    entries: List<ZipEntry>? = null,
+    entries: List<ZipEntry>,
     expectedName: String? = null,
     fallbackBase: String = "archive",
 ): SeekableZipExtract {
-    var entry: ZipEntry? = entries?.getOrNull(entryIndex)
-    if (entries == null) {
-        var seen = 0
-        val enumeration = zip.entries()
-        while (enumeration.hasMoreElements()) {
-            val candidate = enumeration.nextElement()
-            if (candidate.isDirectory) continue
-            if (seen == entryIndex) {
-                entry = candidate
-                break
-            }
-            seen++
-        }
-    }
+    val entry = entries.getOrNull(entryIndex)
     if (entry == null) {
         return SeekableZipExtract.Refused(ArchiveRefusal.Unreadable)
     }
