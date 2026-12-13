@@ -883,14 +883,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val cancelledScanJob = archiveScanJob
         archiveScanJob?.cancel()
         archiveScanJob = null
-        val cancelledPrepJob = runningJob
         val closingSession = archiveSession
         archiveSession = null
         if (closingSession != null) {
             cleanupScope.launch {
                 withContext(NonCancellable + Dispatchers.IO) {
                     cancelledScanJob?.join()
-                    cancelledPrepJob?.join()
                     closingSession.close()
                 }
             }
@@ -1152,9 +1150,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         grantRelease: (() -> Unit)? = null,
     ) {
         if (uris.isEmpty()) return
-        acceptJob?.cancel()
-        acceptJob = null
-        val acceptGeneration = inputGeneration
         if (uris.size > 1) {
             resetForNewInput()
             inputMode = InputMode.MultiPick
@@ -1163,14 +1158,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
         val uri = uris.single()
         singleAccepting = true
-        var gatherJob: Job? = null
-        gatherJob = viewModelScope.launch {
+        acceptJob = viewModelScope.launch {
             var grantTransferred = false
             try {
             val (name, size) = withContext(Dispatchers.IO) {
                 queryPickedNameAndSize(appContext, uri)
             }
-            if (inputGeneration != acceptGeneration) return@launch
             when (classifyPickedName(name)) {
                 PickFileKind.Archive -> {
                     resetForNewInput()
@@ -1202,7 +1195,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             detectArchiveKind(readArchiveHeadBytes(appContext, uri), name)
                         }.getOrNull() != null
                     }
-                    if (inputGeneration != acceptGeneration) return@launch
                     if (looksArchive) {
                         resetForNewInput()
                         inputMode = InputMode.Archive
@@ -1219,10 +1211,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             }
             } finally {
                 if (!grantTransferred) grantRelease?.invoke()
-                if (acceptJob === gatherJob) singleAccepting = false
+                singleAccepting = false
             }
         }
-        acceptJob = gatherJob
     }
 
     fun acceptAdditionalUris(uris: List<Uri>) {
@@ -1230,7 +1221,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (inputMode != InputMode.SingleFile && inputMode != InputMode.MultiPick) return
         inputChangeGeneration++
         additionalAccepting = true
-        val acceptGeneration = inputGeneration
         additionalAcceptJob = viewModelScope.launch {
             val picked = withContext(Dispatchers.IO) {
                 uris.map { uri ->
@@ -1243,7 +1233,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
-            if (inputGeneration != acceptGeneration) return@launch
             val existingUris = mutableSetOf<Uri>()
             val existingNameSizes = mutableSetOf<Pair<String, Long>>()
             when (inputMode) {
