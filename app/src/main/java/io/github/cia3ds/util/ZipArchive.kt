@@ -377,7 +377,7 @@ internal fun zipStoredDataOffsets(zip: File): Map<String, ZipStoredEntry>? {
     }
 }
 
-internal fun zipStoredEntriesCrcMatch(
+internal suspend fun zipStoredEntriesCrcMatch(
     zip: File,
     entries: Map<String, ZipStoredEntry>,
 ): Boolean {
@@ -385,12 +385,14 @@ internal fun zipStoredEntriesCrcMatch(
         RandomAccessFile(zip, "r").use { raf ->
             val buffer = ByteArray(64 * 1024)
             entries.values.all { entry ->
+                currentCoroutineContext().ensureActive()
                 val offset = entry.offset ?: return@all true
                 if (offset < 0 || entry.size < 0) return@all false
                 raf.seek(offset)
                 val crc = CRC32()
                 var remaining = entry.size
                 while (remaining > 0) {
+                    currentCoroutineContext().ensureActive()
                     val read = raf.read(
                         buffer, 0, minOf(buffer.size.toLong(), remaining).toInt(),
                     )

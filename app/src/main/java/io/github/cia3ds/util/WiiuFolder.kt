@@ -11,6 +11,8 @@ import io.github.cia3ds.jni.WiiuProbeState
 import io.github.cia3ds.jni.WiiuTitle
 import io.github.cia3ds.jni.WiiuTreeFolderAccess
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.util.Locale
 
 data class WiiuFolderChild(val name: String, val isDir: Boolean)
@@ -98,7 +100,7 @@ private fun readTreeFile(
 private const val WIIU_FOLDER_TMD_CAP = 1024 * 1024
 private const val WIIU_FOLDER_TICKET_CAP = 1024 * 1024
 
-private fun buildWiiuFolderTitleFromListing(
+private suspend fun buildWiiuFolderTitleFromListing(
     ctx: Context,
     treeUri: Uri,
     kind: WiiuFolderKind,
@@ -127,6 +129,7 @@ private fun buildWiiuFolderTitleFromListing(
             var files = 0
             var sizeUnknown = false
             for (i in 0 until access.fileCount()) {
+                currentCoroutineContext().ensureActive()
                 files++
                 val fileSize = access.fileSize(i)
                 if (fileSize > 0) {
@@ -186,7 +189,7 @@ private fun detectWiiuFolderTree(ctx: Context, treeUri: Uri): WiiuFolderDetect {
     }
 }
 
-fun prepareWiiuFolder(ctx: Context, treeUri: Uri): WiiuFolderPrep {
+suspend fun prepareWiiuFolder(ctx: Context, treeUri: Uri): WiiuFolderPrep {
     val appCtx = ctx.applicationContext
     return when (val detect = detectWiiuFolderTree(appCtx, treeUri)) {
         is WiiuFolderDetect.TitleShape -> buildWiiuFolderTitleFromListing(
@@ -198,7 +201,7 @@ fun prepareWiiuFolder(ctx: Context, treeUri: Uri): WiiuFolderPrep {
     }
 }
 
-fun buildWiiuFolderTitlePrep(
+suspend fun buildWiiuFolderTitlePrep(
     ctx: Context,
     treeUri: Uri,
     kind: WiiuFolderKind,
@@ -415,7 +418,7 @@ internal sealed interface WiiuFolderProbePrep {
     data object Failed : WiiuFolderProbePrep
 }
 
-internal fun prepareWiiuFolderForProbe(
+internal suspend fun prepareWiiuFolderForProbe(
     ctx: Context,
     treeUri: Uri,
 ): WiiuFolderProbePrep {
