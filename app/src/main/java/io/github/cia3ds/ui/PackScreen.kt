@@ -2191,7 +2191,7 @@ private fun PackControlsCard(
 private fun PackSlotError(slot: PackSlotState) {
     slot.error?.let { msg ->
         Text(
-            text = msg,
+            text = panelLine(msg),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error,
         )
