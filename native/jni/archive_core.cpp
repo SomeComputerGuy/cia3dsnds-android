@@ -623,6 +623,23 @@ std::string leaf_stripped_unsafe(const std::string &leaf) {
     return out;
 }
 
+/* ASCII case-insensitive suffix test (the sanitiser's
+ * endsWith(ext, ignoreCase = true) twin in util/FileNames.kt):
+ * real extensions are ASCII, so folding A-Z onto a-z byte-wise
+ * is enough. */
+bool ends_with_ext_ci(const std::string &s, const std::string &ext) {
+    if (s.size() < ext.size()) return false;
+    size_t off = s.size() - ext.size();
+    for (size_t i = 0; i < ext.size(); ++i) {
+        unsigned char a = (unsigned char)s[off + i];
+        unsigned char b = (unsigned char)ext[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
 /* The leaf capped at 255 bytes in the caller's sanitiser form
  * (util/FileNames.kt sanitizeArchiveEntryName): the unsafe set
  * stripped first (leaf_stripped_unsafe above), then the stem's first
@@ -636,7 +653,10 @@ std::string leaf_stripped_unsafe(const std::string &leaf) {
  * side as in the sanitiser, is what makes the two agree (capping
  * raw bytes first would count stripped characters toward the cap
  * and shorten this name past them). A cut never splits a UTF-8
- * character: a trailing sequence the cut broke is dropped. */
+ * character: a trailing sequence the cut broke is dropped. A
+ * trailing copy of the extension the stem cut exposes is
+ * stripped again after the cut (in a loop, as the sanitiser
+ * does), so the appended extension never doubles. */
 std::string leaf_capped_255(const std::string &name) {
     size_t slash = name.find_last_of("/\\");
     std::string leaf = leaf_stripped_unsafe(
@@ -662,7 +682,15 @@ std::string leaf_capped_255(const std::string &name) {
             std::string stem = leaf.substr(0, dot);
             if (stem.size() > 255 - ext.size())
                 stem.resize(255 - ext.size());
-            return unsplit(std::move(stem)) + ext;
+            stem = unsplit(std::move(stem));
+            /* Mirror the sanitiser: the cut can land right after
+             * an embedded copy of the extension (247 a's + ".cia"
+             * + 50 b's + ".cia" caps the stem at exactly the
+             * embedded ".cia"): strip again after the cut, in a
+             * loop, or the appended ext doubles it. */
+            while (!ext.empty() && ends_with_ext_ci(stem, ext))
+                stem.resize(stem.size() - ext.size());
+            return stem + ext;
         }
     }
     leaf.resize(255);
