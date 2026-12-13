@@ -77,7 +77,6 @@ class ArchiveEntryInfo(
     val settleTried: Boolean = false,
     val settleRefused: ArchiveExtract.Refused? = null,
     val headTried: Boolean = false,
-    val rawName: String? = null,
 )
 
 enum class ArchiveRefusal {
@@ -438,7 +437,6 @@ suspend fun extractArchiveEntryToTemp(
     kind: ArchiveKind,
     session: StagedArchiveSession,
     maxBytes: Long = Long.MAX_VALUE,
-    entryRawName: String? = null,
 ): ArchiveExtract {
     when (val source = session.sourceFor(ctx, archiveUri, archiveName)) {
         is ArchiveSource.Staged, ArchiveSource.InPlace -> Unit
@@ -447,7 +445,7 @@ suspend fun extractArchiveEntryToTemp(
     return when (kind) {
         ArchiveKind.Zip -> extractZipEntryToTemp(
             ctx, archiveUri, entryIndex, entryName, entrySize, tmpRoot, session, maxBytes,
-            archiveName, entryRawName,
+            archiveName,
         )
         ArchiveKind.Native -> extractNativeEntryToTemp(
             ctx, archiveUri, archiveName, entryIndex, entryName, entrySize, tmpRoot, session,
@@ -547,7 +545,6 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
         val headExtracted = extractArchiveEntryToTemp(
             ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
             kind = entry.kind, session = session, maxBytes = headCap,
-            entryRawName = entry.rawName,
         )
         if (headExtracted is ArchiveExtract.Refused) {
             return SettledArchiveEntry(
@@ -607,7 +604,7 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     }
     val extracted = extractArchiveEntryToTemp(
         ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
-        kind = entry.kind, session = session, entryRawName = entry.rawName,
+        kind = entry.kind, session = session,
         maxBytes = if (entry.size >= 0L) Long.MAX_VALUE else wholeCap,
     )
     if (extracted is ArchiveExtract.Refused) {
@@ -688,7 +685,6 @@ suspend fun scanSettledArchive(
                     settleTried = true,
                     settleRefused = settled.refused,
                     headTried = entry.headTried,
-                    rawName = entry.rawName,
                 )
             }
             ArchiveScan.Entries(

@@ -521,7 +521,6 @@ class DecryptionService : Service() {
                                     this@DecryptionService, src.archiveUri, src.archiveName,
                                     src.entryIndex, src.entryName, item.inputSizeBytes, tmpRoot,
                                     kind = src.kind, session = src.session,
-                                    entryRawName = src.entryRawName,
                                 )
                                 if (src.session.stagedBytesFor(src.archiveUri) > 0L) {
                                     pendingStagedBytes = 0L
@@ -1446,7 +1445,6 @@ class DecryptionService : Service() {
                                 src.archiveName, src.entryIndex,
                                 src.entryName, part.sizeBytes, tmpRoot,
                                 kind = src.kind, session = src.session,
-                                entryRawName = src.entryRawName,
                             )
                             if (extracted is ArchiveExtract.Extracted) {
                                 trackTemp(extracted.file)
@@ -2299,7 +2297,6 @@ sealed interface BatchSource {
         val entryIndex: Int,
         val kind: ArchiveKind,
         val session: StagedArchiveSession,
-        val entryRawName: String? = null,
     ) : BatchSource
 }
 

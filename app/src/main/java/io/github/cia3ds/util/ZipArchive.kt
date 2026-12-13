@@ -397,7 +397,6 @@ internal suspend fun scanZipEntries(
                                 kind = ArchiveKind.Zip,
                                 settleTried = headVerdict != NdsVerdict.Unknown,
                                 headTried = transient != null,
-                                rawName = entry.name,
                             ),
                         )
                     }
@@ -652,7 +651,6 @@ internal suspend fun scanZipArchive(
                     entry.name, entry.size, entry.index, entry.prefix,
                     entry.banner, tile, entry.verdict, entry.kind,
                     entry.settleTried, entry.settleRefused, entry.headTried,
-                    entry.rawName,
                 )
             }
         }
@@ -764,7 +762,6 @@ internal suspend fun extractZipEntryToTemp(
     session: StagedArchiveSession,
     maxBytes: Long = Long.MAX_VALUE,
     archiveName: String? = null,
-    entryRawName: String? = null,
 ): ArchiveExtract {
     val fallbackBase = archiveGroupedBaseName(archiveName ?: "archive")
     archiveExtractSpaceRefusal(tmpRoot, entrySize, maxBytes)?.let { reason ->

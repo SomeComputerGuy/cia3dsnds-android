@@ -239,7 +239,7 @@ suspend fun buildBatchItemsForArchive(
     ): BatchItem = BatchItem(
         source = BatchSource.ArchiveEntry(
             archiveUri, archiveName, entry.name, entry.index, entry.kind,
-            session = session, entryRawName = entry.rawName,
+            session = session,
         ),
         output = output,
         outputName = outputName,
