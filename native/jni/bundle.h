@@ -211,7 +211,6 @@ inline bool bundle_parse_header(const uint8_t raw[512],
     size_t name_len = 0;
     while (name_len < 100 && raw[name_len] != '\0') ++name_len;
     out.name.assign((const char *)raw, name_len);
-    out.offset = 512;
     out.size = size;
     out.type = (char)raw[156];
     return true;
