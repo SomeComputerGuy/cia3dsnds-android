@@ -1237,7 +1237,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 LivePackPickTemps.unregister(it)
             }
             throw t
-        } ?: return refusedStaged(R.string.pack_wiiu_refuse_not_wua)
+        } ?: return refusedStaged(R.string.pack_wiiu_refuse_corrupt)
         if (titles.isEmpty()) {
             return refusedStaged(R.string.pack_wiiu_refuse_not_wua)
         }

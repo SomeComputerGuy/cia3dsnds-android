@@ -142,14 +142,37 @@ bool parseTitleRoot(const std::string &name, uint64_t &titleId,
     return true;
 }
 
-WuaKeeper *openKeeper(int fd) {
+bool hasZipMagic(int fd) {
+    unsigned char magic[4] = {};
+    ssize_t n;
+    do {
+        n = pread(fd, magic, sizeof(magic), 0);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0 || magic[0] != 'P') return false;
+    if (n == 1) return true;
+    if (magic[1] != 'K') return false;
+    if (n == 2) return true;
+    if (magic[2] != 3 && magic[2] != 5 && magic[2] != 7) return false;
+    if (n == 3) return true;
+    return magic[3] == magic[2] + 1;
+}
+
+WuaKeeper *openKeeper(int fd, int &rc) {
+    rc = kWiiuNotWiiu;
     auto stream = std::make_unique<FdIStream>(fd);
-    if (!stream->valid()) return nullptr;
+    if (!stream->valid()) {
+        rc = kWiiuIo;
+        return nullptr;
+    }
+    bool zipMagic = hasZipMagic(fd);
     auto keeper = std::make_unique<WuaKeeper>();
     keeper->streamOwner = std::move(stream);
     keeper->reader.reset(
         ZArchiveReader::OpenFromStream(std::move(keeper->streamOwner)));
-    if (!keeper->reader) return nullptr;
+    if (!keeper->reader) {
+        rc = zipMagic ? kWiiuCorrupt : kWiiuNotWiiu;
+        return nullptr;
+    }
     return keeper.release();
 }
 
@@ -208,19 +231,20 @@ int readWuaWhole(ZArchiveReader *reader, const std::string &path,
     return 0;
 }
 
-std::vector<std::string> titleRoots(ZArchiveReader *reader) {
-    std::vector<std::string> roots;
+bool titleRoots(ZArchiveReader *reader, std::vector<std::string> &roots) {
+    roots.clear();
     uint32_t count = reader->GetDirEntryCount(0);
     for (uint32_t i = 0; i < count; i++) {
         ZArchiveReader::DirEntry entry;
-        if (!reader->GetDirEntry(0, i, entry) || !entry.isDirectory) continue;
+        if (!reader->GetDirEntry(0, i, entry)) return false;
+        if (!entry.isDirectory) continue;
         uint64_t tid = 0;
         uint32_t ver = 0;
         if (parseTitleRoot(std::string(entry.name), tid, ver)) {
             roots.push_back(std::string(entry.name));
         }
     }
-    return roots;
+    return true;
 }
 
 }
@@ -228,11 +252,15 @@ std::vector<std::string> titleRoots(ZArchiveReader *reader) {
 int wiiuListWua(int fd, std::vector<WiiuWuaTitleInfo> &out,
                 const WiiuEnv &env) {
     out.clear();
-    std::unique_ptr<WuaKeeper> keeper(openKeeper(fd));
-    if (!keeper) return kWiiuNotWiiu;
+    int openRc = kWiiuNotWiiu;
+    std::unique_ptr<WuaKeeper> keeper(openKeeper(fd, openRc));
+    if (!keeper) return openRc;
     ZArchiveReader *reader = keeper->reader.get();
 
-    for (const std::string &root : titleRoots(reader)) {
+    std::vector<std::string> roots;
+    if (!titleRoots(reader, roots)) return kWiiuCorrupt;
+    if (roots.empty()) return kWiiuNotWiiu;
+    for (const std::string &root : roots) {
         if (env.isCancelled()) return kWiiuCancelled;
         uint64_t tid = 0;
         uint32_t ver = 0;
@@ -278,13 +306,15 @@ int wiiuListWua(int fd, std::vector<WiiuWuaTitleInfo> &out,
 
 int wiiuPrepareWuaTitle(int fd, const std::string &root,
                         const WiiuEnv &env, WiiuPreparedBundle &out) {
-    std::unique_ptr<WuaKeeper> keeper(openKeeper(fd));
-    if (!keeper) return kWiiuNotWiiu;
+    int openRc = kWiiuNotWiiu;
+    std::unique_ptr<WuaKeeper> keeper(openKeeper(fd, openRc));
+    if (!keeper) return openRc;
     ZArchiveReader *reader = keeper->reader.get();
 
     std::string wanted = root;
     if (wanted.empty()) {
-        std::vector<std::string> roots = titleRoots(reader);
+        std::vector<std::string> roots;
+        if (!titleRoots(reader, roots)) return kWiiuCorrupt;
         if (roots.size() != 1) return kWiiuNotWiiu;
         wanted = roots.front();
     }
