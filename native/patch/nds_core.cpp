@@ -12,6 +12,7 @@
 #include "nds_modcrypt.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -152,26 +153,110 @@ bool banner_icon_decode(const uint8_t *banner, size_t banner_len,
     return true;
 }
 
+/* Reads exactly n bytes at off into buf, cancel-aware while the fd
+ * stalls: a plain blocking pread on a provider-backed fd (the sniff
+ * path's picked file) parks past Stop under g_process_mutex, because
+ * the only cancel poll in nds_sniff_fd sat in the modcrypt detect
+ * pass, after every header read the sniff makes. With a cancel hook
+ * the read therefore runs non-blocking (the fd's flags are restored
+ * on every exit; an fd already non-blocking keeps its mode) behind
+ * poll() slices of 100 ms -- nds_modcrypt.c's pread_full_polled
+ * shape, and copy_file.h's range-pread guard: a regular-file proxy
+ * polls ready at once yet stalls inside pread, so the readiness
+ * poll alone would break out into the same blocking read; with
+ * O_NONBLOCK set the stalled pread answers EAGAIN and loops back to
+ * the slices. The token is checked on every poll iteration, ready
+ * or not, so a provider that polls ready while pread answers EAGAIN
+ * settles as cancelled within one iteration instead of spinning
+ * past Stop. Returns 1 on success, 0 when cancelled (nothing past
+ * the cancel point is claimed read) and -1 on a read failure (errno
+ * preserved). With no cancel hook there is nobody to cancel, and
+ * the plain blocking pread_full keeps its old behaviour. */
+int pread_full_polled(int fd, uint8_t *buf, size_t n, uint64_t off,
+                      const std::function<bool()> &cancelled) {
+    if (!cancelled) return pread_full(fd, buf, n, off) ? 1 : -1;
+    int saved_flags = fcntl(fd, F_GETFL, 0);
+    int restore_flags = 0;
+    if (saved_flags >= 0 && (saved_flags & O_NONBLOCK) == 0 &&
+        fcntl(fd, F_SETFL, saved_flags | O_NONBLOCK) == 0) {
+        restore_flags = 1;
+    }
+    int rc = 1;
+    size_t got = 0;
+    while (got < n && rc == 1) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        for (;;) {
+            pfd.revents = 0;
+            int ready;
+            do {
+                ready = poll(&pfd, 1, 100);
+            } while (ready < 0 && errno == EINTR);
+            if (ready < 0) {
+                rc = -1;
+                break;
+            }
+            if (ready > 0 && (pfd.revents & POLLNVAL) != 0) {
+                errno = EBADF;
+                rc = -1;
+                break;
+            }
+            if (cancelled()) {
+                rc = 0;
+                break;
+            }
+            if (ready > 0 &&
+                (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                break;
+            }
+        }
+        if (rc != 1) break;
+        ssize_t r;
+        do {
+            r = pread(fd, buf + got, n - got, (off_t)(off + got));
+        } while (r < 0 && errno == EINTR);
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (r <= 0) {
+            rc = -1;
+            break;
+        }
+        got += (size_t)r;
+    }
+    if (restore_flags) {
+        int saved_errno = errno;
+        int rc_flags = fcntl(fd, F_SETFL, saved_flags);
+        (void)rc_flags;
+        errno = saved_errno;
+    }
+    return rc;
+}
+
 /* Reads the banner block (header offset 0x68) once -- bounded by the
  * file size, so a banner cut short by EOF decodes what is whole --
  * and fills out's banner_title and banner_icon from that one read.
- * Returns false (with out.io_errno set) when the read itself fails,
- * like every other sniff read; the caller stops the sniff with an
- * IO error instead of reporting a ROM with a blank banner. */
-bool sniff_banner(int fd, uint32_t banner_off, uint64_t file_size,
-                  NdsInfo &out) {
-    if (banner_off == 0 || banner_off >= file_size) return true;
+ * Returns the sniff's own codes: 0 when the banner was read (or
+ * there is none to read), 13 when cancelled during the read (out
+ * holds whatever was filled before it), 22 -- with out.io_errno set
+ * -- when the read itself fails, like every other sniff read; the
+ * caller stops the sniff with that code instead of reporting a ROM
+ * with a blank banner. */
+int sniff_banner(int fd, uint32_t banner_off, uint64_t file_size,
+                 const std::function<bool()> &cancelled, NdsInfo &out) {
+    if (banner_off == 0 || banner_off >= file_size) return 0;
     uint8_t banner[0x440];
     uint64_t avail = file_size - banner_off;
     size_t want = avail < sizeof(banner) ? (size_t)avail : sizeof(banner);
     errno = 0;
-    if (!pread_full(fd, banner, want, banner_off)) {
+    int prc = pread_full_polled(fd, banner, want, banner_off, cancelled);
+    if (prc == 0) return 13;
+    if (prc < 0) {
         out.io_errno = errno;
-        return false;
+        return 22;
     }
     out.banner_title = banner_title(banner, want);
     out.has_banner_icon = banner_icon_decode(banner, want, out.banner_icon);
-    return true;
+    return 0;
 }
 
 struct ModcryptProgress {
@@ -270,7 +355,9 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants,
 
     uint8_t hdr[0x4000];
     errno = 0;
-    if (!pread_full(fd, hdr, 0x160, 0)) { out.io_errno = errno; return 22; }
+    int prc = pread_full_polled(fd, hdr, 0x160, 0, cancelled);
+    if (prc == 0) return 13;
+    if (prc < 0) { out.io_errno = errno; return 22; }
     if (!nds_looks_like_rom_header(hdr, 0x160)) return 20;
 
     uint32_t unitcode = hdr[0x12];
@@ -301,16 +388,17 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants,
      * the truncation check below, so a truncated ROM still reports
      * what was found; one bounded read decodes both. */
     if (wants & NDS_SNIFF_WANT_BANNER) {
-        if (!sniff_banner(fd, rd_u32_le(hdr + 0x68), out.file_size, out)) {
-            return 22;
-        }
+        int brc = sniff_banner(fd, rd_u32_le(hdr + 0x68), out.file_size,
+                               cancelled, out);
+        if (brc != 0) return brc;
     }
 
     if (st.st_size < 0x4000) { out.truncated = true; return 22; }  // valid header, truncated ROM
     errno = 0;
-    if (!pread_full(fd, hdr + 0x160, 0x4000 - 0x160, 0x160)) {
-        out.io_errno = errno; return 22;
-    }
+    prc = pread_full_polled(fd, hdr + 0x160, 0x4000 - 0x160, 0x160,
+                            cancelled);
+    if (prc == 0) return 13;
+    if (prc < 0) { out.io_errno = errno; return 22; }
 
     /* A DS-mode dump of a DSi-enhanced cart ends at the 0x80 NDS used
      * size: the 0x210 total size (NDS + DSi areas) runs past the end of
@@ -330,9 +418,9 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants,
         if (st.st_size < 0x4008) { out.truncated = true; return 22; }
         uint8_t words[8];
         errno = 0;
-        if (!pread_full(fd, words, sizeof(words), 0x4000)) {
-            out.io_errno = errno; return 22;
-        }
+        prc = pread_full_polled(fd, words, sizeof(words), 0x4000, cancelled);
+        if (prc == 0) return 13;
+        if (prc < 0) { out.io_errno = errno; return 22; }
         uint32_t w0 = rd_u32_le(words);
         uint32_t w1 = rd_u32_le(words + 4);
         if (w0 == 0xE7FFDEFF && w1 == 0xE7FFDEFF) {
@@ -399,9 +487,9 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants,
     if (used >= 0x4000 && (uint64_t)used + 0x88 <= out.file_size) {
         uint8_t sig[4];
         errno = 0;
-        if (!pread_full(fd, sig, sizeof(sig), used)) {
-            out.io_errno = errno; return 22;
-        }
+        prc = pread_full_polled(fd, sig, sizeof(sig), used, cancelled);
+        if (prc == 0) return 13;
+        if (prc < 0) { out.io_errno = errno; return 22; }
         if (sig[0] == 0x61 && sig[1] == 0x63 && sig[2] == 0x01 &&
             sig[3] == 0x00) {
             trim_size += 0x88;
