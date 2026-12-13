@@ -17,7 +17,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
-
 enum class PackPlatform { ThreeDs }
 
 enum class PackJobMode { Pack, Unpack }
@@ -92,12 +91,12 @@ internal fun saturatingMul(a: Long, b: Long): Long =
 fun bundleArchiveSize(sizes: List<Long>, metadataSize: Int): Long {
     fun block(size: Long): Long {
         val rem = size % 512
-        val padded = if (rem == 0L) size else saturatingAdd(size, 512 - rem)
-        return saturatingAdd(512L, padded)
+        val padded = if (rem == 0L) size else size + (512 - rem)
+        return 512L + padded
     }
     var total = block(metadataSize.toLong())
-    for (size in sizes) total = saturatingAdd(total, block(size))
-    return saturatingAdd(total, 1024L)
+    for (size in sizes) total += block(size)
+    return total + 1024L
 }
 
 private fun packPartCachePeak(
@@ -106,8 +105,8 @@ private fun packPartCachePeak(
     sourceTemp: Boolean,
 ): Long {
     var peak = 0L
-    if (needsDecrypt) peak = saturatingAdd(peak, saturatingMul(size, 2L))
-    if (sourceTemp) peak = saturatingAdd(peak, size)
+    if (needsDecrypt) peak += size * 2L
+    if (sourceTemp) peak += size
     return peak
 }
 
@@ -134,7 +133,7 @@ fun packSpaceCharges(
         )
     }
     val dest = bundleArchiveSize(producedSizes, metadataSize)
-    return if (cache == 0L && parts.all { it.sizeBytes < 0L }) {
+    return if (parts.all { it.sizeBytes < 0L }) {
         0L to 0L
     } else {
         cache to dest
@@ -172,13 +171,12 @@ fun packRemainingSpaceCharges(
         )
     }
     val dest = bundleArchiveSize(producedSizes, metadataSize)
-    val remainingDest =
-        (dest - archiveBytesWritten.coerceAtLeast(0L)).coerceAtLeast(0L)
+    val remainingDest = dest - archiveBytesWritten
     return cache to remainingDest
 }
 
 fun unpackSpaceCharges(selectedBytes: Long): Pair<Long, Long> =
-    0L to selectedBytes.coerceAtLeast(0L)
+    0L to selectedBytes
 
 internal object LivePackPickTemps {
     private val files = mutableSetOf<File>()
