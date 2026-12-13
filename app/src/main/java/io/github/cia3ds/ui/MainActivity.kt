@@ -66,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.cia3ds.R
@@ -126,6 +127,12 @@ val LocalOutputTemplate = compositionLocalOf<MutableState<String>> {
 private const val KEY_INCOMING_URIS = "incomingUris"
 private const val KEY_INCOMING_IS_BUNDLE = "incomingIsBundle"
 private const val KEY_INCOMING_GRANT_HELD = "incomingGrantHeld"
+// The restored-delivery probe's input-counter snapshot (see
+// revalidateRestoredDeliveries), saved only while held
+// deliveries ride the save, so a recreation inside the probe
+// window compares against the first instance's snapshot.
+private const val KEY_RESTORED_DECRYPT_GENERATION = "restoredDecryptGeneration"
+private const val KEY_RESTORED_PACK_GENERATION = "restoredPackGeneration"
 
 private const val TAG = "cia3ds-main"
 
@@ -227,6 +234,27 @@ internal fun stampIncomingIfCurrent(
     return true
 }
 
+// Drop one delivery from the slot, identity-checked like the
+// consume/stamp pair above: the release runs first (nothing will
+// open the uri under the dropped share again, the shape
+// dropPendingDeliveriesForUris uses), then the null write hands
+// a queued delivery into the slot. False means the slot's
+// current holder (a successor, in particular) is not this
+// delivery and owns the slot now. For a delivery the caller
+// settles without installing (a failed bundle probe): dropping
+// it there, with the caller's toast, is what stops a transient
+// provider error stranding it pending forever -- the effect
+// keys never move again, so leaving it would never re-probe.
+internal fun dropIncomingIfCurrent(
+    slot: MutableState<IncomingFile?>,
+    delivery: IncomingFile,
+): Boolean {
+    if (slot.value !== delivery) return false
+    delivery.releaseGrant()
+    slot.value = null
+    return true
+}
+
 class MainActivity : ComponentActivity() {
 
     private var incomingUriState: MutableState<IncomingFile?>? = null
@@ -240,6 +268,14 @@ class MainActivity : ComponentActivity() {
     // delivery the save carries (slot, queued, held) restores
     // into this one list, in save order.
     private var heldRestoredDeliveries: List<IncomingFile> = emptyList()
+    // The probe's starting counters (see
+    // revalidateRestoredDeliveries): taken by the first instance
+    // whose probe runs, saved with the held deliveries
+    // (KEY_RESTORED_*_GENERATION) so a recreation inside the
+    // probe window keeps comparing against them instead of
+    // re-snapshotting after a pick the first probe predates.
+    private var restoredDecryptGeneration: Int? = null
+    private var restoredPackGeneration: Int? = null
     // Live VIEW deliveries per uri whose persistable grant was
     // taken (see takePersistableIfOffered): the count is the
     // shares of that uri still holding one -- pending, queued,
@@ -418,6 +454,12 @@ class MainActivity : ComponentActivity() {
                     releaseGrant = grantReleaseCallback(delivery.uri, taken),
                 )
             }
+            restoredDecryptGeneration = savedInstanceState
+                ?.getInt(KEY_RESTORED_DECRYPT_GENERATION, -1)
+                ?.takeIf { it >= 0 }
+            restoredPackGeneration = savedInstanceState
+                ?.getInt(KEY_RESTORED_PACK_GENERATION, -1)
+                ?.takeIf { it >= 0 }
             revalidateRestoredDeliveries(heldRestoredDeliveries)
         }
         // Orphaned persisted grants from a dead predecessor
@@ -469,6 +511,17 @@ class MainActivity : ComponentActivity() {
                 KEY_INCOMING_GRANT_HELD,
                 live.map { if (it.grantHeld) 1 else 0 }.toIntArray(),
             )
+            // The probe snapshot rides only while held deliveries
+            // do: a save with none held has no probe to complete,
+            // and the next restore starts a fresh snapshot.
+            if (heldRestoredDeliveries.isNotEmpty()) {
+                restoredDecryptGeneration?.let {
+                    outState.putInt(KEY_RESTORED_DECRYPT_GENERATION, it)
+                }
+                restoredPackGeneration?.let {
+                    outState.putInt(KEY_RESTORED_PACK_GENERATION, it)
+                }
+            }
         }
     }
 
@@ -597,11 +650,56 @@ class MainActivity : ComponentActivity() {
     // through onNewIntent during the probe took the free slot
     // ahead of them and keeps it; survivors queue into whatever
     // slot is still free behind it.
+    //
+    // A pick, an Add files append or a confirmed Clear made on
+    // either tab while the probe runs supersedes the survivors
+    // the same way: none of them writes the slot, so slot
+    // occupancy at publish cannot see them, and the tab effect
+    // would consume a survivor over the input the user just
+    // installed (or resurrect a file a Clear just took away).
+    // Both tabs' input counters are snapshotted here, before
+    // the probe (DecryptUiState.inputChangeGeneration, bumped
+    // on every reset and append entry; PackUiState's
+    // selectionGeneration, bumped on every selection change;
+    // a pick still gathering at publish reads in the accepting
+    // / loading flags, whose install has not bumped its counter
+    // yet), and a survivor whose counters moved -- or whose
+    // flags show a gather in flight -- is dropped behind the
+    // newer input instead of published. The ViewModels are the
+    // composition's own instances (the activity store), created
+    // here on the restored path so the snapshot precedes any
+    // composition: they and their counters survive a recreation
+    // inside the probe window, and the snapshot itself rides
+    // the save state with the held deliveries
+    // (KEY_RESTORED_*_GENERATION), so the recreated instance
+    // compares against the first probe's counters rather than
+    // re-snapshotting after a pick the first probe predates.
+    // After process death the counters restart at zero with
+    // their new ViewModels and a saved snapshot ahead of them
+    // can only be stale, so each counter clamps back to the
+    // live value (below) and the new probe snapshots fresh.
+    // The check and the slot writes below run in one
+    // main-thread turn, like every other slot write, so no
+    // install lands between them.
     private fun revalidateRestoredDeliveries(
         restored: List<IncomingFile>,
     ) {
         val candidates = restored.map { it.uri }.distinct()
         if (candidates.isEmpty()) return
+        val decryptState = ViewModelProvider(this)[DecryptUiState::class.java]
+        val packState = ViewModelProvider(this)[PackUiState::class.java]
+        // The first probe's snapshot where one survived the
+        // save (see above); a saved value ahead of the live
+        // counter means the ViewModel was recreated (process
+        // death), and the live value is the fresh snapshot.
+        val decryptGeneration = restoredDecryptGeneration
+            ?.takeIf { it <= decryptState.inputChangeGeneration }
+            ?: decryptState.inputChangeGeneration
+        val packGeneration = restoredPackGeneration
+            ?.takeIf { it <= packState.selectionGeneration }
+            ?: packState.selectionGeneration
+        restoredDecryptGeneration = decryptGeneration
+        restoredPackGeneration = packGeneration
         lifecycleScope.launch {
             val dead = withContext(Dispatchers.IO) {
                 candidates.filter { uri ->
@@ -621,13 +719,27 @@ class MainActivity : ComponentActivity() {
             // free; a survivor that finds both slots taken is
             // dropped behind the newer opens.
             heldRestoredDeliveries = emptyList()
+            val superseded = decryptState.inputChangeGeneration != decryptGeneration ||
+                decryptState.singleAccepting || decryptState.additionalAccepting ||
+                packState.selectionGeneration != packGeneration ||
+                packState.anyLoading
             queuedIncomingState?.let { state ->
                 for (survivor in restored) {
                     // A dead grant leaves for good, and a survivor
-                    // that finds both slots taken is dropped behind
-                    // the newer opens: either way its share of the
-                    // uri's persistable grant is released here.
+                    // superseded by a pick, append or clear made
+                    // while the probe ran (see above) -- or one
+                    // that finds both slots taken -- is dropped
+                    // behind the newer input: either way its share
+                    // of the uri's persistable grant is released here.
                     if (survivor.uri in dead) {
+                        survivor.releaseGrant()
+                        continue
+                    }
+                    if (superseded) {
+                        Log.w(
+                            TAG,
+                            "restored incoming superseded by a newer pick: ${survivor.uri}",
+                        )
                         survivor.releaseGrant()
                         continue
                     }
