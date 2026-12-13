@@ -1005,6 +1005,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     val owned = openInputs()
                         ?: return@withContext DecryptResult.Failure(appCtx.getString(R.string.error_open_input))
                     var outPfd: ParcelFileDescriptor? = borrowedOutput
+                    var result: DecryptResult? = null
+                    var outCloseFailure: Throwable? = null
                     try {
                         if (outPfd == null) {
                             outPfd = runCatching {
@@ -1031,23 +1033,43 @@ class Cia3ds private constructor(private val appCtx: Context) {
                                 val code = nativeCall(inFds, outPfd.fd, pcb, lcb)
                                 if (callerJob.isCancelled) 13 else code
                             }
-                            mapResult(rc)
+                            result = mapResult(rc)
                         } catch (t: Throwable) {
                             Log.e("Cia3ds", errorLabel, t)
-                            DecryptResult.Failure(t.message ?: appCtx.getString(R.string.error_unknown_native))
+                            result = DecryptResult.Failure(t.message ?: appCtx.getString(R.string.error_unknown_native))
                         }
                     } finally {
                         // Output first, then inputs in reverse --
                         // and borrowed fds on either side (a
                         // closeInputs=false input, the borrowed
                         // output) never: their owner closes them.
+                        // The output close is checked, like the
+                        // bundle closes in DecryptionService: a
+                        // provider close that fails flushing
+                        // (delayed ENOSPC at SAF/FUSE close) must not
+                        // leave Success over a possibly incomplete
+                        // file, so the failure is kept for the
+                        // downgrade below.
                         if (borrowedOutput == null) {
-                            outPfd?.let { runCatching { it.close() } }
+                            outCloseFailure = outPfd?.let {
+                                runCatching { it.close() }.exceptionOrNull()
+                            }
                         }
                         if (closeInputs) {
                             owned.asReversed().forEach { runCatching { it.close() } }
                         }
                     }
+                    val settled = result!!
+                    if (outCloseFailure != null) {
+                        Log.e("Cia3ds", errorLabel, outCloseFailure)
+                        if (settled is DecryptResult.Success
+                            || settled is DecryptResult.AlreadyDecrypted) {
+                            return@withContext DecryptResult.Failure(
+                                outCloseFailure.message
+                                    ?: appCtx.getString(R.string.error_unknown_native))
+                        }
+                    }
+                    settled
                 }
             } finally {
                 // Cancel first, then await the handler latch, and
