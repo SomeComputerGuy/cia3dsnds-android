@@ -1197,7 +1197,7 @@ class DecryptionService : Service() {
                         } catch (e: CancellationException) {
                             throw e
                         } catch (t: Throwable) {
-                            DecryptResult.Failure(t.message ?: "crash")
+                            DecryptResult.Failure(t.message ?: getString(R.string.error_unexpected))
                         }
                         // Lazy, like the staging probe inside it:
                         // the branches above (a pre-sniff low, a
