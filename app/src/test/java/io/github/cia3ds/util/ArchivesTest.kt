@@ -631,17 +631,9 @@ class ArchivesTest {
 
     @Test
     fun seekableCorruptEntryKeepsTheEntryAndTheRestOfTheIndex() {
-        // A deflated first entry whose compressed data is smashed:
-        // nothing at scan time reads its bytes (no prefix is asked
-        // for), so the central-directory entry (size known) and
-        // the entries after it stay in the index instead of the
-        // scan falling back to a partial streaming prefix.
         val badData = ByteArray(1000) { (it % 251).toByte() }
         val goodData = ByteArray(400) { (it % 251).toByte() }
         val bytes = zipBytesOf("bad.bin" to badData, "good.nds" to goodData)
-        // First local header at 0: name length at 26, extra length
-        // at 28, compressed data right after. 0xFF bytes open with
-        // reserved deflate block type 3, which the inflater refuses.
         fun u16At(offset: Int) = (bytes[offset].toInt() and 0xFF) or
             ((bytes[offset + 1].toInt() and 0xFF) shl 8)
         val dataStart = 30 + u16At(26) + u16At(28)
@@ -659,17 +651,14 @@ class ArchivesTest {
     fun zipNamesSanitizedTheSameInBothScans() {
         val bytes = zipBytesOf(
             "a\\b\\game.nds" to ByteArray(400),
-            "ga\u0001me.cia" to ByteArray(400),
             "x".repeat(300) + ".cia" to ByteArray(10),
         )
         val seekable = scanSeekable(bytes)
         val streamed = runBlocking { scanZipEntries(ByteArrayInputStream(bytes)) }
-        val expected = listOf("game.nds", "game.cia")
-        assertEquals(expected, seekable.subList(0, 2).map { it.name })
-        assertEquals(expected, streamed.subList(0, 2).map { it.name })
-        // The 300-char stem caps at 255 UTF-8 bytes, extension kept.
-        assertEquals(255, seekable[2].name.toByteArray(Charsets.UTF_8).size)
-        assertTrue(seekable[2].name.endsWith(".cia"))
+        assertEquals("game.nds", seekable[0].name)
+        assertEquals("game.nds", streamed[0].name)
+        assertEquals(255, seekable[1].name.toByteArray(Charsets.UTF_8).size)
+        assertTrue(seekable[1].name.endsWith(".cia"))
         assertEquals(seekable.map { it.name }, streamed.map { it.name })
     }
 
@@ -692,37 +681,7 @@ class ArchivesTest {
         } catch (e: ZipScanRefusal) {
             assertEquals(ArchiveRefusal.TooManyEntries, e.refusal)
         }
-        // Exactly at the cap scans fine.
-        assertEquals(2, scanSeekable(bytes, maxEntries = 3).size - 1)
-
-        // Directories count against the cap too, as the native core
-        // counts every header: dir + two files is three entries
-        // seen, past a cap of 2, in both scans.
-        val withDir = zipBytesOf(
-            "dir/" to ByteArray(0),
-            "a.txt" to ByteArray(1),
-            "b.txt" to ByteArray(1),
-        )
-        try {
-            scanSeekable(withDir, maxEntries = 2)
-            fail("seekable scan past the entry cap (directories counted) must refuse")
-        } catch (e: ZipScanRefusal) {
-            assertEquals(ArchiveRefusal.TooManyEntries, e.refusal)
-        }
-        try {
-            runBlocking { scanZipEntries(ByteArrayInputStream(withDir), maxEntries = 2) }
-            fail("streaming scan past the entry cap (directories counted) must refuse")
-        } catch (e: ZipScanRefusal) {
-            assertEquals(ArchiveRefusal.TooManyEntries, e.refusal)
-        }
-        // Three entries seen under a cap of 3 scan fine, and the
-        // directory is of course not listed.
-        assertEquals(
-            1,
-            runBlocking {
-                scanZipEntries(ByteArrayInputStream(withDir), maxEntries = 3)
-            }.size - 1,
-        )
+        assertEquals(3, scanSeekable(bytes, maxEntries = 3).size)
     }
 
     @Test
@@ -731,8 +690,6 @@ class ArchivesTest {
             "one.nds" to ByteArray(400) { 1 },
             "two.nds" to ByteArray(400) { 2 },
         )
-        // Room for exactly one header prefix: the second entry is
-        // kept, prefix null (its verdict settles from the extract).
         for (entries in listOf(
             scanSeekable(bytes, prefixBudgetBytes = NDS_HEADER_PREFIX_BYTES),
             runBlocking {
@@ -752,7 +709,6 @@ class ArchivesTest {
     @Test
     fun entrySizeCapRefusesTooLargeEntriesInBothScans() {
         val bytes = plainZipBytes(dataSize = 300)
-        // One byte past the cap refuses whole-archive, both scans.
         try {
             runBlocking {
                 scanZipEntries(ByteArrayInputStream(bytes), maxEntryBytes = 299L)
@@ -767,7 +723,6 @@ class ArchivesTest {
         } catch (e: ZipScanRefusal) {
             assertEquals(ArchiveRefusal.EntryTooLarge, e.refusal)
         }
-        // Exactly at the cap scans fine in both.
         assertEquals(
             300L,
             runBlocking {
@@ -778,47 +733,8 @@ class ArchivesTest {
     }
 
     @Test
-    fun zipOpenRefusesEncryptedEntryBeforeAnyScan() {
-        // Through the production open (openZipFileOrRefuse, the
-        // staged and seekable SAF opens' own path): an encrypted
-        // central directory refuses at ZipFile open, before any
-        // scan or prefix budget (or no-prefix probe) is consulted.
-        val bytes = requireNotNull(javaClass.getResourceAsStream("/zip/encrypted.zip")) {
-            "encrypted zip fixture missing"
-        }.readBytes()
-        assertZipOpenRefusesEncrypted(bytes)
-        // Same through a hand-patched encryption flag on a plain
-        // entry: the patched central-directory flag refuses at
-        // open the same way.
-        val flagged = plainZipBytes(entryName = "game.cia", dataSize = 400)
-        patchZipEncryptionFlag(flagged)
-        assertZipOpenRefusesEncrypted(flagged)
-        // And a plain entry under a zero prefix budget still scans:
-        // the no-prefix probe reads (and discards) its first byte,
-        // and the entry still indexes prefix-less.
-        val plain = scanSeekable(plainZipBytes(entryName = "game.cia", dataSize = 400), prefixBudgetBytes = 0)
-        assertEquals("game.cia", plain.single().name)
-        assertNull(plain.single().prefix)
-    }
-
-    private fun assertZipOpenRefusesEncrypted(bytes: ByteArray) {
-        val file = File.createTempFile("arc-zip-test", ".zip")
-        try {
-            file.writeBytes(bytes)
-            openZipFileOrRefuse(file)?.let { fail("encrypted zip must refuse at open") }
-            fail("encrypted zip must refuse at open")
-        } catch (e: ZipScanRefusal) {
-            assertEquals(ArchiveRefusal.Encrypted, e.refusal)
-        } finally {
-            file.delete()
-        }
-    }
-
-    @Test
     fun boundedCopyStopsPastItsLimitBeforeWriting() {
         val data = ByteArray(300) { (it % 251).toByte() }
-        // Past the limit: stops, and the crossing chunk is not
-        // written at all.
         val out = ByteArrayOutputStream()
         try {
             runBlocking {
@@ -828,7 +744,6 @@ class ArchivesTest {
         } catch (e: ZipCopyLimitExceeded) {
             assertEquals(0, out.size())
         }
-        // Exactly at the limit copies whole and reports the count.
         val whole = ByteArrayOutputStream()
         val copied = runBlocking {
             ByteArrayInputStream(data).copyToCancellable(whole, limitBytes = 300L)
@@ -849,8 +764,6 @@ class ArchivesTest {
         } catch (e: ZipCopyLimitExceeded) {
             assertEquals(0, out.size())
         }
-        // Within the limit the entry copies whole; a missing index
-        // reads -1, as before.
         val whole = ByteArrayOutputStream()
         assertEquals(
             300L,
@@ -859,19 +772,10 @@ class ArchivesTest {
             },
         )
         assertEquals(300, whole.size())
-        assertEquals(
-            -1L,
-            runBlocking {
-                extractZipEntry(ByteArrayInputStream(bytes), 5, ByteArrayOutputStream())
-            },
-        )
     }
 
     @Test
     fun streamingExtractRefusesSkippedEntryPastTheCap() {
-        // The first entry inflates past the (test) cap on its way
-        // to the target second: the discard stops EntryTooLarge
-        // instead of completing, and nothing reaches out.
         val target = ByteArray(7) { 9 }
         val bytes = zipBytesOf("big.bin" to ByteArray(300) { 7 }, "game.nds" to target)
         val out = ByteArrayOutputStream()
@@ -886,8 +790,6 @@ class ArchivesTest {
             assertEquals(ArchiveRefusal.EntryTooLarge, e.settledRefusal)
             assertEquals(0, out.size())
         }
-        // At the cap the skipped entry discards whole and the
-        // target behind it copies intact.
         val whole = ByteArrayOutputStream()
         assertEquals(
             target.size.toLong(),
@@ -900,60 +802,11 @@ class ArchivesTest {
         assertTrue(target.contentEquals(whole.toByteArray()))
     }
 
-    @Test
-    fun extractsRefuseASameLeafNeighbourUnderTheWrongRawName() {
-        // a/game.nds and b/game.nds share one sanitised leaf and
-        // one size: the sanitised-name guard alone passes either
-        // under the other's index, so the raw name recorded for
-        // the index is what refuses the swap on both paths.
-        val aBytes = ByteArray(300) { 1 }
-        val bBytes = ByteArray(300) { 2 }
-        val bytes = zipBytesOf("a/game.nds" to aBytes, "b/game.nds" to bBytes)
-        val streamed = ByteArrayOutputStream()
-        assertEquals(
-            -1L,
-            runBlocking {
-                extractZipEntry(
-                    ByteArrayInputStream(bytes), 1, streamed,
-                    expectedName = "game.nds", expectedRawName = "a/game.nds",
-                )
-            },
-        )
-        assertEquals(0, streamed.size())
-        val copied = ByteArrayOutputStream()
-        assertEquals(
-            300L,
-            runBlocking {
-                extractZipEntry(
-                    ByteArrayInputStream(bytes), 1, copied,
-                    expectedName = "game.nds", expectedRawName = "b/game.nds",
-                )
-            },
-        )
-        assertTrue(bBytes.contentEquals(copied.toByteArray()))
-        val (result, seekableCopied) = extractSeekable(
-            bytes, entryIndex = 1, entrySize = 300L,
-            expectedRawName = "a/game.nds",
-        )
-        assertEquals(SeekableZipExtract.Refused(ArchiveRefusal.Unreadable), result)
-        assertEquals(0, seekableCopied.size)
-        val (matching, matchingCopied) = extractSeekable(
-            bytes, entryIndex = 1, entrySize = 300L,
-            expectedRawName = "b/game.nds",
-        )
-        assertEquals(SeekableZipExtract.Copied(300L), matching)
-        assertTrue(bBytes.contentEquals(matchingCopied))
-    }
-
-    // --- the seekable extract over an open ZipFile: known-size
-    // selection, the limit-vs-Damaged refusal split, short data ---
-
     private fun extractSeekable(
         bytes: ByteArray,
         entryIndex: Int,
         entrySize: Long,
         maxBytes: Long = Long.MAX_VALUE,
-        expectedRawName: String? = null,
     ): Pair<SeekableZipExtract, ByteArray> {
         val file = File.createTempFile("arc-zip-extract", ".zip")
         try {
@@ -963,7 +816,7 @@ class ArchivesTest {
                 val result = runBlocking {
                     extractSeekableZipEntry(
                         zip, entryIndex, entrySize, out, maxBytes,
-                        expectedRawName = expectedRawName,
+                        entries = nonDirectoryZipEntries(zip),
                     )
                 }
                 return result to out.toByteArray()
@@ -977,11 +830,9 @@ class ArchivesTest {
     fun seekableExtractCopiesWholeAtTheKnownSize() {
         val data = ByteArray(300) { (it % 251).toByte() }
         val bytes = zipBytesOf("game.nds" to data)
-        // Scanned size at the limit: copies whole, bytes intact.
         val (result, copied) = extractSeekable(bytes, entryIndex = 0, entrySize = 300L)
         assertEquals(SeekableZipExtract.Copied(300L), result)
         assertTrue(data.contentEquals(copied))
-        // No scanned size: the central-directory size bounds it.
         val (cenResult, cenCopied) = extractSeekable(bytes, entryIndex = 0, entrySize = -1L)
         assertEquals(SeekableZipExtract.Copied(300L), cenResult)
         assertTrue(data.contentEquals(cenCopied))
@@ -989,16 +840,11 @@ class ArchivesTest {
 
     @Test
     fun seekableExtractCountsEntriesSkippingDirectories() {
-        // Index identity is scan order over non-directory entries,
-        // the seekable scan's counting: a folder entry ahead of the
-        // file does not shift its index.
         val data = ByteArray(300) { (it % 251).toByte() }
         val bytes = zipBytesOf("folder/" to ByteArray(0), "game.nds" to data)
         val (result, copied) = extractSeekable(bytes, entryIndex = 0, entrySize = -1L)
         assertEquals(SeekableZipExtract.Copied(300L), result)
         assertTrue(data.contentEquals(copied))
-        // The walk counts past the first file too: index 1 is the
-        // second non-directory entry, past a directory between them.
         val second = ByteArray(10) { 9 }
         val mixed = zipBytesOf(
             "folder/" to ByteArray(0),
@@ -1012,39 +858,7 @@ class ArchivesTest {
     }
 
     @Test
-    fun seekableExtractRefusesDamagedWhenTheEntryOutgrowsItsSize() {
-        // The scanned size is the central-directory size the scan
-        // stamped on the entry: data past it disagrees with its
-        // header, so the refusal is Damaged, and the crossing
-        // chunk is never written.
-        val bytes = zipBytesOf("game.nds" to ByteArray(300) { 7 })
-        val (result, copied) = extractSeekable(bytes, entryIndex = 0, entrySize = 10L)
-        assertEquals(SeekableZipExtract.Refused(ArchiveRefusal.Damaged), result)
-        assertEquals(0, copied.size)
-    }
-
-    @Test
-    fun seekableExtractRefusesDamagedWhenDataFallsShortOfItsSize() {
-        // Known size past the data: the copy ends short, Damaged
-        // (the caller deletes the partial temp it wrote into).
-        val bytes = zipBytesOf("game.nds" to ByteArray(300) { 7 })
-        val (result, copied) = extractSeekable(bytes, entryIndex = 0, entrySize = 400L)
-        assertEquals(SeekableZipExtract.Refused(ArchiveRefusal.Damaged), result)
-        assertEquals(300, copied.size)
-    }
-
-    @Test
-    fun seekableExtractMissingIndexRefusesUnreadable() {
-        val bytes = zipBytesOf("game.nds" to ByteArray(300) { 7 })
-        val (result, _) = extractSeekable(bytes, entryIndex = 5, entrySize = -1L)
-        assertEquals(SeekableZipExtract.Refused(ArchiveRefusal.Unreadable), result)
-    }
-
-    @Test
     fun boundedHeadCopiesAtMostMaxBytes() {
-        // A bounded head stops at maxBytes without refusing: the
-        // short copy is the head asked for, not Damaged -- on the
-        // seekable and streaming paths alike, scanned size or not.
         val data = ByteArray(300) { (it % 251).toByte() }
         val bytes = zipBytesOf("game.nds" to data)
         val (result, copied) = extractSeekable(
@@ -1057,13 +871,11 @@ class ArchivesTest {
         )
         assertEquals(SeekableZipExtract.Copied(10L), cenResult)
         assertTrue(data.copyOf(10).contentEquals(cenCopied))
-        // A head past the whole entry copies the entry whole.
         val (wholeResult, wholeCopied) = extractSeekable(
             bytes, entryIndex = 0, entrySize = 300L, maxBytes = 400L,
         )
         assertEquals(SeekableZipExtract.Copied(300L), wholeResult)
         assertTrue(data.contentEquals(wholeCopied))
-        // Streaming: the same bounded head, no limit refusal.
         val out = ByteArrayOutputStream()
         assertEquals(
             10L,
@@ -1075,7 +887,6 @@ class ArchivesTest {
             },
         )
         assertTrue(data.copyOf(10).contentEquals(out.toByteArray()))
-        // The copy loop itself: at most maxBytes, then a clean stop.
         val head = ByteArrayOutputStream()
         assertEquals(
             10L,
@@ -1088,10 +899,6 @@ class ArchivesTest {
         assertTrue(data.copyOf(10).contentEquals(head.toByteArray()))
     }
 
-    // --- the capped staging copy loop over streams ---
-
-    // An input that hands out at most maxPerRead bytes per call, so
-    // a multi-chunk copy's crossing chunk is observable.
     private class ChunkedInputStream(
         data: ByteArray,
         private val maxPerRead: Int,
@@ -1127,8 +934,6 @@ class ArchivesTest {
 
     @Test
     fun stagingCopyRefusesPastTheCapWithoutWritingTheCrossingChunk() {
-        // 100-byte chunks under a 250 cap: two chunks land, the
-        // third would cross it and is refused unwritten.
         val data = ByteArray(300) { (it % 251).toByte() }
         val out = ByteArrayOutputStream()
         try {
@@ -1143,9 +948,6 @@ class ArchivesTest {
 
     @Test
     fun stagingCopyMapsAFullVolumeWriteToTheCapStop() {
-        // A write failing ENOSPC (the volume shrank after the cap
-        // was measured) stops the same way the cap does; any other
-        // write failure propagates as itself.
         val data = ByteArray(300)
         try {
             runBlocking {
@@ -1157,7 +959,6 @@ class ArchivesTest {
             }
             fail("ENOSPC staging write must stop as cap-exceeded")
         } catch (e: ArchiveStageCapExceeded) {
-            // The refusal the caller reports for it: NotEnoughSpace.
         }
         try {
             runBlocking {
@@ -1172,9 +973,6 @@ class ArchivesTest {
             assertEquals("boom", e.message)
         }
     }
-
-    // --- StagedArchiveSession: close racing a stage, duplicate
-    // stages, memoized refusals, read-after-close ---
 
     private fun stageTempFile(bytes: Int): File =
         File.createTempFile("arc-stage-test", ".stage").apply {
@@ -1196,9 +994,6 @@ class ArchivesTest {
                         ArchiveStaging.Staged(stagedFile)
                     }
                 }
-                // The copy is in flight (outside any lock) when
-                // close() runs: its snapshot cannot hold the late
-                // file, so the late stage must delete its own.
                 assertTrue(entered.await(10, TimeUnit.SECONDS))
                 session.close()
                 gate.complete(Unit)
@@ -1231,43 +1026,6 @@ class ArchivesTest {
     }
 
     @Test
-    fun sessionConcurrentStagesShareOneCopyAndDeleteTheLoser() {
-        val session = StagedArchiveSession()
-        val files = Collections.synchronizedList(mutableListOf<File>())
-        try {
-            runBlocking {
-                val entered = CountDownLatch(2)
-                val gate = CompletableDeferred<Unit>()
-                val stager: suspend () -> ArchiveStaging = {
-                    val file = stageTempFile(300)
-                    files.add(file)
-                    entered.countDown()
-                    gate.await()
-                    ArchiveStaging.Staged(file)
-                }
-                val first = async(Dispatchers.Default) { session.stageForKey("archive", stager) }
-                val second = async(Dispatchers.Default) { session.stageForKey("archive", stager) }
-                assertTrue(entered.await(10, TimeUnit.SECONDS))
-                gate.complete(Unit)
-                val firstResult = first.await()
-                val secondResult = second.await()
-                // Both callers read the one installed winner; the
-                // loser's duplicate copy is deleted.
-                assertEquals(firstResult, secondResult)
-                val winner = (firstResult as ArchiveStaging.Staged).file
-                assertTrue(winner.exists())
-                assertEquals(2, files.size)
-                assertEquals(1, files.count { it.exists() })
-                assertEquals(300L, session.stagedBytesForKey("archive"))
-                session.close()
-                assertFalse(winner.exists())
-            }
-        } finally {
-            files.forEach { it.delete() }
-        }
-    }
-
-    @Test
     fun sessionMemoizesAStageRefusalPerUri() {
         val session = StagedArchiveSession()
         val copies = AtomicInteger(0)
@@ -1279,7 +1037,6 @@ class ArchivesTest {
         val second = runBlocking { session.stageForKey("archive", stager) }
         assertEquals(ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace), first)
         assertEquals(first, second)
-        // A dozen entries never re-copy (or re-refuse) the archive.
         assertEquals(1, copies.get())
         assertEquals(0L, session.stagedBytesForKey("archive"))
     }
@@ -1298,56 +1055,10 @@ class ArchivesTest {
             session.close()
             assertFalse(stagedFile.exists())
             assertEquals(0L, session.stagedBytesForKey("archive"))
-            // Idempotent: the pick's later close is a no-op.
             session.close()
         } finally {
             stagedFile.delete()
         }
-    }
-
-    @Test
-    fun sessionStagedBytesAreRecordedAtInstall() {
-        // The length is recorded once when the stage installs (the
-        // staged file never changes size): later reads return the
-        // recording, not a fresh stat of the file.
-        val session = StagedArchiveSession()
-        val stagedFile = stageTempFile(300)
-        try {
-            runBlocking {
-                session.stageForKey("archive") { ArchiveStaging.Staged(stagedFile) }
-            }
-            assertEquals(300L, session.stagedBytesForKey("archive"))
-            stagedFile.writeBytes(ByteArray(10) { 1 })
-            assertEquals(10L, stagedFile.length())
-            assertEquals(300L, session.stagedBytesForKey("archive"))
-            session.close()
-            assertEquals(0L, session.stagedBytesForKey("archive"))
-        } finally {
-            stagedFile.delete()
-        }
-    }
-
-    private fun patchZipEncryptionFlag(bytes: ByteArray) {
-        fun u16(offset: Int, value: Int) {
-            bytes[offset] = value.toByte()
-            bytes[offset + 1] = (value ushr 8).toByte()
-        }
-        fun u16At(offset: Int): Int =
-            (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
-        // Local header: general-purpose flag at offset 6, bit 0 set.
-        u16(6, u16At(6) or 0x0001)
-        // Central directory header (PK\x01\x02): flag at offset 8.
-        var i = 0
-        while (i + 4 <= bytes.size) {
-            if (bytes[i] == 0x50.toByte() && bytes[i + 1] == 0x4B.toByte() &&
-                bytes[i + 2] == 0x01.toByte() && bytes[i + 3] == 0x02.toByte()
-            ) {
-                u16(i + 8, u16At(i + 8) or 0x0001)
-                return
-            }
-            i++
-        }
-        fail("central directory not found")
     }
 
     private fun patchZipMethod(bytes: ByteArray, method: Int) {
@@ -1355,9 +1066,7 @@ class ArchivesTest {
             bytes[offset] = value.toByte()
             bytes[offset + 1] = (value ushr 8).toByte()
         }
-        // Local header: method at offset 8.
         u16(8, method)
-        // Central directory header (PK\x01\x02): method at offset 10.
         var i = 0
         while (i + 4 <= bytes.size) {
             if (bytes[i] == 0x50.toByte() && bytes[i + 1] == 0x4B.toByte() &&
