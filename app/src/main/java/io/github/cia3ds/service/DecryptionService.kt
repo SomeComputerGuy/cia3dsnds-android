@@ -1043,6 +1043,7 @@ class DecryptionService : Service() {
             if (packJob === job) {
                 val backstopSessions = request.parts
                     .mapNotNull { (it.source as? BatchSource.ArchiveEntry)?.session }
+                    .plus(request.wiiuParts.mapNotNull { it.archiveSession })
                     .distinct()
                 if (_packState.value is PackState.Running) {
                     cleanupScope.launch {
@@ -1112,6 +1113,7 @@ class DecryptionService : Service() {
         fun appendJobLog(line: String) = appendJobLogToken(logToken, line)
         val jobSessions = request.parts
             .mapNotNull { (it.source as? BatchSource.ArchiveEntry)?.session }
+            .plus(request.wiiuParts.mapNotNull { it.archiveSession })
             .distinct()
         val engine = try {
             Cia3ds.get(this@DecryptionService)
@@ -1382,6 +1384,9 @@ class DecryptionService : Service() {
                 val heldPfds = mutableListOf<android.os.ParcelFileDescriptor>()
                 val stagedDirs = mutableListOf<File>()
                 val stageSessions = mutableListOf<StagedArchiveSession>()
+                stageSessions.addAll(
+                    request.wiiuParts.mapNotNull { it.archiveSession }.distinct(),
+                )
                 fun readStagedSmall(dir: File, lowerName: String): ByteArray? =
                     try {
                         val f = dir.listFiles()?.firstOrNull {
@@ -1404,7 +1409,7 @@ class DecryptionService : Service() {
                         DocumentFile.fromSingleUri(this@DecryptionService, archiveUri)?.name
                     } ?: part.displayName
                     val session = part.archiveSession ?: StagedArchiveSession()
-                    stageSessions += session
+                    if (session !in stageSessions) stageSessions += session
                     val entries = when (
                         val scan = scanArchive(
                             this@DecryptionService, archiveUri, archiveName, session,
