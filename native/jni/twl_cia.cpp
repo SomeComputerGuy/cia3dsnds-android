@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
-#include <unistd.h>
 
 #include <mbedtls/sha256.h>
 
