@@ -376,11 +376,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             (inputMode == InputMode.MultiPick && multiPickScanFailed &&
                 !multiPickScanning)
 
-    // and no scan or sniff for the showing input still running
-    // -- a multi-pick scan, an archive scan, or a single file's
-    // preview load. Every control in that row derives its
-    // enable from this one predicate, so clearing or appending
-    // can never race the work still settling the input.
     val inputControlsEnabled: Boolean
         get() = !inputLocked && !multiPickScanning && !archiveScanning &&
             !(inputMode == InputMode.SingleFile && previewLoading)
