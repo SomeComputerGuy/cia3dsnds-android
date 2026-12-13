@@ -10,7 +10,10 @@ import android.os.Parcel
 // in a request object, never called into) allocate an instance
 // of this class without running its constructor. Living in
 // android.net is what lets it extend Uri at all (Uri's
-// constructor is package-private). Test sources only.
+// constructor is package-private). Equality is identity: the
+// stub's Uri.equals throws "not mocked", and snapshot-state
+// writes (which compare old and new values) meet it on any
+// token a test stores in state. Test sources only.
 class FakeUri : Uri() {
     override fun buildUpon(): Uri.Builder = throw UnsupportedOperationException()
     override fun getAuthority(): String? = null
@@ -33,6 +36,8 @@ class FakeUri : Uri() {
     override fun isHierarchical(): Boolean = false
     override fun isRelative(): Boolean = false
     override fun toString(): String = "fake:///"
+    override fun equals(other: Any?): Boolean = this === other
+    override fun hashCode(): Int = System.identityHashCode(this)
     override fun describeContents(): Int = 0
     override fun writeToParcel(dest: Parcel, flags: Int) = Unit
 }

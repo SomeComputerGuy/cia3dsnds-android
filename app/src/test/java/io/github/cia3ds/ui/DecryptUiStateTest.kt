@@ -3,12 +3,22 @@
 package io.github.cia3ds.ui
 
 import android.app.Application
+import android.net.FakeUri
+import androidx.compose.runtime.mutableStateOf
+import io.github.cia3ds.jni.DecryptResult
+import io.github.cia3ds.jni.NdsVerdict
+import io.github.cia3ds.service.BatchResult
+import io.github.cia3ds.service.MultiPickEntryInfo
 import io.github.cia3ds.util.ArchiveStaging
 import io.github.cia3ds.util.StagedArchiveSession
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
@@ -84,5 +94,164 @@ class DecryptUiStateTest {
             names.take(20).joinToString(", ") + " +5 more",
             archiveSkippedNamesText(names) { "+$it more" },
         )
+    }
+
+    // --- clear all files: the trash button beside Add files
+    // returns the Decrypt tab to its initial state through the
+    // same reset a replaced pick runs, keeping the visible log
+    // exactly as it was, and stays disabled while a job is in
+    // flight, under the bottom row's one enable rule
+    // (inputControlsEnabled) ---
+
+    @Test
+    fun clearAllFilesReturnsToInitialStateKeepingTheLog() {
+        val state = DecryptUiState(Application())
+        state.inputMode = InputMode.SingleFile
+        state.singleFileUri = FakeUri()
+        state.singleFileName = "game.cia"
+        state.singleFileSize = 123L
+        state.lastResult = DecryptResult.Success
+        state.percent = 42
+        state.singleFileError = "boom"
+        state.showThreeDsFormatHelp = true
+        state.showClearFilesDialog = true
+        state.logLines.addAll(listOf("header", "line one", "line two"))
+        state.mirroredLogSize = 2
+        assertTrue(state.canClearFiles)
+
+        state.clearAllFiles()
+
+        assertEquals(InputMode.None, state.inputMode)
+        assertNull(state.singleFileUri)
+        assertNull(state.singleFileName)
+        assertEquals(-1L, state.singleFileSize)
+        assertNull(state.lastResult)
+        assertEquals(0, state.percent)
+        assertNull(state.singleFileError)
+        assertFalse(state.showThreeDsFormatHelp)
+        assertFalse(state.showClearFilesDialog)
+        assertEquals(NdsVerdict.Unknown, state.ndsVerdict)
+        assertFalse(state.hasFilesAdded)
+        assertFalse(state.canClearFiles)
+        // The log is exactly as it was.
+        assertEquals(listOf("header", "line one", "line two"), state.logLines.toList())
+        assertEquals(2, state.mirroredLogSize)
+    }
+
+    @Test
+    fun clearAllFilesKeepsTheBatchLogAsTheVisibleLog() {
+        val state = DecryptUiState(Application())
+        state.inputMode = InputMode.MultiPick
+        state.multiPickEntries = listOf(
+            MultiPickEntryInfo(FakeUri(), "a.cia", 1L),
+            MultiPickEntryInfo(FakeUri(), "b.nds", 2L),
+        )
+        state.batchJob = true
+        state.finishedBatchResults = listOf(
+            BatchResult("a.cia", DecryptResult.Success),
+        )
+        state.logLines.add("header")
+        state.batchLogLines.addAll(listOf("header", "== 1/2 a.cia ==", "ok"))
+
+        state.clearAllFiles()
+
+        assertEquals(InputMode.None, state.inputMode)
+        assertTrue(state.multiPickEntries.isEmpty())
+        assertFalse(state.batchJob)
+        assertNull(state.finishedBatchResults)
+        assertTrue(state.batchLogLines.isEmpty())
+        // What the panel showed before the clear (the batch log)
+        // is what it shows after: the same lines, under the same
+        // header.
+        assertEquals(
+            listOf("header", "== 1/2 a.cia ==", "ok"),
+            state.logLines.toList(),
+        )
+        assertEquals(2, state.mirroredLogSize)
+    }
+
+    @Test
+    fun clearAllFilesIsDisabledWhileAJobIsInFlight() {
+        val state = DecryptUiState(Application())
+        // Nothing added: disabled, and clearing changes nothing.
+        assertFalse(state.canClearFiles)
+        state.singleFileUri = FakeUri()
+        state.inputMode = InputMode.SingleFile
+        assertTrue(state.canClearFiles)
+
+        state.jobRunning = true
+        assertFalse(state.canClearFiles)
+        state.clearAllFiles()
+        assertNotNull(state.singleFileUri)
+
+        state.jobRunning = false
+        state.preparingBatch = true
+        assertFalse(state.canClearFiles)
+        state.preparingBatch = false
+        state.isRunning = true
+        assertFalse(state.canClearFiles)
+        state.isRunning = false
+        assertTrue(state.canClearFiles)
+    }
+
+    @Test
+    fun clearControlsAreDisabledWhileAScanOrSniffRuns() {
+        // The trash icon uses the Add files button's enable rule
+        // exactly (inputControlsEnabled in the state, plus the
+        // composition's Bundle pre-start lock): a scan or sniff
+        // still settling the showing input disables it too, and
+        // clearing is then a no-op.
+        val single = DecryptUiState(Application())
+        single.inputMode = InputMode.SingleFile
+        single.singleFileUri = FakeUri()
+        assertTrue(single.inputControlsEnabled)
+        assertTrue(single.canClearFiles)
+
+        single.previewLoading = true
+        assertFalse(single.inputControlsEnabled)
+        assertFalse(single.canClearFiles)
+        single.clearAllFiles()
+        assertNotNull(single.singleFileUri)
+
+        single.previewLoading = false
+        assertTrue(single.inputControlsEnabled)
+        assertTrue(single.canClearFiles)
+
+        val multi = DecryptUiState(Application())
+        multi.inputMode = InputMode.MultiPick
+        multi.multiPickEntries = listOf(MultiPickEntryInfo(FakeUri(), "a.cia", 1L))
+        assertTrue(multi.canClearFiles)
+
+        multi.multiPickScanning = true
+        assertFalse(multi.inputControlsEnabled)
+        assertFalse(multi.canClearFiles)
+        multi.clearAllFiles()
+        assertEquals(1, multi.multiPickEntries.size)
+
+        multi.multiPickScanning = false
+        assertTrue(multi.canClearFiles)
+    }
+
+    @Test
+    fun pendingDeliveryForAClearedFileIsDropped() {
+        val cleared = FakeUri()
+        val other = FakeUri()
+        var released = false
+        val slot = mutableStateOf<IncomingFile?>(
+            IncomingFile(cleared, releaseGrant = { released = true }),
+        )
+        dropPendingDeliveriesForUris(slot, setOf(cleared))
+        assertNull(slot.value)
+        assertTrue(released)
+
+        // A pending delivery for a file that was not cleared
+        // stays in the slot, its grant share untouched.
+        var otherReleased = false
+        val otherSlot = mutableStateOf<IncomingFile?>(
+            IncomingFile(other, releaseGrant = { otherReleased = true }),
+        )
+        dropPendingDeliveriesForUris(otherSlot, setOf(cleared))
+        assertSame(other, otherSlot.value?.uri)
+        assertFalse(otherReleased)
     }
 }
