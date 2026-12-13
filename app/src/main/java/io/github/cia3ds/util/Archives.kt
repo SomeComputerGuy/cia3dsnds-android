@@ -226,6 +226,13 @@ class ArchiveEntryInfo(
     val settleTried: Boolean = false,
     val settleRefused: ArchiveExtract.Refused? = null,
     val headTried: Boolean = false,
+    // The zip entry's own unsanitised name, where the reader has
+    // one: the extract identity guard compares the entry it picks
+    // against this (recorded into the session at scan time, see
+    // StagedArchiveSession.recordZipEntryRawNames), so a same-leaf
+    // entry under another directory cannot pass under the scanned
+    // name when the extract's order and the scan's disagree.
+    val rawName: String? = null,
 )
 
 // Why a whole archive was refused, one plain user message each (see
@@ -1296,6 +1303,7 @@ suspend fun scanSettledArchive(
                     settleTried = true,
                     settleRefused = settled.refused,
                     headTried = entry.headTried,
+                    rawName = entry.rawName,
                 )
             }
             ArchiveScan.Entries(
@@ -1506,6 +1514,25 @@ class StagedArchiveSession {
         }
         return installed
     }
+
+    // The raw (unsanitised) zip entry names this pick's scans
+    // recorded per uri, in scan order (list position is the entry
+    // index both zip scans assign): the extract identity guard
+    // (extractZipEntryToTemp) compares the entry it is about to
+    // copy against the name its scan indexed at that index, so a
+    // fresh seekable extract in directory order under a scan that
+    // indexed local-header order refuses instead of copying a
+    // same-leaf entry's bytes under the scanned one's name. A uri
+    // never scanned through this session records nothing and its
+    // extracts keep the sanitised-name guard alone.
+    private val zipRawEntryNamesByUri = ConcurrentHashMap<String, List<String?>>()
+
+    internal fun recordZipEntryRawNames(uri: Uri, entries: List<ArchiveEntryInfo>) {
+        zipRawEntryNamesByUri[uri.toString()] = entries.map { it.rawName }
+    }
+
+    internal fun zipEntryRawName(uri: Uri, entryIndex: Int): String? =
+        zipRawEntryNamesByUri[uri.toString()]?.getOrNull(entryIndex)
 
     // Drops (and closes) this uri's held seekable zip: the scan
     // that opened it fell back to the streaming order, so extracts
