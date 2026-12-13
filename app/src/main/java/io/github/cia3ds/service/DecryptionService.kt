@@ -63,7 +63,6 @@ import io.github.cia3ds.util.takeUtf8Bytes
 import io.github.cia3ds.util.wiiuChargedDestBytes
 import io.github.cia3ds.util.WiiuFolderKind
 import io.github.cia3ds.util.ArchiveScan
-import io.github.cia3ds.util.buildWiiuFolderTitle
 import io.github.cia3ds.util.buildWiiuFolderTitlePrep
 import io.github.cia3ds.util.WiiuFolderPrep
 import io.github.cia3ds.util.wiiuSpaceDestBytes
@@ -1534,7 +1533,7 @@ class DecryptionService : Service() {
                                 }
                                 if (pfd == null) {
                                     buildFailure = DecryptResult.Failure(
-                                        "Cannot open input",
+                                        getString(R.string.pack_error_open_input),
                                     )
                                     null
                                 } else {
@@ -1549,22 +1548,30 @@ class DecryptionService : Service() {
                             WiiuPackSourceKind.Folder -> {
                                 val treeUri = part.treeUri
                                 val folderKind = part.folderKind
-                                val title = if (treeUri == null || folderKind == null) {
+                                val prep = if (treeUri == null || folderKind == null) {
                                     null
                                 } else {
                                     withContext(Dispatchers.IO) {
-                                        buildWiiuFolderTitle(
+                                        buildWiiuFolderTitlePrep(
                                             this@DecryptionService, treeUri, folderKind,
                                         )
                                     }
                                 }
-                                if (title == null) {
-                                    buildFailure = DecryptResult.Failure(
-                                        getString(R.string.wiiu_folder_not_title),
-                                    )
-                                    null
-                                } else {
-                                    WiiuBundleSource.folder(title)
+                                when (prep) {
+                                    is WiiuFolderPrep.Title ->
+                                        WiiuBundleSource.folder(prep.title)
+                                    WiiuFolderPrep.Failed -> {
+                                        buildFailure = DecryptResult.Failure(
+                                            getString(R.string.wiiu_folder_probe_failed),
+                                        )
+                                        null
+                                    }
+                                    else -> {
+                                        buildFailure = DecryptResult.Failure(
+                                            getString(R.string.wiiu_folder_not_title),
+                                        )
+                                        null
+                                    }
                                 }
                             }
                             WiiuPackSourceKind.ArchivedFolder -> {

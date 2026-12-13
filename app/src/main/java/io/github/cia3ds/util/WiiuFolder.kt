@@ -220,9 +220,6 @@ fun buildWiiuFolderTitlePrep(
     return buildWiiuFolderTitleFromListing(appCtx, treeUri, kind, root)
 }
 
-fun buildWiiuFolderTitle(ctx: Context, treeUri: Uri, kind: WiiuFolderKind): WiiuFolderTitle? =
-    (buildWiiuFolderTitlePrep(ctx, treeUri, kind) as? WiiuFolderPrep.Title)?.title
-
 internal const val WIIU_INSTALLED_META_CAP = 256 * 1024
 internal const val WIIU_INSTALLED_ICON_CAP = 4 * 1024 * 1024
 
