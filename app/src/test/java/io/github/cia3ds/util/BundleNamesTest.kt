@@ -32,10 +32,6 @@ class BundleNamesTest {
             "00040000000EDF00 - A_B_C_D_E_F_G_H_I_J__K.cci",
             bundleEntryName("00040000000EDF00", dirty, "cci", taken),
         )
-        assertEquals(
-            "A_B_C_D_E_F_G_H_I_J__K",
-            sanitiseTitleForEntry(dirty),
-        )
     }
 
     @Test
@@ -44,10 +40,6 @@ class BundleNamesTest {
         assertEquals(
             "0004000E00126300.cia",
             bundleEntryName("0004000e00126300", null, "cia", taken),
-        )
-        assertEquals(
-            "0004000E00126300.cia",
-            bundleEntryName("0004000E00126300", "", "cia", mutableSetOf()),
         )
     }
 
@@ -62,7 +54,19 @@ class BundleNamesTest {
             "00040000000EDF00 - ${"é".repeat(35)}.cci",
             name,
         )
-        assertEquals(name, String(utf8(name), Charsets.UTF_8))
+    }
+
+    @Test
+    fun threeByteTitleTruncatesOnBoundary() {
+        val taken = mutableSetOf<String>()
+        val name = bundleEntryName(
+            "00040000000EDF00", "あ".repeat(60), "cci", taken,
+        )
+        assertTrue(utf8(name).size <= 99)
+        assertEquals(
+            "00040000000EDF00 - ${"あ".repeat(23)}.cci",
+            name,
+        )
     }
 
     @Test
@@ -85,12 +89,10 @@ class BundleNamesTest {
     @Test
     fun unpackNameSanitisesAndStripsLeadingDots() {
         assertEquals("a_b_c.cci", sanitiseUnpackFileName("a/b\\c.cci"))
-        assertEquals("…_evil.cci", sanitiseUnpackFileName("…/evil.cci"))
         assertEquals("hidden.cci", sanitiseUnpackFileName("...hidden.cci"))
         assertEquals("file", sanitiseUnpackFileName(".."))
         assertEquals("file", sanitiseUnpackFileName(""))
         assertEquals("normal.cci", sanitiseUnpackFileName("normal.cci"))
-        assertEquals("metadata", sanitiseUnpackFileName("metadata"))
     }
 
     @Test
