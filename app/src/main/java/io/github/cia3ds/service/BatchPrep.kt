@@ -867,19 +867,11 @@ suspend fun buildBatchItemsForArchive(
                 } else {
                     createdHere?.let { created ->
                         val createdModifiedMs = groupedFolderLastModified(created)
-                        val createdName = groupedFolderName(created)
                         synchronized(groupedFolderLock) {
                             claimGroupedFolderLocked(
                                 ctx, created.uri, createdHere = true,
                                 seq = groupedIntentSeq,
                                 folderModifiedMs = createdModifiedMs,
-                                intentKey = if (groupedFolderAdoptableByIntent(
-                                        createdName, archiveBaseName,
-                                    )) {
-                                    intentKey
-                                } else {
-                                    null
-                                },
                             )
                         }
                         deleteCreatedGroupedFolder(ctx, created, groupedIntentSeq)
@@ -965,18 +957,10 @@ suspend fun buildBatchItemsForArchive(
         }
         createdDir?.takeIf { it !== appCreatedDir }?.let { dir ->
             val createdModifiedMs = groupedFolderLastModified(dir)
-            val dirName = groupedFolderName(dir)
             synchronized(groupedFolderLock) {
                 claimGroupedFolderLocked(
                     ctx, dir.uri, createdHere = true, seq = groupedIntentSeq,
                     folderModifiedMs = createdModifiedMs,
-                    intentKey = if (groupedFolderAdoptableByIntent(
-                            dirName, archiveBaseName,
-                        )) {
-                        groupedIntentKey
-                    } else {
-                        null
-                    },
                 )
             }
             deleteCreatedGroupedFolder(ctx, dir, groupedIntentSeq)
