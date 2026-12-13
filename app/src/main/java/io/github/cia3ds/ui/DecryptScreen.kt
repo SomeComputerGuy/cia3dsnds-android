@@ -2207,17 +2207,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun startBatch(
-        service: DecryptionService?,
         template: String,
         treeUri: Uri,
         capturedFormatOverride: OutputFormat? = null,
         capturedNdsFormatOverride: NdsOutputFormat? = null,
         ignoreLowSpace: Boolean = false,
     ) {
-        // One batch entry point for both batch inputs: an archive (its
-        // entries) and a multi-pick (its direct files). Each prep
-        // settles unsettled verdicts and names its outputs the same
-        // way; only the item source differs.
         val archiveName = pickedArchiveName
             ?: appContext.getString(R.string.fallback_archive_name)
         val archiveSnapshot = if (inputMode == InputMode.Archive) {
@@ -2227,13 +2222,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             null
         }
         val multiSnapshot = if (inputMode == InputMode.MultiPick) {
-            // Hand prep the profile each tile preview already
-            // settled, where one fetched: prep decides its no-op
-            // from it instead of sniffing the same uri again, and
-            // the settled attempt rides on to the BatchItem so the
-            // service does not sniff it a third time either. An
-            // entry whose preview never fetched (or settled null)
-            // stays NotTried and prep sniffs it, as before.
             multiPickEntries.map { entry ->
                 val preview = multiPickPreviews[entry.uri]
                 if (preview != null) {
@@ -2248,60 +2236,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             null
         }
         if (archiveSnapshot == null && multiSnapshot == null) return
-        // The tap-time snapshot when the caller carries one (the
-        // space preflight's pending events); the live chips for a
-        // direct tree-pick start, where tap and entry coincide.
         val capturedFormat = capturedFormatOverride ?: format
         val capturedNdsFormat = capturedNdsFormatOverride ?: ndsFormat
         val capturedGrouped = archiveGrouped
-        // The pick's staged session, captured for prep's settle
-        // retry (prep does not close a caller session; dispatch
-        // hands it to the service job on the items and drops
-        // this reference when the job starts, so a re-run of
-        // this pick captures a fresh session here instead of
-        // the closed one the last job took). A multi-pick
-        // carries no archive session, so none is created for it.
         val capturedSession = if (archiveSnapshot != null) {
             archiveSessionOrCreate()
         } else {
             archiveSession
         }
-        // Check the service before preparation: prep creates
-        // output files, so it must not run when there is no service
-        // to hand the work to. The start button is disabled until
-        // bound (canStart); this also covers the low-space Continue
-        // path, which can land here after a disconnect. The check
-        // is synchronous at entry; the service handed the prepared
-        // items at dispatch is the composable's then-current one
-        // (dispatchPreparedBatch, via the PendingStart event):
-        // prep can run for minutes, across which a tap-time
-        // service may be destroyed.
-        if (service == null) {
-            val err = "ERR: decrypt service unavailable"
-            Log.e(TAG, err)
-            appendLogLine(
-                "ERR: " + appContext.getString(
-                    R.string.error_could_not_start,
-                    appContext.getString(R.string.error_service_unavailable),
-                ),
-                scrollToEnd = true,
-            )
-            return
-        }
         if (preparingBatch) return
         val prepareGeneration = inputGeneration
         preparingBatch = true
         runningJob = viewModelScope.launch {
-            // Entries prep's retry settles from Unknown, collected
-            // on the prep thread and applied to the tiles below
-            // once prep returns (their placeholder tiles rebuild
-            // from the verdict prep's sniff carried).
             val prepSettled = mutableListOf<Pair<ArchiveEntryInfo, NdsVerdict>>()
-            // Prep's items, hoisted so the catches below can take
-            // back whatever prep created when this coroutine is
-            // cancelled or fails after prep returns (the tile
-            // rebuild is an IO round of its own) instead of
-            // stranding the created outputs unpublished.
             var items: List<BatchItem> = emptyList()
             try {
                 items = withContext(Dispatchers.IO) {
@@ -2318,11 +2265,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             archiveGrouped = capturedGrouped,
                             template = template,
                             session = requireNotNull(capturedSession),
-                            // The scan-time staged-copy charge this
-                            // pick recorded: on a re-run the captured
-                            // session is fresh (the last job took the
-                            // scan's), so prep stamps this snapshot
-                            // beside the session's own record.
                             stagedArchiveBytes = archiveStagedBytes,
                             onEntrySettled = { entry, verdict ->
                                 prepSettled.add(entry to verdict)
@@ -2331,7 +2273,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     } else {
                         buildBatchItemsForDirect(
                             ctx = appContext,
-                            entries = multiSnapshot ?: emptyList(),
+                            entries = multiSnapshot!!,
                             outDir = outDir,
                             format = capturedFormat,
                             ndsFormat = capturedNdsFormat,
@@ -2339,22 +2281,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 } ?: emptyList()
-                // Prep created the (empty) outputs; if it returns into
-                // an already-cancelled job, or the input has since
-                // changed, nothing will dispatch these items, so take
-                // the files back instead of leaving them in the folder.
-                // A cancellation throws into the outer catch below,
-                // which takes them back the same way.
                 currentCoroutineContext().ensureActive()
-                if (inputGeneration != prepareGeneration) {
-                    withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
-                    return@launch
-                }
-                // Refresh the tiles prep's retry settled: rebuild
-                // each from its settled verdict (a full-sniff NDS
-                // verdict carries the banner info the placeholder
-                // tile lacked), keeping the prefix only while the
-                // verdict stays Unknown, as at pick settle.
                 if (prepSettled.isNotEmpty()) {
                     val rebuilt = withContext(Dispatchers.IO) {
                         prepSettled.map { (entry, verdict) ->
@@ -2378,27 +2305,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         } ?: current
                     }
                 }
-                // The rebuild above is another IO round prep's
-                // outputs sat through unpublished: re-check before
-                // publishing, exactly as after prep itself. A
-                // cancellation thrown here (or during the rebuild)
-                // lands in the outer catch below, which takes the
-                // prepared outputs back.
                 currentCoroutineContext().ensureActive()
-                if (inputGeneration != prepareGeneration) {
-                    withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
-                    return@launch
-                }
-                // Entries prep could not prepare ride along as
-                // prep-failure items: the service records each
-                // failed, named in its log section and counted
-                // in the summary, like any other failed item.
                 if (items.isEmpty()) {
                     val err = "ERR: no files could be prepared for batch output"
                     Log.e(TAG, err)
-                    // The batch log panel shows the service log, which
-                    // has not started yet; this log line is the
-                    // visible channel for a preparation failure.
                     appendLogLine(
                         "ERR: " + appContext.getString(
                             R.string.error_could_not_start,
@@ -2408,22 +2318,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     )
                     return@launch
                 }
-                // Hand the prepared items back as an event instead
-                // of dispatching them here: this coroutine resumes
-                // after prep's async gap, where the tap-time bound
-                // service may already be destroyed (the screen left
-                // composition and unbound it). The composable
-                // consumes the event with its current service
-                // (dispatchPreparedBatch).
                 pendingStart = PendingStart.PreparedBatch(
                     items, capturedFormat, capturedNdsFormat, ignoreLowSpace,
                 )
             } catch (t: CancellationException) {
-                // Prep's outputs were created but never published (a
-                // cancel landing in prep's return or the tile
-                // rebuild above): take this run's own files back
-                // under NonCancellable, or the grouped folder prep
-                // created is stranded in the user's output folder.
                 if (items.isNotEmpty()) {
                     withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
                 }
@@ -2432,9 +2330,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 }
                 throw t
             } catch (t: Throwable) {
-                // The same take-back for a failure after prep
-                // returned (the tile rebuild): nothing will
-                // dispatch these items once this catch has run.
                 if (items.isNotEmpty()) {
                     withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
                 }
@@ -2458,15 +2353,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Dispatch prep's items to the service. Called synchronously
-    // by the composable when it consumes the PreparedBatch event,
-    // so the service it hands the items to is the then-current
-    // bound one -- never a tap-time instance captured across
-    // prep's async gap. A refusal (the foreground service cannot
-    // start, or the service declines the batch)
-    // leaves the prep-created outputs owned by nobody: take them
-    // back and show the error, and do not adopt the job (batchJob
-    // stays with whoever launched or adopted the held state).
     fun dispatchPreparedBatch(
         service: DecryptionService,
         items: List<BatchItem>,
@@ -2490,31 +2376,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             ignoreLowSpace = ignoreLowSpace,
         )) {
             BatchStart.Started -> {
-                // As at the single dispatch: the job took the
-                // pick's staged session on its items and owns it
-                // from here (closing it at job end), so drop this
-                // pick's reference to it -- the next run of this
-                // pick must create a fresh session, not reuse
-                // the closed one. A multi-pick's items carry no
-                // session, and dropping null is a no-op.
                 dropArchiveSession(
-                    items.firstNotNullOfOrNull { dispatched ->
-                        (dispatched.source as? BatchSource.ArchiveEntry)?.session
-                    },
+                    (items.firstOrNull()?.source as? BatchSource.ArchiveEntry)?.session,
                 )
                 requestedFormat = format
                 batchJob = true
-                // The new job replaces any finished batch
-                // display at once, not when its first log
-                // line lands.
                 clearBatchMirror()
                 logFollowing.value = true
             }
             BatchStart.Busy -> {
-                // As at the single dispatch: another job already
-                // owns the service, so say so in this panel --
-                // the service's still-stopping line lands in the
-                // running job's log, not this one.
                 deleteOutputsAsync(items)
                 appendLogLine(
                     "ERR: " + appContext.getString(
@@ -2580,34 +2450,14 @@ fun DecryptScreen(
     var previewLoading by state::previewLoading
     var preparingBatch by state::preparingBatch
 
-    // Mirror the service job into this state (see ServiceMirror):
-    // a leaf composable, so its per-tick collections recompose
-    // only itself and the log/action leaves reading the mirrors --
-    // never this root, and so never the input tiles below.
     ServiceMirror(service, state)
 
-    // While the input is locked (DecryptUiState.inputLocked: a job
-    // or batch prep runs, a space check runs, or an Add files gather
-    // is still collecting its picks ahead of the append scan), the
-    // input cannot change: the pickers are disabled on this
-    // predicate, the start pill gates on the gather too (canStart),
-    // and an incoming VIEW intent waits pending on it (see the
-    // effect at the bottom of this composable). The Pack tab's
-    // pre-start phase (packPreStartBusy, its unchecked space check
-    // or unconsumed PendingStart) locks the same way, so a start
-    // here cannot take the one service job out from under a pack
-    // start waiting off-tab.
     val inputSwitchDisabled = state.inputLocked || packPreStartBusy
 
     var pendingLowSpace by state::pendingLowSpace
 
-    // Tapping the running bottom bar asks first (see the stop
-    // dialog below).
     var showStopDialog by remember { mutableStateOf(false) }
 
-    // The measured portrait-card heights live on the state (see
-    // DecryptUiState) so they survive composition leaving and the
-    // 600dp branch switch, tagged with the bucket measured at.
     var controlsContentHeightPx by state::controlsContentHeightPx
     var controlsContentHeightSingleColumn by state::controlsContentHeightSingleColumn
     var pickMessagesHeightPx by state::pickMessagesHeightPx
@@ -2623,10 +2473,6 @@ fun DecryptScreen(
 
     var singleFileError by state::singleFileError
 
-    // Re-settle a single input whose sniff failed: a single file
-    // re-runs its sniff in the state (startSingleSniff); a
-    // single-entry archive re-sniffs its entry, the same retry batch
-    // prep does per entry, and restamps the entry's verdict.
     fun retrySniff() {
         when (inputMode) {
             InputMode.SingleFile -> state.startSingleSniff()
@@ -2635,31 +2481,18 @@ fun DecryptScreen(
         }
     }
 
-    // OpenMultipleDocuments: one file lands in exactly the old
-    // single-file flow, two or more become a multi-pick batch. The
-    // callback only forwards the Uris: acceptance (name/size
-    // gather, sniff) runs on IO in the state, so no provider work
-    // sits on this main-thread callback.
     val pickFile = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         state.acceptPickedUris(uris, R.string.single_pick_rejected_other)
     }
 
-    // The left panel's Add files button (see controlsCard): the
-    // same picker, appending to the current selection instead of
-    // replacing it (see acceptAdditionalUris).
     val pickAdditionalFiles = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         state.acceptAdditionalUris(uris)
     }
 
-    // The job notification is the only progress display while the
-    // app is in the background, so ask for notification permission
-    // (Android 13+) at the moment a job is about to start. The
-    // result only affects whether the notification is shown; the
-    // job itself runs either way.
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
@@ -2686,8 +2519,6 @@ fun DecryptScreen(
         )
     }
 
-    // Only forwards the picked Uri: the space preflight runs on
-    // IO in the state (see onSingleOutputPicked).
     val pickOutputFile = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
@@ -2704,13 +2535,11 @@ fun DecryptScreen(
     ) {
         requestNotificationsIfNeeded()
         state.startBatch(
-            service, outputTemplateState.value, uri, format, ndsFormat,
+            outputTemplateState.value, uri, format, ndsFormat,
             ignoreLowSpace,
         )
     }
 
-    // Only forwards the picked tree Uri: the space preflight runs
-    // on IO in the state (see onBatchOutputPicked).
     val pickOutputTree = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
@@ -2719,24 +2548,10 @@ fun DecryptScreen(
         }
     }
 
-    // Consume the starts the ViewModel's async checks handed back
-    // (see PendingStart): this effect runs in the live
-    // composition, so its notification launcher is registered and
-    // `service` is the current binding. While no service is bound
-    // yet the event stays pending (the key change re-runs the
-    // effect when it binds) instead of dispatching into a stale
-    // or missing service; a new input clears it in the state (and
-    // takes back any created output) before it can be consumed.
     LaunchedEffect(state.pendingStart, service) {
         val pending = state.pendingStart ?: return@LaunchedEffect
         val boundService = service ?: return@LaunchedEffect
         state.pendingStart = null
-        // The check that produced this event is consumed now: its
-        // busy flag (checkingSpace, which held the pill/input
-        // disabled) clears whatever the dispatch does -- a refusal
-        // re-arms the pill with only a log line (see
-        // startSingleAfterOutputPicked), a start takes over via
-        // the job mirrors.
         state.checkingSpace = false
         when (pending) {
             is PendingStart.Single -> {
@@ -2749,7 +2564,7 @@ fun DecryptScreen(
             is PendingStart.BatchTree -> {
                 requestNotificationsIfNeeded()
                 state.startBatch(
-                    boundService, pending.template, pending.tree,
+                    pending.template, pending.tree,
                     pending.format, pending.ndsFormat, pending.ignoreLowSpace,
                 )
             }
@@ -2761,38 +2576,12 @@ fun DecryptScreen(
         }
     }
 
-    // Narrow windows (phone portrait) stack the controls above the
-    // status and log so they keep their full width; wide windows
-    // keep the side-by-side layout. 600dp is the compact-width
-    // breakpoint: below it the two columns would squeeze each
-    // other, above it they have room.
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val singleColumn = maxWidth < 600.dp
-        // Captured here, where the BoxWithConstraints receiver is
-        // in scope, for the portrait split below (its Column scope
-        // would shadow it).
         val windowHeight = maxHeight
-        val launchPicker: () -> Unit = { pickFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) }
-        val launchAdditionalPicker: () -> Unit = { pickAdditionalFiles.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) }
-        // The left panel's bottom button (see controlsCard): shown
-        // whenever a picked file's tile is showing -- a single file
-        // or a multi-pick selection, never an archive (remove the
-        // archive to pick other files) and never while no input is
-        // loaded (the pick button shows then). The row's one
-        // enable rule is the state's inputControlsEnabled plus
-        // the Bundle tab's pre-start lock, which only this
-        // composition knows -- the same predicate enables Add
-        // files and the trash icon beside it, so neither can act
-        // while a job is in flight or
-        // a scan/sniff for the showing input is still running.
-        // A multi-pick whose settle scan threw before publishing
-        // anything shows the row too, though its entries and
-        // skipped lists are both empty: Add files appends onto
-        // those empty lists and the trash clears the dead pick,
-        // and without the row neither is reachable -- the pick
-        // button shows only with no input loaded and no tile
-        // carries a clear X, so the user could not leave or
-        // refill the selection at all.
+        val pickerTypes = arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")
+        val launchPicker: () -> Unit = { pickFile.launch(pickerTypes) }
+        val launchAdditionalPicker: () -> Unit = { pickAdditionalFiles.launch(pickerTypes) }
         val showInputButton = when (inputMode) {
             InputMode.SingleFile -> singleFileUri != null
             InputMode.MultiPick -> multiPickEntries.isNotEmpty() ||
@@ -2809,44 +2598,19 @@ fun DecryptScreen(
         val batchHasNds = entryVerdicts.any { it is NdsVerdict.Nds }
         val batchHas3ds = entryVerdicts.any { it == NdsVerdict.NotNds }
         val batchHasUnknown = entryVerdicts.any { it == NdsVerdict.Unknown }
-        // An empty entry list is not "nothing settled": a multi-pick
-        // where every file was skipped by name has no entry whose
-        // verdict could settle, and the no-convertible message
-        // already covers it.
         val batchNoSettled =
             isBatch && entryVerdicts.isNotEmpty() && !batchHasNds && !batchHas3ds
-        // A non-batch input whose verdict is still Unknown: its
-        // sniff is still running (detecting) or failed. Neither
-        // format row may be shown for it --
-        // Unknown must not collapse into the 3DS row -- and start
-        // stays disabled until a retry settles it.
         val singleUnsettled = !isBatch && when (inputMode) {
             InputMode.SingleFile -> singleFileUri != null
-            // Also while the initial scan still runs: with no
-            // entry landed yet the verdict is Unknown, and the
-            // 3DS row must not render (enabled) under the
-            // "Scanning..." tile for an archive that may be
-            // all-NDS.
             InputMode.Archive -> archiveScanning || archiveEntryCount == 1
             InputMode.MultiPick -> false
             InputMode.None -> false
         } && state.effectiveNdsVerdict() == NdsVerdict.Unknown
         val singleDetecting = singleUnsettled && (previewLoading || archiveScanning)
-        // A settled single file whose preview fetch failed (never
-        // settled, so singlePreviewFetched stayed false): the
-        // verdict is in, so the unsettled retry above never
-        // shows, but the tile stays generic until a refetch.
-        // Preview-only -- starting stays available; the retry
-        // re-runs startSingleSniff, which refetches the preview.
         val singlePreviewFailed = inputMode == InputMode.SingleFile &&
             singleFileUri != null && !previewLoading &&
             !state.singlePreviewFetched &&
             state.effectiveNdsVerdict() == NdsVerdict.NotNds
-        // A refused archive scan has no entries to convert, so
-        // neither format row applies to it. A completed scan with
-        // no supported entries is the same state -- same tile, same
-        // nothing-to-convert text -- so it earns the same bare tile
-        // and no rows either.
         val archiveRefused = inputMode == InputMode.Archive && archiveScanRefusal != null
         val archiveEmpty = inputMode == InputMode.Archive && !archiveScanning &&
             archiveScanRefusal == null && archiveEntryCount == 0
@@ -2854,17 +2618,6 @@ fun DecryptScreen(
         val showThreeDsRow =
             if (archiveRefused || archiveEmpty) false else if (isBatch) batchHas3ds else !showNdsRow && !singleUnsettled
         val useNdsForAction = !isBatch && showNdsRow
-        // Every job needs the bound service; single jobs
-        // run through it too. previewLoading gates the
-        // single-file sniff: until it settles, the verdict
-        // (and with it the rows, the suggested name and the
-        // pick-time charge) is not yet made. A settled-but-
-        // failed sniff (singleUnsettled) blocks the same way
-        // until its retry settles. A batch whose
-        // entries all failed to settle cannot start either.
-        // Single-entry archives have no separate preview flight:
-        // their entries settled in the pick-time scan, which
-        // archiveScanning above already gates.
         val canStart = !packPreStartBusy &&
             !state.inputLocked &&
             !previewLoading &&
@@ -2884,10 +2637,6 @@ fun DecryptScreen(
                 if (isBatch) {
                     pickOutputTree.launch(null)
                 } else if (state.singleAlreadyDecryptedNoOp()) {
-                    // Already decrypted and the requested output
-                    // is the input's own type: processing would
-                    // only reproduce the input, so skip entirely
-                    // -- no picker, no space charge, no job.
                     state.showAlreadyDecryptedSkip()
                 } else {
                     val baseName = when (inputMode) {
@@ -2911,16 +2660,6 @@ fun DecryptScreen(
             else -> stringResource(R.string.single_save_as)
         }
 
-        // The per-pick message lines: a rejected pick, an archive
-        // refusal or empty scan, a multi-pick with nothing to
-        // convert or whose settle scan failed, and the
-        // unsettled-verdict results. They render
-        // pinned below the scrolling content in the controls card
-        // (see controlsCard), just above its Add files button
-        // and clear-files icon -- at the bottom of the card when there is no
-        // button -- never above the tile, so the tile and the
-        // format rows keep the top of the block and the messages
-        // stay visible however long the scrolling content is.
         val pickMessages: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 singleFileError?.let { msg ->
@@ -2931,9 +2670,6 @@ fun DecryptScreen(
                     )
                 }
                 if (inputMode == InputMode.Archive) {
-                    // No loose progress line here: an archive scan's
-                    // progress bar sits inside its tile (PreviewCard's
-                    // scanning, in the scrolling content above).
                     archiveScanRefusal?.let { refused ->
                         Text(
                             archiveRefusalText(
@@ -2950,7 +2686,7 @@ fun DecryptScreen(
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
-                    if (!archiveScanning && archiveScanRefusal == null && archiveEntries.isEmpty()) {
+                    if (archiveEmpty) {
                         Text(
                             stringResource(R.string.batch_archive_no_files),
                             style = MaterialTheme.typography.bodySmall,
@@ -2959,14 +2695,6 @@ fun DecryptScreen(
                     }
                 }
                 if (inputMode == InputMode.MultiPick) {
-                    // The scan-failed arm is not gated on the
-                    // entries being empty: a failed append scan
-                    // publishes nothing over a showing selection,
-                    // and this message is its only showing -- the
-                    // no-convertible arm alone keeps that gate.
-                    // While a scan is running neither shows:
-                    // publish clears the flag, a failure sets it
-                    // again.
                     if (!multiPickScanning &&
                         (multiPickScanFailed || multiPickEntries.isEmpty())
                     ) {
@@ -2982,10 +2710,6 @@ fun DecryptScreen(
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
-                    // Tiles whose preview fetch failed never
-                    // settled (see multiPickPreviewFailed): the
-                    // retry clears their marks and refetches.
-                    // Tile-only, like the single-file twin above.
                     if (state.multiPickPreviewFailed.isNotEmpty()) {
                         Text(
                             stringResource(R.string.multi_pick_preview_unsettled),
