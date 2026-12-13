@@ -157,6 +157,34 @@ class BatchLogTest {
     }
 
     @Test
+    fun droppedLinesBetweenReadsDoNotResync() {
+        val log = BatchLog(listOf("H"), maxLinesPerItem = 2)
+        log.beginItem(0, 1, "a")
+        log.append("1")
+        log.append("2")
+        val mirror = mutableListOf<String>()
+        var read = log.readFrom(0)
+        applyRead(mirror, read)
+        log.append("3")
+        read = log.readFrom(read.cursor)
+        assertFalse(read.resynced)
+        assertTrue(read.lines.isEmpty())
+        applyRead(mirror, read)
+        assertEquals(visible(log), mirror)
+        log.finish(
+            emptyList(),
+            { _, _, _ -> "done" },
+            alreadyDecryptedWord = { "already decrypted" },
+            cancelledWord = { "cancelled" },
+        )
+        read = log.readFrom(read.cursor)
+        assertFalse(read.resynced)
+        applyRead(mirror, read)
+        assertEquals(visible(log), mirror)
+        assertEquals("... 1 lines dropped", mirror[mirror.size - 3])
+    }
+
+    @Test
     fun bodyFromMissingSectionIsNotFound() {
         val log = BatchLog(listOf("H"), maxLinesPerItem = 10)
         log.append("pre")

@@ -127,6 +127,21 @@ class PackJobTest {
     }
 
     @Test
+    fun packRemainingInFlightAfterResolvedPrefix() {
+        val parts = listOf(
+            part(1000L, needsDecrypt = true),
+            part(-1L, needsDecrypt = true, label = "dlc"),
+        )
+        val written = bundleArchiveSize(listOf(900L), 10) - 1024L
+        val (cache, dest) = packRemainingSpaceCharges(
+            parts, listOf(900L), 10, inFlightSize = 3000L,
+            archiveBytesWritten = written,
+        )
+        assertEquals(6000L, cache)
+        assertEquals(bundleArchiveSize(listOf(900L, 3000L), 10) - written, dest)
+    }
+
+    @Test
     fun noSpaceErrorDetectedByMessageAndCause() {
         assertTrue(
             isNoSpaceError(
