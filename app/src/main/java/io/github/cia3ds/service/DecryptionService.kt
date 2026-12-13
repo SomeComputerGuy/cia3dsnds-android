@@ -1042,11 +1042,29 @@ class DecryptionService : Service() {
             return failStart(t)
         }
         val heldLock = lock!!
+        val stagedBundle = if (request.platform == PackPlatform.WiiU &&
+            request.mode == PackJobMode.Unpack
+        ) {
+            request.bundleUri
+                ?.takeIf { it.scheme == "file" }
+                ?.path
+                ?.let { File(it) }
+                ?.takeIf { it.absoluteFile in LivePackPickTemps.liveFiles() }
+        } else {
+            null
+        }
+        stagedBundle?.let { LivePackPickTemps.acquire(it) }
         val job = scope.launch(start = CoroutineStart.LAZY) {
             runPackJob(request, coroutineContext[Job]!!, packLogToken)
         }
         packJob = job
         job.invokeOnCompletion {
+            if (stagedBundle != null &&
+                LivePackPickTemps.release(stagedBundle)
+            ) {
+                runCatching { stagedBundle.delete() }
+                LivePackPickTemps.unregister(stagedBundle)
+            }
             runCatching { if (heldLock.isHeld) heldLock.release() }
             if (wakeLock === heldLock) wakeLock = null
             if (packJob === job) {

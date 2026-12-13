@@ -528,7 +528,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     private fun dropWuaBundle() {
         val stagedFile = wuaBundle?.stagedFile
         wuaBundle = null
-        if (stagedFile != null) {
+        if (stagedFile != null &&
+            !LivePackPickTemps.deferDelete(stagedFile)
+        ) {
             cleanupScope.launch {
                 withContext(NonCancellable + Dispatchers.IO) {
                     runCatching { stagedFile.delete() }

@@ -208,6 +208,8 @@ fun unpackSpaceCharges(selectedBytes: Long): Pair<Long, Long> =
 
 internal object LivePackPickTemps {
     private val files = mutableSetOf<File>()
+    private val inUse = mutableSetOf<File>()
+    private val deferredDeletes = mutableSetOf<File>()
 
     fun register(file: File) {
         synchronized(files) { files.add(file.absoluteFile) }
@@ -218,6 +220,26 @@ internal object LivePackPickTemps {
     }
 
     fun liveFiles(): Set<File> = synchronized(files) { files.toSet() }
+
+    fun acquire(file: File) {
+        synchronized(files) { inUse.add(file.absoluteFile) }
+    }
+
+    fun release(file: File): Boolean = synchronized(files) {
+        val key = file.absoluteFile
+        inUse.remove(key)
+        deferredDeletes.remove(key)
+    }
+
+    fun deferDelete(file: File): Boolean = synchronized(files) {
+        val key = file.absoluteFile
+        if (key in inUse) {
+            deferredDeletes.add(key)
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fun wiiuPackSpaceCharges(parts: List<WiiuPackPart>): Pair<Long, Long> {
