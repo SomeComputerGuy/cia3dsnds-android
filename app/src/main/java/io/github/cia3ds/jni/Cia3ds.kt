@@ -605,13 +605,13 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // BUNDLE_LIST_NOT_REGULAR_ERROR for a pipe-backed input --
     // pack mode never stages a whole bundle just to list it, the
     // same refusal the unpack job applies -- and null only when
-    // the input cannot be opened at all. A caller cancellation
-    // throws CancellationException, before and during the native
-    // walk alike: the walk polls this call's own token (below),
-    // never the global g_cancel, so a native error 13 is this
-    // caller's cancellation only when its own job is cancelled --
-    // with a live caller job it is returned as the list error,
-    // never read as this caller's cancellation.
+    // the input cannot be opened at all (the failure logged).
+    // A caller cancellation throws CancellationException, before
+    // and during the native walk alike: the walk polls this call's
+    // own token (below), never the global g_cancel, so a native
+    // error 13 is this caller's cancellation only when its own job
+    // is cancelled -- with a live caller job it is returned as the
+    // list error, never read as this caller's cancellation.
     // This wrapper bypasses runNative like preview does: native
     // serialises on g_process_mutex.
     suspend fun listBundle(input: Uri): BundleList? {
@@ -633,6 +633,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
+                Log.e("Cia3ds", "listBundle: cannot open input", t)
                 null
             } ?: return@withContext null
             pfd.use { opened ->

@@ -768,6 +768,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         dropPendingStart()
         dropPendingLowSpace()
         resetSlot(slot)
+        // As in clearAllSlots: sweep jobs keyed by slots no
+        // screen lists (a spared job's dropped origin), which
+        // no reset can reach -- left running, one could still
+        // land this cleared part when it finishes. The sweep
+        // only cancels unlisted ids, so a parallel pick for a
+        // still-listed slot keeps its snapshot, as above.
+        cancelOrphanedSlotJobs()
         if (slot !== updateSlot) {
             // A cleared DLC leaves no gap: later DLCs keep their
             // pick order, and the trailing selector follows if
@@ -1008,16 +1015,21 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 // work -- and it does not bump any pick
                 // generation, so a parallel pick still resolving
                 // for another slot keeps its snapshot. The
-                // replacing branch below bumps the base slot's
-                // own generation (and resets update/DLC, bumping
-                // theirs): a parallel pick for a superseded slot
-                // then drops its now-stale result.
+                // replacing branch below resets the base slot
+                // through resetSlot (bumping the base slot's own
+                // generation and cancelling/joining its parallel
+                // pick, sparing exceptJob) and resets update/DLC,
+                // bumping theirs: a parallel pick for a superseded
+                // slot then drops its now-stale result.
                 if (baseSlot.part != null || bundle != null) {
-                    baseSlot.generation += 1
-                    // The displaced base's staged-copy session
-                    // ends with it (its update/DLC resets below
-                    // close theirs the same way).
-                    baseSlot.part?.let { closePartSession(it) }
+                    // resetSlot(baseSlot, exceptJob) is the whole
+                    // supersede: it bumps the generation, cancels
+                    // and captures the base slot's own parallel pick
+                    // for the join before the displaced part's
+                    // session closes, and spares the landing job
+                    // (and its entry) exactly as the update/DLC
+                    // resets below do.
+                    resetSlot(baseSlot, exceptJob)
                     resetSlot(updateSlot, exceptJob)
                     dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
                     dlcSlots.clear()
@@ -1260,14 +1272,28 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 }
                 val headSize = headResult.getOrNull()
                 if (headSize == null || headSize < 0L) {
+                    // The archive twin's rule (extractThrew
+                    // below): log the cause instead of folding
+                    // it to the generic unsupported refusal,
+                    // with a full volume reading as the space
+                    // refusal, never as unsupported -- a dead
+                    // provider is not a format the head's bytes
+                    // failed to settle. A bare -1 is the one
+                    // failure with no throwable: stageHeadToTemp
+                    // returns it only when the input cannot be
+                    // opened at all.
                     val failure = headResult.exceptionOrNull()
-                    if (failure != null && isNoSpaceError(failure)) {
-                        return refused(
-                            R.string.pack_error_stage_no_space,
-                            name,
-                        )
+                    if (failure != null) {
+                        Log.w(TAG, "pack head stage failed", failure)
+                        if (isNoSpaceError(failure)) {
+                            return refused(
+                                R.string.pack_error_stage_no_space,
+                                name,
+                            )
+                        }
+                        return refused(R.string.pack_refuse_unreadable)
                     }
-                    return refused(R.string.pack_refuse_unsupported)
+                    return couldNotReadRefusal("cannot open input")
                 }
                 val stagedUri = Uri.fromFile(staged)
                 val stagedSniff = runCatchingCancellable {
@@ -1393,7 +1419,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     private fun couldNotReadRefusal(reason: String): PickOutcome.Refused =
         refused(
             if (reason == "cannot open input") {
-                R.string.pack_error_open_input
+                R.string.error_open_input
             } else {
                 R.string.pack_refuse_unreadable
             },
@@ -1608,6 +1634,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 val headNds = runCatchingCancellable {
                     engine.ndsInfo(headUri)
                 }.getOrNull()
+                ndsFailedRefusal(headNds)?.let { return it }
                 if (headNds is NdsSniffResult.Nds) {
                     return refused(R.string.pack_refuse_nds)
                 }
@@ -1697,14 +1724,30 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
 
     private suspend fun resolveBundleIo(uri: Uri, name: String, size: Long): PickOutcome {
         val engine = Cia3ds.get(appContext)
+        // Null is listBundle's cannot-open-at-all verdict (the
+        // open failure logged there), never a corrupt bundle:
+        // a provider that died between the pick and this turn
+        // in a batch refused the open, it did not serve a bad
+        // bundle. The generic open-input wording is the same
+        // one couldNotReadRefusal gives a ROM pick's cannot-open.
         val listed = engine.listBundle(uri)
-            ?: return refused(R.string.pack_refuse_bundle_corrupt)
+            ?: return couldNotReadRefusal("cannot open input")
         if (listed.error == BUNDLE_LIST_NOT_REGULAR_ERROR) {
             return refused(R.string.pack_error_bundle_not_regular)
         }
         if (listed.error == 36) {
             // BUNDLE_TOO_MANY: past the lister's retained-entry cap.
             return refused(R.string.pack_refuse_bundle_too_many)
+        }
+        if (listed.error == 34) {
+            // BUNDLE_IO_ERROR: the native walk could not read
+            // the input (a provider dying mid-list reads the
+            // same) -- an unreadable file, not a corrupt one.
+            // The refusal text reaches the saved log through
+            // resolvePicks; the code itself stays logcat-only,
+            // as the sniff-failure reasons do.
+            Log.e(TAG, "pack bundle list failed: could not read (error 34)")
+            return refused(R.string.pack_refuse_unreadable)
         }
         if (listed.error != 0) {
             return refused(R.string.pack_refuse_bundle_corrupt)
