@@ -68,8 +68,8 @@ internal suspend fun fetchUrlStream(
     isOnline: () -> Boolean = { true },
 ): Result<InputStream> {
     val active = AtomicReference<HttpURLConnection?>(null)
-    val job: Job? = currentCoroutineContext()[Job]
-    val registration = job?.invokeOnCompletion { active.get()?.disconnect() }
+    val closer = currentCoroutineContext()[Job]?.let { Job(it) }
+    val registration = closer?.invokeOnCompletion { active.get()?.disconnect() }
     val connection = try {
         withContext(Dispatchers.IO) {
             try {
@@ -84,35 +84,41 @@ internal suspend fun fetchUrlStream(
         }
     } catch (e: CancellationException) {
         registration?.dispose()
+        closer?.cancel()
         throw e
     } catch (e: UrlFetchException) {
         registration?.dispose()
+        closer?.cancel()
         return Result.failure(e)
     }
     val raw = try {
         connection.inputStream.also { currentCoroutineContext().ensureActive() }
     } catch (e: CancellationException) {
         registration?.dispose()
+        closer?.cancel()
         active.compareAndSet(connection, null)
         connection.disconnect()
         throw e
     } catch (e: Exception) {
         registration?.dispose()
+        closer?.cancel()
         active.compareAndSet(connection, null)
         connection.disconnect()
         currentCoroutineContext().ensureActive()
         return Result.failure(UrlFetchException(UrlFetchErrorKind.Failed))
     }
-    return Result.success(FetchStream(raw, connection, registration))
+    return Result.success(FetchStream(raw, connection, registration, closer))
 }
 
 private class FetchStream(
     raw: InputStream,
     private val connection: HttpURLConnection,
     private val registration: DisposableHandle?,
+    private val closer: Job?,
 ) : FilterInputStream(raw) {
     override fun close() {
         registration?.dispose()
+        closer?.cancel()
         try {
             super.close()
         } finally {
