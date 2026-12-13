@@ -57,7 +57,8 @@ bool ends_with_rom_extension(const std::string &name) {
             && lower.compare(lower.size() - n, n, ext) == 0;
     };
     return ends(".cia") || ends(".cci") || ends(".cxi")
-        || ends(".3ds") || ends(".app");
+        || ends(".3ds") || ends(".app") || ends(".zcci")
+        || ends(".zcxi");
 }
 
 /* Constructs one native-filled result object (FindClass + no-arg

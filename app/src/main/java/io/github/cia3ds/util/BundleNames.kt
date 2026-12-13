@@ -99,10 +99,7 @@ private fun truncateUtf8(text: String, maxBytes: Int): String {
 fun suggestedBundleFileName(displayStem: String, extension: String): String {
     val ext = extension.lowercase(Locale.ROOT).removePrefix(".")
     val stem = sanitiseTitleForEntry(displayStem)
-        .trim()
-        .trim('.')
-        .trim()
-        .trim('.')
+        .trim { it == '.' || it.isWhitespace() }
     // The whole suggestion (stem + extension) fits the 255 UTF-8
     // byte provider limit, like sanitizeArchiveEntryName: a
     // max-length provider stem swapping .cci for .bcci must not

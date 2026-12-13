@@ -366,8 +366,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // re-logs the same refusal on every return. Holding the last
     // logged wording here (the Decrypt mirror's
     // singleOutcomeLoggedFor rule) logs it once per continuous
-    // refusal instead, until the verdict reads null or a
-    // different refusal.
+    // refusal instead, until the verdict reads null, a
+    // different refusal stands, or a bundle is picked
+    // (installBundle, where the verdict footer is unmounted).
     var loggedRefusalText: String? = null
 
     var showStopDialog by mutableStateOf(false)
@@ -1037,6 +1038,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         resetSlot(updateSlot, exceptJob)
         dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
         dlcSlots.clear()
+        // A picked bundle ends any standing refusal episode:
+        // bundle mode never composes the verdict footer (its
+        // card branch renders no footer), so the verdict effect
+        // cannot observe the refusal ending here -- without this
+        // reset, an identical refusal arising over this bundle
+        // would be suppressed as the same continuous episode.
+        loggedRefusalText = null
         platform = PackPlatform.ThreeDs
         bundle = picked
         incomingGrantRelease = grantRelease
@@ -2247,11 +2255,13 @@ private fun PackCollectVerdict(state: PackUiState) {
     val refusal = (match as? MatchOutcome.Refused)?.refusal
     // The refusal's one-line reason, logged the moment this
     // refusal first reads. The effect stays registered ahead of
-    // the early returns below so a refusal ending (the slots
-    // cleared, a bundle picked) is observed while this
-    // composition lives and ends the logged episode in the
-    // surviving state; logRefusalOnce then suppresses the
-    // re-log a tab switch or a rotation would cause when this
+    // the early returns below so a refusal ending while this
+    // composition lives (the slots cleared) ends the logged
+    // episode in the surviving state; a bundle picked ends it
+    // in installBundle instead, because bundle mode never
+    // composes this footer, so the effect cannot observe that
+    // transition. logRefusalOnce then suppresses the re-log a
+    // tab switch or a rotation would cause when this
     // composition is recreated with the same refusal standing.
     // Recompositions and unrelated state ticks do not repeat it
     // either: the effect key is the wording.
