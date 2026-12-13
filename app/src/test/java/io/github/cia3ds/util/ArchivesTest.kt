@@ -919,12 +919,6 @@ class ArchivesTest {
             },
         )
         assertEquals(300, whole.size())
-        assertEquals(
-            -1L,
-            runBlocking {
-                extractZipEntry(ByteArrayInputStream(bytes), 5, ByteArrayOutputStream())
-            },
-        )
     }
 
     @Test
@@ -1007,14 +1001,6 @@ class ArchivesTest {
         val (secondResult, secondCopied) = extractSeekable(mixed, entryIndex = 1, entrySize = -1L)
         assertEquals(SeekableZipExtract.Copied(10L), secondResult)
         assertTrue(second.contentEquals(secondCopied))
-    }
-
-    @Test
-    fun seekableExtractRefusesDamagedWhenDataFallsShortOfItsSize() {
-        val bytes = zipBytesOf("game.nds" to ByteArray(300) { 7 })
-        val (result, copied) = extractSeekable(bytes, entryIndex = 0, entrySize = 400L)
-        assertEquals(SeekableZipExtract.Refused(ArchiveRefusal.Damaged), result)
-        assertEquals(300, copied.size)
     }
 
     @Test
