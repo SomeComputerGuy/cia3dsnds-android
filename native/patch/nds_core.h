@@ -99,7 +99,8 @@ enum NdsSniffWants {
 
 /* Sniffs an open fd (read from offset 0 via pread; the fd position is
  * left alone). Returns 0 and fills out when the fd is an NDS/DSi ROM,
- * 13 when cancelled during the modcrypt detect pass, 20 when it is
+ * 13 when cancelled during the sniff (a header read below, or the
+ * modcrypt detect pass), 20 when it is
  * not (logo CRC / unitcode sanity fails), 22 on IO error
  * or a truncated ROM with a valid header. A truncated-22 out holds
  * the fields readable from the first 0x160 bytes plus the banner
@@ -117,9 +118,14 @@ enum NdsSniffWants {
  * the modcrypt ops bit, so a job that will not toggle the areas pays
  * no AES+SHA1 pass (and no banner read) and out.modcrypt stays
  * UNCHECKED (not a finding). cancelled, when given, is polled
- * during that detect pass (per chunk, as in the apply pass) and
+ * before and during every header read this sniff makes (the reads
+ * run poll-sliced behind O_NONBLOCK, so a stalled provider fd
+ * settles as cancelled instead of parking the sniff past Stop) and
+ * during that detect pass (per chunk, as in the apply pass), and
  * progress, when given, is reported 0..100 across it; a cancelled
- * detect returns 13 with out.modcrypt at its UNCHECKED default --
+ * header read returns 13 with whatever fields were filled before
+ * it, and a cancelled detect returns 13 with out.modcrypt at its
+ * UNCHECKED default --
  * no state was checked. Both default to none, for callers with no
  * job behind the sniff. */
 int nds_sniff_fd(int fd, NdsInfo &out, int wants,
