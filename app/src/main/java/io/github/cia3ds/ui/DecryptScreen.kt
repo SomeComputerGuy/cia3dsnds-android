@@ -490,13 +490,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     val hasFilesAdded: Boolean
         get() = singleFileUri != null || pickedArchiveUri != null ||
+            wiiuFolderUri != null ||
             multiPickEntries.isNotEmpty() || multiPickSkipped.isNotEmpty() ||
             (inputMode == InputMode.MultiPick && multiPickScanFailed &&
                 !multiPickScanning)
 
     val inputControlsEnabled: Boolean
         get() = !inputLocked && !multiPickScanning && !archiveScanning &&
-            !(inputMode == InputMode.SingleFile && previewLoading)
+            !((inputMode == InputMode.SingleFile ||
+                inputMode == InputMode.WiiuFolder) && previewLoading)
 
     val canClearFiles: Boolean
         get() = hasFilesAdded && inputControlsEnabled
@@ -2820,7 +2822,8 @@ fun DecryptScreen(
                     ) {
                         pickMessages()
                     }
-                    if (showInputButton) {
+                    if (showInputButton ||
+                        (inputMode == InputMode.WiiuFolder && wiiuFolderUri != null)) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2828,12 +2831,14 @@ fun DecryptScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            OutlinedButton(
-                                enabled = inputButtonEnabled,
-                                onClick = launchAdditionalPicker,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(stringResource(R.string.add_files))
+                            if (showInputButton) {
+                                OutlinedButton(
+                                    enabled = inputButtonEnabled,
+                                    onClick = launchAdditionalPicker,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(stringResource(R.string.add_files))
+                                }
                             }
                             IconButton(
                                 enabled = inputButtonEnabled,
