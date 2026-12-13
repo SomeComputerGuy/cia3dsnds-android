@@ -3731,7 +3731,7 @@ class DecryptionService : Service() {
         title: String = getString(R.string.notif_title),
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, buildNotification(total, done, failed, percent, title), serviceTypeData())
+            startForeground(NOTIF_ID, buildNotification(total, done, failed, percent, title), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(NOTIF_ID, buildNotification(total, done, failed, percent, title))
         }
@@ -3853,13 +3853,8 @@ class DecryptionService : Service() {
         }
     }
 
-    @Suppress("DEPRECATION")
     private fun stopForegroundCompat() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            stopForeground(true)
-        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     private fun isServiceOwner(): Boolean = serviceOwner === this
@@ -3871,10 +3866,6 @@ class DecryptionService : Service() {
     private fun stopSelfIfOwner() {
         if (isServiceOwner()) stopSelf()
     }
-
-    private fun serviceTypeData(): Int =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
 
     override fun onDestroy() {
         releaseWakeLock()
