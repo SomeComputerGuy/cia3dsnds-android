@@ -3,14 +3,12 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
 #include <string>
-#include <thread>
 #include <unordered_set>
 #include <vector>
 #include <sys/types.h>
@@ -479,9 +477,7 @@ inline int bundle_list_fd(int fd, uint64_t file_size,
              * inside one header on a stalled proxy-regular fd
              * under the caller's process mutex, however often the
              * loop top polls. wait_ready polls the token on every
-             * iteration; an EAGAIN after its ready answer sleeps
-             * briefly so a ready-at-once fd cannot busy-spin here
-             * (copy_file.h's EAGAIN backoff). A fired token settles
+             * iteration. A fired token settles
              * BUNDLE_CANCELLED; a genuine read failure settles
              * BUNDLE_IO_ERROR (the contract exception above); a
              * clean EOF short read keeps the plain pread_full
@@ -513,11 +509,7 @@ inline int bundle_list_fd(int fd, uint64_t file_size,
                 ssize_t r = pread(fd, raw + got, sizeof(raw) - got,
                                   (off_t)(offset + got));
                 if (r < 0 && errno == EINTR) continue;
-                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    std::this_thread::sleep_for(
-                        std::chrono::milliseconds(10));
-                    continue;
-                }
+                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
                 if (r <= 0) {
                     header_failed = true;
                     /* A genuine failure's errno; a clean EOF

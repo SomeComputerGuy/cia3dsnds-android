@@ -14,7 +14,6 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -169,10 +168,7 @@ bool banner_icon_decode(const uint8_t *banner, size_t banner_len,
  * the slices. The token is checked on every poll iteration, ready
  * or not, so a provider that polls ready while pread answers EAGAIN
  * settles as cancelled within one iteration instead of spinning
- * past Stop; the EAGAIN retry also sleeps briefly, so a provider
- * that polls ready at once yet keeps answering EAGAIN is waited on,
- * not busy-spun (the token check still runs on the next poll
- * iteration). Returns 1 on success, 0 when cancelled (nothing past
+ * past Stop. Returns 1 on success, 0 when cancelled (nothing past
  * the cancel point is claimed read) and -1 on a read failure (errno
  * preserved; 0 on an EOF short read, which has no errno of its own
  * -- a retry iteration's EAGAIN/EINTR must not be reported for it,
@@ -225,19 +221,7 @@ int pread_full_polled(int fd, uint8_t *buf, size_t n, uint64_t off,
         do {
             r = pread(fd, buf + got, n - got, (off_t)(off + got));
         } while (r < 0 && errno == EINTR);
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            /* Poll said ready at once, so looping straight back
-             * would re-poll and re-read in a busy-spin; sleep
-             * briefly (resuming after EINTR, as the poll/pread
-             * retries above do, so a signal cannot resurrect the
-             * spin), then let the poll loop re-check the token. */
-            struct timespec pause = {0, 10 * 1000 * 1000};
-            struct timespec rem;
-            while (nanosleep(&pause, &rem) != 0 && errno == EINTR) {
-                pause = rem;
-            }
-            continue;
-        }
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (r <= 0) {
             if (r == 0) errno = 0;  /* EOF short read: no errno to report */
             rc = -1;

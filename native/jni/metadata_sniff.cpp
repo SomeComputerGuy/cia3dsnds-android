@@ -12,14 +12,12 @@
 
 #include <cerrno>
 #include <cctype>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/types.h>
-#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -104,16 +102,7 @@ bool pread_bounded_polled(int fd, void *dst, size_t n, uint64_t base,
         if (!wait_readable_for_pread(fd, cancelled)) return false;
         ssize_t r = pread(fd, p + got, n - got, (off_t)(base + off + got));
         if (r < 0 && errno == EINTR) continue;
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            /* A ready-at-once fd (a proxy polls ready while pread
-             * answers EAGAIN) loops straight back to
-             * wait_readable_for_pread, which returns at once --
-             * sleep briefly so the retry cannot busy-spin a core
-             * under g_process_mutex until bytes move or the user
-             * cancels (the token is still polled every iteration). */
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            continue;
-        }
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (r <= 0) return false;
         got += (size_t)r;
     }

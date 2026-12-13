@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -17,7 +16,6 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
-#include <thread>
 #include <unistd.h>
 
 #include "log.h"
@@ -254,16 +252,7 @@ inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out,
         ssize_t n = write(fd, buf + written, size - written);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && nonblocking && opts.cancelled
-            && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            /* A ready-at-once fd (a FUSE proxy polls ready while
-             * write answers EAGAIN) loops straight back to
-             * wait_ready, which returns at once -- sleep briefly
-             * so the retry cannot busy-spin a core under
-             * g_process_mutex until bytes move or the user
-             * cancels (Stop is still heard within one slice). */
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            continue;
-        }
+            && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n == 0) { out.error = EIO; out.phase = CopyPhase::Write; return false; }
         if (n < 0) { out.error = errno; out.phase = CopyPhase::Write; return false; }
         written += (size_t)n;
@@ -424,11 +413,6 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
                               (off_t)(range_start + range_off));
                 } while (n < 0 && errno == EINTR);
                 if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    /* Ready-at-once spin guard, as in write_all:
-                     * sleep briefly before looping back to the
-                     * (immediately satisfied) wait. */
-                    std::this_thread::sleep_for(
-                        std::chrono::milliseconds(10));
                     continue;
                 }
                 break;
@@ -455,9 +439,6 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
                     n = read(in_fd, buf.get(), want);
                 } while (n < 0 && errno == EINTR);
                 if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    /* Ready-at-once spin guard, as in write_all. */
-                    std::this_thread::sleep_for(
-                        std::chrono::milliseconds(10));
                     continue;
                 }
                 break;

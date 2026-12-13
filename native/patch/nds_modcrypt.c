@@ -25,7 +25,6 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "mbedtls/aes.h"
@@ -216,10 +215,7 @@ static int modcrypt_xor_segment(mbedtls_aes_context *aes,
  * pread answers EAGAIN and loops back to the slices. The progress
  * token is checked on every poll iteration, ready or not, so a
  * provider that polls ready while pread answers EAGAIN settles as
- * cancelled within one iteration instead of spinning past Stop; the
- * EAGAIN retry also sleeps briefly, so a provider that polls ready
- * at once yet keeps answering EAGAIN is waited on, not busy-spun
- * (the token check still runs on the next poll iteration).
+ * cancelled within one iteration instead of spinning past Stop.
  * percent is the caller's chunk-top percentage, repeated while the
  * chunk is in flight. Returns 0, ECANCELED when progress requested
  * an abort, or -1 on a read failure (errno preserved; 0 on an EOF
@@ -277,19 +273,7 @@ static int pread_full_polled(int fd, uint8_t *buf, size_t want,
         do {
             n = pread(fd, buf + got, want - got, (off_t)(pos + got));
         } while (n < 0 && errno == EINTR);
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            /* Poll said ready at once, so looping straight back
-             * would re-poll and re-read in a busy-spin; sleep
-             * briefly (resuming after EINTR, as the poll/pread
-             * retries above do, so a signal cannot resurrect the
-             * spin), then let the poll loop re-check the token. */
-            struct timespec pause = {0, 10 * 1000 * 1000};
-            struct timespec rem;
-            while (nanosleep(&pause, &rem) != 0 && errno == EINTR) {
-                pause = rem;
-            }
-            continue;
-        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n <= 0) {
             if (n == 0) errno = 0;  /* EOF short read: no errno to report */
             rc = -1;
