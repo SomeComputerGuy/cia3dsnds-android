@@ -1231,10 +1231,14 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     throw CancellationException()
                 }
                 r ?: return@use null
+                // A missing or failed icon never fails the preview
+                // itself: the metadata above is the verdict.
                 val icon = r.iconRgba?.takeIf { bytes -> bytes.size == 48 * 48 * 4 }?.let { bytes ->
-                    Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888).apply {
-                        copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
-                    }
+                    runCatching {
+                        Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888).apply {
+                            copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
+                        }
+                    }.getOrNull()
                 }
                 GamePreview(
                     name = r.name.takeIf { n -> n.isNotBlank() },
