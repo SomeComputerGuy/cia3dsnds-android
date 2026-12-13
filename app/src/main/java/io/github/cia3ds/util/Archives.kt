@@ -233,7 +233,8 @@ class ArchiveEntryInfo(
     val headTried: Boolean = false,
     // The zip entry's own unsanitised name, where the reader has
     // one: the extract identity guard compares the entry it picks
-    // against this (recorded into the session at scan time, see
+    // against this (carried on the entry, and recorded into the
+    // session at scan time as the same-session fallback, see
     // StagedArchiveSession.recordZipEntryRawNames), so a same-leaf
     // entry under another directory cannot pass under the scanned
     // name when the extract's order and the scan's disagree.
@@ -875,6 +876,7 @@ suspend fun extractArchiveEntryToTemp(
     kind: ArchiveKind,
     session: StagedArchiveSession,
     maxBytes: Long = Long.MAX_VALUE,
+    entryRawName: String? = null,
 ): ArchiveExtract {
     // The session's decision first, as in scanArchive: a staged
     // copy serves this extract without opening the provider, and
@@ -895,7 +897,7 @@ suspend fun extractArchiveEntryToTemp(
     val extracted = when (kind) {
         ArchiveKind.Zip -> extractZipEntryToTemp(
             ctx, archiveUri, entryIndex, entryName, entrySize, tmpRoot, session, maxBytes,
-            archiveName,
+            archiveName, entryRawName,
         )
         ArchiveKind.Native -> extractNativeEntryToTemp(
             ctx, archiveUri, archiveName, entryIndex, entryName, entrySize, tmpRoot, session,
@@ -1125,6 +1127,7 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
             extractArchiveEntryToTemp(
                 ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
                 kind = entry.kind, session = session, maxBytes = headCap,
+                entryRawName = entry.rawName,
             )
         } catch (t: CancellationException) {
             throw t
@@ -1239,7 +1242,7 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     val extracted = try {
         extractArchiveEntryToTemp(
             ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
-            kind = entry.kind, session = session,
+            kind = entry.kind, session = session, entryRawName = entry.rawName,
         )
     } catch (t: CancellationException) {
         throw t
@@ -1599,8 +1602,10 @@ class StagedArchiveSession {
     // fresh seekable extract in directory order under a scan that
     // indexed local-header order refuses instead of copying a
     // same-leaf entry's bytes under the scanned one's name. A uri
-    // never scanned through this session records nothing and its
-    // extracts keep the sanitised-name guard alone.
+    // never scanned through this session records nothing here, and
+    // its extracts then verify against the raw name the caller
+    // carries on the entry instead (extractArchiveEntryToTemp's
+    // entryRawName).
     private val zipRawEntryNamesByUri = ConcurrentHashMap<String, List<String?>>()
 
     internal fun recordZipEntryRawNames(uri: Uri, entries: List<ArchiveEntryInfo>) {

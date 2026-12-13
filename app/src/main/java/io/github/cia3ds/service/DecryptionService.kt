@@ -1063,6 +1063,7 @@ class DecryptionService : Service() {
                                     this@DecryptionService, src.archiveUri, src.archiveName,
                                     src.entryIndex, src.entryName, item.inputSizeBytes, tmpRoot,
                                     kind = src.kind, session = src.session,
+                                    entryRawName = src.entryRawName,
                                 )
                                 // The stage now exists: the pending
                                 // charge is spent. An extract that
@@ -2831,6 +2832,7 @@ class DecryptionService : Service() {
                                 src.archiveName, src.entryIndex,
                                 src.entryName, part.sizeBytes, tmpRoot,
                                 kind = src.kind, session = src.session,
+                                entryRawName = src.entryRawName,
                             )
                             // Own the temp before the next
                             // cancellation point, as the decrypt job
@@ -4247,9 +4249,14 @@ sealed interface BatchSource {
     // name derives a raw single-file entry's name), with the entry's
     // scan name and its index among the archive's non-directory
     // entries, and the reader kind the scan stamped on the entry.
-    // session is the pick's one staged-copy session, handed to the
-    // job so its extractions reuse the stage the scan/prep made;
-    // the job closes it at job end.
+    // entryRawName is the entry's own unsanitised zip name where
+    // the scan recorded one: the extract identity guard verifies
+    // against it when the job extracts through a session that
+    // never scanned this uri (a retry's fresh session), where the
+    // session's own record cannot. session is the pick's one
+    // staged-copy session, handed to the job so its extractions
+    // reuse the stage the scan/prep made; the job closes it at
+    // job end.
     data class ArchiveEntry(
         val archiveUri: Uri,
         val archiveName: String,
@@ -4257,6 +4264,7 @@ sealed interface BatchSource {
         val entryIndex: Int,
         val kind: ArchiveKind,
         val session: StagedArchiveSession,
+        val entryRawName: String? = null,
     ) : BatchSource
 }
 

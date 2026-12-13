@@ -326,6 +326,11 @@ class ArchivesTest {
         assertEquals("game.nds", sanitizeArchiveEntryName("ga\u0000me\u001F.nds", "archive"))
         assertEquals("game.nds", sanitizeArchiveEntryName("game.nds\u0007", "archive"))
         assertEquals("ab.nds", sanitizeArchiveEntryName("a\u007Fb.nds", "archive"))
+        // The bidi marks the panel escape masks, direction marks
+        // included, strip here too.
+        assertEquals("game.nds", sanitizeArchiveEntryName("ga\u061Cme\u200E.nds", "archive"))
+        assertEquals("game.nds", sanitizeArchiveEntryName("\u200Fgame.nds\u206A", "archive"))
+        assertEquals("game.nds", sanitizeArchiveEntryName("ga\u2066me\u206F.nds", "archive"))
         // The fallback obeys the same contract: a fallback carrying
         // control characters (an archive display name can) is
         // filtered before it lands as the entry's name.
@@ -1042,6 +1047,51 @@ class ArchivesTest {
         assertTrue(target.contentEquals(whole.toByteArray()))
     }
 
+    @Test
+    fun extractsRefuseASameLeafNeighbourUnderTheWrongRawName() {
+        // a/game.nds and b/game.nds share one sanitised leaf and
+        // one size: the sanitised-name guard alone passes either
+        // under the other's index, so the raw name recorded for
+        // the index is what refuses the swap on both paths.
+        val aBytes = ByteArray(300) { 1 }
+        val bBytes = ByteArray(300) { 2 }
+        val bytes = zipBytesOf("a/game.nds" to aBytes, "b/game.nds" to bBytes)
+        val streamed = ByteArrayOutputStream()
+        assertEquals(
+            -1L,
+            runBlocking {
+                extractZipEntry(
+                    ByteArrayInputStream(bytes), 1, streamed,
+                    expectedName = "game.nds", expectedRawName = "a/game.nds",
+                )
+            },
+        )
+        assertEquals(0, streamed.size())
+        val copied = ByteArrayOutputStream()
+        assertEquals(
+            300L,
+            runBlocking {
+                extractZipEntry(
+                    ByteArrayInputStream(bytes), 1, copied,
+                    expectedName = "game.nds", expectedRawName = "b/game.nds",
+                )
+            },
+        )
+        assertTrue(bBytes.contentEquals(copied.toByteArray()))
+        val (result, seekableCopied) = extractSeekable(
+            bytes, entryIndex = 1, entrySize = 300L,
+            expectedRawName = "a/game.nds",
+        )
+        assertEquals(SeekableZipExtract.Refused(ArchiveRefusal.Unreadable), result)
+        assertEquals(0, seekableCopied.size)
+        val (matching, matchingCopied) = extractSeekable(
+            bytes, entryIndex = 1, entrySize = 300L,
+            expectedRawName = "b/game.nds",
+        )
+        assertEquals(SeekableZipExtract.Copied(300L), matching)
+        assertTrue(bBytes.contentEquals(matchingCopied))
+    }
+
     // --- the seekable extract over an open ZipFile: known-size
     // selection, the limit-vs-Damaged refusal split, short data ---
 
@@ -1050,6 +1100,7 @@ class ArchivesTest {
         entryIndex: Int,
         entrySize: Long,
         maxBytes: Long = Long.MAX_VALUE,
+        expectedRawName: String? = null,
     ): Pair<SeekableZipExtract, ByteArray> {
         val file = File.createTempFile("arc-zip-extract", ".zip")
         try {
@@ -1057,7 +1108,10 @@ class ArchivesTest {
             ZipFile(file).use { zip ->
                 val out = ByteArrayOutputStream()
                 val result = runBlocking {
-                    extractSeekableZipEntry(zip, entryIndex, entrySize, out, maxBytes)
+                    extractSeekableZipEntry(
+                        zip, entryIndex, entrySize, out, maxBytes,
+                        expectedRawName = expectedRawName,
+                    )
                 }
                 return result to out.toByteArray()
             }

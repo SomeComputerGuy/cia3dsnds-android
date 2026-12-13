@@ -617,19 +617,28 @@ std::string leaf_stripped_unsafe(const std::string &leaf) {
             i += 2;
             continue;
         }
-        /* U+2028/U+2029 and U+202A..U+202E as E2 80 A8..AE;
-         * U+2066..U+2069 as E2 81 A6..A9. */
+        /* U+061C as D8 9C. */
+        if (c == 0xD8 && i + 1 < leaf.size() &&
+            (unsigned char)leaf[i + 1] == 0x9C) {
+            i += 2;
+            continue;
+        }
+        /* U+200E/U+200F as E2 80 8E..8F; U+2028/U+2029 and
+         * U+202A..U+202E as E2 80 A8..AE; U+2066..U+206F as
+         * E2 81 A6..AF. */
         if (c == 0xE2 && i + 2 < leaf.size() &&
             (unsigned char)leaf[i + 1] == 0x80 &&
-            (unsigned char)leaf[i + 2] >= 0xA8 &&
-            (unsigned char)leaf[i + 2] <= 0xAE) {
+            (((unsigned char)leaf[i + 2] >= 0x8E &&
+              (unsigned char)leaf[i + 2] <= 0x8F) ||
+             ((unsigned char)leaf[i + 2] >= 0xA8 &&
+              (unsigned char)leaf[i + 2] <= 0xAE))) {
             i += 3;
             continue;
         }
         if (c == 0xE2 && i + 2 < leaf.size() &&
             (unsigned char)leaf[i + 1] == 0x81 &&
             (unsigned char)leaf[i + 2] >= 0xA6 &&
-            (unsigned char)leaf[i + 2] <= 0xA9) {
+            (unsigned char)leaf[i + 2] <= 0xAF) {
             i += 3;
             continue;
         }

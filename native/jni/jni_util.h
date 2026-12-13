@@ -34,7 +34,7 @@
  * become the two characters \r and \n, tab stays (it cannot forge a
  * line), and every other C0 control and DEL becomes '?'. C1 controls
  * (U+0080..U+009F), the bidi controls (U+061C, U+200E/U+200F,
- * U+202A..U+202E, U+2066..U+2069) and the U+2028/U+2029 line
+ * U+202A..U+202E, U+2066..U+206F) and the U+2028/U+2029 line
  * separators also become '?': a picked filename carrying "\nMETA:
  * already_decrypted=1" must stay one harmless line, never a forged
  * metadata line or a reordered display string. Invalid UTF-8 (a
@@ -103,7 +103,7 @@ inline std::string utf8_sanitised(const std::string &text,
         if ((cp >= 0x80 && cp <= 0x9F) || cp == 0x061C || cp == 0x200E
             || cp == 0x200F || cp == 0x2028 || cp == 0x2029
             || (cp >= 0x202A && cp <= 0x202E)
-            || (cp >= 0x2066 && cp <= 0x2069)) {
+            || (cp >= 0x2066 && cp <= 0x206F)) {
             /* C1, bidi and line-separator controls: one '?' for the
              * whole sequence, never the bytes verbatim. */
             out.push_back('?');
