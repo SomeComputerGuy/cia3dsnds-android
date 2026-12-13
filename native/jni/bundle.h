@@ -31,7 +31,8 @@
  *
  * Lister rules mirror Azahar's TarArchiveImpl::GetFileList
  * (src/common/tar_file.cpp in the Azahar tree) point for point,
- * with one deliberate widening: only typeflag '0' entries whose
+ * with one deliberate widening: only typeflag '0' entries (or the
+ * pre-POSIX NUL typeflag, the same regular file in old tars) whose
  * name does not start with '.' are listed, and a bad checksum, an
  * out-of-bounds entry or a duplicate listed name rejects the whole
  * bundle -- but such entries are listed up to the stop below,
@@ -386,7 +387,8 @@ inline bool bundle_parse_header(const uint8_t raw[512],
  * trailing fragment later rejects the whole bundle as corrupt; an
  * entry whose data runs past file_size rejects it as out of bounds;
  * duplicate listed names reject it as corrupt. Only typeflag '0'
- * entries not starting with '.' are listed (skipped entries still
+ * (or NUL, the pre-POSIX regular-file flag) entries not starting
+ * with '.' are listed (skipped entries still
  * advance the walk), and every one of them is listed; on success
  * *more_than_50 reports whether there were more than 50 of them
  * (the number Azahar would stop at). The walk stops the moment
@@ -464,7 +466,7 @@ inline int bundle_list_fd(int fd, uint64_t file_size,
             listed.clear();
             return BUNDLE_OUT_OF_BOUNDS;
         }
-        bool listed_entry = entry.type == '0'
+        bool listed_entry = (entry.type == '0' || entry.type == '\0')
             && (entry.name.empty() || entry.name[0] != '.');
         if (listed_entry) {
             if (!seen.insert(entry.name).second) {

@@ -294,7 +294,7 @@ fun bundleVerdict(
     anyPart: Boolean,
     anyLoading: Boolean,
 ): BundleVerdict {
-    if (!anyPart && !anyLoading) return BundleVerdict.None
+    if (anyLoading || !anyPart) return BundleVerdict.None
     return when {
         match is MatchOutcome.Refused -> BundleVerdict.Invalid
         hasSlotError && anyPart -> BundleVerdict.Invalid
