@@ -3107,7 +3107,8 @@ private fun PackControlsContent(
         )
     }
     Button(
-        enabled = !inputSwitchDisabled && !anyLoading,
+        enabled = !inputSwitchDisabled && !anyLoading &&
+            state.platform != PackPlatform.ThreeDs,
         onClick = { launchFolderPick(chooseSlot.id) },
         modifier = Modifier.fillMaxWidth(),
     ) {
