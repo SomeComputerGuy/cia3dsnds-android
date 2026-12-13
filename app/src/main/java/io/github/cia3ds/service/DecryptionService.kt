@@ -1762,51 +1762,13 @@ class DecryptionService : Service() {
                 // cancel path does.
                 val running = _state.value as? BatchState.Running
                 if (running != null) {
-                    // A job cancelled before its body ran never
-                    // reached the body's own cancel cleanup: take
-                    // back every output no result has settled.
-                    // (When the body did run and cancelled itself,
-                    // it already settled Cancelled above, so this
-                    // branch is not taken a second time.) The
-                    // deletes are DocumentsProvider binder calls and
-                    // this handler runs synchronously in the
-                    // cancelling thread for such a job -- the main
-                    // thread when the UI/notification cancel lands --
-                    // so dispatch them on IO under NonCancellable
-                    // (as the UI-side take-backs do) and settle the
-                    // state only after they finish: batchJob stays
-                    // set until then, so startBatch still refuses
-                    // meanwhile, exactly as the cleanup above says.
-                    // On cleanupScope, not the job scope: onDestroy
-                    // cancels that scope, and this handler is
-                    // exactly what still runs then (see
-                    // cleanupScope).
                     cleanupScope.launch {
                         try {
                             withContext(NonCancellable + Dispatchers.IO) {
-                                // This backstop is reached only by
-                                // a job cancelled before its body
-                                // ran, so its writer never started:
-                                // open none here. Starting one just
-                                // to delete would truncate
-                                // current.log (the once-per-process
-                                // rotation is long spent), destroying
-                                // the previous job's saved log for a
-                                // job that provably did nothing. A
-                                // null token routes a refused
-                                // take-back delete through
-                                // appendUiLine into that still-current
-                                // previous log instead (deleteOutput's
-                                // no-writer spelling).
                                 unfinishedItems(items, completedCount.get())
                                     .forEach { deleteOutput(it, logToken = null) }
                             }
                         } finally {
-                            // The staged archive copy ends here too:
-                            // the body never ran (or never reached its
-                            // finally), so this backstop is the only
-                            // close it gets -- otherwise gigabytes
-                            // sit in cache until a later sweep.
                             backstopStagedSession?.close()
                             _state.value = BatchState.Cancelled(
                                 running.total, running.isBatch, cancelReason,
@@ -1815,12 +1777,6 @@ class DecryptionService : Service() {
                             stopForegroundIfOwner()
                             stopSelfIfOwner()
                             if (batchJob === job) batchJob = null
-                            // The exclusion token releases with
-                            // the field, here at the backstop's
-                            // end: this handler fired before the
-                            // backstop cleanup ran, and a new job
-                            // on a recreated instance must not
-                            // claim beside it (claimActiveJob).
                             releaseActiveJob(activeJob)
                         }
                     }
@@ -1830,54 +1786,23 @@ class DecryptionService : Service() {
                     releaseActiveJob(activeJob)
                 }
             } else {
-                // This job already settled and cleared the field
-                // (its body's finally); the token is this job's
-                // to release all the same.
                 releaseActiveJob(activeJob)
             }
         }
-        // LAZY above: the field and handler are in place before the
-        // body can run or complete.
-        try {
-            job.start()
-        } catch (t: Throwable) {
-            // The handler above owns the token and the settle from
-            // here: cancelling the never-started job completes it,
-            // so the handler runs its backstop (which publishes
-            // Cancelled and takes back the outputs) instead of the
-            // token leaking on a job nobody will ever start.
-            job.cancel()
-            android.util.Log.e(TAG, "job start failed", t)
-        }
+        job.start()
         return BatchStart.Started
     }
 
-    // Starts the one Pack job (pack or unpack), the startBatch
-    // twin: Started means the service owns the request from here;
-    // Busy/StartFailed are refusals -- no job started, so the
-    // caller still owns the pack output document it created and
-    // deletes it (unpack created nothing yet). One job at a time
-    // across both tabs: refuses while a batch or a pack job field
-    // is set (its native call still finishing behind a
-    // completed collector included).
     fun startPackJob(request: PackJobRequest): BatchStart {
         if (batchJob != null || packJob != null) {
             stillStopping()
             return BatchStart.Busy
         }
-        // The same refusal across a recreation (claimActiveJob),
-        // as in startBatch.
         val activeJob = claimActiveJob() ?: run {
             stillStopping()
             return BatchStart.Busy
         }
-        // The wake lock taken so far in this start's prologue
-        // (assigned once acquired, below), released by failStart
-        // when the prologue fails before the completion handler
-        // owns it. The startBatch twin's terms.
         var lock: PowerManager.WakeLock? = null
-        // The StartFailed settle (the failed Done publish), shared
-        // by the startForeground refusal below and failStart.
         fun settleStartFailed() {
             val msg = getString(R.string.error_service_start_failed)
             val failure = DecryptResult.Failure(msg)
@@ -1893,22 +1818,12 @@ class DecryptionService : Service() {
             _packState.value = PackState.Done(failure, request.mode, request.displayName)
             stopSelfIfOwner()
         }
-        // Settles a start that failed before its job's completion
-        // handler was installed (past that point the handler owns
-        // the token and the settle), on startBatch's terms: the
-        // failed Done above, and the wake lock taken so far and
-        // the process-wide token released in a finally, so no
-        // prologue failure between the claim and the handler can
-        // leak the token. A settle that itself throws is logged
-        // and still releases; a CancellationException rethrows
-        // after the release.
         fun failStart(t: Throwable): BatchStart {
             try {
                 if (t is CancellationException) throw t
                 try {
                     settleStartFailed()
                 } catch (s: Throwable) {
-                    if (s is CancellationException) throw s
                     android.util.Log.e(TAG, "settling a failed start failed", s)
                 }
                 return BatchStart.StartFailed
@@ -1924,88 +1839,36 @@ class DecryptionService : Service() {
             startForegroundCompat(1, 0, 0, 0, packRunningTitle(request.mode))
         } catch (e: Throwable) {
             android.util.Log.e(TAG, "startForeground failed", e)
-            try {
-                settleStartFailed()
-            } catch (t: Throwable) {
-                // failStart releases the token (settling again)
-                // where a throwing settle would leak it: the
-                // release line below never runs.
-                return failStart(t)
-            }
-            releaseActiveJob(activeJob)
-            return BatchStart.StartFailed
+            return failStart(e)
         }
-        // This job starts (the Busy guard above refused nothing):
-        // clear the previous job's stopping mark and cancel reason
-        // here, on the same terms as startBatch, so a refused
-        // start cannot clear either under the job still stopping.
         val packLogToken: Any
         try {
             stopping = false
             cancelReason = CancelReason.User
             lock = acquireWakeLock("pack")
-            // Claim the log for this job (see claimJobLog), on the same
-            // terms as startBatch.
             packLogToken = claimJobLog()
             _packState.value = PackState.Running(0, "", request.mode)
         } catch (t: Throwable) {
             android.util.Log.e(TAG, "job start failed", t)
             return failStart(t)
         }
-        // Taken (the catch above returned otherwise): the
-        // completion handler below releases this job's own lock.
         val heldLock = lock!!
-        val job = try {
-            scope.launch(start = CoroutineStart.LAZY) {
-                runPackJob(request, coroutineContext[Job]!!, packLogToken)
-            }
-        } catch (t: Throwable) {
-            android.util.Log.e(TAG, "job start failed", t)
-            return failStart(t)
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            runPackJob(request, coroutineContext[Job]!!, packLogToken)
         }
         packJob = job
         job.invokeOnCompletion {
             runCatching { if (heldLock.isHeld) heldLock.release() }
             if (wakeLock === heldLock) wakeLock = null
-            // Backstop for a LAZY job cancelled before its body
-            // ran (the body's own settle never runs): a state
-            // still Running is this job's alone to settle. The
-            // deletes dispatch on IO under NonCancellable, as the
-            // batch backstop does, and packJob clears last.
             if (packJob === job) {
-                // The parts' staged archive sessions, derived
-                // from the request here as the batch backstop
-                // derives its job's: a job cancelled before its
-                // body ran never adopted them into runPackJob's
-                // jobSessions, so this backstop is their only
-                // close -- otherwise their staged copies (possibly
-                // gigabytes) sit in cache until a later sweep.
-                // close() is idempotent, so closing them again on
-                // paths where the body already closed them is
-                // harmless.
                 val backstopSessions = request.parts
                     .mapNotNull { (it.source as? BatchSource.ArchiveEntry)?.session }
                     .distinct()
                 if (_packState.value is PackState.Running) {
-                    // On cleanupScope, not the job scope: onDestroy
-                    // cancels that scope, and this handler is
-                    // exactly what still runs then (see
-                    // cleanupScope).
                     cleanupScope.launch {
                         try {
                             withContext(NonCancellable + Dispatchers.IO) {
                                 if (request.mode == PackJobMode.Pack) {
-                                    // No writer opened here, for the
-                                    // batch backstop's reason: this
-                                    // job was cancelled before its
-                                    // body ran, so starting its log
-                                    // just to delete would truncate
-                                    // the previous job's saved log. A
-                                    // null token routes a refused
-                                    // delete through appendUiLine
-                                    // into that log instead
-                                    // (deleteDocument's no-writer
-                                    // spelling).
                                     request.output?.let { deleteDocument(it, null) }
                                 }
                             }
@@ -2016,9 +1879,6 @@ class DecryptionService : Service() {
                             stopForegroundIfOwner()
                             stopSelfIfOwner()
                             if (packJob === job) packJob = null
-                            // The exclusion token releases with
-                            // the field, at the backstop's end
-                            // (as in startBatch).
                             releaseActiveJob(activeJob)
                         }
                     }
@@ -2031,34 +1891,16 @@ class DecryptionService : Service() {
                 releaseActiveJob(activeJob)
             }
         }
-        try {
-            job.start()
-        } catch (t: Throwable) {
-            // The handler above owns the token and the settle from
-            // here: cancelling the never-started job completes it,
-            // so the handler runs its backstop instead of the
-            // token leaking (startBatch's terms).
-            job.cancel()
-            android.util.Log.e(TAG, "job start failed", t)
-        }
+        job.start()
         return BatchStart.Started
     }
 
-    // The two per-result reason words BatchLog.finish appends for
-    // skipped and cancelled items: localized here (the service
-    // owns the strings) so the finish summary never carries
-    // hardcoded English beside its localized count and failure
-    // lines. Passed by method reference at every finish() call.
     private fun alreadyDecryptedWord(): String =
         getString(R.string.already_decrypted)
 
     private fun cancelledWord(): String =
         getString(R.string.progress_cancelled)
 
-    // The summary line a pack job's BatchLog finish carries: the
-    // packed name on a pack success, the unpacked count on an
-    // unpack success, the plain failed/cancelled wording otherwise
-    // (BatchLog.finish appends each item's own reason line below).
     private fun packSummaryLine(
         request: PackJobRequest,
         outputLabel: String,
@@ -2075,27 +1917,12 @@ class DecryptionService : Service() {
         }
     }
 
-    // The one pack job body: pack (resolve/decrypt parts, then one
-    // streaming bundle write) or unpack (one range copy per
-    // selected entry, finished files kept on any failure -- only
-    // the partial entry goes). Temps are job-owned from the moment
-    // their File exists, before the step that fills them returns,
-    // and every exit deletes them in the finally below.
     private suspend fun runPackJob(
         request: PackJobRequest,
         thisJob: Job,
         logToken: Any,
     ) {
-        // This job's token-checked log append (appendJobLogToken):
-        // every append in this job body goes through it, so a
-        // recreated service's newer job owning the log drops this
-        // job's late lines.
         fun appendJobLog(line: String) = appendJobLogToken(logToken, line)
-        // The parts' staged archive sessions (each archive-entry
-        // part's pick session, handed to this job with the request
-        // like a decrypt job's): this job owns them from here and
-        // closes each distinct one on every exit below, the
-        // engine-load failure included.
         val jobSessions = request.parts
             .mapNotNull { (it.source as? BatchSource.ArchiveEntry)?.session }
             .distinct()
@@ -2103,14 +1930,6 @@ class DecryptionService : Service() {
             Cia3ds.get(this@DecryptionService)
         } catch (t: Throwable) {
             if (!thisJob.isActive) {
-                // A Stop that landed during the load settles as
-                // cancelled, not as this load failure: throwing
-                // here leaves the still-Running state and this
-                // job (packJob still holds it -- this path runs
-                // before the try/finally below) to the completion
-                // backstop in startPackJob, which publishes
-                // Cancelled, takes back the pack output document
-                // and closes the staged sessions.
                 throw CancellationException()
             }
             android.util.Log.e(TAG, "Cia3ds.get failed", t)
@@ -2127,10 +1946,6 @@ class DecryptionService : Service() {
             startJobLog(header, logToken)
             appendJobLog("ERR: failed to load native engine: ${t.message}")
             summary.forEach { appendJobLog(it) }
-            // The bundle document take-back runs before the
-            // writer stops, so a refused delete reaches the
-            // saved log instead of append silently no-opping on
-            // a stopped writer.
             if (request.mode == PackJobMode.Pack) {
                 request.output?.let { deleteDocument(it, logToken) }
             }
@@ -2149,32 +1964,13 @@ class DecryptionService : Service() {
 
         val tmpRoot = cacheDir.resolve(ARCHIVE_TMP_DIR_NAME).apply { mkdirs() }
         val packTmpRoot = cacheDir.resolve("cia3ds-pack-tmp").apply { mkdirs() }
-        // Sweep both temp dirs: everything present is stale here
-        // (startPackJob's guards mean no job is active, and
-        // pick-time temps delete themselves in their own finally
-        // -- a live one is registered and spared below),
-        // except this job's own staged archive copies (the parts'
-        // sessions above, closed in the finally below): the sweep
-        // spares a job's live stage exactly as the batch job's does.
         sweepArchiveTmpDir(
             this@DecryptionService,
             jobSessions.flatMap { it.stagedFiles() }.toSet(),
         )
         packTmpRoot.listFiles()?.forEach { file ->
-            // A live pick's staged head temp, or a still-
-            // unwinding job's own temp (both registered in
-            // LivePackPickTemps), is spared: this job starting on
-            // one tab must not sweep the head a pick resolving on
-            // the other tab is still previewing from it, nor a
-            // temp a recreated service's predecessor still writes.
             if (file.absoluteFile in LivePackPickTemps.liveFiles()) return@forEach
-            // Checked, like the archive sweep beside it: a refused
-            // delete strands the stale pack temp silently otherwise.
-            if (runCatching { file.delete() }.getOrDefault(false) != true) {
-                android.util.Log.e(
-                    TAG, "could not delete stale pack temp ${file.name}",
-                )
-            }
+            file.delete()
         }
 
         val header = SessionInfo.header()
@@ -2193,13 +1989,6 @@ class DecryptionService : Service() {
             batchLog.append(line)
         }
 
-        // The one engine-flow collector for both pack modes (pack's
-        // decrypt/write flows and unpack's per-entry flows alike):
-        // progress percent+message to the caller, log lines to the
-        // batch log, and the last merged metadata returned beside
-        // the Finished result -- the pack base check reads the
-        // decrypt's own format_actual from it instead of
-        // re-probing the produced temp.
         suspend fun collectFlow(
             flow: kotlinx.coroutines.flow.Flow<DecryptUpdate>,
             onProgress: (Int, String) -> Unit,
@@ -2222,23 +2011,8 @@ class DecryptionService : Service() {
 
         val temps = mutableListOf<File>()
 
-        // The session each archive-entry temp in temps is tracked
-        // by (its extract registered it there; the pack job's own
-        // staged/decrypt temps carry none): deleteTempChecked
-        // deletes a tracked temp through its session, dropping the
-        // tracking with the file, so a job extracting many entries
-        // does not carry every dead path in the session's set for
-        // the session's lifetime.
         val tempSessions = mutableMapOf<File, StagedArchiveSession>()
 
-        // A job temp is registered live in LivePackPickTemps from
-        // the moment its File exists until the job finally below
-        // (or its checked delete here): after onDestroy cancels
-        // this scope, a recreated service's job-start sweep of
-        // cia3ds-pack-tmp spares every registered file, so it
-        // cannot unlink a temp this job's still-unwinding
-        // NonCancellable tail is writing. Untracking runs on every
-        // exit, deleted or not.
         fun trackTemp(file: File) {
             temps += file
             LivePackPickTemps.register(file)
@@ -2249,18 +2023,6 @@ class DecryptionService : Service() {
             LivePackPickTemps.unregister(file)
         }
 
-        // Deletes one job temp through a checked delete: a
-        // delete() that refuses (returns false without throwing)
-        // leaks a GB-scale staged temp just as a throwing one
-        // does, so check the result and log the failure instead
-        // of discarding it. True when the file is gone (a temp
-        // that no longer exists is already clean); on false the
-        // caller keeps the temp tracked in temps, so the job
-        // finally's sweep retries it instead of losing it. A
-        // tracked archive temp goes through its session
-        // (dropTempFile: delete and untrack together -- the
-        // tracking drops even on a refused delete, whose file the
-        // temps retry above, then a later sweep, still owns).
         fun deleteTempChecked(file: File): Boolean {
             val session = tempSessions.remove(file)
             val deleted = if (session != null) {
@@ -2269,49 +2031,15 @@ class DecryptionService : Service() {
                 runCatching { file.delete() }.getOrNull() == true ||
                     !file.exists()
             }
-            if (!deleted) {
-                val err = "could not delete temp file ${file.name}"
-                android.util.Log.e(TAG, err)
-                addLog("ERR: $err")
-                appendJobLog("ERR: $err")
-            }
             return deleted
         }
-        // The pack job's held bundle output fd, opened inside
-        // the pack branch and closed in the finally below on
-        // every exit (null until then, and always null in unpack).
         var bundleOutPfd: ParcelFileDescriptor? = null
-        // Closes the held bundle output fd and forgets it, so the
-        // job finally's close is a no-op after this: the settle
-        // and cancel paths close it before deleting the bundle
-        // document, because a provider may refuse deleting a
-        // document that is still open (leaving a partial bundle
-        // under its finished name after a failed/cancelled job).
-        // The close is checked, like deleteTempChecked: a
-        // refused close swallowed here would strand that partial
-        // bundle with no log line naming why its delete failed.
-        // Returns whether the close held (no fd held counts as
-        // held): settleSuccess reads it, so a provider failing
-        // the final close settles as failure over its partial
-        // bundle instead of success; the failure and cancel
-        // paths delete regardless and ignore it.
         fun closeBundleOut(): Boolean {
             val pfd = bundleOutPfd
             bundleOutPfd = null
             if (pfd == null) return true
-            val failure = runCatching { pfd.close() }.exceptionOrNull()
-            if (failure != null) {
-                val err = "could not close bundle output file"
-                android.util.Log.e(TAG, err, failure)
-                addLog("ERR: $err")
-                appendJobLog("ERR: $err")
-                return false
-            }
-            return true
+            return runCatching { pfd.close() }.isSuccess
         }
-        // Unpack bookkeeping: every entry file created, the ones
-        // finished (kept on failure/cancel), and the one currently
-        // being written (the only unpack output ever deleted).
         val completedUnpackNames = mutableListOf<String>()
         var currentUnpackUri: Uri? = null
 
@@ -2332,10 +2060,6 @@ class DecryptionService : Service() {
             if (pct == lastPercent && status == lastStatus) return
             lastPercent = pct
             lastStatus = status
-            // The stopping read and the assignment under
-            // stoppingLock, as in the batch publish(): cancel()'s
-            // flip must not be overwritten by a stale false read
-            // (see stoppingLock).
             synchronized(stoppingLock) {
                 _packState.value = PackState.Running(pct, status, request.mode, stopping)
             }
@@ -2345,20 +2069,8 @@ class DecryptionService : Service() {
             }
         }
 
-        // The cancelled publish, shared by the job's
-        // CancellationException catch below and the settle
-        // guards: pack deletes the partial bundle document,
-        // unpack only the entry being written (finished files
-        // stay and the log lists them), and the item section
-        // ends first so the kept-files and cancelled lines land
-        // in the log's uncapped tail, never counted dropped
-        // inside a section at its cap (the panel then matches
-        // the saved log).
         fun publishCancelled() {
             if (request.mode == PackJobMode.Pack) {
-                // Close the held output fd before deleting its
-                // document, as settleFailure does: a provider may
-                // refuse deleting a document still open.
                 closeBundleOut()
                 request.output?.let { deleteDocument(it, logToken) }
             } else {
@@ -2368,10 +2080,6 @@ class DecryptionService : Service() {
             if (request.mode == PackJobMode.Unpack) {
                 logKeptFiles()
             }
-            // Same foreground-limit line the batch cancel path
-            // writes (see the batch CancellationException catch):
-            // a ward job killed by the time limit must not read
-            // as a plain user cancel in either log.
             if (cancelReason == CancelReason.ForegroundTimeLimit) {
                 val limitLine = getString(R.string.error_fg_limit)
                 batchLog.append(limitLine)
@@ -2384,12 +2092,6 @@ class DecryptionService : Service() {
             }
             batchLog.append(line)
             appendJobLog(line)
-            // Sweep the job temps while the log writer is still
-            // open, so a refused temp delete reaches the saved
-            // log file in panel order like every other line; the
-            // job finally's sweep then retries only what is left.
-            // (deleteTempChecked reports through LogStream.append,
-            // a no-op once stop() below has closed the writer.)
             temps.forEach { deleteTempChecked(it) }
             stopJobLog(logToken)
             _packState.value = PackState.Cancelled(
@@ -2403,39 +2105,15 @@ class DecryptionService : Service() {
             if (settled) return
             settled = true
             if (!thisJob.isActive) {
-                // A Stop that landed during the work above must
-                // settle as cancelled, not as this failure:
-                // publishing Done here would overwrite the
-                // cancelled outcome, and settled=true would then
-                // block the cancel catch from correcting it.
-                // Publishing the cancelled outcome here -- where
-                // every caller returns right after settling --
-                // settles it on every path; throwing
-                // CancellationException instead would escape the
-                // catch(Throwable) call below past the job's
-                // CancellationException catch (sibling catches do
-                // not catch each other's throws), and the finally
-                // would clear packJob before the completion
-                // backstop could settle the still-Running state.
                 publishCancelled()
                 return
             }
             if (request.mode == PackJobMode.Pack) {
-                // Close the held output fd before deleting its
-                // document: the job finally closes it only later,
-                // and a provider may refuse deleting a document
-                // still open, leaving the partial bundle under its
-                // finished name (see closeBundleOut).
                 closeBundleOut()
                 request.output?.let { deleteDocument(it, logToken) }
             } else {
                 currentUnpackUri?.let { deleteDocument(it, logToken) }
                 currentUnpackUri = null
-                // End the item section first, as on the cancel
-                // path: the kept-files lines are job-level lines
-                // and must land in the uncapped tail, never be
-                // counted dropped inside a section at its cap
-                // (finish below closes again, idempotently).
                 batchLog.closeSections()
                 logKeptFiles()
             }
@@ -2446,11 +2124,6 @@ class DecryptionService : Service() {
                 cancelledWord = ::cancelledWord,
             )
             summary.forEach { appendJobLog(it) }
-            // Sweep the job temps before stopping the log writer,
-            // as publishCancelled does: a refused delete is
-            // reported through LogStream.append, which is a no-op
-            // after stop(), so the finally's sweep alone sent
-            // that failure to the panel but never the saved log.
             temps.forEach { deleteTempChecked(it) }
             stopJobLog(logToken)
             _packState.value = PackState.Done(
@@ -2465,22 +2138,9 @@ class DecryptionService : Service() {
             if (settled) return
             if (!thisJob.isActive) {
                 settled = true
-                // The settleFailure twin above: a Stop in the
-                // gap before this publish settles the job as
-                // cancelled (partial output taken back by
-                // publishCancelled), not as a success the user
-                // just asked to stop.
                 publishCancelled()
                 return
             }
-            // Pack: close the held output fd (checked) before
-            // settling success, not in the job finally after
-            // Done is published. A provider failing the final
-            // close with delayed ENOSPC would otherwise leave
-            // Done Success over a partial bundle; downgrade to
-            // the failure settle instead, which deletes the
-            // output before publishing (its own close is then
-            // a no-op). Unpack holds no bundle fd.
             if (request.mode == PackJobMode.Pack && !closeBundleOut()) {
                 settleFailure(
                     DecryptResult.Failure(getString(R.string.pack_error_close_output))
@@ -2495,9 +2155,6 @@ class DecryptionService : Service() {
                 cancelledWord = ::cancelledWord,
             )
             summary.forEach { appendJobLog(it) }
-            // The settleFailure twin above: sweep the job temps
-            // before stopping the log writer, so a refused temp
-            // delete reaches the saved log, not only the panel.
             temps.forEach { deleteTempChecked(it) }
             stopJobLog(logToken)
             _packState.value = PackState.Done(
@@ -2516,20 +2173,6 @@ class DecryptionService : Service() {
             if (request.mode == PackJobMode.Pack) {
                 val output = request.output
                     ?: throw IllegalStateException("bundle job without output")
-                // Space preflight before any temp is written (the
-                // UI preflight charged the same estimates). This
-                // is only the estimate gate: unknown-size parts
-                // charge 0 here, so the authoritative rechecks
-                // below re-resolve the volumes and re-charge with
-                // actual sizes once each part has resolved.
-                // Known-size pipe-backed direct decrypt parts are
-                // probed once here (inputNeedsStaging): the native
-                // engine stages such an input whole beside its
-                // decrypt work, so its copy charges like a source
-                // temp below and at every recheck (the set rides
-                // both charge calls). An unknown-size part is
-                // staged by stageIfUnknownSize instead, so it is
-                // not probed here.
                 val engineStagedParts = mutableSetOf<PackPartRequest>()
                 for (part in request.parts) {
                     if (part.needsDecrypt && part.sizeBytes >= 0L &&
@@ -2569,10 +2212,6 @@ class DecryptionService : Service() {
                 val producedEst = request.parts.map {
                     it.sizeBytes.coerceAtLeast(0L)
                 }.toMutableList()
-                // Saturating sums (PackJob's helpers): a forged
-                // part size near Long.MAX_VALUE must read as an
-                // enormous weight, never wrap the total small or
-                // negative and latch a wrong percent.
                 val decryptInputsEst = request.parts
                     .filter { it.needsDecrypt }
                     .fold(0L) { acc, part ->
@@ -2591,14 +2230,6 @@ class DecryptionService : Service() {
                     return pct.coerceAtLeast(lastPercent.coerceAtLeast(0))
                 }
 
-                // A part whose size only lands mid-job (a staged
-                // pipe-backed copy, an archive extract) was weighed at
-                // its estimate: move totalWeight to the actual
-                // size -- in the decrypt slice for a decrypt part
-                // and in the archive estimate (recomputed exactly)
-                // for every part -- and let the percent correct
-                // downward once for the new denominator instead of
-                // latching at a stale 100%.
                 fun onPartSizeResolved(index: Int, part: PackPartRequest, actual: Long) {
                     val estimate = part.sizeBytes.coerceAtLeast(0L)
                     if (actual == estimate) return
@@ -2619,28 +2250,9 @@ class DecryptionService : Service() {
                     }
                 }
 
-                // Archive bytes written so far (the metadata entry
-                // first, then one block per appended part); the
-                // finish step's log line and the exact total.
                 var archiveBytesWritten = 0L
-                // Actual produced sizes, in part order, as each part
-                // resolves below: the space recheck's known prefix.
                 val resolvedSizes = mutableListOf<Long>()
-                // The destination volume resolved once from the
-                // held output fd (below), its free-space numbers
-                // refreshed per recheck by refreshedFromFd: the
-                // volume's identity cannot change while outPfd is
-                // held, so re-opening the output document per part
-                // would only re-read the same volume at a binder
-                // round-trip per part.
                 var packVolumes: SpaceVolumes? = null
-                // The authoritative space recheck, run after each
-                // part is appended and before each decrypt (pricing
-                // the in-flight part at its just-staged actual
-                // size, so a part that resolved unknown at
-                // preflight is charged before its decrypt peak is
-                // written; after the last part, before the finish
-                // blocks, the destination charge is the two end
                 // blocks alone): only the work still ahead charged
                 // -- unresolved parts' temps/peaks plus the
                 // not-yet-written remainder of the bundle (the
