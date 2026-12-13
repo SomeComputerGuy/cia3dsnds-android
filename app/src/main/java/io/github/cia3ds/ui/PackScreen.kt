@@ -513,6 +513,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 sessions.forEach { runCatching { it.close() } }
                 if (stagedFile != null) {
                     runCatching { stagedFile.delete() }
+                    LivePackPickTemps.unregister(stagedFile)
                 }
             }
         }
@@ -525,6 +526,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             viewModelScope.launch {
                 withContext(NonCancellable + Dispatchers.IO) {
                     runCatching { stagedFile.delete() }
+                    LivePackPickTemps.unregister(stagedFile)
                 }
             }
         }
@@ -667,6 +669,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                                         NonCancellable + Dispatchers.IO,
                                     ) {
                                         runCatching { staged.delete() }
+                                        LivePackPickTemps.unregister(staged)
                                     }
                                 }
                             }
@@ -1177,18 +1180,22 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             appContext.cacheDir.resolve("cia3ds-pack-tmp"),
             "pack-wiiu-${UUID.randomUUID()}.bin",
         )
+        LivePackPickTemps.register(staged)
         try {
             val copied = stageUriToTemp(appContext, uri, staged)
             if (copied < 0L) {
                 runCatching { staged.delete() }
+                LivePackPickTemps.unregister(staged)
                 return PickStage.RefusedStage(refused(fallbackRefusalRes))
             }
             return PickStage.Ready(Uri.fromFile(staged), staged, copied)
         } catch (e: CancellationException) {
             runCatching { staged.delete() }
+            LivePackPickTemps.unregister(staged)
             throw e
         } catch (t: Throwable) {
             runCatching { staged.delete() }
+            LivePackPickTemps.unregister(staged)
             return PickStage.RefusedStage(
                 if (isNoSpaceError(t)) {
                     refused(R.string.pack_error_stage_no_space, name)
@@ -1210,13 +1217,19 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         if (stage is PickStage.RefusedStage) return stage.outcome
         stage as PickStage.Ready
         fun refusedStaged(resId: Int, vararg args: Any): PickOutcome.Refused {
-            stage.stagedFile?.let { runCatching { it.delete() } }
+            stage.stagedFile?.let {
+                runCatching { it.delete() }
+                LivePackPickTemps.unregister(it)
+            }
             return refused(resId, *args)
         }
         val titles = try {
             Cia3ds.get(appContext).wiiuListWua(stage.uri)
         } catch (t: Throwable) {
-            stage.stagedFile?.let { runCatching { it.delete() } }
+            stage.stagedFile?.let {
+                runCatching { it.delete() }
+                LivePackPickTemps.unregister(it)
+            }
             throw t
         } ?: return refusedStaged(R.string.pack_wiiu_refuse_not_wua)
         if (titles.isEmpty()) {
@@ -1276,7 +1289,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         if (stage is PickStage.RefusedStage) return stage.outcome
         stage as PickStage.Ready
         fun refusedStaged(resId: Int): PickOutcome.Refused {
-            stage.stagedFile?.let { runCatching { it.delete() } }
+            stage.stagedFile?.let {
+                runCatching { it.delete() }
+                LivePackPickTemps.unregister(it)
+            }
             return refused(resId)
         }
         val info = try {
@@ -1292,7 +1308,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     return refusedStaged(R.string.pack_wiiu_refuse_corrupt)
             }
         } catch (t: Throwable) {
-            stage.stagedFile?.let { runCatching { it.delete() } }
+            stage.stagedFile?.let {
+                runCatching { it.delete() }
+                LivePackPickTemps.unregister(it)
+            }
             throw t
         }
         return when {
