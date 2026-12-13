@@ -1704,19 +1704,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     handedOff = true
                     return partOutcome
                 } finally {
-                    // Through the session: the extract registered
-                    // the temp there, and dropTempFile deletes it
-                    // and drops the tracking together.
                     session.dropTempFile(tmp)
                 }
             } finally {
                 session.dropTempFile(headTmp)
             }
         } finally {
-            // A handed-off session stays registered (and
-            // sparing its files) until the landed part that now
-            // owns it is replaced or cleared and closes it; a
-            // refused or cancelled one closes here.
             if (!handedOff) session.close()
         }
     }
@@ -1732,8 +1725,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         }
         val selected = mutableStateMapOf<Int, Boolean>()
         listed.entries.forEachIndexed { index, entry ->
-            // Q1: the metadata entry is listed like every other
-            // entry, but unchecked by default.
             selected[index] = entry.name != "metadata" &&
                 entry.container != "metadata"
         }
@@ -1751,29 +1742,15 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
 
     private suspend fun resolveBundleIo(uri: Uri, name: String, size: Long): PickOutcome {
         val engine = Cia3ds.get(appContext)
-        // Null is listBundle's cannot-open-at-all verdict (the
-        // open failure logged there), never a corrupt bundle:
-        // a provider that died between the pick and this turn
-        // in a batch refused the open, it did not serve a bad
-        // bundle. The generic open-input wording is the same
-        // one couldNotReadRefusal gives a ROM pick's cannot-open.
         val listed = engine.listBundle(uri)
             ?: return couldNotReadRefusal("cannot open input")
         if (listed.error == BUNDLE_LIST_NOT_REGULAR_ERROR) {
             return refused(R.string.pack_error_bundle_not_regular)
         }
         if (listed.error == 36) {
-            // BUNDLE_TOO_MANY: past the lister's retained-entry cap.
             return refused(R.string.pack_refuse_bundle_too_many)
         }
         if (listed.error == 34) {
-            // BUNDLE_IO_ERROR: the native walk could not read
-            // the input (a provider dying mid-list reads the
-            // same) -- an unreadable file, not a corrupt one.
-            // The refusal text reaches the saved log through
-            // resolvePicks; the code itself stays logcat-only,
-            // as the sniff-failure reasons do.
-            Log.e(TAG, "pack bundle list failed: could not read (error 34)")
             return refused(R.string.pack_refuse_unreadable)
         }
         if (listed.error != 0) {
@@ -1782,9 +1759,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         return bundleOutcome(uri, name, size, listed)
     }
 
-    // The CreateDocument suggestion for the bundle: named after
-    // the base game (game name when the preview has one, else the
-    // file stem), evidence the template does not apply here.
     fun suggestedOutputName(): String? {
         val base = baseSlot.part ?: return null
         val ext = (matchOutcome() as? MatchOutcome.Ok)?.bundleExtension
@@ -1795,10 +1769,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         return suggestedBundleFileName(stem, ext)
     }
 
-    // Builds the pack request from the current slots (entry names
-    // in tar order over one taken set, the metadata blob from the
-    // pick-time base sniff), or null when the match no longer
-    // passes. Pure + fast: safe to build at output-pick time.
     fun buildPackRequest(output: Uri): PackJobRequest? {
         val ok = matchOutcome() as? MatchOutcome.Ok ?: return null
         val base = baseSlot.part ?: return null
@@ -1813,9 +1783,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 "base" -> {
                     val produced = if (ok.bundleExtension == "bcxi") "cxi" else "cci"
                     when {
-                        info.container == "ncch" && info.alreadyDecrypted ->
-                            Triple(false, null, produced)
-                        info.container == "ncsd" && info.alreadyDecrypted ->
+                        info.alreadyDecrypted &&
+                            info.container in setOf("ncch", "ncsd") ->
                             Triple(false, null, produced)
                         else -> Triple(true, OutputFormat.Cci, produced)
                     }
@@ -1842,7 +1811,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 inputNeedsStaging = info.inputNeedsStaging,
             )
         }
-        val mainEntryName = parts.firstOrNull()?.entryName ?: return null
+        val mainEntryName = parts.first().entryName
         val dateUtc = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
             .apply { timeZone = TimeZone.getTimeZone("UTC") }
             .format(Date())
@@ -1887,11 +1856,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun onPackOutputPicked(outUri: Uri) {
-        // One check at a time: a second picker result while the
-        // first check runs would race it (see checkingSpace).
         if (checkingSpace) {
-            // Unreachable through the disabled button; take the
-            // just-created output back if it ever happens anyway.
             deleteOutputAsync(outUri)
             return
         }
@@ -1903,23 +1868,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         }
         checkingSpace = true
         viewModelScope.launch {
-            // The picker already created this output: whichever way
-            // this check ends without producing a pending start or
-            // warning to own it (superseded, or this ViewModel
-            // cleared during the IO check, which cancels this
-            // coroutine before the stale branch below can run), the
-            // finally takes the empty output back.
             var produced = false
             var tookBack = false
             try {
                 val check = withContext(Dispatchers.IO) {
-                    // Known-size pipe-backed direct decrypt parts
-                    // charge the copy the native engine stages beside
-                    // its decrypt work (needsEngineStaging), as the
-                    // service's own preflight and rechecks do. The
-                    // probe set is built here (inputNeedsStaging is
-                    // suspend now) and handed to packSpaceCharges as
-                    // membership, as the service's preflight does.
                     val engineStagedParts = mutableSetOf<PackPartRequest>()
                     for (part in request.parts) {
                         if (part.needsDecrypt && part.sizeBytes >= 0L &&
@@ -1956,23 +1908,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 }
                 produced = true
             } finally {
-                // Inline, not deleteOutputAsync: in the
-                // ViewModel-cleared case this coroutine is
-                // cancelled, so a launched child in its scope
-                // would never run; deleteOutput's own
-                // NonCancellable context is what carries the
-                // take-back through.
                 if (!produced && !tookBack) {
                     deleteOutput(outUri)
                 }
             }
         }.invokeOnCompletion {
-            // Stays set while a pending start/warning from this
-            // check is unconsumed (consumption/dismissal clears
-            // it); cleared here only when the check produced
-            // neither. A stale check's supersede already cleared
-            // it (bumpSelectionGeneration), and this guard keeps
-            // it from clearing a later check's flag.
             if (selectionGeneration == checkGeneration &&
                 pendingStart == null && pendingLowSpace == null
             ) {
@@ -1982,27 +1922,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun onUnpackTreePicked(treeUri: Uri) {
-        // One check at a time, as onPackOutputPicked (see
-        // checkingSpace); a tree pick creates no output to
-        // take back when refused.
         if (checkingSpace) return
         val checkGeneration = selectionGeneration
         val request = buildUnpackRequest(treeUri) ?: return
         checkingSpace = true
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
-                // Saturating sum of the entry sizes, like the
-                // service's own unpack charge: a crafted bundle's
-                // u64 sizes past Long.MAX_VALUE read negative as
-                // signed, and a negative here charges
-                // Long.MAX_VALUE so it refuses Low at this
-                // preflight (after Continue the service refuses
-                // the forged entry outright).
                 val selectedBytes = request.unpackEntries.fold(0L) { acc, entry ->
-                    saturatingAdd(
-                        acc,
-                        if (entry.size < 0L) Long.MAX_VALUE else entry.size,
-                    )
+                    saturatingAdd(acc, entry.size.coerceAtLeast(0L))
                 }
                 val (cacheBytes, destBytes) = unpackSpaceCharges(
                     selectedBytes = selectedBytes,
@@ -2049,26 +1976,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Starts the pending request through the bound service (the
-    // composable has already foregrounded it). A refusal sets the
-    // terminal failure mirror here and takes back the pack
-    // output the picker created; Started sets only the optimistic
-    // mirror, exactly like a decrypt start.
     fun startWithService(service: DecryptionService, request: PackJobRequest) {
         when (val startResult = service.startPackJob(request)) {
             BatchStart.Started -> {
-                // The job took each archive part's staged-copy
-                // session on the request it was handed and owns
-                // it from here (closing it at job end): refresh
-                // every landed part's source with a fresh
-                // session, so the next run of this selection
-                // stages again instead of handing over the
-                // closed session (every stage of which refuses
-                // as unreadable) -- the Decrypt tab's
-                // dropArchiveSession rule, per part here. A
-                // refused dispatch never reaches this branch, so
-                // the request's sessions stay the parts' own for
-                // the retry.
                 fun freshSource(source: BatchSource): BatchSource =
                     (source as? BatchSource.ArchiveEntry)
                         ?.copy(session = StagedArchiveSession()) ?: source
@@ -2087,37 +1997,17 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 lastUnpackedCount = 0
                 resetPackLog()
             }
-            BatchStart.Busy -> {
-                // As on the Decrypt tab: another job already
-                // owns the service (this tab's own still
-                // stopping, or a decrypt job the cross-tab gate
-                // let start while a start here waited off-tab),
-                // so say so in this panel. A refusal is not a
-                // started job: it must not land as a finished
-                // Failure the action bar shows as a dead "Failed"
-                // pill with no retry for this selection -- leave
-                // lastPackResult null (the Decrypt Busy twins'
-                // rule) so the Pack/Unpack button stays armed.
-                val msg = appContext.getString(R.string.error_service_busy)
-                lastPackResult = null
-                packCancelReason = null
-                lastPackMode = request.mode
-                appendPackLogLine(
-                    appContext.getString(R.string.error_could_not_start, msg),
+            BatchStart.Busy, BatchStart.StartFailed -> {
+                val msg = appContext.getString(
+                    if (startResult == BatchStart.Busy) {
+                        R.string.error_service_busy
+                    } else {
+                        R.string.error_service_start_failed
+                    },
                 )
-                request.output?.let { deleteOutputAsync(it) }
-            }
-            BatchStart.StartFailed -> {
-                val msg = appContext.getString(R.string.error_service_start_failed)
-                // As Busy above (and the Decrypt StartFailed twin):
-                // a start refusal leaves the result null, never a
-                // dead Failed pill over this selection.
                 lastPackResult = null
                 packCancelReason = null
                 lastPackMode = request.mode
-                // No service log line covers a refusal to start:
-                // the wording goes into the log itself (once),
-                // never over it.
                 appendPackLogLine(
                     appContext.getString(R.string.error_could_not_start, msg),
                 )
@@ -2128,8 +2018,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
 
     fun onServiceLaunchFailed(request: PackJobRequest) {
         val msg = appContext.getString(R.string.error_service_start_failed)
-        // As Dispatch's StartFailed/Busy arms above: a refusal to
-        // start leaves the result null, never a dead Failed pill.
         lastPackResult = null
         packCancelReason = null
         lastPackMode = request.mode
@@ -2140,12 +2028,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val TAG = "cia3ds-pack"
 
-        // Leading bytes a pick stages to preview (an archive
-        // entry's bounded head extract; a pipe-backed direct
-        // pick's head stage): headers plus the ExeFS icon live
-        // early in every container; anything unsettled falls
-        // back to the whole-entry extract (archive) or the
-        // unsupported refusal (direct).
         private const val PACK_ARCHIVE_HEAD_BYTES: Long = 8L * 1024 * 1024
     }
 }
@@ -2162,29 +2044,14 @@ fun PackScreen(
 
     PackMirror(service, state)
 
-    // One engine job at a time across both tabs: while either
-    // runs (or either tab still has a start unlaunched -- this
-    // tab's own space preflight or pending start included: its
-    // check completing and launching mid-pick must not let the
-    // pick land under the job it just started), this tab's
-    // pickers and clears are disabled (the service's Busy
-    // refusal is the backstop, and its branches here and on the
-    // Decrypt tab log it).
     val inputSwitchDisabled = state.packRunning || state.decryptRunning ||
         state.preStartBusy || decryptPreStartBusy
 
-    // Several files at once, like the Decrypt tab's picker: each
-    // is resolved in pick order and sorted into its slot.
     val pickPart = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         val slotId = state.pendingPickSlotId
         state.pendingPickSlotId = null
-        // Recheck the state's live flags: a start may have
-        // begun while the picker was up (this tab's own space
-        // check completing into a job), and resolving now would
-        // rewrite slots under it (the incoming effect's
-        // recheck rule).
         val locked = state.packRunning || state.decryptRunning ||
             state.preStartBusy || decryptPreStartBusy
         if (!locked && uris.isNotEmpty() && slotId != null) {
@@ -2204,9 +2071,6 @@ fun PackScreen(
         )
     }
 
-    // The job notification is the only progress display in the
-    // background, so ask at start time (Android 13+), exactly as
-    // the Decrypt tab does; its own launcher lives here.
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
@@ -2231,16 +2095,10 @@ fun PackScreen(
         if (uri != null) state.onUnpackTreePicked(uri)
     }
 
-    // Consume a cleared start with the live composition's bound
-    // service + launcher (the Decrypt pendingStart rule): while
-    // unbound the event stays pending until the bind lands.
     LaunchedEffect(state.pendingStart, service) {
         val pending = state.pendingStart ?: return@LaunchedEffect
         val boundService = service ?: return@LaunchedEffect
         state.pendingStart = null
-        // The check that produced this event is consumed now:
-        // its busy flag clears whatever the dispatch does (the
-        // Decrypt consumption rule).
         state.checkingSpace = false
         requestNotificationsIfNeeded()
         if (!DecryptionService.launch(ctx)) {
@@ -2250,40 +2108,15 @@ fun PackScreen(
         state.startWithService(boundService, pending.request)
     }
 
-    // An incoming delivery lands here in two shapes: a bundle
-    // (DecryptScreen switched this tab forward and left the uri
-    // pending -- see its incoming effect), consumed as a
-    // base-slot pick; or anything else, which belongs to the
-    // Decrypt tab -- switch to it (the exact inverse of the
-    // bundle forwarding) and leave the uri pending for
-    // DecryptScreen's own incoming effect to consume there.
-    // Bundle-ness is the bounded first-block probe DecryptScreen
-    // factored out (isIncomingBundle, by name when the provider
-    // gives one), never a full list: the pick below lists a
-    // bundle exactly once. A verdict either tab already settled
-    // travels with the uri (IncomingFile.isBundle), so forwarding
-    // never re-opens the file for the same answer. While a job
-    // runs the delivery waits pending, re-running when the job
-    // ends, exactly like the Decrypt tab's gate.
     LaunchedEffect(
         incomingUriState.value, service, state.serviceMirrorSettled, inputSwitchDisabled,
     ) {
         val incoming = incomingUriState.value ?: return@LaunchedEffect
         val uri = incoming.uri
-        // Do not consume against a fresh state before the bound
-        // service's first pack state has been mirrored (the
-        // Decrypt twin's gate): packRunning reads false in a
-        // fresh ViewModel until PackMirror adopts a still-running
-        // job, and consuming first would resolve this pick over
-        // that job. The effect re-runs when the service binds
-        // and the mirror settles (the keys above).
         if (service == null || !state.serviceMirrorSettled) return@LaunchedEffect
         if (inputSwitchDisabled) return@LaunchedEffect
         when (incoming.isBundle) {
             true -> {
-                // Identity-checked: a delivery cleared or
-                // superseded since this effect read it must not
-                // be spent (nor a successor consumed unseen).
                 if (!consumeIncomingIfCurrent(incomingUriState, incoming)) {
                     return@LaunchedEffect
                 }
@@ -2302,30 +2135,11 @@ fun PackScreen(
         val bundle = withContext(Dispatchers.IO) {
             isIncomingBundle(ctx, uri)
         }
-        // The probe suspended: a job (either tab's) may have
-        // started meanwhile, or a start on either tab may be
-        // pre-launch (its space check running, its pending start
-        // unconsumed). Re-read the live flags -- both tabs'
-        // preStartBusy included, like the gate above -- and leave
-        // the delivery pending -- this effect re-runs when the
-        // job ends or the pending start clears -- instead of
-        // resolving the pick over it.
         if (!state.serviceMirrorSettled || state.packRunning
             || state.decryptRunning || state.preStartBusy
             || decryptPreStartBusy) {
             return@LaunchedEffect
         }
-        // An unsettled probe (null: the read failed, logged in
-        // the probe) settles the delivery by dropping it, with
-        // the same toast a dead restored grant gets: leaving it
-        // pending without a verdict would strand it forever --
-        // this effect's keys never move again, so nothing would
-        // re-probe -- while forwarding it as a settled
-        // non-bundle would misroute a bundle to Decrypt as one
-        // on a transient provider error. Identity-checked, as
-        // in the Decrypt twin: a delivery cleared or superseded
-        // in the probe gap owns the slot's truth now and gets
-        // no toast for a drop that was not this copy's.
         if (bundle == null) {
             if (dropIncomingIfCurrent(incomingUriState, incoming)) {
                 Toast.makeText(
@@ -2335,9 +2149,6 @@ fun PackScreen(
             return@LaunchedEffect
         }
         if (!bundle) {
-            // Identity-checked stamp, as in the Decrypt twin:
-            // the probe suspended, and a cleared/superseded
-            // slot must not take the stale copy back.
             if (!stampIncomingIfCurrent(
                     incomingUriState, incoming, incoming.copy(isBundle = false),
                 )
@@ -2482,13 +2293,7 @@ fun PackScreen(
 @Composable
 private fun PackControlsCard(
     modifier: Modifier,
-    // Bundle mode's entry list is a LazyColumn (unbounded entry
-    // count), which owns the card's scroll itself; collect mode
-    // keeps the plain verticalScroll column.
     scrollable: Boolean = true,
-    // Pinned at the card's bottom, below the scrollable stack
-    // (collect mode's match verdict), so it stays in one place
-    // under every slot and never scrolls away.
     footer: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
