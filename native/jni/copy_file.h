@@ -347,23 +347,27 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
      * in flush_dest. */
     constexpr uint64_t kDropStride = 64 * 1024 * 1024;
     std::unique_ptr<char[]> buf(new char[kBuf]);
-    /* A range (pread) copy with a cancel hook polls cancel-aware
-     * between chunks below, so its source runs non-blocking for the
-     * copy's duration (the guard restores the flags on every exit,
-     * write_all's dest pattern): a plain blocking pread on an
-     * appfuse proxy fd -- S_ISREG, so it reaches this branch -- parks
-     * past Stop under g_process_mutex, and the loop-top check above
-     * is only reached once a read returns. Regular files ignore
-     * O_NONBLOCK and read straight through; an fd already
-     * non-blocking keeps its mode. */
-    FdFlagsGuard pread_flags_guard;
-    if (use_pread && opts.cancelled) {
+    /* A copy with a cancel hook polls cancel-aware between chunks
+     * below, so its source runs non-blocking for the copy's duration
+     * (the guard restores the flags on every exit, write_all's dest
+     * pattern): a plain blocking pread or read on an appfuse proxy
+     * fd -- S_ISREG, so it reaches this code -- parks past Stop
+     * under g_process_mutex, and the loop-top check above is only
+     * reached once a read returns. The sequential branch's poll
+     * alone does not save it: poll on a proxy-regular fd returns
+     * ready at once (regular-file semantics), so the blocking read
+     * after it is the one that parks in the daemon; non-blocking,
+     * that read answers EAGAIN and the branch loops back to its
+     * cancel-aware wait. Regular files ignore O_NONBLOCK and read
+     * straight through; an fd already non-blocking keeps its mode. */
+    FdFlagsGuard flags_guard;
+    if (opts.cancelled) {
         int flags = fcntl(in_fd, F_GETFL, 0);
         if (flags >= 0 && (flags & O_NONBLOCK) == 0
             && fcntl(in_fd, F_SETFL, flags | O_NONBLOCK) == 0) {
-            pread_flags_guard.fd = in_fd;
-            pread_flags_guard.flags = flags;
-            pread_flags_guard.active = true;
+            flags_guard.fd = in_fd;
+            flags_guard.flags = flags;
+            flags_guard.active = true;
         }
     }
     const uint64_t start_copied = out.copied;
