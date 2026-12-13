@@ -200,13 +200,9 @@ add_library(lzma_static STATIC
     ${LIBLZMA_ROOT}/simple/simple_coder.c
     ${LIBLZMA_ROOT}/simple/simple_decoder.c
     ${LIBLZMA_ROOT}/simple/x86.c
-    ${LIBLZMA_ROOT}/simple/powerpc.c
-    ${LIBLZMA_ROOT}/simple/ia64.c
     ${LIBLZMA_ROOT}/simple/arm.c
     ${LIBLZMA_ROOT}/simple/armthumb.c
     ${LIBLZMA_ROOT}/simple/arm64.c
-    ${LIBLZMA_ROOT}/simple/sparc.c
-    ${LIBLZMA_ROOT}/simple/riscv.c
 )
 target_include_directories(lzma_static PUBLIC
     ${LIBLZMA_ROOT}/api
@@ -229,13 +225,9 @@ target_compile_definitions(lzma_static PRIVATE
     HAVE_DECODER_LZMA1=1
     HAVE_DECODER_LZMA2=1
     HAVE_DECODER_X86=1
-    HAVE_DECODER_POWERPC=1
-    HAVE_DECODER_IA64=1
     HAVE_DECODER_ARM=1
     HAVE_DECODER_ARMTHUMB=1
     HAVE_DECODER_ARM64=1
-    HAVE_DECODER_SPARC=1
-    HAVE_DECODER_RISCV=1
     HAVE_DECODER_DELTA=1
     TUKLIB_SYMBOL_PREFIX=lzma_
 )
