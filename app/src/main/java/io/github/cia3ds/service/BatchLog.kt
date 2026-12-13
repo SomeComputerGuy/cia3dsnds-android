@@ -21,13 +21,11 @@ class BatchLog(
     data class CursorRead(
         val lines: List<String>,
         val cursor: Int,
-        val resynced: Boolean,
     )
 
     data class BodyRead(
         val lines: List<String>,
         val offset: Int,
-        val resynced: Boolean,
         val found: Boolean,
     )
 
@@ -48,21 +46,17 @@ class BatchLog(
 
     @Synchronized
     fun readFrom(cursor: Int): CursorRead {
-        return if (cursor < 0 || cursor > lines.size) {
-            CursorRead(lines.toList(), lines.size, resynced = true)
-        } else {
-            CursorRead(lines.subList(cursor, lines.size).toList(), lines.size, resynced = false)
-        }
+        return CursorRead(lines.subList(cursor, lines.size).toList(), lines.size)
     }
 
     @Synchronized
     fun bodyFrom(itemIndex: Int, offset: Int): BodyRead {
         val section = sections.getOrNull(itemIndex)
-            ?: return BodyRead(emptyList(), offset, resynced = false, found = false)
-        val resynced = offset < 0 || offset > section.stored
-        val from = if (resynced) 0 else offset
-        val slice = lines.subList(section.bodyStart + from, section.bodyStart + section.stored).toList()
-        return BodyRead(slice, section.stored, resynced, found = true)
+            ?: return BodyRead(emptyList(), offset, found = false)
+        val slice = lines.subList(
+            section.bodyStart + offset, section.bodyStart + section.stored,
+        ).toList()
+        return BodyRead(slice, section.stored, found = true)
     }
 
     @Synchronized
