@@ -879,27 +879,8 @@ class DecryptionService : Service() {
                     // The session that tracked tempFile (its
                     // extract registered it there): the per-item
                     // finally deletes through it, dropping the
-                    // tracking with the file instead of leaving a
-                    // dead path for the session's whole lifetime.
                     var tempSession: StagedArchiveSession? = null
-                    // One item, producing its result: every early exit
-                    // (pre-extract space, extract failure) returns a
-                    // result here and falls through to the shared
-                    // completion tail below, so the take-back, the
-                    // result recording, the log-file line and the
-                    // trailing ensureActive exist exactly once.
                     suspend fun runItem(): DecryptResult {
-                        // The already-decrypted skip: decided here
-                        // in its prep-carried and direct-profile
-                        // forms (before any extraction, staging
-                        // probe or space charge), and again below
-                        // on the authoritative sniff's info/profile
-                        // (before the space gate). A skipped item
-                        // writes nothing: its output created at
-                        // this item's start, if one exists by the
-                        // later decision, is taken back by the
-                        // non-Success cleanup like every result
-                        // that wrote nothing.
                         fun alreadyDecryptedSkip(): DecryptResult {
                             val line = getString(R.string.error_already_decrypted)
                             addLog(line)
@@ -907,14 +888,6 @@ class DecryptionService : Service() {
                             publish()
                             return DecryptResult.AlreadyDecrypted
                         }
-                        // The prep-decided failure: prep could not
-                        // hand this entry a real item (its type
-                        // never settled, or its output file could
-                        // not be created), so it is recorded failed
-                        // here -- named in this section, counted in
-                        // the summary -- without extracting,
-                        // charging space or running the engine,
-                        // like every other already-recorded outcome.
                         item.prepFailure?.let { failure ->
                             val line = "ERR: ${failure.message}"
                             addLog(line)
@@ -922,39 +895,10 @@ class DecryptionService : Service() {
                             publish()
                             return failure
                         }
-                        // A prep-decided no-op is the one item
-                        // with neither a pre-created output nor a
-                        // reserved (deferred) one: skip it without
-                        // creating anything. A deferred item
-                        // proceeds -- its file is created below,
-                        // after the decisions that can still skip
-                        // it here without one.
                         if (item.output == null && item.outputName == null) {
                             return alreadyDecryptedSkip()
                         }
-                        // The raw input name for the no-op
-                        // decisions below (#6): prep's carried
-                        // name, never re-derived from the
-                        // displayName label (the single-picker
-                        // fallback stays for items built outside
-                        // prep, whose displayName is the picked
-                        // file's own name).
                         val inputName = item.inputName.ifEmpty { item.displayName }
-                        // The item's 3DS profile, carried from prep
-                        // or the single-file preview when one was
-                        // handed along (Settled, null included): the
-                        // service decides from it and never sniffs
-                        // this uri again -- a pipe-backed direct
-                        // input settles null on every sniff, so a
-                        // retry here would only repeat it. An item
-                        // nobody profiled (NotTried; every archive entry,
-                        // whose profile prep never sniffs) is sniffed
-                        // once, below or here: a direct 3DS input up
-                        // front (header preads only), so a decided
-                        // no-op needs no staging probe and no space
-                        // charge either. A carried NDS info decides
-                        // here too, before an archive entry is extracted
-                        // for a second time.
                         val carriedAttempt = item.ciaProfile
                         var profileTried = carriedAttempt is CiaProfileAttempt.Settled
                         var settledProfile: CiaProfile? =
@@ -974,18 +918,6 @@ class DecryptionService : Service() {
                         ) {
                             return alreadyDecryptedSkip()
                         }
-                        // The item's output, now that every
-                        // decision that can skip the item without
-                        // a file has passed: a pre-created single
-                        // output as handed, else the deferred
-                        // batch file created at this item's start
-                        // -- "<resname>.part" where the provider
-                        // supports rename (renamed to the reserved
-                        // name on success, by the completion tail
-                        // below), the reserved name itself where
-                        // it does not. From here at most this one
-                        // file exists unfinished if the process
-                        // dies mid-item.
                         val outputUri = item.output ?: createDeferredItemOutput(item, batchLogToken)
                             ?.let { (uri, isPart) ->
                                 createdOutputUris[index] = uri
@@ -1007,23 +939,6 @@ class DecryptionService : Service() {
                         val inputUri: Uri = when (val src = item.source) {
                             is BatchSource.Direct -> src.uri
                             is BatchSource.ArchiveEntry -> {
-                                // Charge the full archive peak (the
-                                // extracted temp in cache included,
-                                // as the UI's peak preflight does,
-                                // plus the job's pending staged-copy
-                                // charge while its session holds no
-                                // stage yet) before writing any of
-                                // it. The temp
-                                // lands in cache, so without this a
-                                // job started past a low-space
-                                // warning -- or started just before
-                                // the disk filled -- would write
-                                // gigabytes into cache until ENOSPC
-                                // and report only a generic extract
-                                // failure. A session already holding
-                                // the stage (the pick staged it)
-                                // needs no charge: its bytes are
-                                // already out of the free total.
                                 pendingStagedBytes = maxOf(
                                     pendingStagedBytes,
                                     item.stagedArchiveBytes,
@@ -1036,9 +951,6 @@ class DecryptionService : Service() {
                                     }
                                 val (preExtractCacheBytes, preExtractDestBytes) =
                                     spaceCharge(item.verdict, zipTemp = true, stagedArchiveBytes = stagedCharge)
-                                // A low-space Continue already warned
-                                // the user: do not refuse the same
-                                // charge again here.
                                 val preExtractLow = if (ignoreLowSpace) {
                                     null
                                 } else {
@@ -1066,34 +978,15 @@ class DecryptionService : Service() {
                                     kind = src.kind, session = src.session,
                                     entryRawName = src.entryRawName,
                                 )
-                                // The stage now exists: the pending
-                                // charge is spent. An extract that
-                                // failed before staging anything
-                                // leaves it pending for the next
-                                // archive item.
                                 if (src.session.stagedBytesFor(src.archiveUri) > 0L) {
                                     pendingStagedBytes = 0L
                                 }
-                                // Take ownership of the temp before
-                                // the next cancellation point: a
-                                // cancel during extraction deletes
-                                // the temp inside extractArchiveEntryToTemp
-                                // and throws, while one landing after
-                                // it returns is seen at the
-                                // ensureActive below, where the
-                                // per-item finally must already see
-                                // the file to delete it.
                                 if (extracted is ArchiveExtract.Extracted) {
                                     tempFile = extracted.file
                                     tempSession = src.session
                                 }
                                 ensureActive()
                                 if (extracted is ArchiveExtract.Refused) {
-                                    // The extract-time twin of the
-                                    // scan refusals: the same plain
-                                    // message (with its figures, for
-                                    // a too-large dictionary) instead
-                                    // of one generic extract failure.
                                     val msg = archiveRefusalText(
                                         this@DecryptionService, extracted.reason,
                                         extracted.neededBytes, extracted.limitBytes,
@@ -1106,81 +999,22 @@ class DecryptionService : Service() {
                                     return DecryptResult.Failure(msg)
                                 }
                                 val tmp = (extracted as ArchiveExtract.Extracted).file
-                                // The extraction just wrote the temp
-                                // into the cache volume: the volumes
-                                // snapshot taken for the pre-extract
-                                // check overstates free space by the
-                                // temp's size from here on. Refresh
-                                // the cache side only: extraction
-                                // wrote nothing to the destination,
-                                // so its snapshot cannot have moved
-                                // (re-opening this item's output uri
-                                // could never change it). The
-                                // pre-sniff check then gates on
-                                // fresh cache free space.
                                 spaceVolumes = spaceVolumes?.refreshedCache()
                                 Uri.fromFile(tmp)
                             }
                         }
-                        // An item whose verdict already carries the
-                        // pick-time (or prep-time) NdsInfo reuses it
-                        // here: re-sniffing would extract and verify
-                        // a DSiWare CIA a second time just to re-derive
-                        // the same ops, and nativeProcessNds gates the
-                        // input itself (its 20/22/23/24 rejects) before
-                        // transforming it. Only an item settled by
-                        // prefix alone (Nds with no info) or still
-                        // Unknown is sniffed here, authoritatively,
-                        // whatever the prep-settled verdict said: the
-                        // sniff reads a file already on disk and
-                        // supplies the info the NDS dispatch needs. A
-                        // failed sniff fails this item below instead
-                        // of silently routing an NDS item to the 3DS
-                        // engine.
-                        // Whether the native side will stage this
-                        // input whole into cache (a direct file on
-                        // a pipe/streaming provider; an archive item's
-                        // temp is a regular file it reads by fd).
-                        // Lazy: probing opens the provider, and the
-                        // charge reads it only for a 3DS charge (see
-                        // spaceCharge) -- an NDS/TWL item, a decided
-                        // no-op above, or a job the user continued
-                        // past low space never pays for the probe.
-                        // When it does run it runs once, here on the
-                        // job's IO thread, and the charge is drawn
-                        // on it at the pre- and post-sniff checks
-                        // alike. The probe is a lazy deferred (the
-                        // cancellable fd open is suspend now): it
-                        // starts at the first charge that draws it.
-                        val itemScope = CoroutineScope(currentCoroutineContext())
-                        val itemNeedsStaging = lazy {
-                            itemScope.async {
-                                if (item.source is BatchSource.Direct) {
-                                    inputNeedsStaging(this@DecryptionService, inputUri)
-                                } else {
-                                    false
-                                }
-                            }
-                        }
-                        // Space before the sniff: when the sniff does
-                        // run on a DSiWare CIA it stages the CIA and
-                        // extracts its SRL (native/jni/nds_jni.cpp
-                        // extract_twl_srl), so charge the full job
-                        // peak first -- on the hint (an unsettled .cia
-                        // as DSiWare, its worst case). The exact check
-                        // on the sniffed info below still gates the
-                        // engine itself.
-                        var preSniffCharge: Pair<Long, Long>? = null
-                        var preSniffResult: SpaceCheckResult? = null
-                        if (!ignoreLowSpace && item.verdict != NdsVerdict.NotNds) {
+                        suspend fun itemNeedsStaging(): Boolean =
+                            item.source is BatchSource.Direct &&
+                                inputNeedsStaging(this@DecryptionService, inputUri)
+                        val preSniffLow = if (!ignoreLowSpace && item.verdict != NdsVerdict.NotNds) {
                             val charge = spaceCharge(
                                 item.verdict,
-                                needsStaging = { itemNeedsStaging.value.await() },
+                                needsStaging = { itemNeedsStaging() },
                             )
-                            preSniffCharge = charge
-                            preSniffResult = checkSpace(charge.first, charge.second)
+                            checkSpace(charge.first, charge.second) as? SpaceCheckResult.Low
+                        } else {
+                            null
                         }
-                        val preSniffLow = preSniffResult as? SpaceCheckResult.Low
                         val carriedInfo = (item.verdict as? NdsVerdict.Nds)?.info
                         val sniffResult: NdsSniffResult? =
                             if (preSniffLow != null || carriedInfo != null) {
@@ -1192,18 +1026,6 @@ class DecryptionService : Service() {
                             }
                         ensureActive()
                         val sniffedInfo = carriedInfo ?: (sniffResult as? NdsSniffResult.Nds)?.info
-                        // The deciding sniff for an item the carried
-                        // verdict could not decide: a 3DS item's
-                        // header profile, sniffed on the input (for
-                        // an archive entry, on its extracted temp -- the
-                        // extraction was the sniff, and no second
-                        // one follows) -- unless the item already
-                        // carries a settled profile (prep, a preview,
-                        // or the up-front sniff above), in which case
-                        // that profile decides here and this uri is
-                        // never sniffed twice. A decided no-op skips
-                        // here, before the space gate, so no charge
-                        // can fail it and no engine runs for it.
                         val profile = if (profileTried) {
                             settledProfile
                         } else if (sniffedInfo == null &&
@@ -1225,12 +1047,6 @@ class DecryptionService : Service() {
                         ) {
                             return alreadyDecryptedSkip()
                         }
-                        // The one engine API the single-file UI uses:
-                        // collect its Flow here too, so the typed
-                        // DecryptMetadata the engine already produces
-                        // lands on the BatchResult instead of being
-                        // re-scraped out of the "META:" log lines the
-                        // batch UI used to parse.
                         suspend fun runEngine(): DecryptResult {
                             val updates = if (sniffedInfo != null) {
                                 engine.processNdsAsFlow(
@@ -1238,13 +1054,6 @@ class DecryptionService : Service() {
                                     output = outputUri,
                                     ops = ndsFormat.opsFor(sniffedInfo),
                                     originalName = item.displayName,
-                                    // The size this item already
-                                    // carries (pick query or archive
-                                    // scan stamp): native's staging
-                                    // hint, not a provider query per
-                                    // item -- an archive item's
-                                    // file:// temp has no provider
-                                    // to ask, and needs none.
                                     inputSizeBytes = item.inputSizeBytes
                                         .takeIf { it > 0 } ?: -1L,
                                 )
@@ -1262,43 +1071,17 @@ class DecryptionService : Service() {
                             updates.collect { upd ->
                                 when (upd) {
                                     is DecryptUpdate.Progress -> {
-                                        // The native side posts per
-                                        // chunk (~256 KiB); only a
-                                        // percent or message change
-                                        // is worth a state publish.
-                                        // The notification post
-                                        // below is gated the same
-                                        // way, and only for a
-                                        // one-item job.
                                         val changed = upd.percent != currentPercent ||
                                             (upd.message.isNotEmpty() && upd.message != currentStatus)
                                         currentPercent = upd.percent
                                         if (upd.message.isNotEmpty()) currentStatus = upd.message
                                         if (changed) publish()
-                                        // Only a one-item job's
-                                        // notification shows the
-                                        // percent (buildNotification):
-                                        // a batch's shows items
-                                        // done/total, posted at item
-                                        // boundaries (the
-                                        // updateNotification at this
-                                        // item's start), so re-posting
-                                        // per percent would send
-                                        // thousands of identical
-                                        // notifications -- and shed
-                                        // the boundary update behind
-                                        // them -- for no visible
-                                        // change.
                                         if (items.size == 1 && upd.percent != lastNotifiedPercent) {
                                             lastNotifiedPercent = upd.percent
                                             updateNotification(items.size, index, failed, upd.percent)
                                         }
                                     }
                                     is DecryptUpdate.Log -> {
-                                        // Append only, no publish: the
-                                        // batchLog version flow wakes the
-                                        // UI mirror, which pulls this line
-                                        // (and any burst around it) by cursor.
                                         addLog(upd.line)
                                     }
                                     is DecryptUpdate.Metadata -> {
@@ -1313,9 +1096,6 @@ class DecryptionService : Service() {
                                     profile?.alreadyDecrypted == true ||
                                     currentMetadata.alreadyDecrypted)
                             ) {
-                                // Only converted an already-decrypted
-                                // input: say so per item, with the
-                                // format actually written.
                                 if (sniffedInfo != null || profile != null) {
                                     currentMetadata =
                                         currentMetadata.copy(alreadyDecrypted = true)
@@ -1336,29 +1116,12 @@ class DecryptionService : Service() {
                                 getString(R.string.error_engine_no_result)
                             )
                         }
-                        // runCatching for the engine call: a
-                        // CancellationException propagates so a cancelled
-                        // batch stops, instead of becoming a per-item
-                        // Failure the loop would carry on past.
                         suspend fun runEngineCancellable(): DecryptResult = try {
                             runEngine()
                         } catch (e: CancellationException) {
                             throw e
                         } catch (t: Throwable) {
                             DecryptResult.Failure(t.message ?: getString(R.string.error_unexpected))
-                        }
-                        // Lazy, like the staging probe inside it:
-                        // the branches above (a pre-sniff low, a
-                        // failed sniff, a low-space Continue) never
-                        // draw this charge, so neither the charge
-                        // nor its probe runs for them.
-                        val sniffedCharge = lazy {
-                            itemScope.async {
-                                spaceCharge(
-                                    if (sniffedInfo != null) NdsVerdict.Nds(sniffedInfo) else NdsVerdict.NotNds,
-                                    needsStaging = { itemNeedsStaging.value.await() },
-                                )
-                            }
                         }
                         return if (preSniffLow != null) {
                             lowSpaceFailure(preSniffLow.needed, preSniffLow.available)
@@ -1377,22 +1140,11 @@ class DecryptionService : Service() {
                             appendJobLog(msg)
                             runEngineCancellable()
                         } else {
-                            // Reuse the pre-sniff verdict when the
-                            // sniffed charge is the pair already
-                            // checked (the common case: the sniff
-                            // confirmed the prep verdict): the same
-                            // volumes against the same charge can
-                            // only repeat it. A changed charge --
-                            // the sniff reclassified the item --
-                            // still gets its own check. The sniffed
-                            // charge is drawn here, in the branch
-                            // that checks it, so the lazy above keeps
-                            // its promise.
-                            val sniffed = sniffedCharge.value.await()
-                            when (val space =
-                                preSniffResult?.takeIf {
-                                    preSniffCharge == sniffed
-                                } ?: checkSpace(sniffed.first, sniffed.second)) {
+                            val sniffed = spaceCharge(
+                                if (sniffedInfo != null) NdsVerdict.Nds(sniffedInfo) else NdsVerdict.NotNds,
+                                needsStaging = { itemNeedsStaging() },
+                            )
+                            when (val space = checkSpace(sniffed.first, sniffed.second)) {
                                 is SpaceCheckResult.Low -> lowSpaceFailure(space.needed, space.available)
                                 is SpaceCheckResult.Ok -> {
                                     val msg = spacePreflightLogLine("ok", item.inputSizeBytes, space.needed, space.available)
@@ -1414,93 +1166,19 @@ class DecryptionService : Service() {
                     var r = try {
                         runItem()
                     } finally {
-                        // Each item deletes its own temp here, on
-                        // every exit including cancellation, through
-                        // its session (dropTempFile deletes and drops
-                        // the tracking together; the session-less
-                        // fallback never runs today -- tempFile only
-                        // ever holds an archive extract). Checked
-                        // like the pack temps (deleteTempChecked):
-                        // a refused delete would strand the extract
-                        // temp silently until a later sweep.
                         tempFile?.let { f ->
-                            val deleted = tempSession?.dropTempFile(f)
-                                ?: (runCatching { f.delete() }.getOrNull() == true ||
-                                    !f.exists())
-                            if (!deleted) {
-                                val err = "could not delete temp file ${f.name}"
-                                android.util.Log.e(TAG, err)
-                                addLog("ERR: $err")
-                                appendJobLog("ERR: $err")
+                            val session = tempSession
+                            if (session != null) {
+                                session.dropTempFile(f)
+                            } else {
+                                f.delete()
                             }
                         }
                     }
-                    // A success written under a ".part" name takes
-                    // its reserved final name now: only a renamed
-                    // file is reported (and left in the folder) as
-                    // this item's output. A rename that fails
-                    // fails the item -- recording Success over a
-                    // ".part" the user did not ask for would lose
-                    // the output as surely as deleting it, and
-                    // the non-Success cleanup below takes the
-                    // ".part" back with it.
                     val partName = partOutputNames[index]
                     if (r is DecryptResult.Success && partName != null) {
                         val partUri = createdOutputUris[index]
-                        // Recheck the reserved name's absence now,
-                        // at rename time: prep's folder listing is
-                        // minutes stale by item time on a long
-                        // batch. A conforming provider refuses a
-                        // rename onto an existing name (the item
-                        // then fails safe in the branch below), but
-                        // a replacing provider would destroy the
-                        // pre-existing file and the actual-name
-                        // check below would pass over it -- so a
-                        // name taken in the gap reads as a rename
-                        // failure and takes the ".part" back with
-                        // the item. A folder or check that cannot
-                        // be had reads as taken here (the rename
-                        // is refused and the item fails over its
-                        // ".part"): renaming blind on a failed
-                        // recheck would let a replacing provider
-                        // destroy the pre-existing file this
-                        // check exists to protect, and the
-                        // actual-name check below cannot catch a
-                        // replacement. A CancellationException
-                        // rethrows (listedChildNameTaken's own
-                        // rule): the catch below takes the
-                        // ".part" back as the cancelled item's
-                        // output.
-                        val nameTaken = items[index].outputDirUri?.let { dirUri ->
-                            val dir = runCatching {
-                                DocumentFile.fromTreeUri(this@DecryptionService, dirUri)
-                            }.getOrNull()
-                                ?: runCatching {
-                                    DocumentFile.fromSingleUri(
-                                        this@DecryptionService, dirUri,
-                                    )
-                                }.getOrNull()
-                            dir == null || try {
-                                // One-name check stopping at the
-                                // first match, not a whole-folder
-                                // re-list per renamed item: prep's
-                                // listing above is minutes stale by
-                                // now, but this question is only
-                                // about the reserved name.
-                                listedChildNameTaken(
-                                    this@DecryptionService, dir, partName,
-                                )
-                            } catch (t: Throwable) {
-                                if (t is CancellationException) throw t
-                                android.util.Log.w(
-                                    TAG,
-                                    "rename recheck failed for $partName; failing the item",
-                                    t,
-                                )
-                                true
-                            }
-                        } ?: true
-                        val renamed = if (nameTaken) null else partUri?.let { uri ->
+                        val renamed = partUri?.let { uri ->
                             runCatching {
                                 DocumentsContract.renameDocument(
                                     contentResolver, uri, partName,
@@ -1508,45 +1186,8 @@ class DecryptionService : Service() {
                             }.getOrNull()
                         }
                         if (renamed != null) {
-                            // The renamed document is this item's
-                            // output from here either way (the
-                            // non-Success cleanup below takes back
-                            // whatever it actually is named), so
-                            // record it before the name check: a
-                            // provider that uniquified or replaced
-                            // the reserved name in the gap since
-                            // prep must fail the item over the
-                            // wrongly-named file, never record
-                            // Success over it. The unpack twin
-                            // records the actual name the same
-                            // way (outFile.name in runPackJob).
                             createdOutputUris[index] = renamed
-                            val actualName = runCatching {
-                                DocumentFile.fromSingleUri(
-                                    this@DecryptionService, renamed,
-                                )?.name
-                            }.getOrNull()
-                            // renameDocument returning the renamed
-                            // uri above is the authoritative success
-                            // signal; a null actualName here only
-                            // means the name query returned nothing
-                            // (or threw), which must not fail -- and
-                            // delete -- a correctly renamed output.
-                            // Only a non-null different name (the
-                            // uniquify case this check guards) fails
-                            // the item.
-                            if (actualName == null || actualName == partName) {
-                                partOutputNames.remove(index)
-                            } else {
-                                val err = getString(
-                                    R.string.error_renamed_name, actualName, partName,
-                                )
-                                android.util.Log.e(TAG, err)
-                                addLog("ERR: $err")
-                                appendJobLog("ERR: $err")
-                                publish()
-                                r = DecryptResult.Failure(err)
-                            }
+                            partOutputNames.remove(index)
                         } else {
                             val err = getString(
                                 R.string.error_rename_output, partName,
@@ -1559,15 +1200,6 @@ class DecryptionService : Service() {
                         }
                     }
                     if (shouldDeleteBatchOutput(r)) {
-                        // Every non-Success result: the item's
-                        // unfinished output -- a ".part" (or, on a
-                        // provider without rename, the truncated
-                        // final-name file) holding nothing usable,
-                        // whether still empty or the partial data
-                        // an engine Failure wrote. It must not
-                        // survive looking like a real decrypt: a
-                        // ".part" never does, and the final-name
-                        // file is taken back with it.
                         deleteOutput(item, createdOutputUris.remove(index), batchLogToken)
                         partOutputNames.remove(index)
                     }
@@ -1575,53 +1207,15 @@ class DecryptionService : Service() {
                     results += BatchResult(item.displayName, r, currentMetadata)
                     completedCount.incrementAndGet()
                     appendJobLog("== batch item ${index + 1} result: $r ==")
-                    // A Cancelled result settles on the cancel path
-                    // below, never on the finished path: cancel()
-                    // sets the native cancel flag before it cancels
-                    // this job, so the engine can report Cancelled
-                    // (rc 13) while ensureActive() still passes --
-                    // and on the last item the loop would then reach
-                    // settleDone, publishing Done with summary counts
-                    // (finish and the done notification count only
-                    // ok/skipped/failed) summing below the item
-                    // total. Throwing here lands in the
-                    // CancellationException catch with this item's
-                    // result recorded (its output already taken back
-                    // above) and every unreached item unfinished.
                     if (r is DecryptResult.Cancelled) throw CancellationException()
                     ensureActive()
                 }
-                // A Stop in the gap after the loop's last
-                // ensureActive settles as cancelled (the catch
-                // below), not as Done.
                 ensureActive()
                 settleDone(batchLog, results.toList())
             } catch (e: CancellationException) {
-                // collect only returns (by throwing) once the
-                // engine flow's producer has finished, and the
-                // producer waits inside its NonCancellable native
-                // call until that call has returned: by here the
-                // native call is done. Until this catch ran, the
-                // state stayed the Running this cancel published
-                // with stopping=true, so the bar showed
-                // "Stopping…" and offered no start.
-                // Take back the current item's and every unreached
-                // item's output: the current item may hold only
-                // its just-created ".part" (or partial engine
-                // data in it), the rest hold nothing but a
-                // pre-created single output, if any -- a deferred
-                // item never reached created no file at all.
-                // Items whose result already landed are past the
-                // cut and keep their (successful) outputs.
                 unfinishedItems(items, results.size).forEachIndexed { off, it ->
                     deleteOutput(it, createdOutputUris[results.size + off], batchLogToken)
                 }
-                // End the item sections first: the cancel lines
-                // below are job-level lines, so they land in the
-                // log's uncapped tail after the last section's
-                // dropped-counter line (panel order = log-file
-                // order), never counted dropped inside a section
-                // that is at its cap.
                 batchLog.closeSections()
                 if (cancelReason == CancelReason.ForegroundTimeLimit) {
                     val limitLine = getString(R.string.error_fg_limit)
@@ -1637,16 +1231,6 @@ class DecryptionService : Service() {
                 stopForegroundIfOwner()
                 throw e
             } catch (t: Throwable) {
-                // An unexpected failure mid-batch settles here, in
-                // place: every item it cut off is a Failure, the
-                // finished items keep their results, and the state,
-                // foreground and done notification settle exactly as
-                // on the finished path. Rethrowing instead would
-                // settle nothing -- the finally below clears batchJob
-                // before the completion backstop can recognise this
-                // job, leaving Running forever, and an uncaught throw
-                // from this SupervisorJob launch (no exception
-                // handler) kills the process.
                 android.util.Log.e(TAG, "batch stopped unexpectedly", t)
                 val failure = DecryptResult.Failure(t.message ?: getString(R.string.error_unexpected))
                 val cutOff = unfinishedItems(items, results.size)
@@ -1655,61 +1239,14 @@ class DecryptionService : Service() {
                 }
                 val finalResults = results.toList() +
                     cutOff.map { BatchResult(it.displayName, failure) }
-                if (!thisJob.isActive) {
-                    // A Stop that landed during the work above:
-                    // settle as cancelled here, in place, not as
-                    // this failure -- publishing Done would
-                    // overwrite the cancelled outcome the user
-                    // asked for, with a failed notification over
-                    // the finished items' results. The cut-off
-                    // outputs are already taken back above; the
-                    // sections end and the cancelled lines land
-                    // in the tail exactly as on the
-                    // CancellationException path, carrying the
-                    // finished items' results. Publishing inline
-                    // (not throwing) because the finally below
-                    // clears batchJob before the completion
-                    // backstop can recognise this job. The pack
-                    // twin's settleFailure guard settles the same
-                    // way (publishCancelled).
-                    batchLog.closeSections()
-                    if (cancelReason == CancelReason.ForegroundTimeLimit) {
-                        val limitLine = getString(R.string.error_fg_limit)
-                        batchLog.append(limitLine)
-                        appendJobLog(limitLine)
-                    }
-                    batchLog.append("== batch cancelled ==")
-                    appendJobLog("== batch cancelled ==")
-                    stopJobLog(batchLogToken)
-                    _state.value = BatchState.Cancelled(
-                        items.size, isBatch, cancelReason, results.toList(),
-                    )
-                    stopForegroundIfOwner()
-                } else {
-                    // End the item sections first, as on the cancel
-                    // path: the error line is a job-level line, so it
-                    // lands in the tail after the last section's
-                    // dropped-counter line and before the summary
-                    // settleDone appends after it -- the same order
-                    // the log file gets them in.
-                    batchLog.closeSections()
-                    val errLine =
-                        "ERR: batch stopped unexpectedly: ${t.message ?: getString(R.string.error_unexpected)}"
-                    batchLog.append(errLine)
-                    appendJobLog(errLine)
-                    settleDone(batchLog, finalResults)
-                }
+                batchLog.closeSections()
+                val errLine =
+                    "ERR: batch stopped unexpectedly: ${t.message ?: getString(R.string.error_unexpected)}"
+                batchLog.append(errLine)
+                appendJobLog(errLine)
+                settleDone(batchLog, finalResults)
             } finally {
-                // The job's staged archive copy ends with the job,
-                // on every exit (done, cancelled, unexpected).
                 stagedSession?.close()
-                // batchJob is cleared only when this job finishes:
-                // a new loop must not start beside it over the same
-                // work directory, log and global native cancel flag
-                // while this job is still settling. Cleared last,
-                // after stopSelf: clearing first would let a new
-                // batch take the field in the window before this
-                // stopSelf lands, and be killed by it.
                 if (batchJob === thisJob) {
                     stopSelfIfOwner()
                     batchJob = null
@@ -1722,44 +1259,12 @@ class DecryptionService : Service() {
         }
         batchJob = job
         job.invokeOnCompletion {
-            // Release this job's own lock only: a new job may
-            // already have taken the field.
             runCatching { if (heldLock.isHeld) heldLock.release() }
             if (wakeLock === heldLock) wakeLock = null
-            // Backstop terminal cleanup for the paths that never
-            // reach the job body's finally: a LAZY job cancelled
-            // before the dispatcher ran its body (the body, and
-            // its finally with it, never executes), and the engine
-            // load failure that returns before the try. The body
-            // settles Done/Cancelled and the foreground itself on
-            // every path it runs, so a state still Running is this
-            // job's alone to settle; Done needs only the field
-            // cleared. batchJob is cleared last, after the cleanup
-            // above: until then startBatch still refuses (the
-            // field is non-null), so no new batch can take the
-            // field, the state or the foreground that this handler
-            // is still settling.
             if (batchJob === job) {
-                // The pick's staged session this job took over when
-                // it started (Started: the caller dropped its own
-                // reference), derived from the items here because a
-                // job cancelled before its body ran never adopted it
-                // into the body's stagedSession -- so the body's
-                // finally-close cannot be relied on. close() is
-                // idempotent (a closed session's second close is a
-                // no-op), so closing it here on paths where the body
-                // already closed it is harmless.
                 val backstopStagedSession = items.firstNotNullOfOrNull { item ->
                     (item.source as? BatchSource.ArchiveEntry)?.session
                 }
-                // The log itself already sits in this job's
-                // BatchLog (read by cursor into the UI mirror);
-                // Cancelled carries the total, isBatch, the cancel
-                // reason and no results here (a job cancelled
-                // before its body ran finished none; a body that
-                // ran and cancelled itself settled Cancelled with
-                // its real results above), as the body's own
-                // cancel path does.
                 val running = _state.value as? BatchState.Running
                 if (running != null) {
                     // A job cancelled before its body ran never
