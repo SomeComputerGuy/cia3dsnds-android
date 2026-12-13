@@ -1487,7 +1487,6 @@ class StagedArchiveSession {
     private val headByUri = ConcurrentHashMap<String, ByteArray>()
     private val seekableZipByUri = ConcurrentHashMap<String, SeekableZip>()
     private val streamingOnlyByUri = ConcurrentHashMap.newKeySet<String>()
-    private val zipRawEntryNamesByUri = ConcurrentHashMap<String, List<String?>>()
     private val liveTempFiles = ConcurrentHashMap.newKeySet<File>()
 
     init {
@@ -1510,13 +1509,6 @@ class StagedArchiveSession {
         runCatching { zip.close() }
         return existing
     }
-
-    internal fun recordZipEntryRawNames(uri: Uri, entries: List<ArchiveEntryInfo>) {
-        zipRawEntryNamesByUri[uri.toString()] = entries.map { it.rawName }
-    }
-
-    internal fun zipEntryRawName(uri: Uri, entryIndex: Int): String? =
-        zipRawEntryNamesByUri[uri.toString()]?.getOrNull(entryIndex)
 
     internal fun evictSeekableZip(uri: Uri) {
         recordStreamingOnly(uri)
@@ -1643,7 +1635,6 @@ class StagedArchiveSession {
         val zips = seekableZipByUri.values.toList()
         seekableZipByUri.clear()
         streamingOnlyByUri.clear()
-        zipRawEntryNamesByUri.clear()
         liveTempFiles.clear()
         staged.forEach { staging ->
             if (staging is ArchiveStaging.Staged) staging.file.delete()
@@ -1652,8 +1643,8 @@ class StagedArchiveSession {
     }
 }
 
-internal fun sweepArchiveTmpDir(ctx: Context, spare: Set<File> = emptySet()) {
-    val sparedPaths = (spare + LiveStagedArchiveSessions.liveFiles())
+internal fun sweepArchiveTmpDir(ctx: Context) {
+    val sparedPaths = LiveStagedArchiveSessions.liveFiles()
         .map { it.absolutePath }.toSet()
     for (dirName in listOf(ARCHIVE_TMP_DIR_NAME, LEGACY_ARCHIVE_TMP_DIR_NAME)) {
         val tmpRoot = File(ctx.cacheDir, dirName)
@@ -1675,7 +1666,7 @@ internal suspend fun stageArchiveToCache(
     uri: Uri,
     reportedSize: Long,
     freeBytes: Long?,
-    session: StagedArchiveSession? = null,
+    session: StagedArchiveSession,
 ): ArchiveStaging {
     val tmpRoot = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME)
     tmpRoot.mkdirs()
@@ -1693,7 +1684,7 @@ internal suspend fun stageArchiveToCache(
         freeBytes
     }
     val stage = File(tmpRoot, UUID.randomUUID().toString() + ".stage")
-    session?.trackTempFile(stage)
+    session.trackTempFile(stage)
     return try {
         val input = openInputStreamCancellable(ctx, uri)
             ?: throw IOException("could not open archive: $uri")
@@ -1720,7 +1711,7 @@ internal suspend fun stageArchiveToCache(
             }
         }
         if (reportedSize > 0 && copied < reportedSize) {
-            session?.dropTempFile(stage)
+            session.dropTempFile(stage)
             Log.w(
                 TAG,
                 "archive staging refused: provider reported $reportedSize bytes, staged $copied",
@@ -1729,17 +1720,17 @@ internal suspend fun stageArchiveToCache(
         }
         ArchiveStaging.Staged(stage)
     } catch (t: ArchiveStageCapExceeded) {
-        session?.dropTempFile(stage)
+        session.dropTempFile(stage)
         Log.w(
             TAG,
             "archive staging refused: needs more than $capBytes free bytes in cache",
         )
         ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
     } catch (t: CancellationException) {
-        session?.dropTempFile(stage)
+        session.dropTempFile(stage)
         throw t
     } catch (t: Throwable) {
-        session?.dropTempFile(stage)
+        session.dropTempFile(stage)
         if (isNoSpaceError(t)) {
             Log.w(TAG, "archive staging refused: cache volume full", t)
             ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
