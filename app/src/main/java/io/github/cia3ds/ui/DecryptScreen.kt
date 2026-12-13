@@ -4127,9 +4127,7 @@ fun DecryptScreen(
                 return@LaunchedEffect
             }
             false -> {
-                if (!consumeIncomingIfCurrent(incomingUriState, incoming)) {
-                    return@LaunchedEffect
-                }
+                incomingUriState.value = null
                 state.acceptPickedUris(
                     listOf(uri), R.string.single_pick_rejected_other,
                     fromViewDelivery = true,
@@ -4167,10 +4165,10 @@ fun DecryptScreen(
             return@LaunchedEffect
         }
         state.acceptPickedUris(
-                    listOf(uri), R.string.single_pick_rejected_other,
-                    fromViewDelivery = true,
-                    grantRelease = incoming.releaseGrant,
-                )
+            listOf(uri), R.string.single_pick_rejected_other,
+            fromViewDelivery = true,
+            grantRelease = incoming.releaseGrant,
+        )
     }
 }
 
