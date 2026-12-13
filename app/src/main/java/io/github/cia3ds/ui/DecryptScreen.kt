@@ -1009,7 +1009,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     deleteOutputAsync(outUri)
                     return
                 }
-                val name = singleFileName ?: "input"
+                val name = singleFileName
+                    ?: appContext.getString(R.string.fallback_input_name)
                 BatchItem(
                     source = BatchSource.Direct(inUri),
                     output = outUri,
@@ -1041,13 +1042,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     return
                 }
                 val entryBase = entry.name.substringAfterLast('/').ifBlank { "entry.bin" }
+                val archiveDisplayName = pickedArchiveName
+                    ?: appContext.getString(R.string.fallback_archive_name)
                 BatchItem(
                     source = BatchSource.ArchiveEntry(
-                        archiveUri, pickedArchiveName ?: "archive", entry.name, entry.index,
+                        archiveUri, archiveDisplayName, entry.name, entry.index,
                         entry.kind, session = archiveSessionOrCreate(),
                     ),
                     output = outUri,
-                    displayName = "${pickedArchiveName ?: "archive"} / $entryBase",
+                    displayName = "$archiveDisplayName / $entryBase",
                     inputSizeBytes = entry.size,
                     // The entry's pick-time verdict: the service
                     // extracts the entry and reuses its info when
@@ -1615,7 +1618,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         } else {
             archiveEntries.firstOrNull()?.size ?: -1L
         }
-        val spaceName = singleFileName ?: archiveEntries.firstOrNull()?.name ?: "input"
+        val spaceName = singleFileName ?: archiveEntries.firstOrNull()?.name
+            ?: appContext.getString(R.string.fallback_input_name)
         // The one display verdict (see effectiveNdsVerdict). The
         // service re-checks space on the verdict it dispatches on.
         val (spaceIsNds, spaceIsTwlCia) = spaceFlagsForVerdict(
@@ -2253,7 +2257,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // entries) and a multi-pick (its direct files). Each prep
         // settles unsettled verdicts and names its outputs the same
         // way; only the item source differs.
-        val archiveName = pickedArchiveName ?: "archive"
+        val archiveName = pickedArchiveName
+            ?: appContext.getString(R.string.fallback_archive_name)
         val archiveSnapshot = if (inputMode == InputMode.Archive) {
             val archiveUri = pickedArchiveUri ?: return
             archiveUri to archiveEntries.toList()
@@ -2894,6 +2899,7 @@ fun DecryptScreen(
                 InputMode.MultiPick -> multiPickEntries.isNotEmpty()
                 else -> false
             }
+        val decryptedStem = stringResource(R.string.fallback_decrypted_stem)
         val startAction: () -> Unit = {
                 if (isBatch) {
                     pickOutputTree.launch(null)
@@ -2908,7 +2914,7 @@ fun DecryptScreen(
                         InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
                         InputMode.Archive -> archiveEntries.firstOrNull()?.name?.substringAfterLast('/')?.substringBeforeLast('.')
                         else -> null
-                    } ?: "decrypted"
+                    } ?: decryptedStem
                     val suggestedName = if (state.isNds()) {
                         applyTemplate(outputTemplateState.value, baseName, ndsFormat)
                     } else {
@@ -4710,7 +4716,7 @@ private fun ArchiveEntryTileCard(
                 title = fileName,
                 subtitle = stringResource(
                     R.string.archive_tile_not_checked,
-                    archiveName ?: "archive",
+                    archiveName ?: stringResource(R.string.fallback_archive_name),
                 ),
                 icon = null,
                 archiveIcon = archiveKind,

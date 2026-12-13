@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
@@ -80,11 +81,16 @@ fun ProgressPill(state: ProgressPillState, modifier: Modifier = Modifier) {
     // 48dp layout where the visual actually is, so the ripple
     // drawn over the clickable's 48dp bounds stays clipped to
     // the visible pill instead of spilling past its top and
-    // bottom edges.
+    // bottom edges. semantics(mergeDescendants) ahead of the
+    // clickable folds the label/hint texts into the button's own
+    // node: unmerged, TalkBack stops on the label as plain text
+    // and then on a nameless (idle arms) or detached (running
+    // arms) button -- the Trim toggle row merges the same way.
     Box(
         modifier = modifier
             .fillMaxWidth()
             .clip(PillBandShape)
+            .semantics(mergeDescendants = true) {}
             .then(
                 if (state.onClick != null) {
                     Modifier.clickable(

@@ -1056,7 +1056,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         val doc = runCatchingCancellable {
             DocumentFile.fromSingleUri(appContext, uri)
         }.getOrNull()
-        val name = doc?.name ?: uri.lastPathSegment ?: "input"
+        val name = doc?.name ?: uri.lastPathSegment
+            ?: appContext.getString(R.string.fallback_input_name)
         val size = runCatchingCancellable {
             doc?.length()?.takeIf { it > 0 } ?: -1L
         }.getOrDefault(-1L)
