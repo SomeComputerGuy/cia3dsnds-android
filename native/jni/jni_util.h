@@ -35,7 +35,7 @@ inline std::string utf8_sanitised(const std::string &text,
                 out.push_back('\n');
             } else if (c == '\n') {
                 out.append("\\n");
-            } else if (c < 0x20 || c == 0x7F) {
+            } else if (c == '\0') {
                 out.push_back('?');
             } else {
                 out.push_back((char)c);
@@ -252,12 +252,7 @@ inline bool rmtree(const std::string &path) {
         std::string name = e->d_name;
         if (name == "." || name == "..") continue;
         std::string sub = path + "/" + name;
-        struct stat st;
-        if (lstat(sub.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-            ok = rmtree(sub) && ok;
-        } else {
-            if (unlink(sub.c_str()) != 0) ok = false;
-        }
+        ok = rmtree(sub) && ok;
     }
     closedir(d);
     if (rmdir(path.c_str()) != 0) ok = false;
@@ -314,10 +309,7 @@ inline jstring new_string_or_empty(JNIEnv *env, const char *text,
                                    bool keep_newlines = false) {
     std::string clean = utf8_sanitised(text ? text : "", keep_newlines);
     jstring result = env->NewStringUTF(clean.c_str());
-    if (!result && env->ExceptionCheck()) {
-        env->ExceptionClear();
-        result = env->NewStringUTF("");
-    }
+    if (!result && env->ExceptionCheck()) env->ExceptionClear();
     return result;
 }
 
@@ -335,9 +327,7 @@ struct WorkGuard {
 
 inline bool prepare_work_dir(const std::string &tmp_dir, const std::string &work) {
     if (!rmtree(work)) return false;
-    if (!make_dir_p(tmp_dir) || !make_dir_p(work)) return false;
-    struct stat st;
-    return stat(work.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    return make_dir_p(tmp_dir) && make_dir_p(work);
 }
 
 inline bool fd_is_seekable_regular(int inFd) {
