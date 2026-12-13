@@ -670,34 +670,37 @@ inline int bundle_write_placeholder_header(int out_fd, CopyOutcome &out,
 /* Overwrites the placeholder at header_offset with the real entry
  * header for `size` produced bytes (the exact bytes
  * bundle_build_header makes; bundle_write_fd writes them before
- * the data instead). Refuses (false) unless the fd already holds
- * the placeholder -- file size at least header_offset + 512 -- so
- * a patched archive can never gain a hole. pwrite leaves the fd
- * offset untouched, so the caller keeps writing sequentially
- * right after the data. */
-inline bool bundle_patch_header_fd(int out_fd, uint64_t header_offset,
+ * the data instead). Refuses (BUNDLE_IO_ERROR) unless the fd
+ * already holds the placeholder -- file size at least
+ * header_offset + 512 -- so a patched archive can never gain a
+ * hole; an invalid entry name refuses as BUNDLE_BAD_NAME, the
+ * append path's verdict (bundle_append_fd_entry), so the caller
+ * surfaces the name refusal instead of a generic IO error.
+ * pwrite leaves the fd offset untouched, so the caller keeps
+ * writing sequentially right after the data. */
+inline int bundle_patch_header_fd(int out_fd, uint64_t header_offset,
                                   const std::string &name,
                                   uint64_t size) {
-    if (out_fd < 0
-        || !bundle_detail::bundle_valid_entry_name(name)) {
-        return false;
+    if (out_fd < 0) return BUNDLE_IO_ERROR;
+    if (!bundle_detail::bundle_valid_entry_name(name)) {
+        return BUNDLE_BAD_NAME;
     }
     struct stat st;
     if (fstat(out_fd, &st) != 0 || st.st_size < 0
         || (uint64_t)st.st_size < header_offset + 512) {
-        return false;
+        return BUNDLE_IO_ERROR;
     }
     uint8_t hdr[512];
-    if (!bundle_build_header(name, size, hdr)) return false;
+    if (!bundle_build_header(name, size, hdr)) return BUNDLE_BAD_NAME;
     size_t done = 0;
     while (done < sizeof(hdr)) {
         ssize_t n = pwrite(out_fd, hdr + done, sizeof(hdr) - done,
                            (off_t)(header_offset + done));
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
+        if (n <= 0) return BUNDLE_IO_ERROR;
         done += (size_t)n;
     }
-    return true;
+    return BUNDLE_OK;
 }
 
 /* The zero pad after an entry of `size` data bytes written

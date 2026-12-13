@@ -411,15 +411,13 @@ static jint bundle_patch_impl(
         sink.emit("Cancelled by user.");
         return BUNDLE_CANCELLED;
     }
-    if (!bundle_patch_header_fd(outFd, (uint64_t)offset, name,
-                                (uint64_t)size)) {
-        CopyOutcome out;
-        out.error = EIO;
-        out.phase = CopyPhase::Write;
-        emit_copy_error(sink, "bundle", out, true);
-        return BUNDLE_IO_ERROR;
-    }
-    return BUNDLE_OK;
+    CopyOutcome out;
+    out.error = EIO;
+    out.phase = CopyPhase::Write;
+    int rc = bundle_patch_header_fd(outFd, (uint64_t)offset, name,
+                                    (uint64_t)size);
+    if (rc == BUNDLE_OK) return BUNDLE_OK;
+    return bundle_session_fail(sink, out, rc);
 }
 
 extern "C" JNIEXPORT jint JNICALL

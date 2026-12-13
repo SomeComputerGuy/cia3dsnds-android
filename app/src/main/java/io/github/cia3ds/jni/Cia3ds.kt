@@ -12,6 +12,7 @@ import io.github.cia3ds.R
 import io.github.cia3ds.seed.SeedFetcher
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.inputExtensionOf
+import io.github.cia3ds.util.openInputStreamCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -723,7 +724,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
             try {
                 val prefix = ByteArray(512)
                 var read = 0
-                val ins = appCtx.contentResolver.openInputStream(input)
+                val ins = openInputStreamCancellable(appCtx, input)
                 if (ins == null) {
                     Log.e("Cia3ds", "bundle prefix probe: cannot open input")
                     return@withContext null
@@ -731,6 +732,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 // Close the tracked stream on cancellation: the
                 // read loop below has no poll of its own, so a
                 // stalled SAF pipe would wedge it past Stop. The
+                // open above is cancellable the same way
+                // (openInputStreamCancellable): a cancel while the
+                // provider's open itself is blocked lands there. The
                 // close hangs off a bare child job of this
                 // coroutine's job, never the job itself: a
                 // completion handler on the job itself fires only
