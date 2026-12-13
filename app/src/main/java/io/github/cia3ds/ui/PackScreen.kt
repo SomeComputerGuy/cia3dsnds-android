@@ -427,7 +427,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         dlcSlots.clear()
         cancelOrphanedSlotJobs()
         bundle = null
-        platform = null
         dropPendingStart()
         dropPendingLowSpace()
         clearTerminalMirror()

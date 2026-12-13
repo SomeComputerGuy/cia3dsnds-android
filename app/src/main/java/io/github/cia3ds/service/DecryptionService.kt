@@ -1814,6 +1814,11 @@ class DecryptionService : Service() {
                     }
                     is DecryptResult.Cancelled -> throw CancellationException()
                     is DecryptResult.Failure -> settleFailure(writeResult)
+                    is DecryptResult.AlreadyDecrypted -> settleFailure(
+                        DecryptResult.Failure(
+                            getString(R.string.pack_error_no_output)
+                        )
+                    )
                 }
                 return
             }

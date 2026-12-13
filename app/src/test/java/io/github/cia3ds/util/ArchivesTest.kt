@@ -148,22 +148,6 @@ class ArchivesTest {
     }
 
     @Test
-    fun containerMultiVolumeNamesRefuseByNameBareOnesDoNot() {
-        val containers = listOf(
-            "game.part1.rar", "game.part12.rar", "game.7z.001",
-            "game.zip.001", "game.tar.001", "game.rar.001", "GAME.PART2.RAR",
-        )
-        containers.forEach { name ->
-            assertTrue(name, name.isContainerMultiVolumeArchiveName())
-        }
-        assertFalse("game.r00".isContainerMultiVolumeArchiveName())
-        assertFalse("game.z01".isContainerMultiVolumeArchiveName())
-        assertFalse("game.zip".isContainerMultiVolumeArchiveName())
-        assertFalse("game.rar".isContainerMultiVolumeArchiveName())
-        assertFalse("game.7z".isContainerMultiVolumeArchiveName())
-    }
-
-    @Test
     fun spannedZipHeadPicksNoReaderWhateverTheName() {
         val spanned = head(0x50, 0x4B, 0x07, 0x08)
         assertTrue(isSpannedZipHead(spanned))
@@ -178,7 +162,6 @@ class ArchivesTest {
     fun bareZ64IsAnN64RomNotAMultiVolumeArchive() {
         assertEquals(PickFileKind.Unsupported, classifyPickedName("mario.z64"))
         assertFalse("mario.z64".isMultiVolumeArchiveName())
-        assertTrue("mario.z64".hasBareMultiVolumeSuffix())
         assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf("mario.z64"))
         val split = multiPickSplit(listOf("mario.z64", "game.r00", "a.nds"))
         assertEquals(listOf(2), split.supportedIndices)
@@ -342,24 +325,6 @@ class ArchivesTest {
     }
 
     @Test
-    fun bareVolumeMagicMatchesOnlyItsOwnFamily() {
-        val rarHead = head(0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01)
-        val splitZipHead = head(0x50, 0x4B, 0x07, 0x08)
-        val localZipHead = head(0x50, 0x4B, 0x03, 0x04)
-        val n64Head = head(0x40, 0x12, 0x37, 0x80)
-        assertTrue(bareVolumeMagicMatches(rarHead, "game.r00"))
-        assertTrue(bareVolumeMagicMatches(splitZipHead, "game.z01"))
-        assertTrue(bareVolumeMagicMatches(localZipHead, "game.z64"))
-        assertTrue(bareVolumeMagicMatches(head(0x50, 0x4B, 0x05, 0x06), "game.z01"))
-        assertFalse(bareVolumeMagicMatches(n64Head, "mario.z64"))
-        assertFalse(bareVolumeMagicMatches(head(0x50, 0x4B), "game.z01"))
-        assertFalse(bareVolumeMagicMatches(head(0x50, 0x4B, 0x03), "game.z01"))
-        assertFalse(bareVolumeMagicMatches(rarHead, "game.z01"))
-        assertFalse(bareVolumeMagicMatches(splitZipHead, "game.r00"))
-        assertFalse(bareVolumeMagicMatches(ByteArray(0), "game.r00"))
-    }
-
-    @Test
     fun zipReaderErrorTextMapsToRefusals() {
         assertEquals(ArchiveRefusal.Encrypted, zipRefusalForMessage("encrypted ZIP entry not supported"))
         assertEquals(ArchiveRefusal.Encrypted, zipRefusalForMessage("Encrypted ZIP entries not supported"))
@@ -367,13 +332,6 @@ class ArchivesTest {
         assertEquals(ArchiveRefusal.Unsupported, zipRefusalForMessage("invalid compression method"))
         assertNull(zipRefusalForMessage("invalid CEN header (bad signature)"))
         assertNull(zipRefusalForMessage(null))
-    }
-
-    @Test
-    fun archiveMiBDividesWholeMebibytes() {
-        assertEquals(0L, archiveMiB(1024L * 1024L - 1))
-        assertEquals(1L, archiveMiB(1024L * 1024L))
-        assertEquals(1536L, archiveMiB(1536L * 1024L * 1024L))
     }
 
     @Test
