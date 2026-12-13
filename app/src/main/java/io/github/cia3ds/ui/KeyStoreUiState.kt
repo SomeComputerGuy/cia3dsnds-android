@@ -12,10 +12,21 @@ import io.github.cia3ds.net.UrlAuth
 import io.github.cia3ds.net.UrlFetchErrorKind
 import io.github.cia3ds.net.UrlFetchException
 import io.github.cia3ds.net.fetchUrlStream
+import io.github.cia3ds.util.ARCHIVE_TMP_DIR_NAME
+import io.github.cia3ds.util.ArchiveExtract
+import io.github.cia3ds.util.ArchiveRefusal
+import io.github.cia3ds.util.ArchiveScan
+import io.github.cia3ds.util.StagedArchiveSession
+import io.github.cia3ds.util.detectArchiveKind
+import io.github.cia3ds.util.extractArchiveEntryToTemp
+import io.github.cia3ds.util.readArchiveHeadBytesFromFile
+import io.github.cia3ds.util.scanArchive
 import io.github.cia3ds.wiiu.KeyFilesRead
 import io.github.cia3ds.wiiu.ParseResult
+import io.github.cia3ds.wiiu.SourcedKey
 import io.github.cia3ds.wiiu.WiiuKeyParser
 import io.github.cia3ds.wiiu.WiiuKeyStore
+import io.github.cia3ds.wiiu.WiiuVaultParser
 import io.github.cia3ds.wiiu.readKeyFiles
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +41,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.InputStream
+import java.util.UUID
 
 data class KeyStoreMessage(val text: String, val isError: Boolean)
 
@@ -182,6 +196,8 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         } catch (e: Exception) {
             null
         } ?: appContext.getString(R.string.wiiu_source_url)
+        val leaf = url.substringBefore('?').substringBefore('#')
+            .substringAfterLast('/').takeIf { it.isNotBlank() }
         val job = launchOp {
             _downloading.value = true
             try {
@@ -190,18 +206,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                     onSuccess = { stream ->
                         val read = try {
                             withContext(Dispatchers.IO) {
-                                readKeyFiles(
-                                    listOf(host to { stream }),
-                                ) { encrypted, titleId ->
-                                    try {
-                                        Cia3ds.get(appContext)
-                                            .wiiuUnwrapTicketKey(encrypted, titleId)
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Throwable) {
-                                        null
-                                    }
-                                }
+                                readFetchedKeys(stream, host, leaf)
                             }
                         } catch (e: CancellationException) {
                             throw e
@@ -256,6 +261,146 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
             downloadJob = job
         } else {
             _urlError.value = appContext.getString(R.string.wiiu_download_failed)
+        }
+    }
+
+    private suspend fun readFetchedKeys(
+        stream: InputStream,
+        host: String,
+        leaf: String?,
+    ): KeyFilesRead {
+        val unwrapTitleKey: (ByteArray, ByteArray) -> ByteArray? = { encrypted, titleId ->
+            try {
+                Cia3ds.get(appContext).wiiuUnwrapTicketKey(encrypted, titleId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                null
+            }
+        }
+        val session = StagedArchiveSession()
+        val tmpDir = File(appContext.cacheDir, ARCHIVE_TMP_DIR_NAME)
+        tmpDir.mkdirs()
+        val staged = File(tmpDir, UUID.randomUUID().toString() + ".download")
+        session.trackTempFile(staged)
+        try {
+            var stagedBytes = 0L
+            var tooLarge = false
+            stream.use { input ->
+                staged.outputStream().use { out ->
+                    val buffer = ByteArray(8192)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        stagedBytes += read
+                        if (stagedBytes > WiiuVaultParser.MAX_DECOMPRESSED_BYTES) {
+                            tooLarge = true
+                            break
+                        }
+                        out.write(buffer, 0, read)
+                    }
+                }
+            }
+            if (tooLarge) return KeyFilesRead.TooLarge
+            currentCoroutineContext().ensureActive()
+            val head = readArchiveHeadBytesFromFile(staged)
+            if (detectArchiveKind(head, leaf) == null) {
+                return readKeyFiles(
+                    listOf(host to { staged.inputStream() }),
+                    unwrapTitleKey,
+                )
+            }
+            val uri = Uri.fromFile(staged)
+            val entries = when (val scan = scanArchive(appContext, uri, leaf, session)) {
+                is ArchiveScan.Refused -> return if (
+                    scan.reason == ArchiveRefusal.NotEnoughSpace ||
+                        scan.reason == ArchiveRefusal.EntryTooLarge
+                ) {
+                    KeyFilesRead.TooLarge
+                } else {
+                    KeyFilesRead.Corrupt
+                }
+                is ArchiveScan.Entries -> scan.entries
+            }
+            val extractedCap = WiiuVaultParser.MAX_DECOMPRESSED_BYTES.toLong()
+            val items = ArrayList<SourcedKey>()
+            var ignoredLines = 0
+            var ignoredEntries = 0
+            var skippedPersonalized = 0
+            var extractedTotal = 0L
+            var anySucceeded = false
+            var sawTooLarge = false
+            for (entry in entries) {
+                currentCoroutineContext().ensureActive()
+                if (entry.name.endsWith("/")) continue
+                val remaining = extractedCap - extractedTotal
+                if (remaining <= 0L) {
+                    sawTooLarge = true
+                    continue
+                }
+                if (entry.size >= 0L && entry.size > remaining) {
+                    sawTooLarge = true
+                    continue
+                }
+                when (
+                    val extracted = extractArchiveEntryToTemp(
+                        appContext, uri, leaf, entry.index, entry.name, entry.size,
+                        kind = entry.kind, session = session, maxBytes = remaining,
+                    )
+                ) {
+                    is ArchiveExtract.Refused -> {
+                        if (extracted.reason == ArchiveRefusal.EntryTooLarge ||
+                            extracted.reason == ArchiveRefusal.NotEnoughSpace
+                        ) {
+                            sawTooLarge = true
+                        }
+                    }
+                    is ArchiveExtract.Extracted -> {
+                        val file = extracted.file
+                        extractedTotal += file.length()
+                        try {
+                            when (
+                                val entryRead = readKeyFiles(
+                                    listOf(entry.name to { file.inputStream() }),
+                                    unwrapTitleKey,
+                                )
+                            ) {
+                                is KeyFilesRead.Success -> {
+                                    anySucceeded = true
+                                    items.addAll(entryRead.items)
+                                    ignoredLines += entryRead.ignoredLines
+                                    ignoredEntries += entryRead.ignoredEntries
+                                    skippedPersonalized +=
+                                        entryRead.skippedPersonalized
+                                }
+                                KeyFilesRead.TextTooLarge, KeyFilesRead.TooLarge -> {
+                                    sawTooLarge = true
+                                }
+                                else -> Unit
+                            }
+                        } finally {
+                            session.dropTempFile(file)
+                        }
+                    }
+                }
+            }
+            if (!anySucceeded) {
+                return if (sawTooLarge) {
+                    KeyFilesRead.TooLarge
+                } else {
+                    KeyFilesRead.Corrupt
+                }
+            }
+            return KeyFilesRead.Success(
+                items = items,
+                ignoredLines = ignoredLines,
+                ignoredEntries = ignoredEntries,
+                skippedPersonalized = skippedPersonalized,
+            )
+        } finally {
+            session.dropTempFile(staged)
+            session.close()
         }
     }
 
