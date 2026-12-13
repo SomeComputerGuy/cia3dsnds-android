@@ -1473,10 +1473,22 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 folderKind = title.kind,
                 dataBytes = if (info.dataBytes > 0) {
                     info.dataBytes
+                } else if (title.kind == WiiuFolderKind.Installed &&
+                    title.sizeBytes > 0L
+                ) {
+                    title.sizeBytes
                 } else {
                     probed.dataBytes
                 },
-                fileCount = probed.fileCount,
+                fileCount = if (probed.fileCount > 0) {
+                    probed.fileCount
+                } else if (title.kind == WiiuFolderKind.Installed &&
+                    title.sizeBytes > 0L
+                ) {
+                    title.fileCount
+                } else {
+                    probed.fileCount
+                },
                 inputSizeBytes = title.sizeBytes,
             ),
         )

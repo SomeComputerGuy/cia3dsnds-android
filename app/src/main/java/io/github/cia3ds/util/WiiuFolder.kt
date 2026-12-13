@@ -446,7 +446,20 @@ internal fun prepareWiiuFolderForProbe(
                         .probeInstalledShallow()
                 ) {
                     is WiiuInstalledProbe.Settled -> WiiuFolderProbePrep.Installed(
-                        probe.info, built.sizeBytes,
+                        if (built.sizeBytes > 0L && probe.info.dataBytes == 0L) {
+                            probe.info.copy(
+                                dataBytes = built.sizeBytes,
+                                titles = probe.info.titles.map {
+                                    it.copy(
+                                        dataBytes = built.sizeBytes,
+                                        fileCount = built.fileCount,
+                                    )
+                                },
+                            )
+                        } else {
+                            probe.info
+                        },
+                        built.sizeBytes,
                     )
                     WiiuInstalledProbe.Failed -> WiiuFolderProbePrep.Failed
                 }
