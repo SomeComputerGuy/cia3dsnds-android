@@ -406,7 +406,7 @@ internal fun wiiuInstalledProbeFromReads(
 
 internal sealed interface WiiuFolderProbePrep {
     data class Nus(val title: WiiuFolderTitle, val sizeBytes: Long) : WiiuFolderProbePrep
-    data class Installed(val info: WiiuInfo) : WiiuFolderProbePrep
+    data class Installed(val info: WiiuInfo, val sizeBytes: Long) : WiiuFolderProbePrep
 
     data object NotTitle : WiiuFolderProbePrep
     data object SeveralTitles : WiiuFolderProbePrep
@@ -432,12 +432,21 @@ internal fun prepareWiiuFolderForProbe(
                 else -> WiiuFolderProbePrep.Failed
             }
             WiiuFolderKind.Installed -> when (
-                val probe = WiiuTreeFolderAccess(
-                    appCtx, treeUri, detect.root,
-                ).probeInstalledShallow()
+                val built = buildWiiuFolderTitleFromListing(
+                    appCtx, treeUri, WiiuFolderKind.Installed, detect.root,
+                )
             ) {
-                is WiiuInstalledProbe.Settled -> WiiuFolderProbePrep.Installed(probe.info)
-                WiiuInstalledProbe.Failed -> WiiuFolderProbePrep.Failed
+                is WiiuFolderPrep.Title -> when (
+                    val probe = (built.title.access as WiiuTreeFolderAccess)
+                        .probeInstalledShallow()
+                ) {
+                    is WiiuInstalledProbe.Settled -> WiiuFolderProbePrep.Installed(
+                        probe.info, built.sizeBytes,
+                    )
+                    WiiuInstalledProbe.Failed -> WiiuFolderProbePrep.Failed
+                }
+                WiiuFolderPrep.NotTitle -> WiiuFolderProbePrep.NotTitle
+                else -> WiiuFolderProbePrep.Failed
             }
         }
         WiiuFolderDetect.NotTitle -> WiiuFolderProbePrep.NotTitle

@@ -1177,7 +1177,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 is WiiuFolderProbePrep.Installed -> {
                     if (inputGeneration != generation) return null
                     wiiuFolderKind = WiiuFolderKind.Installed
-                    wiiuFolderSize = 0L
+                    wiiuFolderSize = prep.sizeBytes
                     wiiuFolderError = null
                     WiiuProbe.Parsed(prep.info)
                 }
