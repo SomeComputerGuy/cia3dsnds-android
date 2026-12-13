@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <time.h>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -106,19 +107,30 @@ struct Poller {
  * bytes, no EOF) would never return to the poller, so Stop would
  * hang the job with the mutex held. poll() in short slices wakes
  * to poll keepGoing between slices; with no poller the wait is a
- * plain blocking poll. Each call returns at most one short chunk:
+ * plain blocking poll. Each call returns at most one short chunk.
+ * With a poller the fd runs non-blocking for the call's duration
+ * (copy_file.h's copy_loop pattern, guard restored on every exit):
  * poll() answers ready at once on a regular file or an appfuse
- * proxy fd, so a single read of the whole request would park
- * inside that one read past Stop with the poll slice never
- * re-run -- capping the chunk and re-polling (keepGoing checked
- * every iteration, ready or not, as copy_file.h's wait_ready
- * does) puts a cancel check between every chunk instead. An
- * EAGAIN after a ready answer (a non-blocking or spurious-ready
- * FUSE fd) loops back to the poll wait rather than failing the
- * read. Returns the read count, -1 on error (errno preserved),
- * or -2 when cancelled. */
+ * proxy fd, so the blocking read() after it is the one that parks
+ * past Stop in the provider daemon with the poll slice never
+ * re-run -- non-blocking, that read answers EAGAIN and the loop
+ * polls cancel-aware again, with a short nap so a ready-but-EAGAIN
+ * proxy does not busy-spin the poller. An EAGAIN after a ready
+ * answer (a non-blocking or spurious-ready FUSE fd) loops back to
+ * the poll wait rather than failing the read. Returns the read
+ * count, -1 on error (errno preserved), or -2 when cancelled. */
 ssize_t read_streaming(int fd, char *buf, size_t request,
                        Poller *poller) {
+    copy_file_detail::FdFlagsGuard flags_guard;
+    if (poller != nullptr) {
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0 && (flags & O_NONBLOCK) == 0
+            && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+            flags_guard.fd = fd;
+            flags_guard.flags = flags;
+            flags_guard.active = true;
+        }
+    }
     struct pollfd pfd;
     pfd.fd = fd;
     pfd.events = POLLIN;
@@ -140,6 +152,10 @@ ssize_t read_streaming(int fd, char *buf, size_t request,
                              std::min<size_t>(request, 64 * 1024));
             if (n < 0 && (errno == EINTR || errno == EAGAIN ||
                           errno == EWOULDBLOCK)) {
+                if (errno != EINTR) {
+                    struct timespec nap{0, 1000000L};
+                    nanosleep(&nap, nullptr);
+                }
                 continue;
             }
             return n;
