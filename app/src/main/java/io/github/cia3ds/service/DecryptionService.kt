@@ -1810,10 +1810,12 @@ class DecryptionService : Service() {
             jobSessions.flatMap { it.stagedFiles() }.toSet(),
         )
         packTmpRoot.listFiles()?.forEach { file ->
-            // A live pick's staged head temp (registered in
-            // LivePackPickTemps) is spared: this job starting on
+            // A live pick's staged head temp, or a still-
+            // unwinding job's own temp (both registered in
+            // LivePackPickTemps), is spared: this job starting on
             // one tab must not sweep the head a pick resolving on
-            // the other tab is still previewing from it.
+            // the other tab is still previewing from it, nor a
+            // temp a recreated service's predecessor still writes.
             if (file.absoluteFile in LivePackPickTemps.liveFiles()) return@forEach
             // Checked, like the archive sweep beside it: a refused
             // delete strands the stale pack temp silently otherwise.
@@ -1868,6 +1870,24 @@ class DecryptionService : Service() {
         }
 
         val temps = mutableListOf<File>()
+
+        // A job temp is registered live in LivePackPickTemps from
+        // the moment its File exists until the job finally below
+        // (or its checked delete here): after onDestroy cancels
+        // this scope, a recreated service's job-start sweep of
+        // cia3ds-pack-tmp spares every registered file, so it
+        // cannot unlink a temp this job's still-unwinding
+        // NonCancellable tail is writing. Untracking runs on every
+        // exit, deleted or not.
+        fun trackTemp(file: File) {
+            temps += file
+            LivePackPickTemps.register(file)
+        }
+
+        fun untrackTemp(file: File) {
+            temps -= file
+            LivePackPickTemps.unregister(file)
+        }
 
         // Deletes one job temp through a checked delete: a
         // delete() that refuses (returns false without throwing)
@@ -2459,7 +2479,7 @@ class DecryptionService : Service() {
                             // does: a cancel during extraction deletes
                             // it inside the extract call and throws.
                             if (extracted is ArchiveExtract.Extracted) {
-                                temps += extracted.file
+                                trackTemp(extracted.file)
                             }
                             currentCoroutineContext().ensureActive()
                             if (extracted is ArchiveExtract.Refused) {
@@ -2500,7 +2520,7 @@ class DecryptionService : Service() {
                         val staged = File(
                             packTmpRoot, "pack-${UUID.randomUUID()}.bin",
                         )
-                        temps += staged
+                        trackTemp(staged)
                         publishPack(
                             slicePercent(0),
                             getString(R.string.pack_preparing_part, part.displayName),
@@ -2586,7 +2606,7 @@ class DecryptionService : Service() {
                             // sweep instead of untracking it here
                             // and losing the retry (and the log).
                             if (deleteTempChecked(sourceFile)) {
-                                temps -= sourceFile
+                                untrackTemp(sourceFile)
                             }
                         }
                     }
@@ -2813,7 +2833,7 @@ class DecryptionService : Service() {
                             val tmp = File(
                                 packTmpRoot, "pack-${UUID.randomUUID()}.$ext",
                             )
-                            temps += tmp
+                            trackTemp(tmp)
                             val (result, decryptMetadata) = collectFlow(
                                 engine.decryptAsFlow(
                                     input = resolvedUri,
@@ -2881,7 +2901,7 @@ class DecryptionService : Service() {
                                     // (deleteTempChecked): a refused
                                     // delete keeps the temp tracked
                                     // for the finally sweep.
-                                    if (deleteTempChecked(tmp)) temps -= tmp
+                                    if (deleteTempChecked(tmp)) untrackTemp(tmp)
                                     creditEntry(partIndex, producedSize)
                                 }
                                 is DecryptResult.AlreadyDecrypted -> {
@@ -2902,7 +2922,7 @@ class DecryptionService : Service() {
                                     // first when its size is unknown).
                                     // Checked: a refused delete keeps
                                     // the temp tracked (see above).
-                                    if (deleteTempChecked(tmp)) temps -= tmp
+                                    if (deleteTempChecked(tmp)) untrackTemp(tmp)
                                     if (!stageIfUnknownSize()) return
                                     if (!appendEntry(
                                             resolvedPartSource(),
@@ -3239,6 +3259,7 @@ class DecryptionService : Service() {
             closeBundleOut()
             jobSessions.forEach { it.close() }
             temps.forEach { deleteTempChecked(it) }
+            temps.forEach { LivePackPickTemps.unregister(it) }
             if (packJob === thisJob) {
                 stopSelf()
                 packJob = null
