@@ -2,10 +2,15 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <poll.h>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 #include <sys/types.h>
@@ -404,9 +409,13 @@ inline bool bundle_parse_header(const uint8_t raw[512],
  * read in Azahar (mtar_read_header short-reads) and rejects the
  * bundle as corrupt. On any error `listed` is cleared,
  * as Azahar's Fail() clears its list. *fd must be seekable.
- * `cancelled`, when given, is polled once per header walk step and
- * stops the walk with BUNDLE_CANCELLED (listed cleared) -- between
- * steps is enough to bound how long a stop waits behind a walk. */
+ * `cancelled`, when given, stops the walk with BUNDLE_CANCELLED
+ * (listed cleared) whenever it fires: polled at every walk step
+ * and inside each header read, which runs poll-sliced over a
+ * non-blocking fd (flags restored on every exit) so a stalled
+ * provider cannot park the walk past Stop under the caller's
+ * process mutex; without a token the plain blocking pread keeps
+ * its old behaviour. */
 inline int bundle_list_fd(int fd, uint64_t file_size,
                           std::vector<BundleListEntry> &listed,
                           bool &more_than_50,
@@ -414,6 +423,23 @@ inline int bundle_list_fd(int fd, uint64_t file_size,
     listed.clear();
     more_than_50 = false;
     if (fd < 0) return BUNDLE_IO_ERROR;
+    /* With a token the header reads below must be genuinely
+     * non-blocking for the walk's duration (copy_file.h's
+     * copy_loop guard shape): the sliced preads are otherwise
+     * plain blocking calls that park past Stop in the provider.
+     * The guard restores the fd's flags on every exit; regular
+     * files ignore O_NONBLOCK, and an fd already non-blocking
+     * keeps its mode. */
+    copy_file_detail::FdFlagsGuard flags_guard;
+    if (cancelled) {
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0 && (flags & O_NONBLOCK) == 0
+            && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+            flags_guard.fd = fd;
+            flags_guard.flags = flags;
+            flags_guard.active = true;
+        }
+    }
     std::unordered_set<std::string> seen;
     uint64_t offset = 0;
     bool first = true;
@@ -440,7 +466,58 @@ inline int bundle_list_fd(int fd, uint64_t file_size,
             return BUNDLE_CORRUPT;
         }
         uint8_t raw[512];
-        if (!pread_full(fd, raw, sizeof(raw), offset)) {
+        if (cancelled) {
+            /* Poll-sliced header read (copy_file.h's copy_loop
+             * shape): a plain blocking pread parks past Stop
+             * inside one header on a stalled proxy-regular fd
+             * under the caller's process mutex, however often the
+             * loop top polls. wait_ready polls the token on every
+             * iteration; an EAGAIN after its ready answer sleeps
+             * briefly so a ready-at-once fd cannot busy-spin here
+             * (copy_file.h's EAGAIN backoff). A fired token settles
+             * BUNDLE_CANCELLED; any other failure keeps the plain
+             * pread_full failure shape below. */
+            CopyOptions wait_opts;
+            wait_opts.cancelled = cancelled;
+            size_t got = 0;
+            bool header_cancelled = false;
+            bool header_failed = false;
+            while (got < sizeof(raw)) {
+                if (cancelled()) {
+                    header_cancelled = true;
+                    break;
+                }
+                CopyOutcome wait_out;
+                if (!copy_file_detail::wait_ready(fd, POLLIN, wait_opts,
+                                                  wait_out,
+                                                  CopyPhase::Read)) {
+                    header_cancelled = wait_out.cancelled;
+                    header_failed = !header_cancelled;
+                    break;
+                }
+                ssize_t r = pread(fd, raw + got, sizeof(raw) - got,
+                                  (off_t)(offset + got));
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(10));
+                    continue;
+                }
+                if (r <= 0) {
+                    header_failed = true;
+                    break;
+                }
+                got += (size_t)r;
+            }
+            if (header_cancelled) {
+                listed.clear();
+                return BUNDLE_CANCELLED;
+            }
+            if (header_failed || got < sizeof(raw)) {
+                listed.clear();
+                return first ? BUNDLE_NOT_BUNDLE : BUNDLE_CORRUPT;
+            }
+        } else if (!pread_full(fd, raw, sizeof(raw), offset)) {
             listed.clear();
             return first ? BUNDLE_NOT_BUNDLE : BUNDLE_CORRUPT;
         }
