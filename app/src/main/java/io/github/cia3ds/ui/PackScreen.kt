@@ -96,6 +96,7 @@ import io.github.cia3ds.service.WiiuPackSourceKind
 import io.github.cia3ds.service.WiiuUnpackTitleRequest
 import io.github.cia3ds.service.packSpaceCharges
 import io.github.cia3ds.service.refreshedArchiveSession
+import io.github.cia3ds.service.saturatingAdd
 import io.github.cia3ds.service.stageUriToTemp
 import io.github.cia3ds.service.wiiuPackSpaceCharges
 import io.github.cia3ds.service.unpackSpaceCharges
@@ -2309,11 +2310,22 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         ?.copy(session = StagedArchiveSession()) ?: source
                 listOf(baseSlot, updateSlot).plus(dlcSlots).forEach { slot ->
                     slot.part?.let { part ->
+                        val stagedArchiveBytes = part.wiiuUri?.let { uri ->
+                            part.wiiuSession?.stagedBytesFor(uri)
+                        } ?: 0L
                         slot.part = part.copy(
                             source = freshSource(part.source),
                             wiiuSession = refreshedArchiveSession(
                                 part.wiiuSession,
                             ),
+                            wiiuStagedBytes = if (stagedArchiveBytes > 0L) {
+                                saturatingAdd(
+                                    part.wiiuStagedBytes,
+                                    stagedArchiveBytes,
+                                )
+                            } else {
+                                part.wiiuStagedBytes
+                            },
                         )
                     }
                 }
