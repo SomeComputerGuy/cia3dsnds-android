@@ -1626,7 +1626,7 @@ class StagedArchiveSession {
     }
 
     internal fun dropTempFile(file: File): Boolean {
-        val deleted = runCatching { file.delete() }.getOrDefault(false) == true ||
+        val deleted = runCatching { file.delete() }.getOrDefault(false) ||
             !file.exists()
         untrackTempFile(file)
         return deleted
@@ -1679,23 +1679,18 @@ internal suspend fun stageArchiveToCache(
 ): ArchiveStaging {
     val tmpRoot = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME)
     tmpRoot.mkdirs()
-    val freeAtStart = freeBytes
-    if (freeAtStart == null) {
+    if (freeBytes == null) {
         Log.w(TAG, "archive staging refused: free space in cache cannot be measured")
         return ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
     }
-    if (reportedSize > 0 && freeAtStart < reportedSize) {
-        Log.w(TAG, "archive staging refused: needs $reportedSize bytes, $freeAtStart free in cache")
+    if (reportedSize > 0 && freeBytes < reportedSize) {
+        Log.w(TAG, "archive staging refused: needs $reportedSize bytes, $freeBytes free in cache")
         return ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
     }
     val capBytes = if (reportedSize > 0) {
-        val slack = 1024L * 1024L
-        val nearReported =
-            if (reportedSize > Long.MAX_VALUE - slack) Long.MAX_VALUE
-            else reportedSize + slack
-        minOf(freeAtStart, nearReported)
+        minOf(freeBytes, reportedSize + 1024L * 1024L)
     } else {
-        freeAtStart
+        freeBytes
     }
     val stage = File(tmpRoot, UUID.randomUUID().toString() + ".stage")
     session?.trackTempFile(stage)
