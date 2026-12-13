@@ -936,8 +936,16 @@ jint decrypt_cia_impl(
      * can say the input was already decrypted. The exit is asked
      * at both sniff points (the fd sniff here and the staged-file
      * sniff below); the guard keeps the conversion note to one
-     * line. */
+     * line, and the truncated note latches the same way (below). */
     bool converted_already_decrypted = false;
+    /* The truncated note's latch, the claimed-extent arm's twin of
+     * converted_already_decrypted: that arm returns false without
+     * latching anything, so the ask at both sniff points below
+     * would emit the note against the fd size and again against
+     * the staged size (the same file, stat-ed twice on the direct
+     * fd path). Latched on first emission; the arm still refuses
+     * the exit on every ask, it only stops re-printing. */
+    bool truncated_note_emitted = false;
     /* The actual input size at the fd ask (a regular file's fstat
      * size; 0 when the fd carries none): the staged ask below
      * passes the staged file's size instead. */
@@ -959,9 +967,12 @@ jint decrypt_cia_impl(
          * actual bytes are a truncated input, not a no-op -- fall
          * through to the pipeline, whose own reads refuse it. */
         if (actual_size != 0 && info.claimed_size > actual_size) {
-            sink.emitf("the input's headers claim %llu bytes but the input holds %llu; treating it as truncated.",
-                       (unsigned long long)info.claimed_size,
-                       (unsigned long long)actual_size);
+            if (!truncated_note_emitted) {
+                truncated_note_emitted = true;
+                sink.emitf("the input's headers claim %llu bytes but the input holds %llu; treating it as truncated.",
+                           (unsigned long long)info.claimed_size,
+                           (unsigned long long)actual_size);
+            }
             return false;
         }
         if (produced_is_ncsd(wantCci, info.is_ncsd, info.kind) == info.is_ncsd) {
@@ -1094,7 +1105,8 @@ jint decrypt_cia_impl(
      * came from the staged-file sniff, a same-container no-op
      * must return 10 without the seed fetch's possible network work.
      * The guard in already_decrypted_exit keeps this to one line
-     * when the first ask already ran. */
+     * when the first ask already ran -- the conversion latch and,
+     * for a truncated claim, the truncated note's latch. */
     uint64_t staged_actual_size = 0;
     {
         struct stat staged_st;
