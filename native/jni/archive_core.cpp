@@ -2,10 +2,8 @@
 #include "archive_core.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <time.h>
 
@@ -18,49 +16,15 @@
 #include "archive_entry.h"
 #include "copy_file.h"
 
-/* The decoder memory limit reaches vendored libarchive through
- * cia3ds_archive_memlimit_bytes() (see LOCAL-PATCHES.md), declared
- * in archive_config.h and defined by whoever links this core: the
- * app (archive_jni.cpp) answers the plain RAM-based default
- * below, with no per-call override. */
 extern "C" uint64_t cia3ds_archive_memlimit_bytes(void);
-
-/* Archive operations live right now (scan or extract): each
- * live operation's sampled decoder limit is lowered by this
- * count (see archive_default_mem_limit), so a pick-time scan
- * beside a job extract does not sample the full limit while
- * the other runs. */
-static std::atomic<int> cia3ds_active_archive_ops{0};
-
-struct ArchiveMemBudgetGuard {
-    ArchiveMemBudgetGuard() {
-        cia3ds_active_archive_ops.fetch_add(1, std::memory_order_relaxed);
-    }
-    ~ArchiveMemBudgetGuard() {
-        cia3ds_active_archive_ops.fetch_sub(1, std::memory_order_relaxed);
-    }
-};
 
 uint64_t archive_default_mem_limit() {
     long pages = sysconf(_SC_PHYS_PAGES);
     long pageSize = sysconf(_SC_PAGE_SIZE);
     if (pages <= 0 || pageSize <= 0) return uint64_t(128) * 1024 * 1024;
     uint64_t bytes = (uint64_t)pages * (uint64_t)pageSize / 4;
-    /* An absolute cap on every ABI: a crafted xz/zstd dictionary
-     * declaring a multi-gigabyte size must refuse on the limit,
-     * not be admitted at RAM/4 on a large-RAM device. */
     const uint64_t cap = uint64_t(512) * 1024 * 1024;
     if (bytes > cap) bytes = cap;
-    /* Lower the sampled threshold while operations overlap:
-     * each live scan/extract sees cap/active at the moment a
-     * vendored check samples it. This is a per-operation
-     * threshold, not a process-wide account: nothing tracks
-     * dictionary bytes actually held, so an operation that
-     * sampled alone keeps its grant after a second starts, and
-     * concurrent operations can together hold more than the
-     * cap (staggered samples sum to cap + cap/2 + ...). */
-    int active = cia3ds_active_archive_ops.load(std::memory_order_relaxed);
-    if (active > 1) bytes /= (uint64_t)active;
     return bytes;
 }
 
@@ -78,14 +42,6 @@ std::string lowered(const std::string &text) {
     return out;
 }
 
-/* keepGoing cadence: the read callback polls every 1 MiB it serves,
- * and the loops poll() once per header and once per chunk they read
- * (data libarchive decompresses from one compressed chunk would
- * otherwise go unpolled). total counts compressed input bytes
- * served by source_read alone -- peeked pushback included, bytes
- * passed over by a seek excluded -- so the loops never add their
- * decompressed bytes to it; it is progress for the caller, never a
- * size the core relies on. */
 struct Poller {
     ArchiveCallbacks &cb;
     int64_t total = 0;
@@ -102,23 +58,6 @@ struct Poller {
     bool poll() { return cb.keepGoing(total); }
 };
 
-/* One short read() from a non-seekable source, waiting cancel-aware:
- * a plain blocking read() on a pipe whose provider stalls (no
- * bytes, no EOF) would never return to the poller, so Stop would
- * hang the job with the mutex held. poll() in short slices wakes
- * to poll keepGoing between slices; with no poller the wait is a
- * plain blocking poll. Each call returns at most one short chunk.
- * With a poller the fd runs non-blocking for the call's duration
- * (copy_file.h's copy_loop pattern, guard restored on every exit):
- * poll() answers ready at once on a regular file or an appfuse
- * proxy fd, so the blocking read() after it is the one that parks
- * past Stop in the provider daemon with the poll slice never
- * re-run -- non-blocking, that read answers EAGAIN and the loop
- * polls cancel-aware again, with a short nap so a ready-but-EAGAIN
- * proxy does not busy-spin the poller. An EAGAIN after a ready
- * answer (a non-blocking or spurious-ready FUSE fd) loops back to
- * the poll wait rather than failing the read. Returns the read
- * count, -1 on error (errno preserved), or -2 when cancelled. */
 ssize_t read_streaming(int fd, char *buf, size_t request,
                        Poller *poller) {
     copy_file_detail::FdFlagsGuard flags_guard;
@@ -163,23 +102,15 @@ ssize_t read_streaming(int fd, char *buf, size_t request,
     }
 }
 
-/* fd byte source for libarchive: peeked pushback first, then read(2)
- * into a 1 MiB buffer. Seek/skip only on regular files; a
- * non-seekable source is read through. Input page-cache drops
- * behind every 64 MiB are best-effort, like copy_file.h. Every byte
- * served here is accounted to the poller, so data libarchive skips
- * internally (whole entries, the run up to an extract target)
- * still polls keepGoing; seekable skips are a bare lseek and are
- * covered by the per-header poll in the loops instead. */
 struct FdSource {
     int fd = -1;
     bool seekable = false;
     std::vector<uint8_t> pushback;
     size_t pushbackPos = 0;
     std::unique_ptr<char[]> buffer;
-    int64_t fdOffset = 0;     /* absolute offset of the next fd byte */
+    int64_t fdOffset = 0;
     int64_t advisedOffset = 0;
-    int64_t startOffset = 0;  /* archive byte 0 in fd coordinates */
+    int64_t startOffset = 0;
     Poller *poller = nullptr;
     bool cancelled = false;
     bool ioError = false;
@@ -212,11 +143,6 @@ la_ssize_t source_read(struct archive *a, void *clientData,
         return (la_ssize_t)remain;
     }
     ssize_t n;
-    /* Every source reads cancel-aware through read_streaming,
-     * seekable ones too: a regular-file fd served by a proxy
-     * provider (appfuse) stalls in a plain blocking read() exactly
-     * like a pipe does, parking the scan past Stop, while poll()
-     * on a plain regular file returns ready at once. */
     n = read_streaming(src->fd, src->buffer.get(), 1024 * 1024,
                        src->poller);
     if (n == -2) {
@@ -249,33 +175,12 @@ off_t do_lseek(FdSource *src, la_int64_t offset, int whence) {
     return pos;
 }
 
-/* libarchive offsets are relative to the archive start, fd offsets
- * are absolute: rebase by startOffset. The filter seek turns
- * SEEK_CUR into a client SEEK_SET (vendored archive_read.c
- * __archive_read_filter_seek) and probes SEEK_END(0) for the size,
- * so SEEK_SET and SEEK_END are all that reach here. A seekable
- * source's peek sought the fd back to its start, so it holds no
- * pushback to drop. The
- * returned position is archive-relative. */
 la_int64_t source_seek(struct archive *, void *clientData, la_int64_t offset,
                        int whence) {
     FdSource *src = (FdSource *)clientData;
     off_t pos;
     switch (whence) {
         case SEEK_SET:
-            /* A crafted header can hand libarchive a seek offset
-             * near INT64_MAX: the rebase add below must never
-             * overflow into a wrong-but-valid fd position, and a
-             * negative archive-relative position is no position at
-             * all. Reject both before the add. SEEK_END takes its
-             * offset unrebased (a negative there is relative to
-             * the file's end, and lseek itself fails a position
-             * before the file), so no bound is needed there. */
-            if (offset < 0 ||
-                offset > std::numeric_limits<la_int64_t>::max() -
-                              src->startOffset) {
-                return (la_int64_t)ARCHIVE_FAILED;
-            }
             pos = do_lseek(src, src->startOffset + offset, SEEK_SET);
             break;
         case SEEK_END:
@@ -292,15 +197,13 @@ la_int64_t source_seek(struct archive *, void *clientData, la_int64_t offset,
 la_int64_t source_skip(struct archive *, void *clientData,
                        la_int64_t request) {
     FdSource *src = (FdSource *)clientData;
-    if (!src->seekable) return 0;  /* libarchive reads through */
+    if (!src->seekable) return 0;
     if (do_lseek(src, request, SEEK_CUR) < 0) return 0;
     return request;
 }
 
 int source_close(struct archive *, void *) { return ARCHIVE_OK; }
 
-/* Peek at the first kilobyte (7z signature + RAR volume flags live
- * there) without moving a seekable fd: read, then seek back. */
 struct Peek {
     std::vector<uint8_t> bytes;
     bool seekable = false;
@@ -321,10 +224,6 @@ bool isRarSignature(const uint8_t *p, size_t n, bool rar5) {
     return n >= 7 && std::memcmp(p, sig4, 7) == 0;
 }
 
-/* Appends to out until it holds want bytes or the source ends.
- * Every read waits cancel-aware through the poller (a seekable
- * proxy fd stalls like a pipe), so a stalled provider is
- * cancellable before any header is read too. */
 bool append_read(int fd, std::vector<uint8_t> &out, size_t want,
                  Poller *poller, bool &cancelled) {
     cancelled = false;
@@ -336,7 +235,6 @@ bool append_read(int fd, std::vector<uint8_t> &out, size_t want,
             cancelled = true;
             return false;
         }
-        if (n < 0 && errno == EINTR) continue;
         if (n < 0) return false;
         if (n == 0) break;
         out.insert(out.end(), (const uint8_t *)buf,
@@ -355,10 +253,6 @@ Peek peek_fd(int fd, bool seekable, Poller *poller) {
         } while (cur < 0 && errno == EINTR);
         if (cur >= 0) {
             peek.startOffset = (int64_t)cur;
-            /* Read sequentially (cancel-aware, like every other
-             * source read), then put the fd back where the peek
-             * found it: a blocking pread on a proxy fd would park
-             * past Stop with no poll to break it. */
             if (!append_read(fd, peek.bytes, 1024, poller,
                              peek.cancelled)) {
                 peek.ioError = true;
@@ -368,26 +262,13 @@ Peek peek_fd(int fd, bool seekable, Poller *poller) {
                 back = lseek(fd, cur, SEEK_SET);
             } while (back < 0 && errno == EINTR);
             if (back != cur) {
-                /* The rewind the seekable peek depends on did not
-                 * land: never hand back a seekable peek whose fd
-                 * is not at cur, or the core would open the
-                 * archive minus its peeked head and refuse a
-                 * valid archive as corrupt. A failed lseek leaves
-                 * the offset unchanged, right after the peeked
-                 * bytes, so downgrading to a non-seekable peek
-                 * replays them from pushback and reads on
-                 * correctly; a seek that landed elsewhere leaves
-                 * the bytes' position unknowable, which is an IO
-                 * error, not pushback. */
                 peek.seekable = false;
                 if (back >= 0) peek.ioError = true;
             }
             return peek;
         }
-        peek.seekable = false;  /* raced into non-seekable */
+        peek.seekable = false;
     }
-    /* Non-seekable: read 6 bytes first so a 7z pipe is refused
-     * (NEEDS_SEEK) before consuming more of the stream. */
     if (!append_read(fd, peek.bytes, 6, poller,
                      peek.cancelled)) {
         peek.ioError = true;
@@ -395,7 +276,7 @@ Peek peek_fd(int fd, bool seekable, Poller *poller) {
         return peek;
     }
     if (is7zSignature(peek.bytes.data(), peek.bytes.size())) {
-        return peek;  /* caller returns NEEDS_SEEK; rest stays unread */
+        return peek;
     }
     if (!append_read(fd, peek.bytes, 1024, poller,
                      peek.cancelled)) {
@@ -418,9 +299,6 @@ bool rar_varint(const uint8_t *p, size_t n, size_t &pos, uint64_t &value) {
     return false;
 }
 
-/* Multi-volume from the first RAR main header (RAR4: HEAD_FLAGS
- * 0x0001 in main block type 0x73; RAR5: archive-flags 0x0001 in
- * main header type 1). Unparsable peek is not evidence. */
 bool rarIsMultiVolume(const uint8_t *p, size_t n) {
     if (isRarSignature(p, n, false)) {
         if (n < 14) return false;
@@ -429,7 +307,7 @@ bool rarIsMultiVolume(const uint8_t *p, size_t n) {
         return (flags & 0x0001) != 0;
     }
     if (isRarSignature(p, n, true)) {
-        size_t pos = 8 + 4;  /* signature + header CRC32 */
+        size_t pos = 8 + 4;
         uint64_t headerSize = 0, type = 0, headerFlags = 0, archiveFlags = 0;
         if (!rar_varint(p, n, pos, headerSize)) return false;
         if (!rar_varint(p, n, pos, type)) return false;
@@ -439,10 +317,6 @@ bool rarIsMultiVolume(const uint8_t *p, size_t n) {
             !rar_varint(p, n, pos, extraSize)) {
             return false;
         }
-        /* Data-area size follows the extra-area size (header
-         * flags 0x0002) and precedes the type-specific fields:
-         * without consuming it, the data-area varint itself is
-         * read below as the archive flags. */
         uint64_t dataAreaSize = 0;
         if ((headerFlags & 0x0002) != 0 &&
             !rar_varint(p, n, pos, dataAreaSize)) {
@@ -455,17 +329,6 @@ bool rarIsMultiVolume(const uint8_t *p, size_t n) {
     return false;
 }
 
-/* libarchive error -> status, structured first: encryption is
- * libarchive's own query (archive.h:635; the 7z/RAR readers set it
- * before their fatal encrypted errors, and per-entry flags are also
- * checked in the loops), so entry names containing "encrypt" can
- * never misrefuse an archive. The local dictionary prefix is ours
- * and stable. The remaining dictionary texts are exact messages of
- * the pinned vendored decoders with no structured equivalent (xz
- * memlimit in filter_xz.c, zstd frame-too-large, rar5 dictionary
- * cap); a bare ENOMEM is not dictionary-too-large — a genuine
- * allocation failure elsewhere is CORRUPT. "not supported" stays as
- * the last text fallback for pinned unsupported-codec messages. */
 ArchiveStatus map_libarchive_error(struct archive *a,
                                    const std::string &message,
                                    uint64_t &neededBytes) {
@@ -491,8 +354,6 @@ ArchiveStatus map_libarchive_error(struct archive *a,
     return ArchiveStatus::CORRUPT;
 }
 
-/* archive_error_string dereferences its archive (vendored
- * archive_util.c), and a failed archive_read_new leaves none. */
 std::string error_text(struct archive *a) {
     if (a == nullptr) return std::string();
     const char *s = archive_error_string(a);
@@ -506,9 +367,6 @@ struct OpenedArchive {
 
 bool open_archive(OpenedArchive &opened, const Peek &peek) {
     opened.source.buffer.reset(new char[1024 * 1024]);
-    /* One consistent seek state, from the peek: a seekable peek
-     * read at startOffset and sought back there; a downgraded or
-     * non-seekable peek consumed fd bytes into pushback instead. */
     opened.source.seekable = peek.seekable;
     if (peek.seekable) {
         opened.source.startOffset = peek.startOffset;
@@ -553,11 +411,6 @@ bool entry_is_counted(struct archive_entry *entry) {
     return hardlink == nullptr || hardlink[0] == '\0';
 }
 
-/* A not-counted entry whose name the scan reports as dropped: a
- * hardlink (a regular entry carrying a target, counted nowhere --
- * its data is the target's, never this entry's own) and every
- * symlink / fifo / device / socket entry. Directories are neither
- * counted nor dropped: an archive full of them drops nothing. */
 bool entry_is_dropped(struct archive_entry *entry) {
     mode_t type = archive_entry_filetype(entry);
     if (type == AE_IFREG) return !entry_is_counted(entry);
@@ -565,11 +418,6 @@ bool entry_is_dropped(struct archive_entry *entry) {
            type == AE_IFBLK || type == AE_IFSOCK;
 }
 
-/* The leaf's last 255 bytes (after the last '/' or '\'), snapped
- * to a UTF-8 character boundary: the whole of a dropped name the
- * scan retains (the caller sanitises to the same leaf). Counted
- * entries past the name budget keep leaf_capped_255 below
- * instead. */
 std::string leaf_tail_255(const std::string &name) {
     size_t slash = name.find_last_of("/\\");
     std::string tail = slash == std::string::npos
@@ -577,8 +425,6 @@ std::string leaf_tail_255(const std::string &name) {
                            : name.substr(slash + 1);
     if (tail.size() > 255) {
         tail.erase(0, tail.size() - 255);
-        /* Snap to a UTF-8 character boundary: never
-         * keep leading continuation bytes. */
         size_t start = 0;
         while (start < tail.size() &&
                (tail[start] & 0xC0) == 0x80)
@@ -588,146 +434,13 @@ std::string leaf_tail_255(const std::string &name) {
     return tail;
 }
 
-/* The leaf with the caller's unsafe set removed (util/FileNames.kt
- * isUnsafeFileNameChar: the FAT set and the C0/C1/DEL controls with
- * the line-separator and bidi overrides), so the cap below cuts the
- * same bytes the caller's sanitiser cuts: stripping there first
- * (sanitizeArchiveEntryName) lets stem characters the raw cut spent
- * its 255 bytes on survive, and the two forms then disagree -- the
- * scanned name would refuse the extracted one. Byte-level for the
- * ASCII members (the '/' and '\\' members cannot occur: the leaf
- * already starts past the last one); the C1 controls and the
- * U+2028/U+2029/bidi overrides are their UTF-8 forms. Other bytes,
- * including invalid sequences the caller reads as replacement
- * characters, pass through untouched. */
-std::string leaf_stripped_unsafe(const std::string &leaf) {
-    std::string out;
-    out.reserve(leaf.size());
-    for (size_t i = 0; i < leaf.size();) {
-        unsigned char c = (unsigned char)leaf[i];
-        if (c < 0x20 || c == 0x7F || c == ':' || c == '*' || c == '?' ||
-            c == '"' || c == '<' || c == '>' || c == '|') {
-            ++i;
-            continue;
-        }
-        /* U+0080..U+009F as C2 80..C2 9F. */
-        if (c == 0xC2 && i + 1 < leaf.size() &&
-            (unsigned char)leaf[i + 1] >= 0x80 &&
-            (unsigned char)leaf[i + 1] <= 0x9F) {
-            i += 2;
-            continue;
-        }
-        /* U+061C as D8 9C. */
-        if (c == 0xD8 && i + 1 < leaf.size() &&
-            (unsigned char)leaf[i + 1] == 0x9C) {
-            i += 2;
-            continue;
-        }
-        /* U+200E/U+200F as E2 80 8E..8F; U+2028/U+2029 and
-         * U+202A..U+202E as E2 80 A8..AE; U+2066..U+206F as
-         * E2 81 A6..AF. */
-        if (c == 0xE2 && i + 2 < leaf.size() &&
-            (unsigned char)leaf[i + 1] == 0x80 &&
-            (((unsigned char)leaf[i + 2] >= 0x8E &&
-              (unsigned char)leaf[i + 2] <= 0x8F) ||
-             ((unsigned char)leaf[i + 2] >= 0xA8 &&
-              (unsigned char)leaf[i + 2] <= 0xAE))) {
-            i += 3;
-            continue;
-        }
-        if (c == 0xE2 && i + 2 < leaf.size() &&
-            (unsigned char)leaf[i + 1] == 0x81 &&
-            (unsigned char)leaf[i + 2] >= 0xA6 &&
-            (unsigned char)leaf[i + 2] <= 0xAF) {
-            i += 3;
-            continue;
-        }
-        out.push_back(leaf[i]);
-        ++i;
-    }
-    return out;
-}
-
-/* ASCII case-insensitive suffix test (the sanitiser's
- * endsWith(ext, ignoreCase = true) twin in util/FileNames.kt):
- * real extensions are ASCII, so folding A-Z onto a-z byte-wise
- * is enough. */
-bool ends_with_ext_ci(const std::string &s, const std::string &ext) {
-    if (s.size() < ext.size()) return false;
-    size_t off = s.size() - ext.size();
-    for (size_t i = 0; i < ext.size(); ++i) {
-        unsigned char a = (unsigned char)s[off + i];
-        unsigned char b = (unsigned char)ext[i];
-        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
-        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
-        if (a != b) return false;
-    }
-    return true;
-}
-
-/* The leaf with trailing dots and spaces come off in one pass,
- * the sanitiser's trimEnd (util/FileNames.kt
- * sanitizeArchiveEntryName): an interleaved ending such as
- * "game.cci. . " stops a trim of one class at the other, so both
- * classes come off together. Taken after the unsafe strip (the
- * sanitiser filters first, then trims) and before the extension
- * is read below, so a leaf like "game.cci " or "game.cci." caps
- * beside the extension the sanitiser keeps, not beside the
- * trailing copy it trimmed away. The sanitiser trims every
- * isWhitespace character, not just the ASCII space: the C0
- * whitespace is already gone from the unsafe strip, so what
- * remains to peel here is the space itself and the Unicode
- * space separators Java's isWhitespace admits (the non-breaking
- * U+00A0/U+2007/U+202F excluded), as their UTF-8 forms. */
 std::string leaf_trimmed_end(const std::string &leaf) {
     size_t end = leaf.size();
-    while (end > 0) {
-        unsigned char c = (unsigned char)leaf[end - 1];
-        if (c == '.' || c == ' ') {
-            --end;
-            continue;
-        }
-        /* U+1680 (E1 9A 80), U+2000..U+2006 and U+2008..U+200A
-         * (E2 80 80..86, 88..8A), U+205F (E2 81 9F) and U+3000
-         * (E3 80 80). */
-        if (end >= 3) {
-            unsigned char b2 = (unsigned char)leaf[end - 2];
-            unsigned char b1 = (unsigned char)leaf[end - 3];
-            bool space = (b1 == 0xE1 && b2 == 0x9A && c == 0x80) ||
-                         (b1 == 0xE2 && b2 == 0x80 &&
-                          ((c >= 0x80 && c <= 0x86) ||
-                           (c >= 0x88 && c <= 0x8A))) ||
-                         (b1 == 0xE2 && b2 == 0x81 && c == 0x9F) ||
-                         (b1 == 0xE3 && b2 == 0x80 && c == 0x80);
-            if (space) {
-                end -= 3;
-                continue;
-            }
-        }
-        break;
-    }
+    while (end > 0 && (leaf[end - 1] == '.' || leaf[end - 1] == ' '))
+        --end;
     return leaf.substr(0, end);
 }
 
-/* The leaf capped at 255 bytes in the caller's sanitiser form
- * (util/FileNames.kt sanitizeArchiveEntryName): the unsafe set
- * stripped first (leaf_stripped_unsafe above), trailing dots and
- * spaces trimmed next (leaf_trimmed_end above), then the stem's first
- * bytes beside the extension, the excess off the stem's end, and
- * an extension filling the cap takes the whole leaf's first 255
- * bytes -- never the leaf's last 255 bytes above. The
- * retained-name budget keeps this form past its limit so the
- * scanned name and the extracted name (the full name through the
- * same sanitiser) cap identically and the caller's
- * expected-name check agrees: stripping before capping, on this
- * side as in the sanitiser, is what makes the two agree (capping
- * raw bytes first would count stripped characters toward the cap
- * and shorten this name past them). A cut never splits a UTF-8
- * character: a trailing sequence the cut broke is dropped. A
- * trailing copy of the extension the stem cut exposes is
- * stripped again after the cut (in a loop, as the sanitiser
- * does), so the appended extension never doubles. Both capped
- * returns trim trailing dots and spaces again, as the sanitiser
  * does: a cut can land inside an interior dot/space run. */
 std::string leaf_capped_255(const std::string &name) {
     size_t slash = name.find_last_of("/\\");
