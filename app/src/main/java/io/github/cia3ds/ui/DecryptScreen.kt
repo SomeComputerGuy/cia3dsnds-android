@@ -154,7 +154,6 @@ import io.github.cia3ds.util.formatBytes
 import io.github.cia3ds.util.inputNeedsStaging
 import io.github.cia3ds.util.isBundleName
 import io.github.cia3ds.util.isCiaName
-import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.multiPickSplit
 import io.github.cia3ds.util.readArchiveHeadBytes
@@ -178,10 +177,6 @@ import kotlinx.coroutines.withContext
 
 enum class InputMode { None, SingleFile, Archive, MultiPick }
 
-// One batch candidate for the space preflight: its name, size and
-// settled verdict, plus its uri for a direct file (null for an
-// archive entry, whose extracted temp is a regular file: the preflight
-// charges that temp as zipTemp instead of probing a staging fd).
 private data class BatchSpaceCandidate(
     val name: String,
     val size: Long,
@@ -189,15 +184,6 @@ private data class BatchSpaceCandidate(
     val uri: Uri?,
 )
 
-// One file a multi-pick did not take as a batch item, listed as
-// skipped in the tile's file list: an archive (never expanded
-// inside a multi-pick) or an unsupported name. Carries the Uri
-// like every other tile: display names are not unique across
-// folders, so keying (or removing) by name would collide on two
-// same-named skipped files. It also carries the size the scan
-// already queried for it (-1 when the provider reported none), so
-// the Add files duplicate rule covers skipped tiles by name+size
-// like entries.
 data class MultiPickSkippedInfo(
     val uri: Uri,
     val name: String,
@@ -205,129 +191,32 @@ data class MultiPickSkippedInfo(
     val isArchive: Boolean,
 )
 
-// The current input's sniff verdict is held on DecryptUiState as
-// the shared jni NdsVerdict: Unknown until a sniff has settled it,
-// then Nds (with the info payload) or NotNds. Negative results are
-// cached too -- a 3DS file must not be re-sniffed at every tap. A
-// failed sniff never lands there (see storeNdsSniff), so the next
-// tap re-sniffs instead of acting on a cached failure.
-
-// Held in a ViewModel so the state survives activity recreation:
-// the screen then re-attaches to a running service job (its
-// StateFlow replays the current state on rebind) instead of
-// starting from an empty screen. AndroidViewModel, not a plain
-// ViewModel: its coroutines (archive/multi scans, batch prep) run for
-// up to minutes in viewModelScope, and the only Context they may
-// capture is the application one -- an Activity context would
-// leak the dead Activity across recreation and serve its stale
-// locale.
 class DecryptUiState(application: Application) : AndroidViewModel(application) {
     private val appContext: Context
         get() = getApplication<Application>()
-    // The never-cancelled scope the take-back cleanups run on
-    // (deleteOutputAsync, deleteOutputsAsync, the staged-session
-    // close in resetForNewInput): each owes a picker-created
-    // output / a staged session back even when this ViewModel is
-    // cleared in the queued window, which cancels viewModelScope
-    // -- a cleanup launched there is born cancelled and its
-    // NonCancellable body never starts. Nothing cancels this
-    // scope; each cleanup runs to completion and the scope is
-    // dropped with the ViewModel (the Pack twin's rule in
-    // PackUiState).
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     var inputMode by mutableStateOf(InputMode.None)
-    // The installed VIEW delivery's persistable-grant release
-    // (IncomingFile.releaseGrant), kept while the input it
-    // installed lives here: the grant is the only access a
-    // restored delivery's later opens (sniff retry, job reads)
-    // have, so it runs when the input ends (resetForNewInput,
-    // below) -- never at consume time. Null for picker inputs
-    // (the picker's session grant covers them; see
-    // acceptPickedUris).
     private var incomingGrantRelease: (() -> Unit)? = null
-    // The uri that release belongs to: a reset that reinstalls
-    // the same file (a multi-pick removed down to its survivor)
-    // keeps the share only when the survivor is that file.
     private var incomingGrantUri: Uri? = null
     var singleFileUri by mutableStateOf<Uri?>(null)
     var singleFileName by mutableStateOf<String?>(null)
-    // The single file's size, queried at pick time in the same IO
-    // pass that reads its name (an archive entry and a multi-pick entry
-    // already carry theirs): the output-pick space check charges
-    // it instead of re-querying the provider in the picker callback.
-    // -1 when the provider reported no size: unknown must stay
-    // distinct from a measured 0, or the space charges read it as
-    // a free (empty) input and no check can ever fire.
     var singleFileSize by mutableStateOf(-1L)
     var pickedArchiveUri by mutableStateOf<Uri?>(null)
     var pickedArchiveName by mutableStateOf<String?>(null)
     var archiveEntries by mutableStateOf<List<ArchiveEntryInfo>>(emptyList())
-    // How many entries the settled scan dropped as unsupported
-    // (see ArchiveScan.Entries.skippedEntryNames): the tile counts
-    // them beside the entries kept, and the publish-time log line
-    // names them -- only their count is held here, not the names
-    // themselves, however many the archive held. Cleared with
-    // every new input and every refused scan.
     var archiveSkippedEntryCount by mutableStateOf(0)
     var archiveScanning by mutableStateOf(false)
-    // Why the last archive scan refused the whole archive (see
-    // ArchiveScan.Refused): the left block's bottom shows that
-    // one plain reason instead of the no-files wording a completed
-    // empty scan earns. Cleared with every new input
-    // (resetForNewInput) and
-    // by every scan that completes with entries.
     var archiveScanRefusal by mutableStateOf<ArchiveScan.Refused?>(null)
-    // Why the single-entry archive's last settle retry refused its
-    // settling extraction (see archiveRefusalText), shown at the bottom
-    // of the left block instead of only the generic unsettled wording.
-    // Cleared with every new input and every retry that settles.
     var archiveEntryRefusalText by mutableStateOf<String?>(null)
-    // The staged-archive copy the scan needed to read this archive
-    // (a pipe-backed 7z), 0 when it needed none: the single/batch
-    // space charges ride it on the cache side (see SpaceCheck),
-    // once per job -- the service charges it when the first
-    // archive item actually reaches extraction.
     var archiveStagedBytes by mutableStateOf(0L)
-    // The one staged-copy session for this pick while no job has
-    // taken it, owned here from its scan through batch prep's
-    // settle retry: one staged copy per pick, not per phase.
-    // When a started job takes it (on the archive items it is
-    // handed, single or batch), this reference is dropped (see
-    // dropArchiveSession): the job owns the session from then on
-    // and closes it at job end, so the next use here -- a re-run
-    // of the same pick -- creates a fresh session instead of
-    // reusing the closed one (every stage of which refuses as
-    // unreadable). A session still owned here is closed when the
-    // pick is replaced/cleared (resetForNewInput). Null between
-    // picks and after a hand-off.
     private var archiveSession: StagedArchiveSession? = null
-    // The pick's staged session, created on first use: the scan
-    // that starts a pick is its first use, and after a hand-off
-    // the next use (a re-run of the same pick) creates a fresh
-    // one the same way.
     internal fun archiveSessionOrCreate(): StagedArchiveSession =
         archiveSession ?: StagedArchiveSession().also { archiveSession = it }
 
-    // Drops this pick's reference to a session a started job took
-    // (on its archive items, which the service reads as the job's
-    // session). The job owns that session from the hand-off and
-    // closes it at job end; keeping the reference here would hand
-    // the closed session to the next run of this pick. Only the
-    // session the job took is dropped -- a different one owned
-    // here now is left alone -- and a dispatch the service
-    // refused never reaches this call, so the session stays owned
-    // here for the retry.
     internal fun dropArchiveSession(session: StagedArchiveSession?) {
-        if (archiveSession === session) {
-            archiveSession = null
-        }
+        if (session != null) archiveSession = null
     }
 
-    // What the space preflights still owe for this pick's stage:
-    // nothing while its session already holds the staged copy
-    // (its bytes are already out of the cache volume's free
-    // total, and the service charges it the same way), else the
-    // scan-time stage size it will have to make again.
     private fun pendingArchiveStageBytes(): Long {
         val uri = pickedArchiveUri ?: return 0L
         return if ((archiveSession?.stagedBytesFor(uri) ?: 0L) > 0L) {
@@ -340,140 +229,30 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var multiPickSkipped by mutableStateOf<List<MultiPickSkippedInfo>>(emptyList())
     var multiPickScanning by mutableStateOf(false)
     var multiPickScanFailed by mutableStateOf(false)
-    // True while an Add files pick is being gathered (name+size on
-    // IO) ahead of its settle scan: the scan has not started yet, so
-    // multiPickScanning is still false, but no second append may
-    // start either -- its gather would run against entries this
-    // pick has not published yet, and its scan would then cancel
-    // this pick's scan, losing these files. Cleared when the gather
-    // hands over to the scan (which owns multiPickScanning from
-    // then on) or drops out as all-duplicates, and with every new
-    // input (resetForNewInput).
     var additionalAccepting by mutableStateOf(false)
-    // True while a single-file pick is being gathered (its
-    // name+size query on IO in acceptPickedUris): nothing is
-    // installed yet, so the input still reads as the previous
-    // one -- without this term in inputLocked the Start pill
-    // would offer a start against that previous input, and the
-    // gather's install would then land under the dispatched
-    // job. Set synchronously at acceptPickedUris entry (like
-    // additionalAccepting for appends); cleared when the gather
-    // installs (resetForNewInput drops it with the old input,
-    // and the install's own scan/sniff flag takes over in the
-    // same synchronous turn) or settles as a rejection without
-    // installing. A gather superseded by a reset or a newer
-    // pick never clears it: the reset clears it, and the newer
-    // pick owns it from its own entry.
     var singleAccepting by mutableStateOf(false)
-    // The in-flight multi-pick settle scan, if any: a new scan (a
-    // fresh pick, or more files added to the current input)
-    // cancels it, so two scans never race to publish entries. A
-    // scan publishes only while it is still this job (and its
-    // input generation is still current), and only this job
-    // clears multiPickScanning when it ends.
     private var multiPickScanJob: Job? = null
-    // The in-flight Add files gather (name+size on IO ahead of its
-    // settle scan), kept like the scans so a new input cancels it
-    // outright instead of leaving it querying picked Uris for a
-    // selection already replaced; the generation check at its
-    // landing stays as backstop.
     private var additionalAcceptJob: Job? = null
-    // The in-flight single-file accept (its name+size gather), kept
-    // so a second pick supersedes a first pick still querying a
-    // slow provider synchronously at entry (see acceptPickedUris)
-    // and a new input cancels it like the scans.
     private var acceptJob: Job? = null
-    // Per-file 3DS preview cache for the multi-pick tiles: a Uri
-    // present here (even with a null value) has been fetched once
-    // for this selection and is never re-fetched. NDS tiles need
-    // no entry: their info rides on the entry verdict.
     val multiPickPreviews = mutableStateMapOf<Uri, GamePreview?>()
     val multiPickPreviewLoading = mutableStateMapOf<Uri, Boolean>()
-    // The picked files whose preview fetch failed (never settled)
-    // for this selection. Kept out of the cache and out of
-    // loadMultiPickPreviews' pending filter, so a failed fetch is
-    // not retried on every effect run; the tiles' retry message
-    // clears this set and reloads (see retryFailedMultiPickPreviews).
     val multiPickPreviewFailed = mutableStateMapOf<Uri, Boolean>()
     private val multiPickPreviewSemaphore = Semaphore(3)
-    // The in-flight preview fetches, by Uri, kept like the scans so
-    // a new input (or a tile's removal) cancels them outright:
-    // queued fetches must not keep opening discarded files (a
-    // preview can even run a CDN seed lookup) while blocking the
-    // new input's fetches on the semaphore. The generation and
-    // entry checks at each landing stay as backstop.
     private val multiPickPreviewJobs = mutableMapOf<Uri, Job>()
     var format by mutableStateOf(OutputFormat.Cia)
     var ndsFormat by mutableStateOf(NdsOutputFormat.Nds)
-    // The 3DS format the current/last job was launched with:
-    // completion rendering (the format-fallback warning) reads
-    // this, never the live chip above. The launched NDS format
-    // needs no mirror here: completion rendering reads it
-    // straight off the service's BatchState.Done, and nothing
-    // reads it while a job runs.
     var requestedFormat by mutableStateOf(OutputFormat.Cia)
     var ndsVerdict by mutableStateOf<NdsVerdict>(NdsVerdict.Unknown)
-    // The current single file's 3DS preview has been fetched once
-    // (its result may be null -- no preview -- and is still the
-    // fetched answer): startSingleSniff never re-reads the file
-    // for a preview it already has. Cleared with every new input;
-    // a multi-pick down to one entry seeds it from that entry's
-    // cached preview instead.
     var singlePreviewFetched by mutableStateOf(false)
     private var singleSniffJob: Job? = null
-    // The archive scan (and its single-entry retry): held like
-    // singleSniffJob so a reset/re-pick cancels the superseded
-    // scan instead of letting it stage and settle to completion
-    // beside its replacement (the generation guard alone only
-    // drops its result, not its work).
     private var archiveScanJob: Job? = null
     var archiveGrouped by mutableStateOf(false)
-    // While this state's single job runs in the service: set at
-    // launch for the immediate pill, then derived by ServiceMirror
-    // fresh on every pass (never carried across one -- see there).
     var isRunning by mutableStateOf(false)
     var runningJob by mutableStateOf<Job?>(null)
-    // True while this state's single-file fields should mirror a
-    // job running in the foreground service (set at launch or when
-    // a running job is adopted after relaunch, cleared by
-    // resetRuntime and by the mirror's Idle arm -- a fresh bind
-    // whose instance holds no terminal state of ours): a finished
-    // job the service still holds must not resurrect onto a newly
-    // picked input.
     var singleJob by mutableStateOf(false)
-    // True while this state's batch view should show a batch job
-    // the service holds (set at batch launch or when a held batch
-    // state is adopted after relaunch, cleared by resetRuntime):
-    // a finished batch the service still holds must not show on a
-    // newly picked input. The batch twin of singleJob, with one
-    // difference: the mirror's Idle arm does not clear it, because
-    // it also carries the finished batch's display (log view and
-    // summary) across the finished service's destruction.
     var batchJob by mutableStateOf(false)
-    // Service-job mirrors written only by the mirror effect in
-    // ServiceMirror: while a job runs, the state flow's running
-    // value; after a batch finishes, its results (or its cancel),
-    // so the finished batch's summary and log survive a trip to
-    // Settings/About and the destruction of the finished service
-    // alike, exactly like the single-job mirrors below. Cleared
-    // with every new input (resetRuntime), which is also what
-    // re-arms "Decrypt all" -- for a new input, never the same
-    // finished one.
     var jobRunning by mutableStateOf(false)
-    // True while a Pack job runs in the service (mirrored by
-    // ServiceMirror from packState): Decrypt inputs are disabled
-    // then exactly as during a decrypt job -- one engine job at a
-    // time across both tabs, and the service refuses either start
-    // while the other runs regardless.
     var packRunning by mutableStateOf(false)
-    // The running pack job's whole Running payload (stopping,
-    // mode, percent, status), mirrored beside packRunning exactly
-    // as the Pack tab's PackMirror forwards it: while stopping
-    // the pill shows "Stopping…" with no tap, the running pill
-    // fills and labels itself from percent/status like the Pack
-    // tab's, and the stop dialog titles a pack job for what it
-    // is (creating vs unpacking), as the Pack tab's own dialog
-    // does.
     var packStopping by mutableStateOf(false)
     var runningPackMode by mutableStateOf<PackJobMode?>(null)
     var packPercent by mutableStateOf(0)
@@ -481,171 +260,45 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var runningBatch by mutableStateOf<BatchState.Running?>(null)
     var finishedBatchResults by mutableStateOf<List<BatchResult>?>(null)
     var batchCancelled by mutableStateOf(false)
-    // Why the mirrored job was cancelled (user stop vs the
-    // Android 15 foreground-time limit), from
-    // BatchState.Cancelled: the finished pill and the single
-    // status/log wording read it instead of always claiming the
-    // user cancelled. Cleared with the batch mirror and on Done.
     var cancelReason by mutableStateOf<CancelReason?>(null)
-    // True while the output space preflight (onSingleOutputPicked /
-    // onBatchOutputPicked) is running and until the PendingStart /
-    // PendingSpaceWarning it produced is consumed or dismissed:
-    // the start pill and the input switches stay disabled meanwhile
-    // so a second tap cannot launch a second picker whose check
-    // races (and overwrites) the first.
     var checkingSpace by mutableStateOf(false)
-    // True once ServiceMirror has replayed the bound service's
-    // first state into this state. An incoming VIEW intent must
-    // not be consumed before that settles: in a fresh ViewModel
-    // jobRunning/singleJob/batchJob all read false until the
-    // mirror adopts a still-running job, and consuming against
-    // that fresh state would install the new file over the old
-    // job. Cleared whenever the mirror runs unbound.
     var serviceMirrorSettled by mutableStateOf(false)
     var percent by mutableStateOf(0)
     var lastResult by mutableStateOf<DecryptResult?>(null)
     var metadata by mutableStateOf(DecryptMetadata())
     var gamePreview by mutableStateOf<GamePreview?>(null)
     var previewLoading by mutableStateOf(false)
-    // Bumped on every new input; async work snapshots it at click and
-    // drops its result when the input has since changed.
     var inputGeneration by mutableStateOf(0)
-    // Bumped on every user input change (every resetForNewInput --
-    // a pick installing, a clear -- plus acceptAdditionalUris'
-    // gather entry, whose append never resets, and every
-    // multi-pick removal, whose partial case never resets
-    // either): MainActivity's
-    // restored-delivery probe snapshots it (and the Pack twin's
-    // selectionGeneration) before its IO runs and drops its
-    // survivors when it moved, so a delivery restored across a
-    // recreation cannot overwrite a pick, an append or a clear
-    // made while the probe ran -- none of which writes the
-    // pending-delivery slot the publish checks. A plain counter,
-    // not compose state: only the activity reads it, and every
-    // writer runs on the main thread like PackSlotState.generation.
     var inputChangeGeneration = 0
     var preparingBatch by mutableStateOf(false)
-    // The one input-lock rule: while a job (or batch prep) runs, a
-    // space preflight is unconsumed, or a pick gather is still
-    // collecting its files (a single pick's name+size query, or an
-    // Add files gather ahead of its append scan), the input cannot
-    // change. Every entry that replaces or appends to the input
-    // derives its guard from this (plus its own scan/sniff window),
-    // never re-lists it.
     val inputLocked: Boolean
         get() = isRunning || jobRunning || preparingBatch || checkingSpace ||
             additionalAccepting || singleAccepting || packRunning
-    // True while a start this tab produced is still unlaunched:
-    // batch prep running, a space preflight in flight (its
-    // PendingStart/PendingSpaceWarning unconsumed keeps
-    // checkingSpace set), or the PendingStart waiting for the
-    // composable effect that consumes it -- which does not run
-    // while this tab is off-screen, so the start can wait there
-    // across a tab switch. The Pack tab's gate reads this (via
-    // MainActivity) so its own start is not offered -- and then
-    // refused Busy and dropped -- while this start waits; the
-    // Pack twin (PackUiState.preStartBusy) gates this tab the
-    // same way.
     val preStartBusy: Boolean
         get() = preparingBatch || checkingSpace || pendingStart != null
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
-    // A start the space preflight cleared (or a batch prep that
-    // finished) while this coroutine could not call the
-    // composition's notification launcher or the bound service
-    // itself: those are only valid in the live composition, so
-    // the ViewModel hands the start back as this event and the
-    // composable consumes it with its current launcher and
-    // service (see the pendingStart effect in DecryptScreen).
-    // Cleared -- and a created single output taken back -- when
-    // a new input supersedes it (resetForNewInput).
     var pendingStart by mutableStateOf<PendingStart?>(null)
     var singleFileError by mutableStateOf<String?>(null)
     val logLines = mutableStateListOf<String>().apply { addAll(SessionInfo.header()) }
-    // How many of logLines below the header are mirrored service
-    // lines: the panel invariant is header lines, then exactly
-    // these. A count, not a copy of the lines -- the mirror
-    // appends incrementally by cursor (catchUpSingleLog), so
-    // there is no second list to keep in step.
     var mirroredLogSize = 0
-    // Cursor state for the incremental mirrors: the BatchLog
-    // instance being mirrored and how much of it has landed, per
-    // view. A new instance (a new job) resets the cursor; the
-    // readers below hand the cursor to BatchLog in one
-    // synchronized read, which resyncs the mirror from the whole
-    // log only when the cursor is out of range (the visible
-    // sequence is append-only, so a valid cursor's slice never
-    // shifts).
     var mirroredSingleLog: BatchLog? = null
     var singleLogSeen = 0
-    // The terminal BatchState whose single-job outcome line the
-    // mirror has already applied: a replayed mirror pass for the
-    // same job (the same published instance) must neither add the
-    // line again nor strip it through replaceLogBody. Cleared by
-    // resetLog for the next job.
     var singleOutcomeLoggedFor: Any? = null
-    // The batch view's mirror of the service's append-only
-    // BatchLog, pulled by cursor as its version flow moves and
-    // held here so it (with the finished results above) outlives
-    // both this screen's composition and the service itself.
     val batchLogLines = mutableStateListOf<String>()
     var mirroredBatchLog: BatchLog? = null
     var batchLogSeen = 0
-    // The store's eviction count at the last catch-up (see
-    // BatchLog.CursorRead.evictedBodies): a change means the
-    // store replaced lines this mirror still holds, so the
-    // next catch-up replaces the mirror instead of appending.
-    var batchLogEvicted = 0
-    // The log panel's scroll state, held here rather than in the
-    // panel's composition so the reading position survives
-    // navigation away and layout switches (see LogPanel).
     val logListState = LazyListState()
     val logFollowing = mutableStateOf(true)
-    // The controls card's scroll state, held here for the same
-    // reason as the log's above: a composition-local one resets
-    // on every Settings/About round-trip and on the portrait/
-    // landscape branch switch, both of which uncompose the card.
     val controlsScrollState = ScrollState(0)
-    // The portrait controls card's measured heights: the scroll
-    // content's full height (recorded as it lays out inside its
-    // verticalScroll column, where every non-tile row is measured
-    // whole whatever the viewport shows and each tile group
-    // contributes its lazy viewport's estimated-or-capped height,
-    // see TileGroupList) and the pinned per-pick messages' height
-    // below it. The portrait split sizes the card from them --
-    // the height its content needs, capped -- instead of a fixed
-    // share that can leave the last row half-cut at the fold.
-    // Held here for the same reason as the scroll states above: a
-    // composition-local holder resets on every Settings/About
-    // round-trip, returning the first frame to the weighted share
-    // and the jump that sizing was added to remove. Each height
-    // is tagged with the width bucket (single-column: below
-    // 600dp) it was measured at, and a value measured in the other
-    // bucket is ignored until that layout re-measures: heights
-    // taken at one layout's card width do not size the other's
-    // card. Zero (unmeasured) keeps the weighted share.
     var controlsContentHeightPx by mutableStateOf(0)
     var controlsContentHeightSingleColumn by mutableStateOf(false)
     var pickMessagesHeightPx by mutableStateOf(0)
     var pickMessagesHeightSingleColumn by mutableStateOf(false)
-    // The format rows' and the idle pick row's help-dialog
-    // visibility, held here for the same reason as the scroll
-    // states above: a composition-local flag dies when the 600dp
-    // breakpoint switch (or a Settings/About round-trip)
-    // uncomposes the controls card, closing a dialog the user is
-    // reading. Cleared with every new input (resetForNewInput),
-    // so a dialog left open over the old input never reappears
-    // over the new one.
     var showThreeDsFormatHelp by mutableStateOf(false)
     var showNdsFormatHelp by mutableStateOf(false)
     var showAcceptedFormatsHelp by mutableStateOf(false)
-    // The clear-files confirmation dialog's visibility (see
-    // clearAllFiles below), held here like the help dialogs above
-    // so it survives the same recompositions, and cleared with
-    // every new input (resetForNewInput).
     var showClearFilesDialog by mutableStateOf(false)
 
-    // Every cleared log starts again from the session header,
-    // following the new tail.
     fun resetLog() {
         logLines.clear()
         logLines.addAll(SessionInfo.header())
@@ -656,97 +309,45 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         logFollowing.value = true
     }
 
-    // Drop the batch mirror (lines and finished outcome) without
-    // touching the single-job fields: a new input, or a new batch
-    // launch replacing the finished display.
     fun clearBatchMirror() {
         batchLogLines.clear()
         mirroredBatchLog = null
         batchLogSeen = 0
-        batchLogEvicted = 0
         finishedBatchResults = null
         batchCancelled = false
         cancelReason = null
     }
 
-    // Replace the mirrored log body under the existing header.
-    // The header is stamped once per job (at launch by
-    // startSingleAfterOutputPicked's resetLog, or by the initial
-    // header above when a running job is adopted after relaunch),
-    // so it does not churn its Started/RAM/storage lines on every
-    // progress publish.
     fun replaceLogBody(lines: List<String>) {
         val headerSize = logLines.size - mirroredLogSize
-        if (logLines.drop(headerSize) == lines) return
         val shrank = headerSize + lines.size < logLines.size
         while (logLines.size > headerSize) logLines.removeAt(logLines.lastIndex)
         logLines.addAll(lines)
         mirroredLogSize = lines.size
-        // A shrank body leaves no position to keep: follow its end.
         if (shrank) logFollowing.value = true
     }
 
-    // Append whatever the service's BatchLog has gained since the
-    // last catch-up: only the new slice is copied, however many
-    // ticks were missed while this screen was away. A different
-    // BatchLog instance is a new job, replacing the old display.
     fun catchUpBatchLog(log: BatchLog) {
         val sizeBefore = batchLogLines.size
         if (mirroredBatchLog !== log) {
             mirroredBatchLog = log
             batchLogLines.clear()
             batchLogSeen = 0
-            batchLogEvicted = 0
             finishedBatchResults = null
             batchCancelled = false
         }
-        // One synchronized read: the cursor goes in and the slice
-        // plus the new cursor come back from the same moment -- a
-        // line appended mid-catch-up is in the slice or after the
-        // cursor, never skipped between the two. The visible
-        // sequence is append-only (a section body stops at its cap
-        // instead of evicting), so a valid cursor's slice never
-        // shifts and resync -- the whole log, replacing the
-        // mirror -- happens only for an out-of-range cursor.
         val read = log.readFrom(batchLogSeen)
-        if (!read.resynced && batchLogSeen != 0 &&
-            read.evictedBodies != batchLogEvicted
-        ) {
-            // The store evicted a closed body this mirror already
-            // holds: the slice still maps and appends cleanly,
-            // but the placeholder replaced mirrored lines, so
-            // appending would keep every evicted line in the
-            // mirror past the store's bound. Replace the mirror
-            // with the store's whole visible log instead (a
-            // cursor-0 read), its cursor and eviction count
-            // becoming the new catch-up point. A cursor of 0
-            // needs no second read: its slice already is the
-            // whole visible log, placeholders included.
-            val whole = log.readFrom(0)
-            batchLogLines.clear()
-            batchLogLines.addAll(whole.lines)
-            batchLogSeen = whole.cursor
-            batchLogEvicted = whole.evictedBodies
-        } else {
-            if (read.resynced) batchLogLines.clear()
-            if (read.lines.isNotEmpty()) batchLogLines.addAll(read.lines)
-            batchLogSeen = read.cursor
-            batchLogEvicted = read.evictedBodies
-        }
-        // A shrank mirror leaves no position to keep: follow its end.
+        if (read.resynced) batchLogLines.clear()
+        if (read.lines.isNotEmpty()) batchLogLines.addAll(read.lines)
+        batchLogSeen = read.cursor
         if (batchLogLines.size < sizeBefore) logFollowing.value = true
     }
 
-    // The single-view twin: append the running item's body lines
-    // gained since the last catch-up under the header.
     fun catchUpSingleLog(log: BatchLog) {
         if (mirroredSingleLog !== log) {
             mirroredSingleLog = log
             singleLogSeen = 0
         }
-        // The batch reader's protocol for one item's body: one
-        // synchronized read, resyncing the mirrored body whole
-        // only for an out-of-range offset.
         val read = log.bodyFrom(0, singleLogSeen)
         if (!read.found) return
         if (read.resynced) {
@@ -758,72 +359,27 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         singleLogSeen = read.offset
     }
 
-    // Append one user-facing outcome line to the log the user is
-    // looking at, at the moment it happens: a refusal or outcome
-    // no service log line covers (a service that could not start,
-    // a failed batch preparation, a finished single job's result
-    // wording). There is no separate status line over the panel:
-    // this log is the one place such a message shows, and a job
-    // outcome additionally stays in the bottom bar as before.
-    // The batch mirror when the batch view is showing and has
-    // lines (its panel falls back to logLines while it is still
-    // empty), else the single log under its header, counted with
-    // the mirrored body so a later replaceLogBody or catch-up
-    // keeps the header/body split. Every line also reaches the
-    // saved log (LogStream.appendUiLine), so Save/Copy contain
-    // what the panel showed even when no job ever started.
-    // Callers that can replay (the single-job outcome mirror)
-    // guard by job identity, never by comparing text: a second
-    // identical refusal is a real second line and appends (and
-    // scrolls) like the first.
-    // scrollToEnd is for messages that happen before any job
-    // starts (a refusal, a failed preparation): no panel tick
-    // follows them, and a reader scrolled up in an earlier log
-    // would never see them appended while not following, so
-    // following is switched on and the panel scrolls to the new
-    // last line (on return, if it is not composed just now).
     fun appendLogLine(line: String, scrollToEnd: Boolean = false) {
-        // Escaped at this choke point: a picked or entry name carrying
-        // CR/LF would otherwise forge extra visual panel lines (and
-        // lines in the saved log), exactly as the shared
-        // util.panelLine guards the service-fed lines at their
-        // BatchLog store. The escaped text is also what reaches
-        // the saved log, so panel and file agree.
-        val safeLine = panelLine(line)
         val inBatchView = (batchJob || runningBatch?.isBatch == true) &&
             batchLogLines.isNotEmpty()
         if (inBatchView) {
-            batchLogLines += safeLine
+            batchLogLines += line
         } else {
-            logLines += safeLine
+            logLines += line
             mirroredLogSize += 1
         }
-        LogStream.appendUiLine(appContext, safeLine)
+        LogStream.appendUiLine(appContext, line)
         if (scrollToEnd) {
             logFollowing.value = true
         }
     }
 
-    // True when at least one file is added to the Decrypt tab: a
-    // single file, a picked archive, or any multi-pick entry or
-    // skipped tile. A multi-pick whose settle scan threw before
-    // publishing anything counts too: its entries and skipped lists
-    // are empty, but the pick is still the showing input, so the
-    // clear control must stay reachable to leave it (the Add files
-    // append beside it starts from those same empty lists). The
-    // clear controls in the pinned bottom row (see controlsCard)
-    // key on this through canClearFiles.
     val hasFilesAdded: Boolean
         get() = singleFileUri != null || pickedArchiveUri != null ||
             multiPickEntries.isNotEmpty() || multiPickSkipped.isNotEmpty() ||
             (inputMode == InputMode.MultiPick && multiPickScanFailed &&
                 !multiPickScanning)
 
-    // The pinned bottom row's one enable rule (Add files and
-    // the trash icon beside it -- see
-    // controlsCard in DecryptScreen): no job or input lock in
-    // flight (inputLocked above; the Bundle tab's pre-start lock
-    // joins it in the composition, the only place it is known)
     // and no scan or sniff for the showing input still running
     // -- a multi-pick scan, an archive scan, or a single file's
     // preview load. Every control in that row derives its
