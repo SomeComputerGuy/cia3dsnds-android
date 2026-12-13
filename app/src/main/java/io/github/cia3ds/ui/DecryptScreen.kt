@@ -2364,27 +2364,11 @@ fun DecryptScreen(
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                // A still-detecting input says so in the bottom bar
-                // only; a failed sniff keeps its error and retry here.
                 if (singleUnsettled && !singleDetecting) {
                     Text(
                         stringResource(R.string.nds_format_unsettled),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
-                    )
-                    TextButton(
-                        onClick = { retrySniff() },
-                        enabled = !inputSwitchDisabled,
-                    ) { Text(stringResource(R.string.nds_format_retry)) }
-                }
-                // A settled verdict whose preview fetch failed:
-                // tile-only, so no blocking error -- just the
-                // retry that refetches it (see singlePreviewFailed).
-                if (singlePreviewFailed) {
-                    Text(
-                        stringResource(R.string.preview_unsettled),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     TextButton(
                         onClick = { retrySniff() },
@@ -2402,14 +2386,6 @@ fun DecryptScreen(
         }
 
         val controlsContent: @Composable () -> Unit = {
-            // Remembered so the tile below keeps the same lambda
-            // (and ClearAction equality) across recompositions.
-            val clearInput = remember {
-                {
-                    resetForNewInput()
-                    state.inputMode = InputMode.None
-                }
-            }
             if (inputMode == InputMode.None) {
                 Button(
                     enabled = !inputSwitchDisabled,
@@ -2448,29 +2424,18 @@ fun DecryptScreen(
                     )
                 }
             }
-            // Per-pick messages (a rejected pick, an archive
-            // refusal or empty scan, a multi-pick with nothing to
-            // convert) render pinned below this scrolling content
-            // (see pickMessages), not above the tile.
 
-            // A single-entry archive whose scan-time settle sniffed the
-            // entry already carries its info on the entry verdict;
-            // a prefix-settled entry carries none, and no banner is
-            // fetched for it -- copying the whole entry just for the
-            // card would duplicate the extraction the service does
-            // (and the one full sniff it runs) for the job itself.
             val info = (state.ndsVerdict as? NdsVerdict.Nds)?.info
                 ?: (archiveEntries.singleOrNull()?.verdict as? NdsVerdict.Nds)?.info
-                // A single-entry archive whose scan captured the
-                // banner shows that card from its tile info too (the
-                // verdict stays info-less: the tile info is display
-                // only). Header-only tiles fall through to the
-                // archive card + tile below.
                 ?: (archiveEntries.singleOrNull()?.tile as? ArchiveEntryTile.Nds)
                     ?.info?.takeIf { it.bannerTitle.isNotBlank() || it.icon != null }
-            // The loaded input's tile takes the pick button's place;
-            // its X unloads the input and brings the button back.
-            val clear = ClearAction(onClick = clearInput, enabled = !inputSwitchDisabled)
+            val clear = ClearAction(
+                onClick = {
+                    resetForNewInput()
+                    state.inputMode = InputMode.None
+                },
+                enabled = !inputSwitchDisabled,
+            )
             if (inputMode == InputMode.SingleFile) {
                 if (info != null) {
                     NdsPreviewCard(info, clear)
@@ -2482,9 +2447,6 @@ fun DecryptScreen(
                     )
                 }
             } else if (inputMode == InputMode.Archive && !isBatch && info != null) {
-                // A single-entry archive sniffed as an NDS title gets
-                // the card (banner icon included), with the archive's
-                // format badge on it, instead.
                 NdsPreviewCard(
                     info,
                     clear,
@@ -2508,9 +2470,6 @@ fun DecryptScreen(
                         else -> pluralStringResource(R.plurals.archive_entries_inside, archiveEntryCount, archiveEntryCount)
                     },
                     icon = null,
-                    // The skipped count can run the subtitle past
-                    // one line at a narrow width: wrap it whole
-                    // rather than cutting the count off.
                     subtitleMaxLines = 2,
                     scanning = archiveScanning,
                     reserveIconSlot = false,
@@ -2518,11 +2477,6 @@ fun DecryptScreen(
                     clear = clear,
                 )
                 MetadataLine(metadata)
-                // One tile per game inside, grouped under the
-                // archive like the multi-pick groups: the 3DS
-                // entries first, then the NDS ones, unsettled last.
-                // A refused or still-scanning archive has no tiles
-                // (its header card above says why / that it scans).
                 if (!archiveScanning && archiveScanRefusal == null) {
                     val archiveKind = archiveIconKindOf(pickedArchiveName)
                     val tileEntries = archiveEntries.filter {
@@ -2545,25 +2499,6 @@ fun DecryptScreen(
                     }
                 }
             } else if (inputMode == InputMode.MultiPick) {
-                // Every picked file gets its own tile, grouped by
-                // family like the single-file screen: the 3DS
-                // games first, then the one 3DS output row, then
-                // the NDS/DSi games, then the one NDS output row.
-                // Files whose sniff failed sit after the NDS row;
-                // skipped files (an archive, or an unsupported name)
-                // close the list. Each group's row appears only
-                // with its group, and each tile's X removes just
-                // that file. Tiles exist only once the settle
-                // scan has published its entries, so a fresh pick
-                // has no tile while its scan runs -- but an append
-                // scan (and the gather ahead of it) runs beside the
-                // tiles already listed, so the tile X is disabled
-                // while either window runs, exactly like the Add
-                // files button: removing down to one entry or none
-                // in that window would resetForNewInput and silently
-                // cancel the append. The gather window is already
-                // in inputSwitchDisabled; the scan window joins it
-                // here.
                 val tileClearEnabled = !inputSwitchDisabled && !multiPickScanning
                 val threeDsEntries = multiPickEntries.filter {
                     it.verdict == NdsVerdict.NotNds
@@ -2611,20 +2546,10 @@ fun DecryptScreen(
                             ndsEntries.size, windowHeight * 0.6f,
                         ),
                     ) { entry ->
-                        val onClear = remember(entry.uri) {
-                            { state.removeMultiPickEntry(entry) }
-                        }
                         val entryClear = ClearAction(
-                            onClick = onClear,
+                            onClick = { state.removeMultiPickEntry(entry) },
                             enabled = tileClearEnabled,
                         )
-                        // A multi-pick NDS verdict always carries its
-                        // info (the scan builds it from the sniff
-                        // result, and that is the only way a multi-pick
-                        // entry is built), so every such tile is the
-                        // banner card -- there is no info-less case to
-                        // guard, and none may silently lose its tile
-                        // (and with it the file's remove X).
                         val entryInfo = requireNotNull((entry.verdict as NdsVerdict.Nds).info)
                         NdsPreviewCard(entryInfo, entryClear)
                     }
@@ -2648,16 +2573,13 @@ fun DecryptScreen(
                             unknownEntries.size, windowHeight * 0.6f,
                         ),
                     ) { entry ->
-                        val onClear = remember(entry.uri) {
-                            { state.removeMultiPickEntry(entry) }
-                        }
                         PreviewCard(
                             title = entry.name,
                             subtitle = stringResource(R.string.multi_pick_verdict_unsettled),
                             icon = null,
                             unsupported = true,
                             clear = ClearAction(
-                                onClick = onClear,
+                                onClick = { state.removeMultiPickEntry(entry) },
                                 enabled = tileClearEnabled,
                             ),
                         )
@@ -2671,9 +2593,6 @@ fun DecryptScreen(
                             multiPickSkipped.size, windowHeight * 0.6f,
                         ),
                     ) { skipped ->
-                        val onClear = remember(skipped) {
-                            { state.removeMultiPickSkipped(skipped) }
-                        }
                         PreviewCard(
                             title = skipped.name,
                             subtitle = stringResource(
@@ -2683,11 +2602,6 @@ fun DecryptScreen(
                                     R.string.multi_pick_skipped_unsupported_reason
                                 }
                             ),
-                            // Both skipped reasons are longer than
-                            // a narrow tile is wide: let them wrap
-                            // to two lines whole instead of
-                            // ellipsising mid-word ("...on its own
-                            // inst...").
                             subtitleMaxLines = 2,
                             icon = null,
                             reserveIconSlot = false,
@@ -2698,7 +2612,7 @@ fun DecryptScreen(
                                 null
                             },
                             clear = ClearAction(
-                                onClick = onClear,
+                                onClick = { state.removeMultiPickSkipped(skipped) },
                                 enabled = tileClearEnabled,
                             ),
                         )
@@ -2709,30 +2623,6 @@ fun DecryptScreen(
             }
 
             if (inputMode != InputMode.None) {
-                // One verdict drives the rows. A single input follows
-                // isNds(): a DSiWare .cia shows the NDS row though its
-                // name looks 3DS, a sniffed-not-NDS file the 3DS row.
-                // A batch follows its entries' settled verdicts
-                // (archive entries scanned, multi-pick files sniffed, at
-                // pick time): a settled NDS entry counts
-                // toward the NDS row, a settled non-NDS entry toward
-                // the 3DS row. An entry whose settling sniff failed
-                // stays Unknown and counts toward neither row: when
-                // some entries settled it is announced below and
-                // settled again (or skipped) at batch prep, before
-                // its output is named, never announced as both
-                // families; when none settled there is no row to
-                // pick from, the failure shows at the bottom and
-                // start stays disabled. A single input whose sniff
-                // failed is the same case (singleUnsettled below).
-                // The unsettled results (none settled, a single
-                // failed sniff with its retry, some entries
-                // unsettled) are per-pick messages and render
-                // pinned below this scrolling content (see
-                // pickMessages), after the rows below.
-                // A multi-pick renders its two rows between its
-                // tile groups above; every other input renders
-                // them here, after its tile.
                 if (showThreeDsRow && inputMode != InputMode.MultiPick) {
                     ThreeDsFormatRow(
                         stackedLabel = stringResource(R.string.format_label_3ds),
@@ -2792,9 +2682,7 @@ fun DecryptScreen(
                     )
                 }
 
-                if (!singleUnsettled) {
-                    FormatFallbackWarning(requested = requestedFormat, metadata = metadata)
-                }
+                FormatFallbackWarning(requested = requestedFormat, metadata = metadata)
 
             }
 
@@ -2817,60 +2705,16 @@ fun DecryptScreen(
                             .verticalScroll(state.controlsScrollState),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        // The measured box records the content's
-                        // full height for the portrait split (see
-                        // controlsContentHeightPx); the inner
-                        // column keeps the spacing the scroll
-                        // column had when it held the tiles itself.
-                        Box(
-                            Modifier.onSizeChanged { size ->
-                                if (size.height != controlsContentHeightPx ||
-                                    controlsContentHeightSingleColumn != singleColumn
-                                ) {
-                                    controlsContentHeightPx = size.height
-                                    controlsContentHeightSingleColumn = singleColumn
-                                }
-                            },
-                        ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                controlsContent()
-                            }
-                        }
+                        controlsContent()
                     }
-                    // The per-pick messages, pinned at the bottom
-                    // of the scrolling content's block: below the
-                    // tiles and format rows, just above the pinned
-                    // input button (or at the card's bottom when
-                    // there is none), visible without scrolling
-                    // however long the content above is. Their
-                    // measured height sizes the portrait card (see
-                    // pickMessagesHeightPx).
-                    Box(
-                        Modifier
+                    Column(
+                        modifier = Modifier
                             .fillMaxWidth()
-                            .onSizeChanged { size ->
-                                if (size.height != pickMessagesHeightPx ||
-                                    pickMessagesHeightSingleColumn != singleColumn
-                                ) {
-                                    pickMessagesHeightPx = size.height
-                                    pickMessagesHeightSingleColumn = singleColumn
-                                }
-                            },
+                            .padding(top = 4.dp),
                     ) {
-                        Column(modifier = Modifier.padding(top = 4.dp)) {
-                            pickMessages()
-                        }
+                        pickMessages()
                     }
                     if (showInputButton) {
-                        // The input's bottom row, pinned under
-                        // the scrolling tiles so it stays reachable
-                        // however long the selection is: Add files
-                        // appends to the selection showing above,
-                        // and the trash icon beside it -- enabled
-                        // exactly like Add files (inputButtonEnabled)
-                        // -- clears every added file back to the
-                        // initial state (after asking, see the dialog
-                        // below; the log is kept).
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2912,60 +2756,17 @@ fun DecryptScreen(
                     .weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // The controls card takes the height its content
-                // needs -- the measured scroll content, the card's
-                // own padding and its pinned button -- up to a
-                // capped share of the window, and the log panel
-                // takes the rest. Sizing from the content (not a
-                // fixed share of the stacked height) keeps a
-                // single input's format row whole at the fold on
-                // a short portrait window, where the old half-and-
-                // half split cut the chips row a few dp short;
-                // content taller than the cap (a long multi-pick,
-                // a batch archive) still scrolls inside it, with
-                // the log keeping the uncapped remainder. The
-                // pinned per-pick messages below the scroll area
-                // count in the height too (their measured height),
-                // so they stay above the fold with the tiles and
-                // rows whole instead of squeezing the scroll area.
-                // The allowance for the button (its height, top
-                // padding and a few dp of slack) keeps the last
-                // row from sitting flush on the viewport edge.
-                // Until the content measures (first frame) the
-                // weighted share below stands in.
-                val density = LocalDensity.current
-                // A height measured in the wide layout is ignored
-                // here: the weighted share stands in until this
-                // layout re-measures.
-                val controlsCardModifier = if (controlsContentHeightPx > 0 &&
-                    controlsContentHeightSingleColumn == singleColumn
-                ) {
-                    val contentHeight = with(density) { controlsContentHeightPx.toDp() }
-                    val messagesHeightPx = if (pickMessagesHeightSingleColumn == singleColumn) {
-                        pickMessagesHeightPx
-                    } else {
-                        0
-                    }
-                    val messagesHeight = with(density) { messagesHeightPx.toDp() }
-                    val needed = contentHeight + messagesHeight + 16.dp +
-                        if (showInputButton) 56.dp else 0.dp
+                controlsCard(
                     Modifier
                         .fillMaxWidth()
-                        .height(needed.coerceAtMost(windowHeight * 0.6f))
-                } else {
+                        .weight(if (isBatch) 1.35f else 1f),
+                )
+                JobLogPanel(
+                    state,
                     Modifier
-                        .fillMaxWidth()
-                        .weight(if (isBatch) 1.35f else 1f)
-                }
-                controlsCard(controlsCardModifier)
-                Column(
-                    modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    JobLogPanel(state, Modifier.weight(1f))
-                }
+                )
             }
         } else {
             Row(
@@ -2979,14 +2780,12 @@ fun DecryptScreen(
                         .weight(1f)
                         .fillMaxHeight(),
                 )
-                Column(
-                    modifier = Modifier
+                JobLogPanel(
+                    state,
+                    Modifier
                         .weight(1.4f)
                         .fillMaxHeight(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    JobLogPanel(state, Modifier.weight(1f))
-                }
+                )
             }
         }
         JobActionBar(
@@ -3003,19 +2802,11 @@ fun DecryptScreen(
         }
     }
 
-    // The stop dialog belongs to a running job only: clear its
-    // flag when the job ends, so it cannot stay open over the
-    // finished bar (Stop would call cancel() on a finished job)
-    // or reappear when the next job starts.
     LaunchedEffect(inputSwitchDisabled) {
         if (!inputSwitchDisabled) showStopDialog = false
     }
 
     if (showStopDialog && inputSwitchDisabled) {
-        // A pack job tapped here titles the dialog for the bundle
-        // job it would stop (creating vs unpacking, as the Pack
-        // tab's own dialog does), never "Stop decrypting?" over a
-        // non-decrypt job.
         val stopTitleRes = if (state.packRunning) {
             if (state.runningPackMode == PackJobMode.Unpack) {
                 R.string.unpack_stop_title
@@ -3042,14 +2833,6 @@ fun DecryptScreen(
         )
     }
 
-    // The clear-files confirmation (the trash icon beside Add
-    // files asks here, like a stop tap): confirming runs the
-    // state's clear (see
-    // clearAllFiles), which keeps the log. The dialog belongs to
-    // a clearable input only (files added, the bottom row's
-    // controls enabled): a job or scan starting behind it --
-    // which the modal already prevents -- or the clear itself
-    // closes it.
     if (state.showClearFilesDialog && state.canClearFiles && !packPreStartBusy) {
         AlertDialog(
             onDismissRequest = { state.showClearFilesDialog = false },
@@ -3057,16 +2840,8 @@ fun DecryptScreen(
             text = { Text(stringResource(R.string.clear_files_message)) },
             confirmButton = {
                 TextButton(onClick = {
-                    // Capture the cleared files' uris first: the
-                    // reset releases the installed pick's grant,
-                    // and a VIEW delivery still pending for one of
-                    // them (saved across a restore, delivered
-                    // while the input was locked) must not
-                    // reinstall it once the clear lands.
-                    val clearedUris = state.addedFileUris()
                     state.showClearFilesDialog = false
                     state.clearAllFiles()
-                    dropPendingDeliveriesForUris(incomingUriState, clearedUris)
                 }) { Text(stringResource(R.string.action_clear)) }
             },
             dismissButton = {
@@ -3092,29 +2867,19 @@ fun DecryptScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val w = pendingLowSpace
                     pendingLowSpace = null
                     state.checkingSpace = false
-                    when (w) {
-                        // Continue is honoured for a single job and
-                        // for a batch alike: the warning already told
-                        // the user, and the service skips its own
-                        // identical space refusal for this dispatch
-                        // (ignoreLowSpace) instead of failing it. The
-                        // batch arm carries the flag through prep to
-                        // the dispatch (startBatchAfterTreePicked ->
-                        // PreparedBatch -> dispatchPreparedBatch).
+                    when (warn) {
                         is PendingSpaceWarning.Single ->
                             startSingleAfterOutputPicked(
-                                w.output, w.inputBytes, w.format, w.ndsFormat,
+                                warn.output, warn.inputBytes, warn.format, warn.ndsFormat,
                                 ignoreLowSpace = true,
                             )
                         is PendingSpaceWarning.Batch ->
                             startBatchAfterTreePicked(
-                                w.tree, w.format, w.ndsFormat,
+                                warn.tree, warn.format, warn.ndsFormat,
                                 ignoreLowSpace = true,
                             )
-                        null -> {}
                     }
                 }) { Text(stringResource(R.string.space_low_continue)) }
             },
@@ -3126,11 +2891,6 @@ fun DecryptScreen(
         )
     }
 
-    // The multi-pick tiles' 3DS previews, fetched off the main
-    // thread a few at a time and cached per file in state (see
-    // loadMultiPickPreviews); keyed on the entry list so a
-    // settled scan or a removal starts exactly the missing
-    // fetches, and recomposition alone starts none.
     LaunchedEffect(multiPickEntries, state.inputGeneration) {
         if (inputMode == InputMode.MultiPick) {
             state.loadMultiPickPreviews()
@@ -3142,38 +2902,10 @@ fun DecryptScreen(
     ) {
         val incoming = incomingUriState.value ?: return@LaunchedEffect
         val uri = incoming.uri
-        // Do not consume against a fresh state before the bound
-        // service's first state has been mirrored: jobRunning /
-        // singleJob / batchJob all read false in a fresh ViewModel
-        // until ServiceMirror adopts a still-running job, and
-        // consuming first would install this file over that job
-        // (its Done would then land under the new input's tile).
-        // The effect re-runs when the service binds and the mirror
-        // settles (the keys above).
         if (service == null || !state.serviceMirrorSettled) return@LaunchedEffect
-        // Same gate as the pickers, re-read live at execution
-        // time rather than trusting the composition-captured
-        // inputSwitchDisabled: while a job runs, a space check
-        // runs, or an Add files gather is collecting its picks, an
-        // incoming file must not reset the UI (that would orphan
-        // the job, which resetRuntime cannot cancel, or cancel the
-        // gather's append). Leave it pending -- this effect re-runs
-        // when the job ends and consumes it then; clearing it here
-        // would drop the open silently.
         if (state.inputLocked) {
             return@LaunchedEffect
         }
-        // A bundle (by name, or tar content under any name) belongs
-        // to the Pack tab: switch to it and leave the uri pending
-        // for PackScreen's own incoming effect to consume as its
-        // bundle pick, instead of refusing it here as unsupported.
-        // The verdict this probe settles travels with the uri
-        // (IncomingFile.isBundle), so the Pack pick routes straight
-        // to its one list without opening the file for the same
-        // 512-byte answer again; a verdict the Pack tab already
-        // settled (not a bundle, forwarded here) is consumed
-        // without probing at all. Anything else keeps the Decrypt
-        // behaviour below.
         when (incoming.isBundle) {
             true -> {
                 onBundleIncoming()
