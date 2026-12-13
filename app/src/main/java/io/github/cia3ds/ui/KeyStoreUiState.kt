@@ -12,18 +12,10 @@ import io.github.cia3ds.net.UrlAuth
 import io.github.cia3ds.net.UrlFetchErrorKind
 import io.github.cia3ds.net.UrlFetchException
 import io.github.cia3ds.net.fetchUrlStream
-import io.github.cia3ds.util.ARCHIVE_TMP_DIR_NAME
-import io.github.cia3ds.util.ArchiveExtract
-import io.github.cia3ds.util.ArchiveRefusal
-import io.github.cia3ds.util.ArchiveScan
-import io.github.cia3ds.util.StagedArchiveSession
-import io.github.cia3ds.util.extractArchiveEntryToTemp
-import io.github.cia3ds.util.scanArchive
 import io.github.cia3ds.wiiu.KeyFilesRead
 import io.github.cia3ds.wiiu.ParseResult
 import io.github.cia3ds.wiiu.WiiuKeyParser
 import io.github.cia3ds.wiiu.WiiuKeyStore
-import io.github.cia3ds.wiiu.WiiuVaultParser
 import io.github.cia3ds.wiiu.readKeyFiles
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -38,9 +30,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.io.InputStream
-import java.io.PushbackInputStream
 
 // One result message from a key-store operation, handed from the
 // view model to whichever screen is composed when it lands.
@@ -234,7 +223,8 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     // fetched stream goes to the same content-sniffing reader as
     // the key-file picker (text, gzip and vault packages alike),
     // which caps each format while streaming (text at 1 MiB, a
-    // vault at its decompressed cap). On any failure the dialog stays up with
+    // vault at its decompressed cap), so nothing is buffered
+    // whole here first. On any failure the dialog stays up with
     // its fields intact:
     // urlError carries the message there (the typed fetch error
     // mapped to a string, or the store-failure text when the
@@ -260,7 +250,18 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                     onSuccess = { stream ->
                         val read = try {
                             withContext(Dispatchers.IO) {
-                                readFetchedKeys(stream, host)
+                                readKeyFiles(
+                                    listOf(host to { stream }),
+                                ) { encrypted, titleId ->
+                                    try {
+                                        Cia3ds.get(appContext)
+                                            .wiiuUnwrapTicketKey(encrypted, titleId)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Throwable) {
+                                        null
+                                    }
+                                }
                             }
                         } catch (e: CancellationException) {
                             throw e
@@ -320,105 +321,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
             downloadJob = job
         } else {
             _urlError.value = appContext.getString(R.string.wiiu_download_failed)
-        }
-    }
-
-    private suspend fun readFetchedKeys(stream: InputStream, host: String): KeyFilesRead {
-        val unwrapTitleKey: (ByteArray, ByteArray) -> ByteArray? = { encrypted, titleId ->
-            try {
-                Cia3ds.get(appContext).wiiuUnwrapTicketKey(encrypted, titleId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                null
-            }
-        }
-        val peeked = PushbackInputStream(stream, 512)
-        val head = ByteArray(512)
-        var headRead = 0
-        while (headRead < head.size) {
-            currentCoroutineContext().ensureActive()
-            val read = peeked.read(head, headRead, head.size - headRead)
-            if (read < 0) break
-            headRead += read
-        }
-        peeked.unread(head, 0, headRead)
-        if (!isDownloadedArchiveHead(head, headRead)) {
-            return readKeyFiles(listOf(host to { peeked }), unwrapTitleKey)
-        }
-        return readDownloadedArchive(peeked, unwrapTitleKey)
-    }
-
-    private suspend fun readDownloadedArchive(
-        stream: InputStream,
-        unwrapTitleKey: (ByteArray, ByteArray) -> ByteArray?,
-    ): KeyFilesRead {
-        val tmpDir = File(appContext.cacheDir, ARCHIVE_TMP_DIR_NAME)
-        tmpDir.mkdirs()
-        val staged = File(tmpDir, DOWNLOADED_ARCHIVE_NAME)
-        val session = StagedArchiveSession()
-        val extractedFiles = mutableListOf<File>()
-        try {
-            var stagedBytes = 0L
-            var tooLarge = false
-            stream.use {
-                staged.outputStream().use { out ->
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read = stream.read(buffer)
-                        if (read < 0) break
-                        stagedBytes += read
-                        if (stagedBytes > WiiuVaultParser.MAX_DECOMPRESSED_BYTES) {
-                            tooLarge = true
-                            break
-                        }
-                        out.write(buffer, 0, read)
-                    }
-                }
-            }
-            if (tooLarge) return KeyFilesRead.TooLarge
-            currentCoroutineContext().ensureActive()
-            val uri = Uri.fromFile(staged)
-            val entries = when (val scan = scanArchive(appContext, uri, staged.name, session)) {
-                is ArchiveScan.Refused -> return if (scan.reason == ArchiveRefusal.NotEnoughSpace) {
-                    KeyFilesRead.TooLarge
-                } else {
-                    KeyFilesRead.Corrupt
-                }
-                is ArchiveScan.Entries -> scan.entries
-            }
-            val sources = mutableListOf<Pair<String, () -> InputStream?>>()
-            for (entry in entries) {
-                if (entry.name.endsWith("/")) continue
-                currentCoroutineContext().ensureActive()
-                when (
-                    val extracted = extractArchiveEntryToTemp(
-                        appContext, uri, staged.name, entry.index, entry.name, entry.size,
-                        kind = entry.kind, session = session,
-                        maxBytes = WiiuVaultParser.MAX_DECOMPRESSED_BYTES.toLong(),
-                    )
-                ) {
-                    is ArchiveExtract.Extracted -> {
-                        val file = extracted.file
-                        extractedFiles += file
-                        sources += entry.name to { file.inputStream() }
-                    }
-                    is ArchiveExtract.Refused -> return if (
-                        extracted.reason == ArchiveRefusal.NotEnoughSpace
-                    ) {
-                        KeyFilesRead.TooLarge
-                    } else {
-                        KeyFilesRead.Corrupt
-                    }
-                }
-            }
-            currentCoroutineContext().ensureActive()
-            return readKeyFiles(sources, unwrapTitleKey)
-        } finally {
-            extractedFiles.forEach { file -> runCatching { file.delete() } }
-            session.close()
-            runCatching { staged.delete() }
         }
     }
 
@@ -523,20 +425,6 @@ private fun formatAddResult(
         return ctx.getString(R.string.wiiu_no_keys_found)
     }
     return parts.joinToString(", ")
-}
-
-private const val DOWNLOADED_ARCHIVE_NAME = "keys-download.bin"
-
-private fun isDownloadedArchiveHead(head: ByteArray, read: Int): Boolean {
-    fun startsWith(vararg bytes: Int): Boolean =
-        read >= bytes.size && bytes.indices.all { (head[it].toInt() and 0xFF) == bytes[it] }
-    return startsWith(0x50, 0x4B, 0x03, 0x04) ||
-        startsWith(0x50, 0x4B, 0x05, 0x06) ||
-        startsWith(0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C) ||
-        startsWith(0x52, 0x61, 0x72, 0x21, 0x1A, 0x07) ||
-        startsWith(0x42, 0x5A, 0x68) ||
-        startsWith(0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00) ||
-        startsWith(0x28, 0xB5, 0x2F, 0xFD)
 }
 
 private fun displayName(ctx: Context, uri: Uri): String {
