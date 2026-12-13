@@ -744,7 +744,8 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
                  "sniffed input");
             return 22;
         }
-        if (!nds_modcrypt_areas_sane(modcrypt_areas, file_size)) {
+        if (!nds_modcrypt_areas_sane(modcrypt_areas, file_size,
+                                     info.arm9_rom_offset >= 0x4000)) {
             emit("ERR: a modcrypt area overlaps the header or the "
                  "secure area, or lies outside the file");
             return 21;

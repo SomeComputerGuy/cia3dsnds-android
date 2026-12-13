@@ -120,14 +120,12 @@ int nds_modcrypt_areas(const uint8_t *header, struct NdsModcryptArea areas[2]) {
 }
 
 int nds_modcrypt_areas_sane(const struct NdsModcryptArea areas[2],
-                            uint64_t file_size) {
-    /* The header (0x0000..0x4000) and the secure area (0x4000..0x8000)
-     * are never rewritten by a modcrypt pass; the secure range is
-     * refused whether or not this header claims a secure area (see
-     * the header file). The two areas may overlap each other
-     * (GBATEK, "Modcrypt (AES-CTR)"): applying one then the other XORs
-     * their shared bytes with both keystreams, which is the defined
-     * transform. */
+                            uint64_t file_size, int secure_present) {
+    /* The header (0x0000..0x4000) and, when present, the secure area
+     * (0x4000..0x8000) are never rewritten by a modcrypt pass. The two
+     * areas may overlap each other (GBATEK, "Modcrypt (AES-CTR)"):
+     * applying one then the other XORs their shared bytes with both
+     * keystreams, which is the defined transform. */
     const uint64_t secure_begin = SECURE_AREA_OFFSET;
     const uint64_t secure_end = secure_begin + SECURE_AREA_SIZE;
     for (int i = 0; i < 2; i++) {
@@ -135,7 +133,7 @@ int nds_modcrypt_areas_sane(const struct NdsModcryptArea areas[2],
         const uint64_t begin = areas[i].offset;
         const uint64_t end = begin + areas[i].size;
         if (begin < SECURE_AREA_OFFSET || end > file_size) return 0;
-        if (begin < secure_end && secure_begin < end) {
+        if (secure_present && begin < secure_end && secure_begin < end) {
             return 0;
         }
     }

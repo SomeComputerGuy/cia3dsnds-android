@@ -25,16 +25,13 @@ int nds_modcrypt_areas(const uint8_t *header, struct NdsModcryptArea areas[2]);
 
 /* Reports whether a pair of modcrypt descriptors describes regions
  * that are safe to transform: every area with a nonzero size must lie
- * inside the file, at or after the 0x4000-byte header, and clear of
- * the secure area at 0x4000..0x8000. The secure range is refused
- * unconditionally: whether a secure area is present cannot be told
- * from the header's own fields (a crafted ARM9 offset below 0x4000
- * would otherwise wave an area at 0x4000 through to be XORed). The two
+ * inside the file, at or after the 0x4000-byte header, and (when
+ * secure_present) clear of the secure area at 0x4000..0x8000. The two
  * areas may overlap each other (GBATEK, "Modcrypt (AES-CTR)"); applying
  * both XORs their shared bytes with both keystreams. Size-0 descriptors
  * are unused and skipped. Returns 1 when sane, 0 otherwise. */
 int nds_modcrypt_areas_sane(const struct NdsModcryptArea areas[2],
-                            uint64_t file_size);
+                            uint64_t file_size, int secure_present);
 
 /* XORs every region in areas[] in place in the file behind fd with
  * its AES-CTR keystream (the transform is its own inverse, so this
