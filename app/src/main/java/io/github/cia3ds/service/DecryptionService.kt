@@ -876,9 +876,6 @@ class DecryptionService : Service() {
                     }
 
                     var tempFile: java.io.File? = null
-                    // The session that tracked tempFile (its
-                    // extract registered it there): the per-item
-                    // finally deletes through it, dropping the
                     var tempSession: StagedArchiveSession? = null
                     suspend fun runItem(): DecryptResult {
                         fun alreadyDecryptedSkip(): DecryptResult {
@@ -1167,12 +1164,7 @@ class DecryptionService : Service() {
                         runItem()
                     } finally {
                         tempFile?.let { f ->
-                            val session = tempSession
-                            if (session != null) {
-                                session.dropTempFile(f)
-                            } else {
-                                f.delete()
-                            }
+                            tempSession?.dropTempFile(f)
                         }
                     }
                     val partName = partOutputNames[index]
