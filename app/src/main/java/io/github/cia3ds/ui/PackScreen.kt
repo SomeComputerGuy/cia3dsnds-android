@@ -581,12 +581,19 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // its temps from a pick-time sweep) until the IO close runs.
     // On cleanupScope, not viewModelScope: a ViewModel cleared
     // before the launch runs would strand the staged session
-    // (deleteOutputAsync's born-cancelled rule above).
-    private fun closePartSession(part: PackPartInfo) {
+    // (deleteOutputAsync's born-cancelled rule above). joinJob is
+    // the slot pick this supersede just cancelled (resetSlot): it
+    // settles before the close, so the close never pulls staged
+    // files or ZipFiles from under a pick still unwinding -- the
+    // Decrypt twin's resetForNewInput join rule.
+    private fun closePartSession(part: PackPartInfo, joinJob: Job? = null) {
         val session = (part.source as? BatchSource.ArchiveEntry)?.session
             ?: return
         cleanupScope.launch {
-            withContext(NonCancellable + Dispatchers.IO) { session.close() }
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { joinJob?.join() }
+                session.close()
+            }
         }
     }
 
@@ -606,13 +613,20 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // pill, the choose button, the loading tiles) opens while
         // the next file in the batch is still resolving.
         var sparedJob = false
+        var cancelledJob: Job? = null
         slotJobs.remove(slot.id)?.let { job ->
-            if (job !== exceptJob) job.cancel() else {
+            if (job !== exceptJob) {
+                job.cancel()
+                cancelledJob = job
+            } else {
                 slotJobs[slot.id] = job
                 sparedJob = true
             }
         }
-        slot.part?.let { closePartSession(it) }
+        // The cancelled pick settles before its part's session
+        // closes (closePartSession's join rule); a spared job is
+        // still landing this supersede and owns its session.
+        slot.part?.let { closePartSession(it, cancelledJob) }
         slot.part = null
         if (!sparedJob) slot.loading = false
         slot.error = null
@@ -631,8 +645,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     fun clearAllSlots() {
         releaseIncomingGrant()
         bumpSelectionGeneration()
-        slotJobs.values.forEach { it.cancel() }
-        slotJobs.clear()
+        // No slotJobs sweep here: resetSlot below cancels each
+        // slot's job itself and captures it for the join before
+        // its part session closes (clearing the map first would
+        // leave those closes joining nothing).
         resetSlot(baseSlot)
         resetSlot(updateSlot)
         dlcSlots.toList().forEach { resetSlot(it) }
@@ -675,8 +691,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     fun clearBundle() {
         releaseIncomingGrant()
         bumpSelectionGeneration()
-        slotJobs.values.forEach { it.cancel() }
-        slotJobs.clear()
+        // No slotJobs sweep here, as in clearAllSlots: resetSlot
+        // cancels and captures each slot's job itself.
         // Reset every slot as clearAllSlots does: a cancelled
         // re-pick never reaches the generation-mismatch clear
         // in resolvePick (the CancellationException rethrows
@@ -993,11 +1009,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     // exceptJob is the resolving job landing this bundle (a
-    // multi-pick batch continues after it): the cancel sweep
-    // and the slot resets spare it, or its loop would land on
-    // the cancelled job at the next file and silently drop the
-    // rest of the batch. Its slot entry survives for the same
-    // reason (resolvePicks' loading finally keys on it).
+    // multi-pick batch continues after it): the slot resets spare
+    // it, or its loop would land on the cancelled job at the next
+    // file and silently drop the rest of the batch. Its slot entry
+    // survives for the same reason (resolvePicks' loading finally
+    // keys on it): resetSlot re-puts a spared job's entry itself.
     private fun installBundle(
         picked: BundlePickState,
         exceptJob: Job? = null,
@@ -1013,13 +1029,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         dropPendingStart()
         dropPendingLowSpace()
         bumpSelectionGeneration()
-        val selfSlotId = slotJobs.entries
-            .firstOrNull { it.value === exceptJob }?.key
-        slotJobs.values.forEach { if (it !== exceptJob) it.cancel() }
-        slotJobs.clear()
-        if (selfSlotId != null && exceptJob != null) {
-            slotJobs[selfSlotId] = exceptJob
-        }
+        // No slotJobs sweep here: resetSlot(base/update/DLC,
+        // exceptJob) below cancels each other slot's job itself
+        // and joins it before its part session closes, sparing
+        // exceptJob (and its entry) as it goes.
         resetSlot(baseSlot, exceptJob)
         resetSlot(updateSlot, exceptJob)
         dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
@@ -1697,14 +1710,18 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         checkingSpace = true
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
-                // Saturating sum of the coerced entry sizes, like
-                // the service's own unpack charge: a crafted
-                // bundle's u64 sizes past Long.MAX_VALUE wrap a
-                // plain sumOf small or negative and sail through
-                // the preflight; saturated, they read as an
-                // enormous charge and refuse Low here.
+                // Saturating sum of the entry sizes, like the
+                // service's own unpack charge: a crafted bundle's
+                // u64 sizes past Long.MAX_VALUE read negative as
+                // signed, and a negative here charges
+                // Long.MAX_VALUE so it refuses Low at this
+                // preflight (after Continue the service refuses
+                // the forged entry outright).
                 val selectedBytes = request.unpackEntries.fold(0L) { acc, entry ->
-                    saturatingAdd(acc, entry.size.coerceAtLeast(0L))
+                    saturatingAdd(
+                        acc,
+                        if (entry.size < 0L) Long.MAX_VALUE else entry.size,
+                    )
                 }
                 val (cacheBytes, destBytes) = unpackSpaceCharges(
                     selectedBytes = selectedBytes,
