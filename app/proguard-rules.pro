@@ -19,4 +19,11 @@
 -keep class io.github.cia3ds.jni.ArchiveNative { *; }
 -keep class io.github.cia3ds.jni.Cia3ds$CiaProfileResult { *; }
 -keep class io.github.cia3ds.jni.Cia3ds$BundleListResult { *; }
+-keep class io.github.cia3ds.jni.Cia3ds$WiiuProbeResult { *; }
+-keep class io.github.cia3ds.jni.WuaTitleInfo { *; }
+-keep class io.github.cia3ds.jni.WiiuFolderTitle { *; }
+-keep class io.github.cia3ds.jni.WiiuFolderAccess { *; }
+-keep class io.github.cia3ds.jni.WiiuTreeFolderAccess { *; }
+-keep class io.github.cia3ds.jni.WiiuBundleSource { *; }
+-keep class io.github.cia3ds.jni.WiiuFileFolderAccess { *; }
 -keepclassmembers enum io.github.cia3ds.ui.ThemePref { *; }
