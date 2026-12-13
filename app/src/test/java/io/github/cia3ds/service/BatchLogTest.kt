@@ -11,13 +11,10 @@ import org.junit.Test
 class BatchLogTest {
 
     private fun visible(log: BatchLog): List<String> {
-        val read = log.readFrom(-1)
-        assertTrue(read.resynced)
-        return read.lines
+        return log.readFrom(0).lines
     }
 
     private fun applyRead(mirror: MutableList<String>, read: BatchLog.CursorRead) {
-        if (read.resynced) mirror.clear()
         mirror.addAll(read.lines)
     }
 
@@ -121,23 +118,20 @@ class BatchLogTest {
         assertEquals(5, body.offset)
 
         val first = log.bodyFrom(0, 0)
-        assertFalse(first.resynced)
         log.append("L12")
         val caughtUp = log.bodyFrom(0, first.offset)
-        assertFalse(caughtUp.resynced)
         assertTrue(caughtUp.lines.isEmpty())
         assertEquals(5, caughtUp.offset)
     }
 
     @Test
-    fun incrementalCursorReadNeverResyncsWithValidCursor() {
+    fun incrementalCursorReadSlicesTail() {
         val log = BatchLog(listOf("H"), maxLinesPerItem = 4)
         log.beginItem(0, 1, "a")
         log.append("1")
         log.append("2")
         val mirror = mutableListOf<String>()
         var read = log.readFrom(0)
-        assertFalse(read.resynced)
         applyRead(mirror, read)
         assertEquals(visible(log), mirror)
 
@@ -145,19 +139,17 @@ class BatchLogTest {
         log.append("4")
         val cursor = read.cursor
         read = log.readFrom(cursor)
-        assertFalse(read.resynced)
         assertEquals(listOf("3", "4"), read.lines)
         applyRead(mirror, read)
         assertEquals(visible(log), mirror)
 
         val caughtUp = log.readFrom(read.cursor)
-        assertFalse(caughtUp.resynced)
         assertTrue(caughtUp.lines.isEmpty())
         assertEquals(read.cursor, caughtUp.cursor)
     }
 
     @Test
-    fun droppedLinesBetweenReadsDoNotResync() {
+    fun droppedLinesBetweenReadsKeepCursor() {
         val log = BatchLog(listOf("H"), maxLinesPerItem = 2)
         log.beginItem(0, 1, "a")
         log.append("1")
@@ -167,7 +159,6 @@ class BatchLogTest {
         applyRead(mirror, read)
         log.append("3")
         read = log.readFrom(read.cursor)
-        assertFalse(read.resynced)
         assertTrue(read.lines.isEmpty())
         applyRead(mirror, read)
         assertEquals(visible(log), mirror)
@@ -178,7 +169,6 @@ class BatchLogTest {
             cancelledWord = { "cancelled" },
         )
         read = log.readFrom(read.cursor)
-        assertFalse(read.resynced)
         applyRead(mirror, read)
         assertEquals(visible(log), mirror)
         assertEquals("... 1 lines dropped", mirror[mirror.size - 3])
