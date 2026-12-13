@@ -125,6 +125,15 @@ class DecryptionService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = LocalBinder()
 
+    override fun onCreate() {
+        super.onCreate()
+        // Claim service ownership (see isServiceOwner): a
+        // recreated instance claims it here, before any job of
+        // its own, so a dying instance's late stops skip instead
+        // of stopping this instance's job.
+        serviceOwner = this
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL) {
             cancel()
@@ -394,9 +403,9 @@ class DecryptionService : Service() {
             }
             _batchLog.value = batchLog
             _state.value = BatchState.Done(results, format, ndsFormat, isBatch)
-            stopForegroundCompat()
+            stopForegroundIfOwner()
             if (notify) postDoneNotification(results)
-            stopSelf()
+            stopSelfIfOwner()
         }
         // Refuse while a batch or pack job has not finished (the job's
         // field is non-null from launch until its finally clears it: a
@@ -1298,7 +1307,35 @@ class DecryptionService : Service() {
                     val partName = partOutputNames[index]
                     if (r is DecryptResult.Success && partName != null) {
                         val partUri = createdOutputUris[index]
-                        val renamed = partUri?.let { uri ->
+                        // Recheck the reserved name's absence now,
+                        // at rename time: prep's folder listing is
+                        // minutes stale by item time on a long
+                        // batch. A conforming provider refuses a
+                        // rename onto an existing name (the item
+                        // then fails safe in the branch below), but
+                        // a replacing provider would destroy the
+                        // pre-existing file and the actual-name
+                        // check below would pass over it -- so a
+                        // name taken in the gap reads as a rename
+                        // failure and takes the ".part" back with
+                        // the item. A listing failure reads as
+                        // not-taken, prep's own rule: the rename
+                        // refusal above is the backstop then.
+                        val nameTaken = items[index].outputDirUri?.let { dirUri ->
+                            val dir = runCatching {
+                                DocumentFile.fromTreeUri(this@DecryptionService, dirUri)
+                            }.getOrNull()
+                                ?: runCatching {
+                                    DocumentFile.fromSingleUri(
+                                        this@DecryptionService, dirUri,
+                                    )
+                                }.getOrNull()
+                            dir != null && runCatching {
+                                partName.lowercase(Locale.ROOT) in
+                                    listedOutNames(this@DecryptionService, dir)
+                            }.getOrDefault(false)
+                        } ?: false
+                        val renamed = if (nameTaken) null else partUri?.let { uri ->
                             runCatching {
                                 DocumentsContract.renameDocument(
                                     contentResolver, uri, partName,
@@ -1432,7 +1469,7 @@ class DecryptionService : Service() {
                 _state.value = BatchState.Cancelled(
                     items.size, isBatch, cancelReason, results.toList(),
                 )
-                stopForegroundCompat()
+                stopForegroundIfOwner()
                 throw e
             } catch (t: Throwable) {
                 // An unexpected failure mid-batch settles here, in
@@ -1482,7 +1519,7 @@ class DecryptionService : Service() {
                     _state.value = BatchState.Cancelled(
                         items.size, isBatch, cancelReason, results.toList(),
                     )
-                    stopForegroundCompat()
+                    stopForegroundIfOwner()
                 } else {
                     // End the item sections first, as on the cancel
                     // path: the error line is a job-level line, so it
@@ -1509,7 +1546,7 @@ class DecryptionService : Service() {
                 // batch take the field in the window before this
                 // stopSelf lands, and be killed by it.
                 if (batchJob === thisJob) {
-                    stopSelf()
+                    stopSelfIfOwner()
                     batchJob = null
                 }
             }
@@ -1592,8 +1629,8 @@ class DecryptionService : Service() {
                                 running.total, running.isBatch, cancelReason,
                                 emptyList(),
                             )
-                            stopForegroundCompat()
-                            stopSelf()
+                            stopForegroundIfOwner()
+                            stopSelfIfOwner()
                             if (batchJob === job) batchJob = null
                         }
                     }
@@ -1638,7 +1675,7 @@ class DecryptionService : Service() {
             )
             _batchLog.value = batchLog
             _packState.value = PackState.Done(failure, request.mode, request.displayName)
-            stopSelf()
+            stopSelfIfOwner()
             return BatchStart.StartFailed
         }
         // This job starts (the Busy guard above refused nothing):
@@ -1694,8 +1731,8 @@ class DecryptionService : Service() {
                             backstopSessions.forEach { it.close() }
                             _packState.value =
                                 PackState.Cancelled(request.mode, cancelReason)
-                            stopForegroundCompat()
-                            stopSelf()
+                            stopForegroundIfOwner()
+                            stopSelfIfOwner()
                             if (packJob === job) packJob = null
                         }
                     }
@@ -1800,9 +1837,9 @@ class DecryptionService : Service() {
             _packState.value = PackState.Done(
                 failure, request.mode, request.displayName,
             )
-            stopForegroundCompat()
+            stopForegroundIfOwner()
             postPackFailedNotification(request, failure)
-            stopSelf()
+            stopSelfIfOwner()
             jobSessions.forEach { it.close() }
             if (packJob === thisJob) packJob = null
             return
@@ -2027,7 +2064,7 @@ class DecryptionService : Service() {
             temps.forEach { deleteTempChecked(it) }
             stopJobLog(logToken)
             _packState.value = PackState.Cancelled(request.mode, cancelReason)
-            stopForegroundCompat()
+            stopForegroundIfOwner()
         }
 
         var settled = false
@@ -2089,7 +2126,7 @@ class DecryptionService : Service() {
                 result, request.mode, request.displayName,
                 completedUnpackNames.size,
             )
-            stopForegroundCompat()
+            stopForegroundIfOwner()
             postPackFailedNotification(request, result)
         }
 
@@ -2125,7 +2162,7 @@ class DecryptionService : Service() {
                     0
                 },
             )
-            stopForegroundCompat()
+            stopForegroundIfOwner()
             postPackDoneNotification(request, outputLabel)
         }
 
@@ -3271,7 +3308,7 @@ class DecryptionService : Service() {
             jobSessions.forEach { it.close() }
             temps.forEach { deleteTempChecked(it) }
             if (packJob === thisJob) {
-                stopSelf()
+                stopSelfIfOwner()
                 packJob = null
             }
         }
@@ -3666,6 +3703,27 @@ class DecryptionService : Service() {
         }
     }
 
+    // Whether this instance is still the live one (the
+    // companion's serviceOwner, claimed in onCreate): job
+    // guards are per-instance, so they do not span a recreation
+    // -- onDestroy cancels this scope but a NonCancellable
+    // native tail can unwind after a new instance's job starts
+    // its foreground, and this instance's bare stopSelf() /
+    // stopForegroundCompat() would then stop the service under
+    // the new job. Every job-owned stop goes through the two
+    // helpers below; the onStartCommand / onTimeout stops need
+    // no guard (they are stopSelf(startId), scoped by the system
+    // to that start, delivered only to the live instance).
+    private fun isServiceOwner(): Boolean = serviceOwner === this
+
+    private fun stopForegroundIfOwner() {
+        if (isServiceOwner()) stopForegroundCompat()
+    }
+
+    private fun stopSelfIfOwner() {
+        if (isServiceOwner()) stopSelf()
+    }
+
     private fun serviceTypeData(): Int =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
@@ -3683,6 +3741,12 @@ class DecryptionService : Service() {
         // and the new instance's job share this one owner slot.
         private val jobLogLock = Any()
         private var jobLogOwner: Any? = null
+
+        // The live service instance (see isServiceOwner): claimed
+        // in onCreate, so a recreated instance replaces a dying
+        // one here while the dying one's cancelled job may still
+        // be unwinding its native call.
+        @Volatile private var serviceOwner: DecryptionService? = null
 
         private const val NOTIF_ID = 0xC1A
         private const val NOTIF_DONE_ID = 0xC1B

@@ -355,6 +355,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     val packLogLines = mutableStateListOf<String>().apply { addAll(SessionInfo.header()) }
     var mirroredPackLog: BatchLog? = null
     var packLogSeen = 0
+    // The store's eviction count at the last catch-up (the
+    // Decrypt mirror's twin, see BatchLog.CursorRead): a change
+    // means the store replaced lines this mirror still holds.
+    var packLogEvicted = 0
     val packListState = LazyListState()
     val packLogFollowing = mutableStateOf(true)
 
@@ -452,6 +456,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         packLogLines.addAll(SessionInfo.header())
         mirroredPackLog = null
         packLogSeen = 0
+        packLogEvicted = 0
         packLogFollowing.value = true
     }
 
@@ -461,17 +466,32 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             mirroredPackLog = log
             packLogLines.clear()
             packLogSeen = 0
+            packLogEvicted = 0
             clearTerminalMirror()
         }
         // One synchronized cursor read (the batch mirror's
         // protocol): the slice plus the new cursor come back
         // from the same moment, and a resync replaces the
         // mirror whole. The BatchLog's own header rides the
-        // read, so the cleared mirror regains it here.
+        // read, so the cleared mirror regains it here. An
+        // eviction behind the cursor (the Decrypt twin's case)
+        // also replaces the mirror whole, or the evicted lines
+        // would outlive the store's bound in this mirror.
         val read = log.readFrom(packLogSeen)
-        if (read.resynced) packLogLines.clear()
-        if (read.lines.isNotEmpty()) packLogLines.addAll(read.lines)
-        packLogSeen = read.cursor
+        if (!read.resynced && packLogSeen != 0 &&
+            read.evictedBodies != packLogEvicted
+        ) {
+            val whole = log.readFrom(0)
+            packLogLines.clear()
+            packLogLines.addAll(whole.lines)
+            packLogSeen = whole.cursor
+            packLogEvicted = whole.evictedBodies
+        } else {
+            if (read.resynced) packLogLines.clear()
+            if (read.lines.isNotEmpty()) packLogLines.addAll(read.lines)
+            packLogSeen = read.cursor
+            packLogEvicted = read.evictedBodies
+        }
         if (packLogLines.size < sizeBefore) packLogFollowing.value = true
     }
 

@@ -318,7 +318,16 @@ fun sanitizeArchiveEntryName(rawName: String, fallbackBase: String): String {
         // whole name at 255 bytes, whole characters only.
         return name.takeUtf8Bytes(255).ifBlank { "archive" }
     }
-    return (stem.takeUtf8Bytes(255 - extBytes) + ext).ifBlank { "archive" }
+    // The stem truncation can land right after an embedded copy
+    // of the extension (247 a's + ".cia" + 50 b's + ".cia" caps
+    // the stem at exactly the embedded ".cia"): strip again
+    // after the cut or the appended ext doubles it. The
+    // applyTemplate twin in prefs/OutputNamingPrefs.
+    var cappedStem = stem.takeUtf8Bytes(255 - extBytes)
+    while (ext.isNotEmpty() && cappedStem.endsWith(ext, ignoreCase = true)) {
+        cappedStem = cappedStem.dropLast(ext.length)
+    }
+    return (cappedStem + ext).ifBlank { "archive" }
 }
 
 // How one picked file is treated: an archive name becomes the

@@ -18,6 +18,7 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.util.ArchiveEntryInfo
+import io.github.cia3ds.util.ArchiveExtract
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.StagedArchiveSession
 import io.github.cia3ds.util.archiveRefusalText
@@ -193,6 +194,94 @@ internal fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> 
         .mapNotNull { it.name?.lowercase(Locale.ROOT) }
         .toSet()
 
+// The existing grouped folder for an archive in outDir, found in
+// the same one-query listing of outDir listChildren makes (a
+// findFile would list outDir again with a resolver query per
+// child), rebuilt as a writable tree document: a single-uri
+// document reports isDirectory but its createFile throws
+// UnsupportedOperationException, so the reused folder could never
+// take an output. The findFile fallback covers a folder
+// listChildren cannot query, on the same case-insensitive match
+// (findFile would miss "games" for "Games" on a
+// case-insensitive provider), rebuilt as a tree document exactly
+// as the primary path. Both provider calls are guarded: a dead
+// provider listing throws out of prep today instead of recording
+// per-entry prep failures like every other prep failure, so a
+// throw here (CancellationException rethrown, as listChildren
+// does) reads as no folder found and the caller falls through to
+// creating one, whose own guarded failure lands on the
+// grouped-folder-failure items. No re-ask of isDirectory on a
+// rebuilt document: the listing already proved this child a
+// directory (its MIME column, in findGroupedFolderChild), and a
+// fresh query that transiently returns nothing would discard the
+// proven folder and fall through to createDirectory for a name
+// that exists -- splitting this run's outputs into a uniquified
+// sibling folder.
+private fun findExistingGroupedFolder(
+    ctx: Context,
+    outDir: DocumentFile,
+    archiveBaseName: String,
+): DocumentFile? {
+    val children = listChildren(ctx, outDir)
+    val existingDir = children
+        ?.let { findGroupedFolderChild(it, archiveBaseName) }
+        ?.let { child ->
+            val (treeUri, _) = treePartsOf(ctx, outDir.uri) ?: return@let null
+            val childUri =
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, child.documentId)
+            DocumentFile.fromTreeUri(ctx, childUri)
+        }
+    if (existingDir != null || children != null) return existingDir
+    // listChildren could not query: the same match on the
+    // fallback listing.
+    val listed = try {
+        outDir.listFiles()
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        Log.w("cia3ds-batch", "grouped folder fallback listing failed", t)
+        null
+    } ?: return null
+    return try {
+        listed.firstOrNull {
+            it.isDirectory &&
+                it.name?.equals(archiveBaseName, ignoreCase = true) == true
+        }?.let { folder ->
+            val (treeUri, _) = treePartsOf(ctx, outDir.uri) ?: return@let null
+            val childUri = DocumentsContract.buildDocumentUriUsingTree(
+                treeUri, DocumentsContract.getDocumentId(folder.uri),
+            )
+            DocumentFile.fromTreeUri(ctx, childUri)
+        }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        Log.w("cia3ds-batch", "grouped folder fallback rebuild failed", t)
+        null
+    }
+}
+
+// The adoption registry key for one grouped folder: the
+// provider authority and document id, not the handed-in Uri.
+// The same folder reaches the registry in two Uri forms -- the
+// single document createDirectory returns and the rebuilt tree
+// document a later prep reuses -- and on providers whose
+// createDocument form is not the canonical
+// buildDocumentUriUsingTree string those differ as Uris while
+// naming the one folder; keying on the Uri then misses the
+// earlier claim and a superseded prep's guarded delete unlinks
+// the folder a live prep adopted. Document ids are unique per
+// provider, so authority + id names the folder in either form.
+// A uri with no document id (not a document uri at all) keeps
+// its own string form.
+private fun groupedFolderKey(uri: Uri): String {
+    val documentId = try {
+        DocumentsContract.getDocumentId(uri)
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        null
+    } ?: return uri.toString()
+    return "${uri.authority}\u0000$documentId"
+}
+
 // The one output-naming step of batch prep, shared by the archive and
 // multi-pick builders: name from the settled verdict's family,
 // de-duplicated within the batch and against the folder's existing
@@ -347,94 +436,120 @@ suspend fun buildBatchItemsForArchive(
     // take-back can tell this prep adopted its folder (see
     // deleteGroupedFolderGuarded).
     var groupedSeq = 0L
+    // The grouped-folder resolution intent (see the resolution
+    // below): key and sequence, held at this outer level so the
+    // catch below can drop the intent and take back a folder
+    // this prep created but never claimed.
+    var groupedIntentKey: String? = null
+    var groupedIntentSeq = 0L
+    // Settle one Unknown entry the way the loop below does: the
+    // outcome the scan already stamped when it tried the entry,
+    // else a fresh settle extraction. Returns the verdict and
+    // the settling refusal (null when settled, or when the sniff
+    // merely failed).
+    suspend fun settleUnknownEntry(
+        entry: ArchiveEntryInfo,
+    ): Pair<NdsVerdict, ArchiveExtract.Refused?> =
+        if (entry.settleTried) {
+            entry.verdict to entry.settleRefused
+        } else {
+            val settled = settleArchiveEntryVerdictDetailed(
+                ctx, archiveUri, archiveName, entry, session,
+            )
+            settled.verdict to settled.refused
+        }
     try {
         val targetDir: DocumentFile = if (archiveGrouped) {
-            // The resolution (listing, find, create) and the
-            // adoption claim run under groupedFolderLock, atomic
-            // against a superseded prep's guarded folder delete
-            // (deleteGroupedFolderGuarded takes the same lock for
-            // its check-and-delete): either the claim lands first
-            // and the delete skips the adopted folder, or the
-            // delete lands first and this resolution then finds
-            // no folder and creates its own.
-            synchronized(groupedFolderLock) {
-                // Reuse an existing grouped folder found in the same
-                // one-query listing of outDir: findFile would list outDir
-                // again with a resolver query per child. The findFile
-                // fallback covers a folder listChildren cannot query.
-                val children = listChildren(ctx, outDir)
-                val existingDir = children
-                    ?.let { findGroupedFolderChild(it, archiveBaseName) }
-                    ?.let { child ->
-                        val (treeUri, _) = treePartsOf(ctx, outDir.uri) ?: return@let null
-                        val childUri =
-                            DocumentsContract.buildDocumentUriUsingTree(treeUri, child.documentId)
-                        // fromTreeUri, not fromSingleUri: a single-uri
-                        // document reports isDirectory but its createFile
-                        // throws UnsupportedOperationException, so the
-                        // reused folder could never take an output. The
-                        // tree document is the writable one.
-                        DocumentFile.fromTreeUri(ctx, childUri)
-                    }
-                    // No re-ask of isDirectory on the rebuilt document:
-                    // the listing already proved this child a directory
-                    // (its MIME column, in findGroupedFolderChild), and
-                    // a fresh query that transiently returns nothing
-                    // would discard the proven folder and fall through
-                    // to createDirectory for a name that exists --
-                    // splitting this run's outputs into a uniquified
-                    // sibling folder.
-                val foundDir = existingDir
-                    ?: if (children == null) {
-                        // The same case-insensitive match on the fallback
-                        // listing (findFile would miss "games" for
-                        // "Games" on a case-insensitive provider), rebuilt
-                        // as a tree document exactly as the primary path
-                        // above rebuilds its folder: a listFiles() child
-                        // is a single-uri document, which reports
-                        // isDirectory but whose createFile throws, so
-                        // grouped outputs into it would fail per item.
-                        outDir.listFiles().firstOrNull {
-                            it.isDirectory &&
-                                it.name?.equals(archiveBaseName, ignoreCase = true) == true
-                        }?.let { folder ->
-                            val (treeUri, _) = treePartsOf(ctx, outDir.uri) ?: return@let null
-                            val childUri = DocumentsContract.buildDocumentUriUsingTree(
-                                treeUri, DocumentsContract.getDocumentId(folder.uri),
-                            )
-                            DocumentFile.fromTreeUri(ctx, childUri)
-                        }
-                    } else {
+            // The resolution+claim atomicity the lock used to
+            // give (listing, find, create and the adoption claim
+            // under groupedFolderLock against a superseded prep's
+            // guarded folder delete) is kept without holding the
+            // lock across provider IO -- a hung provider wedged
+            // every prep and cleanup behind the monitor -- by
+            // recording the adoption intent under the lock BEFORE
+            // the IO and rechecking it after: the intent sequence
+            // is this prep's claim on the folder name, so a prep
+            // superseded while it listed/created takes back its
+            // own just-created duplicate (guarded, so a folder a
+            // newer prep adopted in the gap stands) and retries
+            // onto the winner's folder, while the winner claims
+            // under the lock the delete takes, so claim and
+            // check-and-delete still never interleave.
+            val intentKey = groupedFolderKey(outDir.uri) + "\u0000" +
+                archiveBaseName.lowercase(Locale.ROOT)
+            groupedIntentKey = intentKey
+            var resolved: DocumentFile? = null
+            var attempts = 0
+            while (resolved == null) {
+                attempts++
+                // A prep cancelled during the wait claims
+                // nothing: the check runs before the intent and
+                // the claim, and again before the claim after
+                // the IO (the catch below takes back a folder
+                // created here but never claimed).
+                currentCoroutineContext().ensureActive()
+                groupedIntentSeq = synchronized(groupedFolderLock) {
+                    val seq = ++nextGroupedFolderSeq
+                    groupedFolderIntents[intentKey] = seq
+                    seq
+                }
+                var createdHere: DocumentFile? = null
+                val foundDir = findExistingGroupedFolder(ctx, outDir, archiveBaseName)
+                val dir = foundDir
+                    ?: try {
+                        outDir.createDirectory(archiveBaseName)
+                            ?.also { createdHere = it; createdDir = it }
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        Log.w(
+                            "cia3ds-batch",
+                            "grouped folder create failed for $archiveBaseName", t,
+                        )
                         null
                     }
-                val resolvedDir = foundDir
-                    ?: outDir.createDirectory(archiveBaseName)?.also { createdDir = it }
-                if (resolvedDir == null) {
+                if (dir == null) {
                     // No grouped folder and none could be created:
-                    // every entry that needs the folder is recorded
-                    // as a prep failure (see the settle/create failures
-                    // in the loop below) instead of the whole batch
-                    // vanishing here. An entry the settled verdict
-                    // already decides is an already-decrypted no-op
-                    // needs no folder and no output, so it rides along
-                    // as the plain no-op item the loop below builds
-                    // for it (the alreadyDecryptedNoOp check there)
-                    // and the service records it skipped, not failed
-                    // for a folder it never used.
+                    // clear the intent, then record every entry
+                    // below as a prep failure instead of the whole
+                    // batch vanishing here. An entry the settled
+                    // verdict already decides is an
+                    // already-decrypted no-op needs no folder and
+                    // no output, so it rides along as the plain
+                    // no-op item the loop below builds for it and
+                    // the service records it skipped, not failed
+                    // for a folder it never used. Entries still
+                    // Unknown settle first, exactly as the loop
+                    // below settles them: the raw Unknown verdict
+                    // decides nothing, and stamping the folder
+                    // failure on an entry that would settle no-op
+                    // (or settle at all) fails it with the folder's
+                    // reason instead of its own outcome.
+                    synchronized(groupedFolderLock) {
+                        if (groupedFolderIntents[intentKey] == groupedIntentSeq) {
+                            groupedFolderIntents.remove(intentKey)
+                        }
+                    }
                     return entries.map { entry ->
+                        var verdict = entry.verdict
+                        if (verdict == NdsVerdict.Unknown) {
+                            verdict = settleUnknownEntry(entry).first
+                            if (verdict != NdsVerdict.Unknown) {
+                                onEntrySettled?.invoke(entry, verdict)
+                            }
+                        }
                         if (alreadyDecryptedNoOp(
-                                entry.verdict, entry.name, format, ndsFormat, null,
+                                verdict, entry.name, format, ndsFormat, null,
                             )
                         ) {
                             archiveItem(
                                 entry = entry,
-                                verdict = entry.verdict,
+                                verdict = verdict,
                                 output = null,
                             )
                         } else {
                             archiveItem(
                                 entry = entry,
-                                verdict = entry.verdict,
+                                verdict = verdict,
                                 output = null,
                                 prepFailure = DecryptResult.Failure(
                                     ctx.getString(
@@ -445,13 +560,56 @@ suspend fun buildBatchItemsForArchive(
                         }
                     }
                 }
-                val (seq, appCreated) = claimGroupedFolderLocked(
-                    resolvedDir.uri, createdHere = createdDir != null,
-                )
-                groupedSeq = seq
-                if (appCreated) appCreatedDir = resolvedDir
-                resolvedDir
+                currentCoroutineContext().ensureActive()
+                val stillLatest = synchronized(groupedFolderLock) {
+                    groupedFolderIntents[intentKey] == groupedIntentSeq
+                }
+                if (stillLatest || attempts >= 3) {
+                    // Claim under the lock the guarded delete
+                    // takes: either this claim lands first and
+                    // the delete skips the adopted folder, or
+                    // the delete lands first and this resolution
+                    // then finds no folder and retries onto its
+                    // own. The third attempt claims regardless:
+                    // supersession three times over means
+                    // contending preps keep trading the intent,
+                    // and a split into a uniquified sibling beats
+                    // resolving forever.
+                    val (seq, appCreated) = synchronized(groupedFolderLock) {
+                        val claimed = claimGroupedFolderLocked(
+                            ctx, dir.uri, createdHere = createdHere != null,
+                            seq = groupedIntentSeq,
+                        )
+                        if (groupedFolderIntents[intentKey] == groupedIntentSeq) {
+                            groupedFolderIntents.remove(intentKey)
+                        }
+                        claimed
+                    }
+                    groupedSeq = seq
+                    if (appCreated) appCreatedDir = dir
+                    resolved = dir
+                } else {
+                    // Superseded by a newer prep for this folder
+                    // while resolving: take back a folder created
+                    // here (registered under this prep's sequence
+                    // first, so the guarded delete still skips it
+                    // if a newer prep adopted it in the gap), then
+                    // retry onto the winner's folder. A superseded
+                    // prep that found an existing folder created
+                    // nothing: the retry simply re-lists.
+                    createdHere?.let { created ->
+                        synchronized(groupedFolderLock) {
+                            claimGroupedFolderLocked(
+                                ctx, created.uri, createdHere = true,
+                                seq = groupedIntentSeq,
+                            )
+                        }
+                        deleteCreatedGroupedFolder(ctx, created, groupedIntentSeq)
+                        createdDir = null
+                    }
+                }
             }
+            resolved!!
         } else {
             outDir
         }
@@ -495,13 +653,8 @@ suspend fun buildBatchItemsForArchive(
                 // without extracting the entry a second time to
                 // rediscover the same Unknown. An entry no settle
                 // stamped is settled here instead.
-                val settledRefused = if (entry.settleTried) {
-                    entry.settleRefused
-                } else {
-                    val settled = settleArchiveEntryVerdictDetailed(ctx, archiveUri, archiveName, entry, session)
-                    verdict = settled.verdict
-                    settled.refused
-                }
+                val (settledVerdict, settledRefused) = settleUnknownEntry(entry)
+                verdict = settledVerdict
                 if (verdict == NdsVerdict.Unknown) {
                     Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, recording it as failed")
                     val failureText = settledRefused?.let { refused ->
@@ -576,6 +729,27 @@ suspend fun buildBatchItemsForArchive(
         return out
     } catch (t: Throwable) {
         appCreatedDir?.let { deleteCreatedGroupedFolder(ctx, it, groupedSeq) }
+        // The resolution intent ends with the prep either way,
+        // and a folder this prep created during resolution but
+        // never claimed (cancelled at the pre-claim check, or a
+        // provider throw after creation) is registered under the
+        // intent sequence first, so its guarded take-back still
+        // skips a folder a newer prep adopted in the gap.
+        groupedIntentKey?.let { key ->
+            synchronized(groupedFolderLock) {
+                if (groupedFolderIntents[key] == groupedIntentSeq) {
+                    groupedFolderIntents.remove(key)
+                }
+            }
+        }
+        createdDir?.takeIf { it !== appCreatedDir }?.let { dir ->
+            synchronized(groupedFolderLock) {
+                claimGroupedFolderLocked(
+                    ctx, dir.uri, createdHere = true, seq = groupedIntentSeq,
+                )
+            }
+            deleteCreatedGroupedFolder(ctx, dir, groupedIntentSeq)
+        }
         throw t
     }
 }
@@ -737,16 +911,29 @@ suspend fun buildBatchItemsForDirect(
 // nothing, still takes the app-created empty folder back --
 // while a folder the user already had keeps origin false and is
 // never taken back. Every claim and every guarded delete takes
-// groupedFolderLock, and a prep claims inside the same locked
-// resolution that finds or creates the folder, so a claim and a
-// check-and-delete never interleave: the delete either lands
-// before the claim (the resolution then finds no folder and
-// creates its own) or after it (the delete sees a newer adopter
-// and skips). A sequence of 0 (an item built outside prep, or a
-// non-grouped prep) records no adoption and deletes unguarded as
-// before.
+// groupedFolderLock for its registry check (the delete's provider
+// listing runs outside the lock, its delete inside, after a
+// recheck -- see deleteGroupedFolderGuarded), and a prep claims
+// only after rechecking its recorded intent under the same lock,
+// so a claim and a check-and-delete never interleave: the delete
+// either lands before the claim (the resolution then finds no
+// folder and creates its own) or after it (the delete sees a
+// newer adopter and skips). A sequence of 0 (an item built
+// outside prep, or a non-grouped prep) records no adoption and
+// deletes unguarded as before. The registry is keyed by
+// groupedFolderKey (provider authority + document id), so the
+// single document createDirectory returns and the rebuilt tree
+// document a later prep reuses are the one folder here.
 private val groupedFolderLock = Any()
-private val groupedFolderAdoption = mutableMapOf<Uri, GroupedFolderOrigin>()
+private val groupedFolderAdoption = mutableMapOf<String, GroupedFolderOrigin>()
+// Live resolution intents, keyed by output folder + grouped name
+// (groupedFolderKey of the output dir, the archive base name
+// lowercased): the latest resolving prep's sequence per folder
+// name, recorded under groupedFolderLock before its listing /
+// creation IO and removed at its claim (or by the prep-catch
+// cleanup when the prep dies resolving). A superseded prep
+// rechecks its sequence against this map after its IO.
+private val groupedFolderIntents = mutableMapOf<String, Long>()
 private var nextGroupedFolderSeq = 0L
 
 // One grouped folder's registry record: the latest adopter's
@@ -759,63 +946,84 @@ private data class GroupedFolderOrigin(
     val creatorSeq: Long,
 )
 
-// Caller holds groupedFolderLock. createdHere stamps the origin
-// onto the record at claim time: a folder this claim created has
-// this prep as its creator, while an adopted folder keeps the
-// origin an earlier claim recorded (appCreated, with its
-// creator) or reads never-created-by-the-app when no claim ever
-// recorded one (the folder pre-existed). Returns the new
-// sequence and the folder's app-created origin.
+// Caller holds groupedFolderLock and passes the prep's intent
+// sequence (minted when the intent was recorded, before the
+// resolution IO). createdHere stamps the origin onto the record
+// at claim time: a folder this claim created has this prep as
+// its creator, while an adopted folder keeps the origin an
+// earlier claim recorded (appCreated, with its creator) or reads
+// never-created-by-the-app when no claim ever recorded one (the
+// folder pre-existed). Returns the sequence and the folder's
+// app-created origin.
 private fun claimGroupedFolderLocked(
+    ctx: Context,
     uri: Uri,
     createdHere: Boolean,
+    seq: Long,
 ): Pair<Long, Boolean> {
-    val seq = ++nextGroupedFolderSeq
+    val key = groupedFolderKey(uri)
     val origin = if (createdHere) {
         GroupedFolderOrigin(seq, true, seq)
     } else {
-        groupedFolderAdoption[uri]?.copy(latestSeq = seq)
+        groupedFolderAdoption[key]?.copy(latestSeq = seq)
             ?: GroupedFolderOrigin(seq, false, 0L)
     }
-    groupedFolderAdoption[uri] = origin
+    groupedFolderAdoption[key] = origin
     return seq to origin.appCreated
 }
 
 private enum class GroupedFolderDelete { Deleted, Adopted, NotEmpty, Failed }
 
 // Deletes the grouped folder at dirUri on behalf of the prep
-// sequence seq, under groupedFolderLock: skipped (Adopted) when
-// a newer prep has since adopted the folder, skipped (NotEmpty,
-// listing failure included) when it now holds anything -- a live
-// job's outputs or the user's own files are never taken back --
-// and otherwise deleted, its adoption entry dropped with it so a
-// later prep's fresh folder never inherits a stale claim.
+// sequence seq: skipped (Adopted) when a newer prep has since
+// adopted the folder, skipped (NotEmpty, listing failure
+// included) when it now holds anything -- a live job's outputs
+// or the user's own files are never taken back -- and otherwise
+// deleted, its adoption entry dropped with it so a later prep's
+// fresh folder never inherits a stale claim. The lock is held
+// only for the adoption check and for the delete itself (after
+// a recheck): the emptiness listing runs outside it, so a hung
+// provider listing cannot wedge every prep and cleanup behind
+// the monitor, and the recheck closes the adoption race the
+// unlocked listing opened. A CancellationException from the
+// listing rethrows instead of reading as NotEmpty (the file's
+// other catches do the same): a cancelled caller must not have
+// its folder take-back silently dropped.
 private fun deleteGroupedFolderGuarded(
     ctx: Context,
     dirUri: Uri,
     seq: Long,
-): Pair<GroupedFolderDelete, Throwable?> = synchronized(groupedFolderLock) {
-    if (seq > 0 && groupedFolderAdoption[dirUri]?.latestSeq != seq) {
-        return@synchronized GroupedFolderDelete.Adopted to null
+): Pair<GroupedFolderDelete, Throwable?> {
+    val key = groupedFolderKey(dirUri)
+    val adopted = synchronized(groupedFolderLock) {
+        seq > 0 && groupedFolderAdoption[key]?.latestSeq != seq
     }
+    if (adopted) return GroupedFolderDelete.Adopted to null
     val dir = runCatching { DocumentFile.fromTreeUri(ctx, dirUri) }
         .getOrNull()
         ?: runCatching { DocumentFile.fromSingleUri(ctx, dirUri) }
             .getOrNull()
-        ?: return@synchronized GroupedFolderDelete.Failed to null
-    val empty = runCatching {
+        ?: return GroupedFolderDelete.Failed to null
+    val empty = try {
         val children = listChildren(ctx, dir)
         if (children != null) children.isEmpty() else dir.listFiles().isEmpty()
-    }.getOrNull()
-    if (empty != true) {
-        return@synchronized GroupedFolderDelete.NotEmpty to null
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        null
     }
-    val result = runCatching { dir.delete() }
-    if (result.getOrNull() == true) {
-        groupedFolderAdoption.remove(dirUri)
-        GroupedFolderDelete.Deleted to null
-    } else {
-        GroupedFolderDelete.Failed to result.exceptionOrNull()
+    if (empty != true) return GroupedFolderDelete.NotEmpty to null
+    return synchronized(groupedFolderLock) {
+        if (seq > 0 && groupedFolderAdoption[key]?.latestSeq != seq) {
+            GroupedFolderDelete.Adopted to null
+        } else {
+            val result = runCatching { dir.delete() }
+            if (result.getOrNull() == true) {
+                groupedFolderAdoption.remove(key)
+                GroupedFolderDelete.Deleted to null
+            } else {
+                GroupedFolderDelete.Failed to result.exceptionOrNull()
+            }
+        }
     }
 }
 
@@ -857,21 +1065,22 @@ private fun deleteCreatedGroupedFolder(
 
 // Deletes the pre-created outputs of items that will not be
 // dispatched (prep superseded by a newer input, or the foreground
-// service refusing to start), and -- unless deleteGroupedFolders
-// is false -- the grouped folder prep created for them
-// (BatchItem.createdDirUri) when it is still empty here -- an
-// abandoned prep reserved names in it but no job ever wrote into
-// it, so leaving it strands an empty folder in the user's output
-// folder. The folder delete is adoption-guarded
-// (deleteGroupedFolderGuarded below): it runs only while these
-// items' prep is still the folder's latest adopter, so a
-// take-back unordered against the next prep -- which finds and
-// reuses that still-empty folder and reserves names live items
-// point into -- leaves the folder standing for the live prep
-// instead of deleting it under them. Callers that run unordered
-// may still pass deleteGroupedFolders=false to skip the folder
-// take-back entirely (the async supersede cleanup does); the
-// prep-catch callers keep the default and rely on the guard. A deferred batch item
+// service refusing to start), and the grouped folder prep
+// created for them (BatchItem.createdDirUri) when it is still
+// empty here -- an abandoned prep reserved names in it but no
+// job ever wrote into it, so leaving it strands an empty folder
+// in the user's output folder. The folder delete is
+// adoption-guarded (deleteGroupedFolderGuarded below): it runs
+// only while these items' prep is still the folder's latest
+// adopter, so a take-back unordered against the next prep --
+// which finds and reuses that still-empty folder and reserves
+// names live items point into -- leaves the folder standing for
+// the live prep instead of deleting it under them. That guard
+// is what makes this safe for every caller, the async supersede
+// cleanup included: the next prep's adoption claim, taken under
+// the same lock, either lands first (this delete skips) or
+// after (its resolution finds no folder here and creates its
+// own). A deferred batch item
 // created nothing yet -- prep reserves names only, and the
 // service creates each output at its item's start -- so for
 // batch items this takes no file back; a single-file item's
@@ -881,7 +1090,6 @@ private fun deleteCreatedGroupedFolder(
 fun deleteBatchOutputs(
     ctx: Context,
     items: List<BatchItem>,
-    deleteGroupedFolders: Boolean = true,
 ) {
     items.forEach { item ->
         // A decided no-op item has no output to take back.
@@ -921,14 +1129,8 @@ fun deleteBatchOutputs(
     // the guarded one (deleteGroupedFolderGuarded): a folder a
     // newer prep has adopted since these items were reserved, or
     // that gained contents meanwhile, is left standing for its
-    // live owner instead of being unlinked under it. That guard
-    // is what makes the default (deleteGroupedFolders=true) safe
-    // for the unordered prep-catch callers: the next prep's
-    // adoption claim, taken under the same lock, either lands
-    // first (this delete skips) or after (its resolution finds
-    // no folder here and creates its own). Skipped entirely when
-    // deleteGroupedFolders is false (see the function comment).
-    if (!deleteGroupedFolders) return
+    // live owner instead of being unlinked under it (see the
+    // function comment).
     items.mapNotNull { item ->
         item.createdDirUri?.let { it to item.groupedFolderSeq }
     }.distinct().forEach { (dirUri, seq) ->

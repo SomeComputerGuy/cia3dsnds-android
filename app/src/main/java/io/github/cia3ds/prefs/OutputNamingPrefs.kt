@@ -75,7 +75,10 @@ private fun applyTemplate(template: String, name: String, token: String, extensi
     // extension. The trailing-extension strip runs AFTER the
     // filter: a name ending ".cia" plus a stripped control would
     // otherwise keep its extension through the strip and
-    // double-extend to ".cia.cia".
+    // double-extend to ".cia.cia". It runs again after the stem
+    // truncation below: a cut landing right after an embedded
+    // ".cia" (247 a's + ".cia" + 50 b's at the 251-byte stem cap)
+    // would otherwise double-extend the same way.
     val extBytes = ".$extension".toByteArray(Charsets.UTF_8).size
     var result = body.toString()
         .filter { c ->
@@ -99,6 +102,27 @@ private fun applyTemplate(template: String, name: String, token: String, extensi
                 stem
             }
             usable.takeUtf8Bytes((255 - extBytes).coerceAtLeast(0))
+        }
+        // The post-truncation strip (see the comment above): the
+        // cut can expose a trailing token/extension the pre-cut
+        // strip could not see, and the appended extension would
+        // double it. Loop, for a cut landing after a doubled
+        // embedded token.
+        .let { stem ->
+            var out = stem
+            while (out.endsWith(trailingToken, ignoreCase = true) ||
+                out.endsWith(trailingExtension, ignoreCase = true)
+            ) {
+                out = if (out.endsWith(trailingToken, ignoreCase = true)) {
+                    out.dropLast(trailingToken.length)
+                } else {
+                    out.dropLast(trailingExtension.length)
+                }
+            }
+            out
+        }
+        .let { stem ->
+            if (stem.isBlank() || stem == "." || stem == "..") "decrypted" else stem
         }
     return "$cleaned.$extension"
 }
