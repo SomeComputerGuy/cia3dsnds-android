@@ -166,8 +166,10 @@ internal fun Char.isUnsafeFileNameChar(): Boolean =
 // controls, so a picked "Game: USA.zip" groups under "Game USA"
 // instead of failing folder creation for the whole batch on a
 // FAT destination; removing one can expose a trailing space
-// again, so the trim runs after the filter too), and the result
-// is capped
+// again, so the trim runs after the filter too), trailing dots
+// and whitespace trimmed in one pass (an interleaved ending such
+// as "game. . ." would stop a trim of one class at the other and
+// leave a trailing dot), and the result is capped
 // at 255 UTF-8 bytes, whole characters only, as the entry-name
 // sanitiser below caps its leaves.
 fun archiveGroupedBaseName(archiveName: String): String {
@@ -180,14 +182,14 @@ fun archiveGroupedBaseName(archiveName: String): String {
     val cleaned = base
         .filter { !it.isUnsafeFileNameChar() }
         .trim()
-        .trimEnd('.')
-        .trim()
+        .trimEnd { it == '.' || it.isWhitespace() }
     if (cleaned.isBlank() || cleaned == "." || cleaned == "..") return "archive"
     // The dot check runs again after the truncation and its trims:
     // they can expose it (a stem padded past 255 bytes with spaces
     // ending in ".."), and a "." / ".." folder name would reach
     // createDirectory as-is.
-    return cleaned.takeUtf8Bytes(255).trim().trimEnd('.').trim()
+    return cleaned.takeUtf8Bytes(255).trim()
+        .trimEnd { it == '.' || it.isWhitespace() }
         .takeUnless { it.isBlank() || it == "." || it == ".." } ?: "archive"
 }
 
@@ -291,9 +293,13 @@ private fun String.takeLastUtf8Bytes(maxBytes: Int): String {
 // set the grouped-folder name strips, so an entry name here
 // never carries characters a later output name built from it
 // would fail on), "." / ".." / empty results fall back to
-// fallbackBase (the archive's own base name), and the result is
-// capped at 255 UTF-8 bytes including the extension -- the stem
-// keeps its first bytes beside the extension (the excess comes off
+// fallbackBase (the archive's own base name), trailing dots and
+// whitespace are trimmed in one pass (a leaf like "game.nds." or
+// "game.nds " would otherwise drop as unsupported downstream and
+// can fail or be mangled at a provider createFile; a leaf of only
+// dots/spaces trims to blank and falls back the same way), and
+// the result is capped at 255 UTF-8 bytes including the
+// extension -- the stem keeps its first bytes beside the extension (the excess comes off
 // the stem's end), never splitting a multi-byte character or the
 // extension the name checks read; an extension that alone fills the
 // 255 bytes takes the whole name's first 255 bytes instead. The
@@ -308,15 +314,29 @@ fun sanitizeArchiveEntryName(rawName: String, fallbackBase: String): String {
         .takeLastUtf8Bytes(4096)
     val name = (if (leaf.isBlank() || leaf == "." || leaf == "..") fallbackBase else leaf)
         .filter { !it.isUnsafeFileNameChar() }
+        .trimEnd { it == '.' || it.isWhitespace() }
+    if (name.isBlank() || name == "." || name == "..") {
+        // Only dots/spaces were left ("...", " . ."): fall back,
+        // trimmed the same way, or "archive" when the fallback
+        // is nothing usable either.
+        return fallbackBase.filter { !it.isUnsafeFileNameChar() }
+            .trimEnd { it == '.' || it.isWhitespace() }
+            .takeUnless { it.isBlank() || it == "." || it == ".." } ?: "archive"
+    }
     if (name.utf8ByteLength() <= 255) return name
     val dot = name.lastIndexOf('.')
     val stem = if (dot > 0) name.substring(0, dot) else name
     val ext = if (dot > 0) name.substring(dot) else ""
     val extBytes = ext.utf8ByteLength()
+    // Both capped returns trim trailing dots/spaces again: a cut
+    // can land inside an interior dot/space run, where the trim
+    // above (the name's own end) never reached.
     if (extBytes >= 255) {
         // No room for any stem beside an absurd extension: cap the
         // whole name at 255 bytes, whole characters only.
-        return name.takeUtf8Bytes(255).ifBlank { "archive" }
+        return name.takeUtf8Bytes(255)
+            .trimEnd { it == '.' || it.isWhitespace() }
+            .ifBlank { "archive" }
     }
     // The stem truncation can land right after an embedded copy
     // of the extension (247 a's + ".cia" + 50 b's + ".cia" caps
@@ -327,7 +347,8 @@ fun sanitizeArchiveEntryName(rawName: String, fallbackBase: String): String {
     while (ext.isNotEmpty() && cappedStem.endsWith(ext, ignoreCase = true)) {
         cappedStem = cappedStem.dropLast(ext.length)
     }
-    return (cappedStem + ext).ifBlank { "archive" }
+    return (cappedStem + ext).trimEnd { it == '.' || it.isWhitespace() }
+        .ifBlank { "archive" }
 }
 
 // How one picked file is treated: an archive name becomes the
