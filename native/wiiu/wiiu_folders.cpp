@@ -608,7 +608,7 @@ bool pathComponentsOk(const std::string &path, bool isDir) {
 }
 
 int validatePlain(const WiiuPlainTitle &title) {
-    bool hasMeta = false, hasCodeOrContent = false;
+    bool hasMeta = false, hasCodeOrContent = false, hasPayload = false;
     auto noteRoot = [&](const std::string &path) {
         size_t slash = path.find('/');
         std::string first = lowerOf(path.substr(0, slash));
@@ -624,8 +624,14 @@ int validatePlain(const WiiuPlainTitle &title) {
         if (!pathComponentsOk(f.path, false)) return kWiiuCorrupt;
         if (!seen.insert(f.path).second) return kWiiuCorrupt;
         noteRoot(f.path);
+        std::string lowered = lowerOf(f.path);
+        if (lowered != "code/app.xml" && lowered != "meta/meta.xml" &&
+            lowered != "meta/icontex.tga") {
+            hasPayload = true;
+        }
     }
     if (!hasMeta || !hasCodeOrContent) return kWiiuNotWiiu;
+    if (!hasPayload) return kWiiuCorrupt;
     return 0;
 }
 
