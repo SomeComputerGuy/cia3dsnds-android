@@ -138,6 +138,77 @@ class BatchPrepTest {
         assertEquals(null, findGroupedFolderChild(children, "Other"))
     }
 
+    // --- adoption origin revalidation: a folder recreated at
+    // the same path must not inherit a stale app-created origin
+    // (a later take-back would delete the user's own folder) ---
+
+    @Test
+    fun adoptedFolderKeepsOriginWhenUntouchedAndEmpty() {
+        assertTrue(
+            adoptedFolderKeepsAppCreated(
+                existingAppCreated = true,
+                existingCreatedModifiedMs = 1_000L,
+                folderModifiedMs = 1_000L,
+                folderNonEmpty = false,
+            ),
+        )
+    }
+
+    @Test
+    fun adoptedFolderDropsOriginWhenRecreatedOrChanged() {
+        // Empty but recreated (or emptied) since creation: the
+        // modification time moved.
+        assertFalse(
+            adoptedFolderKeepsAppCreated(
+                existingAppCreated = true,
+                existingCreatedModifiedMs = 1_000L,
+                folderModifiedMs = 2_000L,
+                folderNonEmpty = false,
+            ),
+        )
+        // Holding contents: not the empty folder the creator left.
+        assertFalse(
+            adoptedFolderKeepsAppCreated(
+                existingAppCreated = true,
+                existingCreatedModifiedMs = 1_000L,
+                folderModifiedMs = 1_000L,
+                folderNonEmpty = true,
+            ),
+        )
+    }
+
+    @Test
+    fun adoptedFolderDropsOriginWithoutProof() {
+        // No recorded creation time (the provider reported none):
+        // an untouched-looking folder still cannot prove itself.
+        assertFalse(
+            adoptedFolderKeepsAppCreated(
+                existingAppCreated = true,
+                existingCreatedModifiedMs = 0L,
+                folderModifiedMs = 0L,
+                folderNonEmpty = false,
+            ),
+        )
+        // Contents unknown (no listing answered).
+        assertFalse(
+            adoptedFolderKeepsAppCreated(
+                existingAppCreated = true,
+                existingCreatedModifiedMs = 1_000L,
+                folderModifiedMs = 1_000L,
+                folderNonEmpty = null,
+            ),
+        )
+        // Never app-created to begin with.
+        assertFalse(
+            adoptedFolderKeepsAppCreated(
+                existingAppCreated = false,
+                existingCreatedModifiedMs = 1_000L,
+                folderModifiedMs = 1_000L,
+                folderNonEmpty = false,
+            ),
+        )
+    }
+
     // --- cleanup decisions: which outputs are taken back, and
     // which items a cancel still owns ---
 
