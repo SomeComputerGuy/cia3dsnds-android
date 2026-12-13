@@ -459,37 +459,32 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         NativeSniffCancelCallback { callerJob.isCancelled }
                     val r = nativeListBundle(opened.fd, listCancel)
                     when {
-                        r == null -> {
-                            // Native result construction failed
-                            // outright; report the IO error it
-                            // is rather than "cannot open".
-                            BundleList(emptyList(), 34)
-                        }
+                        r == null -> BundleList(emptyList(), 34)
                         r.error == 13 && callerJob.isCancelled ->
                             throw CancellationException()
                         r.error != 0 -> BundleList(emptyList(), r.error)
                         else -> {
-                            val names = r.names ?: emptyArray()
-                            val sizes = r.sizes ?: LongArray(0)
-                            val offsets = r.offsets ?: LongArray(0)
-                            val titleIds = r.titleIds ?: emptyArray()
-                            val kinds = r.kinds ?: emptyArray()
-                            val versions = r.versions ?: emptyArray()
-                            val containers = r.containers ?: emptyArray()
-                            val decrypted = r.decrypted ?: BooleanArray(0)
-                            val isTwls = r.isTwls ?: BooleanArray(0)
+                            val names = r.names!!
+                            val sizes = r.sizes!!
+                            val offsets = r.offsets!!
+                            val titleIds = r.titleIds!!
+                            val kinds = r.kinds!!
+                            val versions = r.versions!!
+                            val containers = r.containers!!
+                            val decrypted = r.decrypted!!
+                            val isTwls = r.isTwls!!
                             BundleList(
                                 names.indices.map { i ->
                                     BundleEntry(
                                         name = names[i],
-                                        size = sizes.getOrElse(i) { 0L },
-                                        offset = offsets.getOrElse(i) { 0L },
-                                        titleId = titleIds.getOrElse(i) { "" },
-                                        kind = TitleKind.fromNative(kinds.getOrElse(i) { "" }),
-                                        version = versions.getOrElse(i) { "" },
-                                        alreadyDecrypted = decrypted.getOrElse(i) { false },
-                                        isTwl = isTwls.getOrElse(i) { false },
-                                        container = containers.getOrElse(i) { "" },
+                                        size = sizes[i],
+                                        offset = offsets[i],
+                                        titleId = titleIds[i],
+                                        kind = TitleKind.fromNative(kinds[i]),
+                                        version = versions[i],
+                                        alreadyDecrypted = decrypted[i],
+                                        isTwl = isTwls[i],
+                                        container = containers[i],
                                     )
                                 },
                                 0,
@@ -506,19 +501,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         return listed
     }
 
-    // Bounded first-block bundle test for the incoming-VIEW probe:
-    // reads only the leading 512 bytes (pipe-backed inputs
-    // included, nothing staged) and asks nativeIsBundlePrefix
-    // whether they parse as a tar header that is not the end
-    // record. Whether the whole archive then lists cleanly is
-    // the Pack pick's one full list to settle. True and false are
-    // settled verdicts; null settles nothing (the input could not
-    // be opened or read, the failure logged): a transient provider
-    // error must not read as a settled not-a-bundle, or a renamed
-    // bundle under a ROM name refuses as that ROM and a VIEW bundle
-    // forwards to Decrypt as a non-bundle -- callers fall through
-    // to their preview/archive routing on null instead.
-    // CancellationException propagates.
     suspend fun isBundlePrefix(input: Uri): Boolean? =
         withContext(Dispatchers.IO) {
             try {
@@ -529,37 +511,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     Log.e("Cia3ds", "bundle prefix probe: cannot open input")
                     return@withContext null
                 }
-                // Close the tracked stream on cancellation: the
-                // read loop below has no poll of its own, so a
-                // stalled SAF pipe would wedge it past Stop. The
-                // open above is cancellable the same way
-                // (openInputStreamCancellable): a cancel while the
-                // provider's open itself is blocked lands there. The
-                // close hangs off a bare child job of this
-                // coroutine's job, never the job itself: a
-                // completion handler on the job itself fires only
-                // once that job completes -- after the blocked
-                // read it is meant to break -- while the child is
-                // cancelled (and completes) the moment its parent
-                // is, which is what breaks the read. The
-                // IOException the close breaks the read with is
-                // re-checked in the catch below, so a cancel
-                // still surfaces as CancellationException.
-                val cancelJob = currentCoroutineContext()[Job]?.let { Job(it) }
-                val cancelClose = cancelJob?.invokeOnCompletion {
-                    runCatching { ins.close() }
-                }
-                try {
-                    ins.use { ins ->
-                        while (read < prefix.size) {
-                            val n = ins.read(prefix, read, prefix.size - read)
-                            if (n <= 0) break
-                            read += n
-                        }
+                ins.use { ins ->
+                    while (read < prefix.size) {
+                        val n = ins.read(prefix, read, prefix.size - read)
+                        if (n <= 0) break
+                        read += n
                     }
-                } finally {
-                    cancelClose?.dispose()
-                    cancelJob?.cancel()
                 }
                 read == prefix.size && nativeIsBundlePrefix(prefix)
             } catch (t: CancellationException) {
@@ -571,9 +528,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
             }
         }
 
-    // The one rc table for both bundle jobs: user strings live
-    // here, not in the native layer, exactly as the decrypt rc
-    // mapping above.
     private fun bundleResult(rc: Int): DecryptResult = when (rc) {
         0 -> DecryptResult.Success
         13 -> DecryptResult.Cancelled
@@ -586,16 +540,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         else -> DecryptResult.Failure("Engine error code $rc")
     }
 
-    // The bundle session writer (bundle.h's session steps): one
-    // output fd the service opens once ("rwt") and holds borrowed
-    // across the whole pack job, one native call per step, so
-    // each part is produced and appended (or decrypted straight
-    // into the bundle at its data offset) and its temp deleted
-    // before the next part starts -- the decrypted parts never
-    // stand side by side in cache. The runner core opens no
-    // output here (borrowedOutput) and closes no input it did not
-    // open the append's part fd, which it opens and closes per
-    // step exactly as the old multi-input pack opened every part.
     private suspend fun bundleStep(
         outputPfd: ParcelFileDescriptor,
         progressEmit: (Int, String) -> Unit,
@@ -611,21 +555,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         borrowedOutput = outputPfd,
         nativeCall = nativeCall,
     ) { rc -> bundleResult(rc) }
-
-    private fun openPackPart(part: PackPart): ParcelFileDescriptor? =
-        when (val src = part.source) {
-            is PackPartSource.UriSource ->
-                runCatching {
-                    appCtx.contentResolver.openFileDescriptor(src.uri, "r")
-                }.getOrNull()
-            is PackPartSource.FileSource ->
-                runCatching {
-                    ParcelFileDescriptor.open(
-                        src.file,
-                        ParcelFileDescriptor.MODE_READ_ONLY,
-                    )
-                }.getOrNull()
-        }
 
     fun bundleBeginAsFlow(
         outputPfd: ParcelFileDescriptor,
@@ -645,7 +574,20 @@ class Cia3ds private constructor(private val appCtx: Context) {
             outputPfd,
             progressEmit,
             logEmit,
-            openInputs = { openPackPart(part)?.let { listOf(it) } },
+            openInputs = {
+                val pfd = when (val src = part.source) {
+                    is PackPartSource.UriSource -> runCatching {
+                        appCtx.contentResolver.openFileDescriptor(src.uri, "r")
+                    }.getOrNull()
+                    is PackPartSource.FileSource -> runCatching {
+                        ParcelFileDescriptor.open(
+                            src.file,
+                            ParcelFileDescriptor.MODE_READ_ONLY,
+                        )
+                    }.getOrNull()
+                }
+                pfd?.let { listOf(it) }
+            },
         ) { inFds, outFd, pcb, lcb ->
             nativeBundleAppend(
                 outFd, inFds[0], part.entryName, part.size, pcb, lcb,
@@ -690,131 +632,47 @@ class Cia3ds private constructor(private val appCtx: Context) {
         }
     }
 
-    // Unpacks one entry from a bundle fd the caller owns and keeps
-    // open across the whole unpack job: the borrowed fd is never
-    // closed by the shared runner core (it closes only fds it
-    // opened itself), so a 100-entry unpack opens the bundle once,
-    // not once per entry through the provider. The caller must
-    // keep the fd open until this flow's collection has ended --
-    // by then the native call has returned, so closing is safe.
-    // Native unpack reads with pread (copy_file.h), leaving the
-    // shared offset alone between entries.
     fun unpackEntryAsFlow(
         bundle: ParcelFileDescriptor,
         offset: Long,
         size: Long,
         output: Uri,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
-        runNative(
-            input = bundle,
+        runNativeJob(
             output = output,
             errorLabel = "Native unpack threw",
             progressEmit = progressEmit,
             logEmit = logEmit,
-            nativeCall = { inFd, outFd, pcb, lcb ->
-                nativeUnpackEntry(inFd, outFd, offset, size, pcb, lcb)
+            openInputs = { listOf(bundle) },
+            closeInputs = false,
+            nativeCall = { inFds, outFd, pcb, lcb ->
+                nativeUnpackEntry(inFds[0], outFd, offset, size, pcb, lcb)
             },
             mapResult = { rc -> bundleResult(rc) },
         )
     }
 
-    // Runs one blocking native job on an IO thread. Cancelling the
-    // caller must still reach native, which polls the cancel flag
-    // nativeCancel sets between steps and then returns 13: a bare
-    // child job has no body to wait for, so it completes the moment
-    // the caller is cancelled and its completion handler fires while
-    // native is still running (registered before the NonCancellable
-    // shield below takes over, which the caller job's cancellation
-    // would otherwise not reach). The shield keeps this thread inside
-    // nativeCall until it returns, so the runner closes the
-    // descriptors only after the native call is done with their fd
-    // numbers -- and a cancelled job still delivers its cancelled
-    // result (rc 13) instead of the shield completing into a
-    // cancelled job. The flag is cleared here, under nativeJobMutex
-    // immediately before nativeCall, with the isCancelled check
-    // after it (so a cancel landing before the clear is still
-    // caught and one landing after it sets the flag the job polls):
-    // the native jobs never clear it, so a stop pressed while a job
-    // waits behind a preview/sniff on the native mutex cannot be
-    // stolen by that job's own entry clear. The trailing
-    // isCancelled check covers a cancel after native returned
-    // without seeing the flag. nativeJobMutex is held across all
-    // of this -- and across the cancel-handler latch in the finally
-    // below: dispose() alone cannot prove the handler will never
-    // run (it is already selected on the canceller thread, merely
-    // preempted before nativeCancel()), so the finally cancels the
-    // child and awaits the handler's own completion latch under
-    // NonCancellable before the unlock; no late handler can then
-    // land inside the next job's native call and abort it. The
-    // handler's nativeCancel on a normally-finished job only sets
-    // the flag the next entry clears under this same mutex. This
-    // is the one runner core: the runNative overloads below differ
-    // only in how their input/output fds are opened (and, for a
-    // borrowed fd on either side, whether the core closes it).
     private suspend fun runNativeJob(
         output: Uri?,
         errorLabel: String,
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit,
-        // Opens the input fds, inside the NonCancellable IO block;
-        // null is the same cannot-open-input failure every
-        // caller has always reported. An opener that fails partway
-        // closes what it already opened itself.
         openInputs: () -> List<ParcelFileDescriptor>?,
-        // Borrowed inputs (the unpack job's one bundle fd, opened
-        // once by the caller for the whole job) are handed to
-        // native but never closed here; the caller closes them
-        // after collection ends.
         closeInputs: Boolean = true,
-        // A borrowed output (the pack job's one bundle fd, opened
-        // once by the caller and positioned between steps) is
-        // handed to native in place of the "rwt" open below and
-        // never closed here; output is null exactly then. The
-        // caller closes it after the session's last collection
-        // has ended.
         borrowedOutput: ParcelFileDescriptor? = null,
         nativeCall: (IntArray, Int, NativeProgressCallback, NativeLogCallback) -> Int,
         mapResult: (Int) -> DecryptResult,
     ): DecryptResult {
-        // The log generation live at this call's start, stamped on
-        // the native log callback's file lines below: a callback
-        // from a job unwinding after a newer job claimed the log
-        // (its start bumped the generation) drops its lines
-        // instead of splicing them into the new job's saved log.
-        val logGeneration = LogStream.currentJobGeneration()
-        // Wait for any finishing native job before entering native.
-        // Waiting is cancellable (a cancel here never reaches
-        // native); the isCancelled checks below still cover a
-        // cancel landing after the lock is taken.
         nativeJobMutex.lock()
         try {
             val callerJob = currentCoroutineContext().job
             val cancelJob = Job(callerJob)
-            // Latch the handler: completing it only after
-            // nativeCancel() has run lets the finally below wait
-            // until no late handler can still set the flag.
-            val handlerDone = CompletableDeferred<Unit>()
             val cancelHandle = cancelJob.invokeOnCompletion {
-                try {
-                    runCatching { nativeCancel() }
-                } finally {
-                    handlerDone.complete(Unit)
-                }
+                runCatching { nativeCancel() }
             }
             try {
                 return withContext(NonCancellable + Dispatchers.IO) {
                     val cr = appCtx.contentResolver
-                    // Both opens inside one try/finally, as at the
-                    // ndsInfo and preview call sites:
-                    // openFileDescriptor throws (deleted/revoked
-                    // file, ejected volume) rather than returning
-                    // null, so an output open that throws must
-                    // still close the input fds -- and reads as
-                    // the cannot-open-output failure, not a raw
-                    // exception escaping the job. Opened fds close in reverse
-                    // order (output first, then inputs) in the
-                    // finally, after the shielded native call has
-                    // returned.
                     val owned = openInputs()
                         ?: return@withContext DecryptResult.Failure(appCtx.getString(R.string.error_open_input))
                     var outPfd: ParcelFileDescriptor? = borrowedOutput
@@ -830,15 +688,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         try {
                             val pcb = NativeProgressCallback { pct, msg -> progressEmit(pct, msg) }
                             val lcb = NativeLogCallback { line ->
-                                LogStream.append(line, logGeneration)
+                                LogStream.append(line)
                                 logEmit(line)
                             }
-                            // Drop any stale flag left by a finished
-                            // job before the isCancelled check, so a
-                            // stop for this job (before the clear:
-                            // caught by the check; after it: seen by
-                            // native's polls) is never cleared away.
-                            runCatching { nativeClearCancel() }
+                            nativeClearCancel()
                             val inFds = IntArray(owned.size) { owned[it].fd }
                             val rc = if (callerJob.isCancelled) {
                                 13
@@ -852,24 +705,13 @@ class Cia3ds private constructor(private val appCtx: Context) {
                             result = DecryptResult.Failure(t.message ?: appCtx.getString(R.string.error_unknown_native))
                         }
                     } finally {
-                        // Output first, then inputs in reverse --
-                        // and borrowed fds on either side (a
-                        // closeInputs=false input, the borrowed
-                        // output) never: their owner closes them.
-                        // The output close is checked, like the
-                        // bundle closes in DecryptionService: a
-                        // provider close that fails flushing
-                        // (delayed ENOSPC at SAF/FUSE close) must not
-                        // leave Success over a possibly incomplete
-                        // file, so the failure is kept for the
-                        // downgrade below.
                         if (borrowedOutput == null) {
                             outCloseFailure = outPfd?.let {
                                 runCatching { it.close() }.exceptionOrNull()
                             }
                         }
                         if (closeInputs) {
-                            owned.asReversed().forEach { runCatching { it.close() } }
+                            owned.forEach { runCatching { it.close() } }
                         }
                     }
                     val settled = result!!
@@ -885,15 +727,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     settled
                 }
             } finally {
-                // Cancel first, then await the handler latch, and
-                // only then dispose: dispose() before the handler
-                // runs would leave the latch uncompleted (and a
-                // selected-but-preempted handler still free to set
-                // the flag inside the next job). NonCancellable so
-                // this job's own cancellation cannot short-circuit
-                // the wait; the outer finally unlocks after it.
                 cancelJob.cancel()
-                withContext(NonCancellable) { handlerDone.await() }
                 cancelHandle.dispose()
             }
         } finally {
@@ -925,38 +759,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         mapResult = mapResult,
     )
 
-    // The borrowed-fd twin of the Uri overload above: the input fd
-    // is already open (the unpack job opens its bundle once) and
-    // stays the caller's to close; only the per-entry output fd is
-    // opened and closed by the runner core. See
-    // unpackEntryAsFlow for the ownership contract.
-    private suspend fun runNative(
-        input: ParcelFileDescriptor,
-        output: Uri,
-        errorLabel: String,
-        progressEmit: (Int, String) -> Unit,
-        logEmit: (String) -> Unit,
-        nativeCall: (Int, Int, NativeProgressCallback, NativeLogCallback) -> Int,
-        mapResult: (Int) -> DecryptResult,
-    ): DecryptResult = runNativeJob(
-        output = output,
-        errorLabel = errorLabel,
-        progressEmit = progressEmit,
-        logEmit = logEmit,
-        openInputs = { listOf(input) },
-        closeInputs = false,
-        nativeCall = { inFds, outFd, pcb, lcb ->
-            nativeCall(inFds[0], outFd, pcb, lcb)
-        },
-        mapResult = mapResult,
-    )
-
-    // The borrowed-output twin of the Uri overload above (the
-    // pack job's decrypts straight into the bundle): the output
-    // fd is already open and positioned by the caller and stays
-    // the caller's to close; only the per-call input fd is opened
-    // and closed by the runner core. See decryptToFdAsFlow for
-    // the ownership contract.
     private suspend fun runNative(
         input: Uri,
         outputPfd: ParcelFileDescriptor,
@@ -982,35 +784,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
         mapResult = mapResult,
     )
 
-    // The unlimited buffer matters: native emits log and META lines
-    // in bursts, so callbackFlow's default 64-slot channel could
-    // fill and the bare trySend below would silently drop lines --
-    // including a Metadata the finished result is read back from.
-    // Fused into the callback channel, UNLIMITED means trySend only
-    // fails once collection is already gone, where dropping is the
-    // right thing. (The service collector now appends each line to
-    // its BatchLog in O(1) with no publish, and the UI mirror pulls
-    // new lines by cursor on a conflated version flow, so a burst
-    // is one catch-up read rather than one full-state pass per line.)
     private fun engineFlow(
         call: suspend (progressEmit: (Int, String) -> Unit, logEmit: (String) -> Unit) -> DecryptResult,
     ): Flow<DecryptUpdate> = callbackFlow {
         var meta = DecryptMetadata()
-        // The native side posts progress per chunk (~256 KiB, so
-        // ~16k posts for a 4 GiB file onto 101 percents): only a
-        // percent or message change is forwarded, so the
-        // UNLIMITED channel below cannot flood with repeats the
-        // collector would only publish and discard.
-        var lastPercent = -1
-        var lastMessage = ""
         val result = call(
-            { pct, msg ->
-                if (pct != lastPercent || msg != lastMessage) {
-                    lastPercent = pct
-                    lastMessage = msg
-                    trySend(DecryptUpdate.Progress(pct, msg))
-                }
-            },
+            { pct, msg -> trySend(DecryptUpdate.Progress(pct, msg)) },
             { line ->
                 trySend(DecryptUpdate.Log(line))
                 if (line.trim().startsWith("META:")) {
@@ -1026,19 +805,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         close()
     }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 
-    // The tri-state result of Cia3ds.preview: a settled 3DS preview,
-    // a settled not-3DS verdict, or a sniff that failed to settle
-    // either way (seed-db setup, open or native failure). A failure
-    // is explicit, never folded into the settled not-a-3DS verdict
-    // (the ndsInfo shape): the single and multi-pick preview caches
-    // settle only the two settled arms, so a folded failure would
-    // read as fetched forever for that selection, and the Pack
-    // tab folds both Not3ds and Failed to its fall-through. Callers
-    // must re-sniff or surface Failed -- never treat it as Not3ds.
-    // Cancellation still propagates: the per-call sniff token below
-    // carries this call's job cancellation into the native sniff
-    // walk and icon run, and the isCancelled recheck after it throws
-    // instead of returning a preview for a caller already gone.
     suspend fun preview(input: Uri): PreviewSniffResult = withContext(Dispatchers.IO) {
         try {
             ensureSeedDb()
@@ -1051,11 +817,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     return@withContext PreviewSniffResult.Failed("cannot open input")
                 }
             pfd.use {
-                // The job collecting this preview: its cancellation
-                // is what the seed callback below polls between CDN
-                // attempts (see decrypt's callback for the same
-                // wiring) and what the sniff token polls during the
-                // native sniff walk and icon run.
                 val callerJob = currentCoroutineContext().job
                 val fetcher = SeedFetcher(appCtx)
                 val scb = NativeSeedFetcherCallback { tid ->
@@ -1071,11 +832,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         null
                     }
                 }
-                // The preview's own token polls the caller job,
-                // never g_cancel (the ndsInfo pattern): it bounds
-                // the sniff walk and skips the icon run without
-                // poisoning a job queued behind it, and a stale
-                // g_cancel cannot skip this preview either.
                 val sniffCancel = NativeSniffCancelCallback { callerJob.isCancelled }
                 val r = nativePreview(
                     it.fd, seedDbFile().absolutePath, tmpDir, scb, sniffCancel,
@@ -1084,8 +840,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     throw CancellationException()
                 }
                 r ?: return@use PreviewSniffResult.Not3ds
-                // A missing or failed icon never fails the preview
-                // itself: the metadata above is the verdict.
                 val icon = r.iconRgba?.takeIf { bytes -> bytes.size == 48 * 48 * 4 }?.let { bytes ->
                     runCatching {
                         Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888).apply {
