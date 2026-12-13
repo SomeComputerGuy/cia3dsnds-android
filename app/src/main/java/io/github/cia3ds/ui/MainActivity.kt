@@ -104,10 +104,7 @@ private const val KEY_RESTORED_PACK_GENERATION = "restoredPackGeneration"
 
 private const val TAG = "cia3ds-main"
 
-private class QueuedIncomingState(
-    initial: IncomingFile?,
-    private val onDeliveryDropped: (IncomingFile) -> Unit = {},
-) :
+private class QueuedIncomingState(initial: IncomingFile?) :
     MutableState<IncomingFile?> {
 
     private val pending = mutableStateOf(initial, referentialEqualityPolicy())
@@ -117,16 +114,12 @@ private class QueuedIncomingState(
     override var value: IncomingFile?
         get() = pending.value
         set(newValue) {
-            val old = pending.value
             pending.value = if (newValue == null) {
                 val next = queued
                 queued = null
                 next
             } else {
                 newValue
-            }
-            if (newValue != null && old != null && old.uri != newValue.uri) {
-                onDeliveryDropped(old)
             }
         }
 
@@ -192,26 +185,6 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-
-        private var persistedGrantsReconciled = false
-
-        private fun reconcilePersistedGrants(resolver: ContentResolver) {
-            if (persistedGrantsReconciled) return
-            val persisted = runCatching { resolver.persistedUriPermissions }
-                .getOrNull() ?: return
-            persistedGrantsReconciled = true
-            for (permission in persisted) {
-                if (permission.isReadPermission &&
-                    permission.uri !in heldPersistableGrants
-                ) {
-                    runCatching {
-                        resolver.releasePersistableUriPermission(
-                            permission.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                        )
-                    }
-                }
-            }
-        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -225,23 +198,13 @@ class MainActivity : ComponentActivity() {
         val hasRestored = restoredDeliveries.isNotEmpty()
         val incoming = QueuedIncomingState(
             if (hasRestored) null else initial?.let { stampedDelivery(it) },
-            onDeliveryDropped = { delivery ->
-                delivery.releaseGrant()
-            },
         )
         queuedIncomingState = incoming
         if (hasRestored) {
-            val inheritedShares = heldPersistableGrants.toMap()
-            val adoptedShares = mutableMapOf<Uri, Int>()
             heldRestoredDeliveries = restoredDeliveries.map { delivery ->
-                val adopted = delivery.grantHeld &&
-                    (adoptedShares[delivery.uri] ?: 0) <
-                    (inheritedShares[delivery.uri] ?: 0)
-                if (adopted) {
-                    adoptedShares[delivery.uri] =
-                        (adoptedShares[delivery.uri] ?: 0) + 1
-                }
-                val taken = adopted || takePersistableIfOffered(delivery.uri)
+                val taken = (delivery.grantHeld &&
+                    (heldPersistableGrants[delivery.uri] ?: 0) > 0) ||
+                    takePersistableIfOffered(delivery.uri)
                 IncomingFile(
                     delivery.uri,
                     delivery.isBundle,
@@ -257,7 +220,6 @@ class MainActivity : ComponentActivity() {
                 ?.takeIf { it >= 0 }
             revalidateRestoredDeliveries(heldRestoredDeliveries)
         }
-        reconcilePersistedGrants(contentResolver)
         setContent {
             Cia3dsApp(incoming)
         }
