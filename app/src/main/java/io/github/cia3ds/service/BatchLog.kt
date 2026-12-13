@@ -215,13 +215,23 @@ class BatchLog(
     }
 
     // The result of one cursor read: the lines to mirror, the
-    // cursor to pass back next time, and whether lines is the
-    // whole log (the caller's cursor was out of range, so its
-    // mirror must be replaced rather than appended to).
+    // cursor to pass back next time, whether lines is the whole
+    // log (the caller's cursor was out of range, so its mirror
+    // must be replaced rather than appended to), and the number
+    // of section bodies evicted so far. The eviction count is
+    // what lets a mirror that already holds an evicted body's
+    // lines tell that its slice no longer matches the store:
+    // the slice appends cleanly (the cursor still maps), but the
+    // mirrored lines the placeholder replaced are gone from the
+    // store, so the mirror must replace itself whole (one
+    // readFrom(0)) instead of appending -- otherwise it keeps
+    // every evicted line and defeats the eviction bound it
+    // mirrors.
     data class CursorRead(
         val lines: List<String>,
         val cursor: Int,
         val resynced: Boolean,
+        val evictedBodies: Int = 0,
     )
 
     // The bodyFrom twin, for one item's body: lines, the new body
@@ -263,6 +273,10 @@ class BatchLog(
     // Stored body lines right now (the eviction budget): the
     // placeholder an evicted body keeps counts as its one line.
     private var storedBodyLines = 0
+    // Section bodies evicted so far (see CursorRead): a mirror
+    // compares it across reads to spot an eviction behind its
+    // cursor.
+    private var evictedBodies = 0
     // Monotonic victim cursor into sections: every section below
     // it is evicted already or can never become a victim (a
     // closed body of at most one stored line, whose eviction
@@ -313,6 +327,7 @@ class BatchLog(
             }
             victim ?: break
             storedBodyLines -= victim.evictBody()
+            evictedBodies++
         }
     }
 
@@ -331,7 +346,18 @@ class BatchLog(
     // since replaced -- the reader's partial body cannot append
     // the post-eviction lines without hiding the gap) snapshots
     // the whole log with resynced set instead of a slice.
-    private fun snapshotFrom(cursor: Int): Triple<List<SegmentSnapshot>, Int, Boolean> {
+    // One cursor snapshot fixed under the lock: the segment
+    // ranges to copy off-lock, the cursor to continue from,
+    // the resync flag and the eviction count at that moment
+    // (see CursorRead).
+    private class CursorSnapshot(
+        val segments: List<SegmentSnapshot>,
+        val cursor: Int,
+        val resynced: Boolean,
+        val evictedBodies: Int,
+    )
+
+    private fun snapshotFrom(cursor: Int): CursorSnapshot {
         val total = everLines
         // Sections stand in cursor order (each titleAbsStart is
         // assigned after every earlier section's lines), so the
@@ -381,11 +407,12 @@ class BatchLog(
         // section (or the head, when there are no sections).
         val tailAbsStart = total - tailLines.size
         take(tailLines, tailAbsStart)
-        return Triple(segments, total, resynced)
+        return CursorSnapshot(segments, total, resynced, evictedBodies)
     }
 
     fun readFrom(cursor: Int): CursorRead {
-        val (segments, total, resynced) = synchronized(this) { snapshotFrom(cursor) }
+        val snapshot = synchronized(this) { snapshotFrom(cursor) }
+        val segments = snapshot.segments
         // Off-lock copy (see the class comment): every range was
         // sized under the lock, and the lists behind it only
         // grow past those ranges or swap wholesale on eviction.
@@ -395,7 +422,7 @@ class BatchLog(
                 out += segment.lines[i]
             }
         }
-        return CursorRead(out, total, resynced)
+        return CursorRead(out, snapshot.cursor, snapshot.resynced, snapshot.evictedBodies)
     }
 
     // The same protocol for one item's body, at a body offset

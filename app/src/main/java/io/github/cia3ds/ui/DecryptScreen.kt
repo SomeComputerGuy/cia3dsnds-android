@@ -541,6 +541,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     val batchLogLines = mutableStateListOf<String>()
     var mirroredBatchLog: BatchLog? = null
     var batchLogSeen = 0
+    // The store's eviction count at the last catch-up (see
+    // BatchLog.CursorRead.evictedBodies): a change means the
+    // store replaced lines this mirror still holds, so the
+    // next catch-up replaces the mirror instead of appending.
+    var batchLogEvicted = 0
     // The log panel's scroll state, held here rather than in the
     // panel's composition so the reading position survives
     // navigation away and layout switches (see LogPanel).
@@ -604,6 +609,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         batchLogLines.clear()
         mirroredBatchLog = null
         batchLogSeen = 0
+        batchLogEvicted = 0
         finishedBatchResults = null
         batchCancelled = false
         cancelReason = null
@@ -636,6 +642,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             mirroredBatchLog = log
             batchLogLines.clear()
             batchLogSeen = 0
+            batchLogEvicted = 0
             finishedBatchResults = null
             batchCancelled = false
         }
@@ -648,9 +655,30 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // shifts and resync -- the whole log, replacing the
         // mirror -- happens only for an out-of-range cursor.
         val read = log.readFrom(batchLogSeen)
-        if (read.resynced) batchLogLines.clear()
-        if (read.lines.isNotEmpty()) batchLogLines.addAll(read.lines)
-        batchLogSeen = read.cursor
+        if (!read.resynced && batchLogSeen != 0 &&
+            read.evictedBodies != batchLogEvicted
+        ) {
+            // The store evicted a closed body this mirror already
+            // holds: the slice still maps and appends cleanly,
+            // but the placeholder replaced mirrored lines, so
+            // appending would keep every evicted line in the
+            // mirror past the store's bound. Replace the mirror
+            // with the store's whole visible log instead (a
+            // cursor-0 read), its cursor and eviction count
+            // becoming the new catch-up point. A cursor of 0
+            // needs no second read: its slice already is the
+            // whole visible log, placeholders included.
+            val whole = log.readFrom(0)
+            batchLogLines.clear()
+            batchLogLines.addAll(whole.lines)
+            batchLogSeen = whole.cursor
+            batchLogEvicted = whole.evictedBodies
+        } else {
+            if (read.resynced) batchLogLines.clear()
+            if (read.lines.isNotEmpty()) batchLogLines.addAll(read.lines)
+            batchLogSeen = read.cursor
+            batchLogEvicted = read.evictedBodies
+        }
         // A shrank mirror leaves no position to keep: follow its end.
         if (batchLogLines.size < sizeBefore) logFollowing.value = true
     }
@@ -1179,18 +1207,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // dispatch will never own (a superseded pending start, a
     // service refusal at dispatch) are taken back on IO, under
     // NonCancellable for the same reason, launched on
-    // cleanupScope for the same born-cancelled reason. The grouped folder is
-    // NOT taken back here: this launch is unordered against the
-    // next prep, which may have adopted that still-empty folder
-    // and reserved live names into it -- deleting it by uri would
-    // fail every live item. The generation-checked inline
-    // cleanup in prepareBatch keeps the folder take-back.
+    // cleanupScope for the same born-cancelled reason. The
+    // grouped folder prep created for them is taken back too:
+    // this launch may run unordered against the next prep, but
+    // the folder delete is adoption-guarded (see
+    // deleteBatchOutputs), so it lands only while these items'
+    // prep is still the folder's latest adopter -- a live prep
+    // that adopted the still-empty folder keeps it.
     private fun deleteOutputsAsync(items: List<BatchItem>) {
         cleanupScope.launch {
             withContext(NonCancellable + Dispatchers.IO) {
-                deleteBatchOutputs(
-                    appContext, items, deleteGroupedFolders = false,
-                )
+                deleteBatchOutputs(appContext, items)
             }
         }
     }
