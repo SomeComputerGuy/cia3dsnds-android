@@ -497,6 +497,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         if (release != null) DecryptionService.releaseTransferredGrant(release)
         dropPendingStart()
         dropPendingLowSpace()
+        baseSlot.part?.let { closePartSession(it) }
+        updateSlot.part?.let { closePartSession(it) }
+        dlcSlots.forEach { slot -> slot.part?.let { closePartSession(it) } }
+        dropWuaBundle()
         super.onCleared()
     }
 
@@ -523,7 +527,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         val stagedFile = wuaBundle?.stagedFile
         wuaBundle = null
         if (stagedFile != null) {
-            viewModelScope.launch {
+            cleanupScope.launch {
                 withContext(NonCancellable + Dispatchers.IO) {
                     runCatching { stagedFile.delete() }
                     LivePackPickTemps.unregister(stagedFile)
@@ -664,7 +668,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         }
                         (outcome as? PickOutcome.WuaBundle)
                             ?.bundle?.stagedFile?.let { staged ->
-                                viewModelScope.launch {
+                                cleanupScope.launch {
                                     withContext(
                                         NonCancellable + Dispatchers.IO,
                                     ) {
