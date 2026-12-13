@@ -25,13 +25,29 @@ fun saveOutputTemplate(ctx: Context, template: String) {
     ctx.outputPrefs().edit().putString(KEY_TEMPLATE, template).apply()
 }
 
-fun applyTemplate(template: String, name: String, format: OutputFormat): String =
-    applyTemplate(template, name, format.extension, format.extension)
+fun applyTemplate(
+    template: String,
+    name: String,
+    fallbackStem: String,
+    format: OutputFormat,
+): String =
+    applyTemplate(template, name, fallbackStem, format.extension, format.extension)
 
-fun applyTemplate(template: String, name: String, format: NdsOutputFormat): String =
-    applyTemplate(template, name, format.token(), format.extension)
+fun applyTemplate(
+    template: String,
+    name: String,
+    fallbackStem: String,
+    format: NdsOutputFormat,
+): String =
+    applyTemplate(template, name, fallbackStem, format.token(), format.extension)
 
-private fun applyTemplate(template: String, name: String, token: String, extension: String): String {
+private fun applyTemplate(
+    template: String,
+    name: String,
+    fallbackStem: String,
+    token: String,
+    extension: String,
+): String {
     val raw = template.takeIf { it.isNotBlank() } ?: DEFAULT_OUTPUT_TEMPLATE
     // Single pass over the template: substituted text is appended
     // verbatim and never re-scanned, so a file actually named
@@ -69,16 +85,17 @@ private fun applyTemplate(template: String, name: String, token: String, extensi
     // display name or a typed template carrying any of them would
     // otherwise fail every output creation, or land under a
     // provider-mangled name), a blank or "." / ".." stem falls
-    // back, and the stem is capped so stem + "." + extension fits
-    // the 255 UTF-8 bytes the entry sanitiser in util/FileNames
-    // caps at -- whole characters only, beside the appended
-    // extension. The trailing-extension strip runs AFTER the
-    // filter: a name ending ".cia" plus a stripped control would
-    // otherwise keep its extension through the strip and
-    // double-extend to ".cia.cia". It runs again after the stem
-    // truncation below: a cut landing right after an embedded
-    // ".cia" (247 a's + ".cia" + 50 b's at the 251-byte stem cap)
-    // would otherwise double-extend the same way.
+    // back to the caller's localized fallback stem, and the stem
+    // is capped so stem + "." + extension fits the 255 UTF-8 bytes
+    // the entry sanitiser in util/FileNames caps at -- whole
+    // characters only, beside the appended extension. The
+    // trailing-extension strip runs AFTER the filter: a name
+    // ending ".cia" plus a stripped control would otherwise keep
+    // its extension through the strip and double-extend to
+    // ".cia.cia". It runs again after the stem truncation below:
+    // a cut landing right after an embedded ".cia" (247 a's +
+    // ".cia" + 50 b's at the 251-byte stem cap) would otherwise
+    // double-extend the same way.
     val extBytes = ".$extension".toByteArray(Charsets.UTF_8).size
     var result = body.toString()
         .filter { c ->
@@ -97,7 +114,7 @@ private fun applyTemplate(template: String, name: String, token: String, extensi
     val cleaned = result
         .let { stem ->
             val usable = if (stem.isBlank() || stem == "." || stem == "..") {
-                "decrypted"
+                fallbackStem
             } else {
                 stem
             }
@@ -122,7 +139,7 @@ private fun applyTemplate(template: String, name: String, token: String, extensi
             out
         }
         .let { stem ->
-            if (stem.isBlank() || stem == "." || stem == "..") "decrypted" else stem
+            if (stem.isBlank() || stem == "." || stem == "..") fallbackStem else stem
         }
     return "$cleaned.$extension"
 }

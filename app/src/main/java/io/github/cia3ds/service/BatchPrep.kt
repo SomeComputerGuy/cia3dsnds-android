@@ -346,6 +346,7 @@ private fun groupedFolderKey(uri: Uri): String {
 // the authoritative output then.
 private fun reserveBatchOutputName(
     baseName: String,
+    fallbackStem: String,
     verdictIsNds: Boolean,
     format: OutputFormat,
     ndsFormat: NdsOutputFormat,
@@ -354,9 +355,9 @@ private fun reserveBatchOutputName(
     existingOutNames: Set<String>,
 ): String {
     val candidate = if (verdictIsNds) {
-        applyTemplate(template, baseName, ndsFormat)
+        applyTemplate(template, baseName, fallbackStem, ndsFormat)
     } else {
-        applyTemplate(template, baseName, format)
+        applyTemplate(template, baseName, fallbackStem, format)
     }
     return resolveBatchOutputName(candidate, usedOutNames, existingOutNames)
 }
@@ -740,11 +741,13 @@ suspend fun buildBatchItemsForArchive(
         // and reused for every entry, instead of a listing per item.
         val usedOutNames = mutableSetOf<String>()
         val existingOutNames = listedOutNames(ctx, targetDir)
+        val decryptedStem = ctx.getString(R.string.fallback_decrypted_stem)
         for (entry in entries) {
             currentCoroutineContext().ensureActive()
             val entryName = entry.name
             val entryFileName = entryName.substringAfterLast('/')
             val baseName = entryFileName.substringBeforeLast('.')
+                .takeIf { it.isNotBlank() } ?: decryptedStem
             // Prep names the output from the settled verdict only. A
             // settled entry is never extracted at prep (the service
             // extracts it once -- and sniffs its own temp only when
@@ -811,6 +814,7 @@ suspend fun buildBatchItemsForArchive(
             }
             val reservedName = reserveBatchOutputName(
                 baseName = baseName,
+                fallbackStem = decryptedStem,
                 verdictIsNds = verdict is NdsVerdict.Nds,
                 format = format,
                 ndsFormat = ndsFormat,
@@ -922,9 +926,11 @@ suspend fun buildBatchItemsForDirect(
     // this folder is an existing name here, so its name is
     // refused as an output (uniquified) instead of deleted.
     val existingOutNames = listedOutNames(ctx, outDir)
+    val decryptedStem = ctx.getString(R.string.fallback_decrypted_stem)
     for (entry in entries) {
         currentCoroutineContext().ensureActive()
         val baseName = entry.name.substringBeforeLast('.')
+            .takeIf { it.isNotBlank() } ?: decryptedStem
         var verdict = entry.verdict
         if (verdict == NdsVerdict.Unknown) {
             verdict = try {
@@ -997,6 +1003,7 @@ suspend fun buildBatchItemsForDirect(
         }
         val reservedName = reserveBatchOutputName(
             baseName = baseName,
+            fallbackStem = decryptedStem,
             verdictIsNds = verdict is NdsVerdict.Nds,
             format = format,
             ndsFormat = ndsFormat,
