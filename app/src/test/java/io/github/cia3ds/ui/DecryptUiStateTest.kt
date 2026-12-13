@@ -100,9 +100,8 @@ class DecryptUiStateTest {
     // returns the Decrypt tab to its initial state through the
     // same reset a replaced pick runs, keeping the visible log
     // exactly as it was, and stays disabled while a job is in
-    // flight -- under the bottom row's one enable rule
-    // (inputControlsEnabled), which an archive's Clear all
-    // button shares ---
+    // flight, under the bottom row's one enable rule
+    // (inputControlsEnabled) ---
 
     @Test
     fun clearAllFilesReturnsToInitialStateKeepingTheLog() {
@@ -231,40 +230,6 @@ class DecryptUiStateTest {
 
         multi.multiPickScanning = false
         assertTrue(multi.canClearFiles)
-    }
-
-    @Test
-    fun archiveClearAllClearsTheArchiveKeepingTheLog() {
-        // An archive has no trash icon: its pinned Clear all
-        // button shares the bottom row's one enable rule (so it
-        // is disabled while the archive scan runs) and clears
-        // through the same path, log kept.
-        val state = DecryptUiState(Application())
-        state.inputMode = InputMode.Archive
-        state.pickedArchiveUri = FakeUri()
-        state.pickedArchiveName = "games.zip"
-        state.logLines.addAll(listOf("header", "line one"))
-        state.mirroredLogSize = 1
-        assertTrue(state.canClearFiles)
-
-        state.archiveScanning = true
-        assertFalse(state.inputControlsEnabled)
-        assertFalse(state.canClearFiles)
-        state.clearAllFiles()
-        assertNotNull(state.pickedArchiveUri)
-        assertEquals(InputMode.Archive, state.inputMode)
-
-        state.archiveScanning = false
-        assertTrue(state.inputControlsEnabled)
-        assertTrue(state.canClearFiles)
-        state.clearAllFiles()
-
-        assertEquals(InputMode.None, state.inputMode)
-        assertNull(state.pickedArchiveUri)
-        assertNull(state.pickedArchiveName)
-        assertFalse(state.hasFilesAdded)
-        assertEquals(listOf("header", "line one"), state.logLines.toList())
-        assertEquals(1, state.mirroredLogSize)
     }
 
     @Test

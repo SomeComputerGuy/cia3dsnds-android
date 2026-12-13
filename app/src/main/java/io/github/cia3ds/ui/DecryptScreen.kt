@@ -724,8 +724,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         get() = singleFileUri != null || pickedArchiveUri != null ||
             multiPickEntries.isNotEmpty() || multiPickSkipped.isNotEmpty()
 
-    // The pinned bottom row's one enable rule (Add files, the
-    // trash icon beside it, an archive's Clear all -- see
+    // The pinned bottom row's one enable rule (Add files and
+    // the trash icon beside it -- see
     // controlsCard in DecryptScreen): no job or input lock in
     // flight (inputLocked above; the Bundle tab's pre-start lock
     // joins it in the composition, the only place it is known)
@@ -2854,13 +2854,12 @@ fun DecryptScreen(
         // whenever a picked file's tile is showing -- a single file
         // or a multi-pick selection, never an archive (remove the
         // archive to pick other files) and never while no input is
-        // loaded (the pick button shows then). An archive's pinned
-        // slot holds its Clear all button instead (below). The
-        // row's one enable rule is the state's inputControlsEnabled
-        // plus the Bundle tab's pre-start lock, which only this
+        // loaded (the pick button shows then). The row's one
+        // enable rule is the state's inputControlsEnabled plus
+        // the Bundle tab's pre-start lock, which only this
         // composition knows -- the same predicate enables Add
-        // files, the trash icon beside it and an archive's Clear
-        // all, so none of them can act while a job is in flight or
+        // files and the trash icon beside it, so neither can act
+        // while a job is in flight or
         // a scan/sniff for the showing input is still running.
         val showInputButton = when (inputMode) {
             InputMode.SingleFile -> singleFileUri != null
@@ -2868,8 +2867,6 @@ fun DecryptScreen(
             else -> false
         }
         val inputButtonEnabled = state.inputControlsEnabled && !packPreStartBusy
-        val showArchiveClearButton =
-            inputMode == InputMode.Archive && pickedArchiveUri != null
         val entryVerdicts = when (inputMode) {
             InputMode.Archive -> archiveEntries.map { it.verdict }
             InputMode.MultiPick -> multiPickEntries.map { it.verdict }
@@ -2974,8 +2971,7 @@ fun DecryptScreen(
         // convert, and the unsettled-verdict results. They render
         // pinned below the scrolling content in the controls card
         // (see controlsCard), just above its Add files button
-        // and clear-files icon (an archive's Clear all button
-        // instead) -- at the bottom of the card when there is no
+        // and clear-files icon -- at the bottom of the card when there is no
         // button -- never above the tile, so the tile and the
         // format rows keep the top of the block and the messages
         // stay visible however long the scrolling content is.
@@ -3556,22 +3552,6 @@ fun DecryptScreen(
                                 )
                             }
                         }
-                    } else if (showArchiveClearButton) {
-                        // An archive has no Add files row (one archive
-                        // at a time; its header card's X above removes
-                        // it): the same pinned slot holds the
-                        // full-width Clear all instead, asking through
-                        // the same dialog and keeping the log like the
-                        // trash icon, enabled exactly like it.
-                        OutlinedButton(
-                            enabled = inputButtonEnabled,
-                            onClick = { state.showClearFilesDialog = true },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 4.dp),
-                        ) {
-                            Text(stringResource(R.string.clear_all))
-                        }
                     }
                 }
             }
@@ -3625,7 +3605,7 @@ fun DecryptScreen(
                     }
                     val messagesHeight = with(density) { messagesHeightPx.toDp() }
                     val needed = contentHeight + messagesHeight + 16.dp +
-                        if (showInputButton || showArchiveClearButton) 56.dp else 0.dp
+                        if (showInputButton) 56.dp else 0.dp
                     Modifier
                         .fillMaxWidth()
                         .height(needed.coerceAtMost(windowHeight * 0.6f))
@@ -3720,8 +3700,8 @@ fun DecryptScreen(
     }
 
     // The clear-files confirmation (the trash icon beside Add
-    // files and an archive's Clear all button ask here, like a
-    // stop tap): confirming runs the state's clear (see
+    // files asks here, like a stop tap): confirming runs the
+    // state's clear (see
     // clearAllFiles), which keeps the log. The dialog belongs to
     // a clearable input only (files added, the bottom row's
     // controls enabled): a job or scan starting behind it --
