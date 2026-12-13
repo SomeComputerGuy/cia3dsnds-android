@@ -61,10 +61,6 @@ fun SettingsScreen() {
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
-                // A flow row, not a plain row: at a narrow window
-                // (or a large font scale) the three chips do not
-                // fit the card's inner width on one line, and a
-                // dropped chip would be clipped off unreachable.
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),

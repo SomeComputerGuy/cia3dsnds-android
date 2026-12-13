@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -28,17 +27,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 
-// The log box itself, with no heading row above it: its top edge lines
-// up with the controls card beside it. Save and Copy live in the top
-// bar's log menu (MainActivity LogMenu).
-//
-// listState and following are held by the caller (DecryptUiState),
-// not remembered here: this panel leaves composition on every trip
-// to Settings/About and on every side-by-side/stacked layout switch,
-// and a composition-local holder would reset the reading position
-// on each return. Held above the screen switch, the same list
-// state and following flag survive both, so a reader who scrolled
-// up stays scrolled up, and a follower lands on the new tail.
 @Composable
 fun LogPanel(
     lines: List<String>,
@@ -48,9 +36,6 @@ fun LogPanel(
 ) {
     var follow by following
 
-    // Only the reader moves following: drags and flings arrive
-    // here, programmatic scrolls do not. Toward earlier lines
-    // stops it; settling at the end resumes it. Consumes nothing.
     val followConnection = remember(listState, following) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
@@ -72,11 +57,6 @@ fun LogPanel(
         }
     }
 
-    // While following, scroll instantly to the true end: an offset
-    // far past the last line, so measure scrolls back to fill the
-    // viewport (half of Int.MAX_VALUE cannot overflow that
-    // scrollback, which adds at most the viewport height). When
-    // not following, the list state keeps the reader's place.
     LaunchedEffect(lines.size, lines.lastOrNull(), follow) {
         if (follow && lines.isNotEmpty()) {
             listState.scrollToItem(lines.lastIndex, Int.MAX_VALUE / 2)
