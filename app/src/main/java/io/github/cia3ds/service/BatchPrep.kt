@@ -607,7 +607,7 @@ suspend fun buildBatchItemsForArchive(
                 }
                 var createdHere: DocumentFile? = null
                 val foundDir = findExistingGroupedFolder(ctx, outDir, archiveBaseName)
-                val dir = foundDir
+                var dir = foundDir
                     ?: try {
                         outDir.createDirectory(archiveBaseName)
                             ?.also { createdHere = it; createdDir = it }
@@ -647,6 +647,51 @@ suspend fun buildBatchItemsForArchive(
                 val stillLatest = synchronized(groupedFolderLock) {
                     groupedFolderIntents[intentKey] == groupedIntentSeq
                 }
+                if (!stillLatest && attempts >= 3 && createdHere == null) {
+                    // The forced third-attempt claim below must not
+                    // adopt-claim this found folder while superseded:
+                    // the adopting claim mints a new highest sequence
+                    // (claimGroupedFolderLocked), overwriting the
+                    // newer prep's latestSeq on its exact-name folder
+                    // -- this prep would then reserve names in the
+                    // winner's folder under the hijacked sequence, and
+                    // its abandoned guarded delete (the same sequence)
+                    // would pass the delete guard and unlink the
+                    // still-empty folder under the live winner. Split
+                    // onto a uniquified sibling created here instead
+                    // (the claim below then stamps this prep's own
+                    // folder, keyed apart from the winner's), which
+                    // also keeps the forced attempt bounded: a sibling
+                    // that cannot be created falls through to the
+                    // folder-failure items like the dir == null exit
+                    // above. A sibling resolving to the found folder
+                    // itself (a provider returning the existing
+                    // document instead of uniquifying) is the
+                    // winner's folder, not a split: same exit.
+                    val sibling = try {
+                        outDir.createDirectory(archiveBaseName)
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        Log.w(
+                            "cia3ds-batch",
+                            "grouped folder create failed for $archiveBaseName", t,
+                        )
+                        null
+                    }
+                    if (sibling == null ||
+                        groupedFolderKey(sibling.uri) == groupedFolderKey(dir.uri)
+                    ) {
+                        synchronized(groupedFolderLock) {
+                            if (groupedFolderIntents[intentKey] == groupedIntentSeq) {
+                                groupedFolderIntents.remove(intentKey)
+                            }
+                        }
+                        return groupedFolderFailureItems()
+                    }
+                    createdHere = sibling
+                    createdDir = sibling
+                    dir = sibling
+                }
                 if (stillLatest || attempts >= 3) {
                     // Claim under the lock the guarded delete
                     // takes its deleting mark under: either this
@@ -659,8 +704,9 @@ suspend fun buildBatchItemsForArchive(
                     // one); the delete landing outright before
                     // this resolution likewise leaves it finding
                     // no folder and creating its own. The third
-                    // attempt claims regardless:
-                    // supersession three times over means
+                    // attempt claims regardless of supersession (a
+                    // found folder is split onto a sibling first,
+                    // above): supersession three times over means
                     // contending preps keep trading the intent,
                     // and a split into a uniquified sibling beats
                     // resolving forever.
