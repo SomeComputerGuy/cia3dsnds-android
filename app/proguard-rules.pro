@@ -26,4 +26,5 @@
 -keep class io.github.cia3ds.jni.WiiuTreeFolderAccess { *; }
 -keep class io.github.cia3ds.jni.WiiuBundleSource { *; }
 -keep class io.github.cia3ds.jni.WiiuFileFolderAccess { *; }
+-keep class io.github.cia3ds.util.WiiuZipFolderAccess { *; }
 -keepclassmembers enum io.github.cia3ds.ui.ThemePref { *; }
