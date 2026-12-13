@@ -525,7 +525,7 @@ class DecryptionService : Service() {
         }
         try {
             startForegroundCompat(items.size, 0, 0)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             // Could not enter the foreground (background-start
             // limits, OEM kills, ...): surface it as a failed job
             // the UI can show instead of crashing on startForeground.
@@ -1907,7 +1907,7 @@ class DecryptionService : Service() {
         }
         try {
             startForegroundCompat(1, 0, 0, 0, packRunningTitle(request.mode))
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             android.util.Log.e(TAG, "startForeground failed", e)
             try {
                 settleStartFailed()
