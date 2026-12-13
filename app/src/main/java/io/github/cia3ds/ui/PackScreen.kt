@@ -1536,6 +1536,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 entryIndex = entry.index,
                 kind = entry.kind,
                 session = session,
+                entryRawName = entry.rawName,
             )
             fun extractRefused(extract: ArchiveExtract.Refused): PickOutcome.Refused {
                 return PickOutcome.Refused(
@@ -1578,6 +1579,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     entrySize = entry.size,
                     kind = entry.kind, session = session,
                     maxBytes = PACK_ARCHIVE_HEAD_BYTES,
+                    entryRawName = entry.rawName,
                 )
             }
             val headTmp = when (val head = headResult.getOrNull()) {
@@ -1646,6 +1648,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         appContext, uri, archiveName, entry.index, entry.name,
                         entrySize = entry.size,
                         kind = entry.kind, session = session,
+                        entryRawName = entry.rawName,
                     )
                 }
                 val tmp = when (val whole = wholeResult.getOrNull()) {

@@ -170,4 +170,37 @@ class SpaceCheckTest {
             noDest.checkFreeSpace(12_000L, 0L),
         )
     }
+
+    @Test
+    fun chargedSideWithAnUnreadFsidReadsUnknown() {
+        // Both pools measured, one fsid unreadable: the summed
+        // total must not be charged against the smaller pool,
+        // which would refuse a job distinct volumes each fit.
+        val noCacheFsid = SpaceVolumes(
+            SpaceVolume(4_000L, null),
+            SpaceVolume(10_000L, 2L),
+        )
+        assertEquals(
+            SpaceCheckResult.Unknown,
+            noCacheFsid.checkFreeSpace(4_000L, 4_000L),
+        )
+        val noDestFsid = SpaceVolumes(
+            SpaceVolume(10_000L, 1L),
+            SpaceVolume(4_000L, null),
+        )
+        assertEquals(
+            SpaceCheckResult.Unknown,
+            noDestFsid.checkFreeSpace(4_000L, 4_000L),
+        )
+        // An uncharged side's unread fsid needs no measurement:
+        // the known pool gates the total, as for a null volume.
+        assertEquals(
+            SpaceCheckResult.Ok(4_000L, 4_000L),
+            noDestFsid.checkFreeSpace(4_000L, 0L),
+        )
+        assertEquals(
+            SpaceCheckResult.Low(4_000L, 12_000L),
+            noCacheFsid.checkFreeSpace(0L, 12_000L),
+        )
+    }
 }

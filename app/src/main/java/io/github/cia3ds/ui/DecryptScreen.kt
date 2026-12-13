@@ -1189,6 +1189,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     source = BatchSource.ArchiveEntry(
                         archiveUri, archiveDisplayName, entry.name, entry.index,
                         entry.kind, session = archiveSessionOrCreate(),
+                        entryRawName = entry.rawName,
                     ),
                     output = outUri,
                     displayName = "$archiveDisplayName / $entryBase",
@@ -2446,6 +2447,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         tile = tile,
                         verdict = verdict,
                         kind = entry.kind,
+                        rawName = entry.rawName,
                     )
                 )
                 archiveEntryRefusalText = settled.refused?.let { refused ->
@@ -2636,6 +2638,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                                 tile = tile,
                                 verdict = verdict,
                                 kind = current.kind,
+                                rawName = current.rawName,
                             )
                         } ?: current
                     }

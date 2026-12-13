@@ -738,6 +738,14 @@ private suspend fun openSeekableZip(ctx: Context, uri: Uri): SeekableZip? {
         zip?.let { runCatching { it.close() } }
         runCatching { pfd.close() }
         throw e
+    } catch (t: Throwable) {
+        // Any other failure leaving the descriptor here (a throw
+        // out of the count/constructor past their own mapping)
+        // closes both on the way out, never leaking the descriptor
+        // the disposed handler no longer owns.
+        zip?.let { runCatching { it.close() } }
+        runCatching { pfd.close() }
+        throw t
     } finally {
         handle?.dispose()
         closer?.cancel()
@@ -768,7 +776,15 @@ private suspend fun <T> withEntryStream(
     try {
         val stream = zip.getInputStream(entry)
         holder.set(stream)
-        return stream.use { block(it) }
+        // A cancel that landed during getInputStream fired the
+        // handler above with an empty holder, so nothing closed
+        // this stream: settle it here instead of entering block
+        // (the probe's first read is a blocking one) behind the
+        // cancellation. Inside the use so the stream still closes.
+        return stream.use {
+            currentCoroutineContext().ensureActive()
+            block(it)
+        }
     } catch (e: IOException) {
         currentCoroutineContext().ensureActive()
         throw e
@@ -1785,6 +1801,7 @@ internal suspend fun extractZipEntryToTemp(
     session: StagedArchiveSession,
     maxBytes: Long = Long.MAX_VALUE,
     archiveName: String? = null,
+    entryRawName: String? = null,
 ): ArchiveExtract {
     val fallbackBase = archiveGroupedBaseName(archiveName ?: "archive")
     // The temp volume checked before a byte is written (see
@@ -1800,14 +1817,20 @@ internal suspend fun extractZipEntryToTemp(
     // only tracked temps -- registering on return left the whole
     // in-flight extraction deletable under its writer.
     session.trackTempFile(tmp)
-    // The scanned entry's own name at this index, recorded by the
-    // pick's scan (see StagedArchiveSession.recordZipEntryRawNames):
-    // both extract paths verify against it, so the fresh-session
-    // extract in directory order under a streaming-order scan
-    // refuses a same-leaf neighbour instead of copying its bytes.
-    // Null when this session never scanned the uri (direct
-    // callers): the sanitised-name guard alone then applies.
-    val expectedRawName = session.zipEntryRawName(zipUri, entryIndex)
+    // The scanned entry's own name at this index: the raw name
+    // the caller scanned the entry under (entryRawName, carried
+    // on the entry through every rebuild and job hand-off),
+    // else the one its scan recorded in this session (see
+    // StagedArchiveSession.recordZipEntryRawNames). Both extract
+    // paths verify against it, so a fresh-session extract in
+    // directory order under a streaming-order scan -- a pack
+    // retry's fresh session, a re-run's recreated one, neither of
+    // which scanned through this session -- refuses a same-leaf
+    // neighbour instead of copying its bytes. Null only when
+    // neither the caller nor this session carries the identity
+    // (direct callers): the sanitised-name guard alone then
+    // applies.
+    val expectedRawName = entryRawName ?: session.zipEntryRawName(zipUri, entryIndex)
     // null = no seekable path, fall back to streaming below.
     var found: Boolean? = null
     var refusal = ArchiveRefusal.Unreadable
@@ -1872,6 +1895,12 @@ internal suspend fun extractZipEntryToTemp(
     if (found == null) {
         found = try {
             tmpRoot.mkdirs()
+            // Checked before the provider open, as in scanZipArchive:
+            // a job cancelled while the seekable attempt above
+            // settled (a streaming-only record, a closed session's
+            // refused cache) must not go on to open the uri behind
+            // the cancellation.
+            currentCoroutineContext().ensureActive()
             val copied = (stagedFile?.inputStream()
                 ?: ctx.contentResolver.openInputStream(zipUri))?.use { input ->
                 tmp.outputStream().use { os ->
