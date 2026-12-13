@@ -2976,10 +2976,8 @@ private fun PackActionBar(
     val anyLoading = state.anyLoading
     val match = state.matchOutcome()
     val canPack = !inputSwitchDisabled && serviceBound && !anyLoading &&
-        !state.checkingSpace &&
         match is MatchOutcome.Ok && state.baseSlot.part != null
     val canUnpack = !inputSwitchDisabled && serviceBound && !anyLoading &&
-        !state.checkingSpace &&
         bundle != null && bundle.selectedCount > 0
 
     val pill: ProgressPillState = when {
@@ -3063,23 +3061,22 @@ private fun PackActionBar(
             isButton = true,
             onClick = if (canUnpack) onUnpack else null,
         )
-        state.baseSlot.part == null && !state.baseSlot.loading &&
-            (state.updateSlot.part != null ||
-                state.dlcSlots.any { it.part != null }) ->
+        state.baseSlot.part == null && !state.baseSlot.loading ->
             ProgressPillState(
                 fill = 0f,
                 fillColor = scheme.primary,
-                label = stringResource(R.string.pack_need_base_hint),
+                label = stringResource(
+                    if (state.updateSlot.part != null ||
+                        state.dlcSlots.any { it.part != null }
+                    ) {
+                        R.string.pack_need_base_hint
+                    } else {
+                        R.string.pack_pick_base
+                    },
+                ),
                 isButton = true,
                 onClick = null,
             )
-        state.baseSlot.part == null && !state.baseSlot.loading -> ProgressPillState(
-            fill = 0f,
-            fillColor = scheme.primary,
-            label = stringResource(R.string.pack_pick_base),
-            isButton = true,
-            onClick = null,
-        )
         else -> ProgressPillState(
             fill = 0f,
             fillColor = scheme.primary,
@@ -3142,12 +3139,8 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
                 state.packCancelReason = ps.reason
                 state.lastPackResult = DecryptResult.Cancelled
                 state.lastPackMode = ps.mode
-                val keptCount = if (ps.mode == PackJobMode.Unpack) {
-                    ps.unpackedCount
-                } else {
-                    0
-                }
-                state.lastUnpackedCount = keptCount
+                state.lastUnpackedCount =
+                    if (ps.mode == PackJobMode.Unpack) ps.unpackedCount else 0
                 state.packStatus = ""
             }
             PackState.Idle -> {
