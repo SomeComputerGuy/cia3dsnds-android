@@ -552,7 +552,7 @@ bool sniff_cia_twl_fd(int fd, SniffedMetadata &out,
     SniffedMetadata result;
     fill_title_fields(tmd, result);
     result.valid = true;
-    if (result.is_twl_cia && tmd.num_contents > 0 && !tmd.simple) {
+    if (result.is_twl_cia) {
         std::vector<uint8_t> records;
         if (read_cia_records(fd, 0, UINT64_MAX, tmd, records)) {
             select_content0_sha256(records.data(), tmd.num_contents,
