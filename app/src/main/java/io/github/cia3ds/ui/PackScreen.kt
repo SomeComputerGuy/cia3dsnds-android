@@ -2546,17 +2546,16 @@ private fun PackCollectVerdict(state: PackUiState) {
     val verdict =
         bundleVerdict(match, hasOptional, hasSlotError, anyPart, anyLoading)
     val refusalText =
-        if (state.bundle != null || verdict != BundleVerdict.Invalid) {
+        if (verdict != BundleVerdict.Invalid) {
             null
         } else {
             refusal?.let { refusalMessage(it) }
         }
-    LaunchedEffect(refusalText, verdict, anyLoading) {
+    LaunchedEffect(refusalText, anyLoading) {
         if (!anyLoading) {
             state.logRefusalOnce(refusalText)
         }
     }
-    if (state.bundle != null) return
     if (!anyPart && !anyLoading) return
     when (verdict) {
         BundleVerdict.Valid -> Text(
@@ -2839,7 +2838,7 @@ internal fun packEntrySubtitleParts(entry: BundleEntry): List<String> = buildLis
         val upper = upperTitleId(tid)
         if (!entry.name.contains(upper, ignoreCase = true)) add(upper)
     }
-    if (entry.size >= 0) add(formatBytes(entry.size))
+    add(formatBytes(entry.size))
 }
 
 @Composable
