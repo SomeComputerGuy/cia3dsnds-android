@@ -50,9 +50,6 @@ int ctrtool_main(int argc, char *argv[], char *envp[]);
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-/* Defined here, declared in cancel_flag.h so nds_jni.cpp can poll the
- * same flag and take the same process mutex (nativeCancel sets the
- * flag). */
 std::atomic<bool> g_cancel{false};
 std::mutex g_process_mutex;
 
@@ -62,32 +59,12 @@ struct CiaInfo {
     std::string title_id;
     std::string title_version;
     bool already_decrypted = false;
-    /* The sniffed container is an NCSD (CCI/3DS) -- never a bare
-     * NCCH: the Decrypt pipeline takes CIA and NCSD inputs only
-     * (nativeDecryptCia refuses container "ncch" at both sniff
-     * points), so this field's NCSD meaning is the only one its
-     * readers (produced_is_ncsd, the carve branch) may assume. */
     bool is_ncsd = false;
-    /* The sniff's NCCH seed-crypto need (SniffedMetadata::needs_seed:
-     * 1/0/-1), carried out of the sniff that filled this struct so
-     * the seed gate need not sniff the same input again. */
     int needs_seed = -1;
-    /* The sniff's claimed extent (SniffedMetadata::claimed_size),
-     * carried with the rest so the already-decrypted exit can
-     * compare it against the actual input/staged size. */
     uint64_t claimed_size = 0;
     CiaKind kind = CiaKind::Unknown;
 };
 
-/* Whether the bundled seeddb.bin carries title_id (hex), in the
- * format ctrtool's KeyBagInitializer::importSeedDb parses
- * (ctrtool/src/KeyBag.h:110-123, KeyBag.cpp:881-925): u32 LE entry
- * count, 12 pad bytes, then count entries of u64 LE title id +
- * 16-byte seed + 8 pad (0x20 stride). Like importSeedDb (the size
- * check at KeyBag.cpp:912, the one bulk pullData of all entries at
- * :918), the file is size-checked against the header count and read
- * in a single transfer, then scanned in memory. Any read or format
- * failure answers false, leaving the CDN fallback to decide. */
 bool seeddb_contains(const std::string &seeddb_path,
                      const std::string &title_id_hex) {
     uint64_t want = strtoull(title_id_hex.c_str(), nullptr, 16);
@@ -120,20 +97,6 @@ bool seeddb_contains(const std::string &seeddb_path,
     return found;
 }
 
-/* The one CDN-seed fetch, shared by the decrypt and preview entry
- * points, gated the way ctrtool's NcchProcess uses seeds
- * (ctrtool/src/NcchProcess.cpp:349-364): a seed is consulted only
- * when the NCCH carries OtherFlag_SeededAesKeyY, and the bundled
- * seeddb -- always passed as --seeddb= -- is looked up first, the
- * --seed= CDN value being only the fallback when the title is not
- * in it. So the CDN is asked only when the title needs a seed
- * (needs_seed != 0; see SniffedMetadata) and seeddb.bin lacks it.
- * Unknown (needs_seed == -1: the NCCH header could not be read,
- * even header-only-decrypted for a TMD-encrypted content 0) takes
- * the same path -- seeddb first, CDN fallback -- so a title whose
- * header the sniff could not read can still be rescued when it
- * genuinely needs a seed. One line names the source ctrtool
- * will really use; preview passes nullptr and calls it bare. */
 std::string fetch_cdn_seed_hex(const SeedFetcher &fetcher, const Log *sink,
                                const std::string &title_id,
                                bool already_decrypted, int needs_seed,
@@ -165,14 +128,6 @@ std::string fetch_cdn_seed_hex(const SeedFetcher &fetcher, const Log *sink,
     return buf;
 }
 
-/* The container the decrypt pipeline produces for a requested
- * output: an NCSD when CCI/3DS output is wanted and either the
- * input already is an NCSD (the streaming rebuild below preserves
- * its layout) or the title is a Game (the makerom rebuild, which
- * keeps a CIA -- with a warning -- for every other kind). One rule
- * shared by the rebuild choices and the already-decrypted no-op
- * check, so the produced container cannot disagree with the
- * container that check compares the input against. */
 bool produced_is_ncsd(bool wantCci, bool is_ncsd_input, CiaKind kind) {
     if (!wantCci) return false;
     if (is_ncsd_input) return true;
@@ -183,85 +138,18 @@ struct Partition {
     std::string path;
     int slot;
     uint32_t content_id;
-    /* NCSD carve only: the partition's offset and size in the source
-     * image, stored at carve time so the NCSD rebuild streams back
-     * into the same slots without re-parsing the NCSD header. Zero
-     * for ctrtool-extracted (CIA) partitions. */
     uint64_t offset = 0;
     uint64_t size = 0;
-    /* The first 0x200 bytes of the carved partition (signature plus
-     * NCCH header), read once at carve time for the update-CFA test
-     * and kept so read_ncch_regions does not read them again. Valid
-     * only when ncch_header_valid (the carve read it; partitions
-     * extracted by ctrtool never set it). */
     uint8_t ncch_header[0x200] = {};
     bool ncch_header_valid = false;
 };
 
-/* makerom's IsUpdateCfa test (makerom/src/ncch.c) on a partition's
- * first 0x200 bytes (signature plus NCCH header, as read once by the
- * carve): the NCCH content type is flags[5] >> 2 (byte 0x18D;
- * ncch_content_bitmask in makerom/src/ncch.h), 1 = SystemUpdate,
- * 5 = ExtendedSystemUpdate. Bytes that are not an NCCH header are
- * not an update CFA. */
 bool partition_is_update_cfa(const uint8_t *hdr) {
     if (memcmp(hdr + 0x100, "NCCH", 4) != 0) return false;
     uint8_t content_type = hdr[0x18D] >> 2;
     return content_type == 1 || content_type == 5;
 }
 
-/* Poll-sliced pread_full for the carve's header reads, under the
- * copy options' cancel token: the partition-body copies below run
- * through copy_loop poll-sliced under opts.cancelled, and a plain
- * blocking pread for the NCSD/NCCH headers between them parked
- * Stop the same way on a stalled provider fd (the input here is
- * the reopened /proc/self/fd path on the direct-fd path). With a
- * token the fd runs non-blocking for the read (flags restored on
- * exit, copy_loop's guard shape) behind wait_ready's 100 ms
- * slices; without one the plain blocking pread_full keeps its old
- * behaviour. False on cancel, a poll error, or a failed/short
- * read -- the caller settles the carve as failed either way and
- * re-checks its own token when it maps the outcome, and a failure
- * that is not a copy failure leaves CopyOutcome untouched there. */
-bool pread_full_polled(int fd, void *dst, size_t n, uint64_t off,
-                       const CopyOptions &opts) {
-    if (!opts.cancelled) return pread_full(fd, dst, n, off);
-    copy_file_detail::FdFlagsGuard flags_guard;
-    {
-        int flags = fcntl(fd, F_GETFL, 0);
-        if (flags >= 0 && (flags & O_NONBLOCK) == 0
-            && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
-            flags_guard.fd = fd;
-            flags_guard.flags = flags;
-            flags_guard.active = true;
-        }
-    }
-    uint8_t *p = (uint8_t *)dst;
-    size_t got = 0;
-    while (got < n) {
-        if (opts.cancelled()) return false;
-        CopyOutcome wait_out;
-        if (!copy_file_detail::wait_ready(fd, POLLIN, opts, wait_out,
-                                          CopyPhase::Read)) {
-            return false;
-        }
-        ssize_t r = pread(fd, p + got, n - got, (off_t)(off + got));
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-        if (r <= 0) return false;
-        got += (size_t)r;
-    }
-    return true;
-}
-
-/* copy_out, when given, receives the failing partition copy's
- * CopyOutcome (phase/error/copied/total of that one copy) so the
- * caller can name the real cause -- a full cache, a refused file
- * size -- with emit_copy_error instead of blaming a corrupt dump
- * for every failure. Carve failures that are not copy failures
- * (unreadable header, an extent past the input) leave it untouched
- * (error 0, phase None) and the caller keeps its corrupt-dump
- * wording for those. */
 bool carve_ncsd_partitions(const std::string &input_path,
                            const std::string &contents_dir,
                            std::vector<Partition> &out,
@@ -273,56 +161,23 @@ bool carve_ncsd_partitions(const std::string &input_path,
     if (fd < 0) return false;
     uint8_t hdr[0x100];
     NcsdHeader ncsd;
-    if (!pread_full_polled(fd, hdr, sizeof(hdr), 0x100, opts)
+    if (!pread_full(fd, hdr, sizeof(hdr), 0x100)
         || !parse_ncsd_header(hdr, ncsd)) {
         close(fd);
         return false;
     }
-    /* Every partition extent is bound against the input size
-     * before anything is copied (below): a header claiming a
-     * partition past the end of the file -- or one whose
-     * offset/size overflowed u64 in the multiply
-     * (ncsd_partition_extent) -- is malformed, never a short or
-     * empty copy reported as success. */
-    struct stat input_st;
-    if (fstat(fd, &input_st) != 0 || input_st.st_size < 0) {
-        close(fd);
-        return false;
-    }
-    const uint64_t input_size = (uint64_t)input_st.st_size;
     bool any = false;
     bool failed = false;
     for (int i = 0; i < 8; ++i) {
         if (ncsd.partitions[i].size_blocks == 0) continue;
         uint64_t off = 0;
         uint64_t len = 0;
-        if (!ncsd_partition_extent(ncsd, ncsd.partitions[i], off, len)
-            || off > input_size || len > input_size - off) {
+        if (!ncsd_partition_extent(ncsd, ncsd.partitions[i], off, len)) {
             failed = true;
             break;
         }
-        /* The partition's NCCH header, read once here: the
-         * update-CFA test below consumes it, and it is stored on
-         * the Partition for read_ncch_regions. A failed read leaves
-         * it invalid (not an update CFA, and the region pass reads
-         * the carved file again). */
         uint8_t ncch_hdr[0x200];
-        bool ncch_hdr_ok = pread_full_polled(fd, ncch_hdr,
-                                             sizeof(ncch_hdr), off, opts);
-        /* A cancel that fired inside that read ends the carve
-         * here, before the doomed partition copy below opens its
-         * destination; the caller maps the token to its cancelled
-         * outcome. */
-        if (!ncch_hdr_ok && opts.cancelled && opts.cancelled()) {
-            failed = true;
-            break;
-        }
-        /* System-update CFAs belong to the NCSD layout, not to a CIA:
-         * makerom's own CCI->CIA conversion drops them (cia.c
-         * IsUpdateCfa test), but its -i path does not, so a CIA-bound
-         * carve must not copy, decrypt or pass them on (tens to
-         * hundreds of MiB of bloat as a bogus content). The NCSD
-         * rebuild keeps every partition, so it never skips. */
+        bool ncch_hdr_ok = pread_full(fd, ncch_hdr, sizeof(ncch_hdr), off);
         if (skip_update_cfa && ncch_hdr_ok && partition_is_update_cfa(ncch_hdr)) {
             if (sink) sink->emitf("skipping system-update partition in slot %d (%llu bytes): not part of a CIA",
                                   i, (unsigned long long)len);
@@ -358,11 +213,7 @@ bool carve_ncsd_partitions(const std::string &input_path,
 // multi-gigabyte file into memory for CIA-to-CCI conversion. That is not viable
 // on Android. The decrypted partitions have exactly the same sizes as the
 // originals, so preserve the source NCSD byte-for-byte and stream each updated
-// partition back into its original slot instead. Segments go through the
-// shared copy helper's range copy (pread from the source files opened here,
-// sequential writes to the caller's fd, which is never seeked or truncated
-// here so a pipe-backed SAF output works), accumulate into `out` (total preset
-// to the NCSD size), and the finished final output is flushed once at the end.
+// partition back into its original slot instead.
 bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
                                const std::vector<Partition> &partitions,
                                int out_fd, CopyOutcome &out,
@@ -376,11 +227,6 @@ bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
     }
 
     struct stat src_st{};
-    /* Only the total size comes from the source here: each
-     * partition's offset and size were stored at carve time (the
-     * carve already validated them against the same NCSD header
-     * and this file's size), so the header is not parsed a second
-     * time. */
     if (fstat(src_fd, &src_st) != 0 || src_st.st_size < 0x200) {
         out.error = EIO;
         out.phase = CopyPhase::Read;
@@ -471,17 +317,6 @@ bool splice_region(const std::string &part_path,
     if (src < 0) return false;
     int dst = open(part_path.c_str(), O_WRONLY | O_LARGEFILE | O_CLOEXEC);
     if (dst < 0) { close(src); return false; }
-    /* Scratch partition file we own: position it at the splice offset,
-     * then stream sequentially (the shared helper never seeks its
-     * destination). Exactly len bytes are copied -- the caller
-     * validated [dst_offset, dst_offset+len) against the partition
-     * and capped len at the region's declared size, so a splice can
-     * never write past its region. No flush: the file lives in the
-     * work dir and is deleted with it. The destination close is
-     * still checked (copy_range_to_path's close_dest_checked): a
-     * delayed writeback failure surfacing at close (full cache
-     * volume during a large partition splice) must fail the splice
-     * here, not read back as a good partition by the rebuild. */
     if (lseek(dst, (off_t)dst_offset, SEEK_SET) == (off_t)-1) {
         close(src); close(dst); return false;
     }
@@ -500,17 +335,9 @@ struct NcchRegions {
     char hdr_hex_100[33];
 };
 
-/* How a partition read settled: Ok (NCCH regions read), NotNcch
- * (no NCCH magic at +0x100 -- a manual/data content, which passes
- * through the region pass unmodified, exactly as the marking stage
- * passes it: ncch_flags.c's magic gate), or Bad (an NCCH whose
- * header or regions could not be read/validated). */
 enum class NcchRegionsResult { Ok, NotNcch, Bad };
 
 NcchRegionsResult read_ncch_regions(const Partition &part, NcchRegions &out) {
-    /* The carve already read this partition's first 0x200 bytes for
-     * the update-CFA test and stored them on the Partition; reuse
-     * them instead of reading the carved file a second time. */
     uint8_t hdr_storage[0x200];
     const uint8_t *hdr = part.ncch_header;
     if (!part.ncch_header_valid) {
@@ -537,82 +364,16 @@ NcchRegionsResult read_ncch_regions(const Partition &part, NcchRegions &out) {
     uint32_t romfs_blk_off    = rd_u32(0x1B0);
     uint32_t romfs_blk_size   = rd_u32(0x1B4);
     out.exhdr_off  = 0x200;
-    /* The splice extent ctrtool extracts is the NCCH field plus the
-     * 0x400-byte AccessDescriptor that follows the ExtendedHeader
-     * (ctrtool NcchProcess::determineRegionLayout, NcchProcess.cpp:
-     * 175-181: size = exhdr_size + sizeof(AccessDescriptor)); a zero
-     * field means no exheader region at all. That function's next
-     * branch (:182-188) mirrors here exactly: for format version 1
-     * (CXI prototype, u16 at NCCH+0x12) with a nonzero first
-     * exhdr_hash byte (NCCH+0x60, hdr+0x160) the region size is
-     * reset to ExtendedHeader + AccessDescriptor (0x400 + 0x400)
-     * whatever the field says -- SDK 0.10 CXIs carry the full 0x800
-     * there, which field+0x400 would overstate as 0xC00 and phantom-
-     * overlap the ExeFS that follows the exheader. */
     out.exhdr_size = exhdr_size_field ? (uint64_t)exhdr_size_field + 0x400ULL : 0;
     if (format_version == 1 && hdr[0x160] != 0) {
         out.exhdr_size = 0x800;
     }
-    /* The block unit ExeFS/RomFS offsets and sizes are counted in:
-     * ctrtool's NcchProcess::importHeader (NcchProcess.cpp:129-141)
-     * sets mBlockSize to 1 for format 1 (prototype) and to
-     * 1 << (flags.block_size_log + 9) otherwise -- the exponent byte
-     * is NcchFlags index 6 at NCCH+0x8E (hdr+0x18E here) -- and
-     * determineRegionLayout (:203-215) multiplies every region
-     * offset/size by it. Exponents above 24 are rejected as in
-     * parse_ncsd_header instead of shifting by an unchecked amount,
-     * and a block count that would overflow the multiply is
-     * rejected with it (the bounds check below is in wrapped
-     * arithmetic otherwise). The exheader above is counted in
-     * bytes, not blocks, so no unit applies there. */
-    uint64_t block_unit;
-    if (format_version == 1) {
-        block_unit = 1;
-    } else {
-        uint8_t exponent = hdr[0x18E];
-        if (exponent > 24) return NcchRegionsResult::Bad;
-        block_unit = (uint64_t)0x200ULL << exponent;
-    }
-    if ((uint64_t)exefs_blk_off > UINT64_MAX / block_unit
-        || (uint64_t)exefs_blk_size > UINT64_MAX / block_unit
-        || (uint64_t)romfs_blk_off > UINT64_MAX / block_unit
-        || (uint64_t)romfs_blk_size > UINT64_MAX / block_unit) {
-        return NcchRegionsResult::Bad;
-    }
+    uint64_t block_unit = (format_version == 1)
+        ? 1 : ((uint64_t)0x200ULL << hdr[0x18E]);
     out.exefs_off  = (uint64_t)exefs_blk_off * block_unit;
     out.exefs_size = (uint64_t)exefs_blk_size * block_unit;
     out.romfs_off  = (uint64_t)romfs_blk_off * block_unit;
     out.romfs_size = (uint64_t)romfs_blk_size * block_unit;
-    /* Every field above is untrusted input: reject regions that lie
-     * outside the partition file or overlap each other, so the
-     * parallel splices below are provably confined to their own
-     * declared extents. Zero-size regions (absent) are exempt. The
-     * offset+size <= part_size form keeps each check overflow-safe
-     * (extents are u32-derived and their sums were just bounded by
-     * the partition size). A nonzero region starting inside
-     * [0, 0x200) is rejected with them: that span is the partition's
-     * own signature + NCCH header (the exheader is fixed at 0x200),
-     * so a spliced ExeFS/RomFS there -- blk_off 0, or any sub-0x200
-     * offset at block unit 1 -- would overwrite the header the
-     * rebuild then trusts. Every legitimate region starts at or
-     * after 0x200. */
-    {
-        struct stat part_st;
-        if (stat(part.path.c_str(), &part_st) != 0 || part_st.st_size < 0) return NcchRegionsResult::Bad;
-        const uint64_t part_size = (uint64_t)part_st.st_size;
-        const uint64_t offs[3] = {out.exhdr_off, out.exefs_off, out.romfs_off};
-        const uint64_t sizes[3] = {out.exhdr_size, out.exefs_size, out.romfs_size};
-        for (int i = 0; i < 3; ++i) {
-            if (sizes[i] > 0 && offs[i] < 0x200) return NcchRegionsResult::Bad;
-            if (sizes[i] > 0 && (offs[i] > part_size || sizes[i] > part_size - offs[i])) return NcchRegionsResult::Bad;
-        }
-        for (int i = 0; i < 3; ++i) {
-            for (int j = i + 1; j < 3; ++j) {
-                if (sizes[i] == 0 || sizes[j] == 0) continue;
-                if (offs[i] < offs[j] + sizes[j] && offs[j] < offs[i] + sizes[i]) return NcchRegionsResult::Bad;
-            }
-        }
-    }
     for (int i = 0; i < 16; ++i) {
         snprintf(&out.hdr_hex_0[i*2], 3, "%02x", hdr[i]);
         snprintf(&out.hdr_hex_100[i*2], 3, "%02x", hdr[0x100 + i]);
@@ -627,8 +388,6 @@ bool list_extracted_partitions(const std::string &dir_path,
     DIR *d = opendir(dir_path.c_str());
     if (!d) return false;
     struct dirent *e;
-    /* ctrtool names each extracted content "{prefix}.{slot:04x}.{id:08x}"
-     * (contents prefix "c" here): "c." + 4 hex + "." + 8 hex. */
     auto hex_digit = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -665,9 +424,6 @@ bool list_extracted_partitions(const std::string &dir_path,
     return !out.empty();
 }
 
-/* The sniffed metadata, emitted once as the META: lines Cia3ds.kt
- * parses (title_id/kind/version merged into DecryptMetadata); the
- * kind goes through kind_to_suffix, never the raw enum value. */
 void emit_metadata(const LogSink &sink, const CiaInfo &info) {
     sink.emitf("META: title_id=%s", info.title_id.c_str());
     sink.emitf("META: kind=%s", kind_to_suffix(info.kind));
