@@ -1037,7 +1037,7 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
             if (t is CancellationException) throw t
             SettledArchiveEntry(NdsVerdict.Unknown)
         } finally {
-            runCatching { tmp.delete() }
+            session.dropTempFile(tmp)
         }
     }
     val haveFullPrefix = retainedPrefix != null && bound > 0 &&
@@ -1095,7 +1095,7 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
                 (entry.size >= 0 && entry.size <= bound.toLong())
             if (headIsWhole) return sniffTmp(headTmp)
         } finally {
-            runCatching { headTmp.delete() }
+            session.dropTempFile(headTmp)
         }
     }
     val extracted = try {
@@ -1119,7 +1119,7 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     return try {
         sniffTmp(tmp)
     } finally {
-        runCatching { tmp.delete() }
+        session.dropTempFile(tmp)
     }
 }
 
@@ -1283,6 +1283,14 @@ private object LiveStagedArchiveSessions {
     // matter -- a sweep on any screen spares all of them.
     fun liveFiles(): Set<File> = synchronized(sessions) {
         sessions.flatMap { it.sparedFiles() }.toSet()
+    }
+
+    // Whether any live session spares this file right now, asked
+    // per file by a sweep's recheck: membership against the
+    // sessions' own sets, so the recheck builds nothing (see
+    // StagedArchiveSession.spares).
+    fun spares(file: File): Boolean = synchronized(sessions) {
+        sessions.any { it.spares(file) }
     }
 }
 
@@ -1475,12 +1483,17 @@ class StagedArchiveSession {
             // winner another thread installed; ours is deleted
             // here, whoever else may also delete it.
             if (fresh is ArchiveStaging.Staged) {
-                runCatching { fresh.file.delete() }
+                dropTempFile(fresh.file)
             }
             return ArchiveStaging.Refused(ArchiveRefusal.Unreadable)
         }
         if (installed !== fresh && fresh is ArchiveStaging.Staged) {
-            runCatching { fresh.file.delete() }
+            dropTempFile(fresh.file)
+        }
+        if (installed === fresh && fresh is ArchiveStaging.Staged) {
+            // Installed: stagedFiles() spares the copy from here
+            // on, so its pre-copy tracking is done.
+            untrackTempFile(fresh.file)
         }
         return installed
     }
@@ -1631,12 +1644,13 @@ class StagedArchiveSession {
     // head temps written from retained prefixes, and the stage
     // file of a staging copy still running (registered by
     // stageArchiveToCache before its copy starts, installed in
-    // byUri only when the copy lands). Owners delete these files
-    // in their own finally blocks (a refused stage in its own
-    // refusal paths); tracking only spares them from a sweep
-    // on another tab/job while that owner is still using them
-    // (a stale path after the owner's delete is harmless: temp
-    // names are UUIDs, and close() clears the set).
+    // byUri only when the copy lands). Owners drop the tracking
+    // (dropTempFile) where they delete the file, so the set
+    // holds only temps still in use; tracking spares them from
+    // a sweep on another tab/job while that owner is still
+    // using them (a stale path after the owner's delete is
+    // harmless: temp names are UUIDs, and close() clears the
+    // set).
     private val liveTempFiles = ConcurrentHashMap.newKeySet<File>()
 
     // Registered last, after every property above exists: a
@@ -1650,6 +1664,27 @@ class StagedArchiveSession {
     internal fun trackTempFile(file: File) {
         liveTempFiles.add(file)
     }
+
+    internal fun untrackTempFile(file: File) {
+        liveTempFiles.remove(file)
+    }
+
+    // Deletes a tracked temp and drops its tracking together:
+    // the one spelling of an owner finishing with a temp, so a
+    // sweep's spared set never carries paths whose files are
+    // already gone. Untracking after the delete keeps a sweep
+    // racing the pair sparing the path until the file is gone.
+    internal fun dropTempFile(file: File) {
+        runCatching { file.delete() }
+        untrackTempFile(file)
+    }
+
+    // Whether a sweep must spare this file for this session:
+    // membership only, never a set built for the answer, so a
+    // per-file recheck during a sweep stays O(1) in the tracked
+    // temps (the staged set is the session's few copies).
+    internal fun spares(file: File): Boolean =
+        file in liveTempFiles || file in stagedFiles()
 
     // Everything a sweep must spare for this session: staged
     // copies and live entry/head temps alike.
@@ -1709,13 +1744,15 @@ internal fun sweepArchiveTmpDir(ctx: Context, spare: Set<File> = emptySet()) {
     for (dirName in listOf(ARCHIVE_TMP_DIR_NAME, LEGACY_ARCHIVE_TMP_DIR_NAME)) {
         val tmpRoot = File(ctx.cacheDir, dirName)
         tmpRoot.listFiles()?.forEach { file ->
-            // Rechecked per file, not only at the snapshot above:
-            // another tab can register a live temp between the
-            // snapshot and this file's turn, and that temp must
-            // not be unlinked under its writer.
-            val livePaths = sparedPaths +
-                LiveStagedArchiveSessions.liveFiles().map { it.absolutePath }
-            if (file.absolutePath !in livePaths) {
+            // The snapshot above is taken once; a temp registered
+            // after it (another tab's live temp between the
+            // snapshot and this file's turn) is rechecked by
+            // membership against the live sessions themselves,
+            // never by rebuilding their file set per file, and
+            // must not be unlinked under its writer.
+            if (file.absolutePath !in sparedPaths &&
+                !LiveStagedArchiveSessions.spares(file)
+            ) {
                 // Checked: a refused delete strands the stale
                 // temp silently otherwise.
                 if (runCatching { file.delete() }.getOrDefault(false) != true) {
@@ -1856,7 +1893,7 @@ internal suspend fun stageArchiveToCache(
         // would scan a truncated file as complete (the cap above
         // bounds a lying-large provider; this bounds a dying one).
         if (reportedSize > 0 && copied != reportedSize) {
-            runCatching { stage.delete() }
+            session?.dropTempFile(stage)
             Log.w(
                 TAG,
                 "archive staging refused: provider reported $reportedSize bytes, staged $copied",
@@ -1865,17 +1902,17 @@ internal suspend fun stageArchiveToCache(
         }
         ArchiveStaging.Staged(stage)
     } catch (t: ArchiveStageCapExceeded) {
-        runCatching { stage.delete() }
+        session?.dropTempFile(stage)
         Log.w(
             TAG,
             "archive staging refused: needs more than $capBytes free bytes in cache",
         )
         ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
     } catch (t: CancellationException) {
-        runCatching { stage.delete() }
+        session?.dropTempFile(stage)
         throw t
     } catch (t: Throwable) {
-        runCatching { stage.delete() }
+        session?.dropTempFile(stage)
         // Free space can still shrink between the measurement at
         // the start and a write (another app, a concurrent temp):
         // a write that then fails ENOSPC is the same not-enough-

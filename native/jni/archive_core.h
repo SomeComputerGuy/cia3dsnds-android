@@ -165,8 +165,11 @@ struct ArchiveExtractOutcome {
 };
 
 /* The decoder memory limit the app runs under: RAM/4, capped at
- * 512 MiB on every ABI, split between the archive operations
- * live at once so the process-wide budget stays at the cap.
+ * 512 MiB on every ABI, lowered per operation by the archive
+ * operations live when a vendored check samples it (a
+ * per-operation threshold, not a process-wide account of
+ * dictionary bytes held; see archive_default_mem_limit in
+ * archive_core.cpp).
  * archive_jni.cpp answers
  * cia3ds_archive_memlimit_bytes() with this; the core reads the
  * same symbol for its DICT_TOO_LARGE limitBytes. */

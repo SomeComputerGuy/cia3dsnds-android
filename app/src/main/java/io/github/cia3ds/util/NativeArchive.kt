@@ -280,6 +280,7 @@ internal suspend fun extractNativeEntryToTemp(
     // cannot fit refuses NotEnoughSpace here instead of filling
     // the cache volume mid-extract.
     archiveExtractSpaceRefusal(tmpRoot, expectedSize, maxBytes)?.let { reason ->
+        session.untrackTempFile(tmp)
         return ArchiveExtract.Refused(reason)
     }
     val result = try {
@@ -291,7 +292,10 @@ internal suspend fun extractNativeEntryToTemp(
         val stagedFile = session.stagedFileFor(archiveUri)
         val inUri = if (stagedFile != null) Uri.fromFile(stagedFile) else archiveUri
         val inPfd = ctx.contentResolver.openFileDescriptor(inUri, "r")
-            ?: return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
+        if (inPfd == null) {
+            session.untrackTempFile(tmp)
+            return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
+        }
         inPfd.use { descriptor ->
             // archiveEntryTempFile only builds the (UUID-named, so
             // never pre-existing) path: MODE_CREATE|MODE_TRUNCATE
@@ -305,10 +309,10 @@ internal suspend fun extractNativeEntryToTemp(
             ).use { outPfd -> extractFd(descriptor.fd, outPfd.fd) }
         }
     } catch (t: CancellationException) {
-        runCatching { tmp.delete() }
+        session.dropTempFile(tmp)
         throw t
     } catch (t: Throwable) {
-        runCatching { tmp.delete() }
+        session.dropTempFile(tmp)
         Log.w(TAG, "native archive extract failed", t)
         // A volume filling on a write (open/truncate here, the
         // native write itself reports ENOSPC as its own status)
@@ -324,11 +328,11 @@ internal suspend fun extractNativeEntryToTemp(
     // be built across JNI) is the designed Unreadable refusal,
     // never a null dereference against a non-null type.
     if (result == null) {
-        runCatching { tmp.delete() }
+        session.dropTempFile(tmp)
         return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
     }
     if (result.status == ArchiveStatus.CANCELLED) {
-        runCatching { tmp.delete() }
+        session.dropTempFile(tmp)
         currentCoroutineContext().ensureActive()
         return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
     }
@@ -336,7 +340,7 @@ internal suspend fun extractNativeEntryToTemp(
         if (result.message != null) {
             Log.w(TAG, "native archive extract refused: ${result.message}")
         }
-        runCatching { tmp.delete() }
+        session.dropTempFile(tmp)
         val reason = refusalForArchiveStatus(result.status) ?: ArchiveRefusal.Unreadable
         return ArchiveExtract.Refused(reason, result.neededBytes, result.limitBytes)
     }
@@ -349,7 +353,7 @@ internal suspend fun extractNativeEntryToTemp(
     // sides, as at the scan.
     if (sanitizedNativeEntryName(result.entryName, archiveName) != entryName) {
         Log.w(TAG, "native archive extract refused: entry name mismatch")
-        runCatching { tmp.delete() }
+        session.dropTempFile(tmp)
         return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
     }
     return ArchiveExtract.Extracted(tmp)

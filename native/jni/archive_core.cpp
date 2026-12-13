@@ -24,10 +24,11 @@
  * below, with no per-call override. */
 extern "C" uint64_t cia3ds_archive_memlimit_bytes(void);
 
-/* Archive operations live right now (scan or extract): the
- * decoder memory budget below is process-wide, split between
- * them, so a pick-time scan beside a job extract cannot each
- * hold the full limit at once. */
+/* Archive operations live right now (scan or extract): each
+ * live operation's sampled decoder limit is lowered by this
+ * count (see archive_default_mem_limit), so a pick-time scan
+ * beside a job extract does not sample the full limit while
+ * the other runs. */
 static std::atomic<int> cia3ds_active_archive_ops{0};
 
 struct ArchiveMemBudgetGuard {
@@ -49,10 +50,14 @@ uint64_t archive_default_mem_limit() {
      * not be admitted at RAM/4 on a large-RAM device. */
     const uint64_t cap = uint64_t(512) * 1024 * 1024;
     if (bytes > cap) bytes = cap;
-    /* Split the one budget between concurrent operations: each
-     * live scan/extract sees cap/active, so the process-wide
-     * decoder memory stays at the cap however many entry points
-     * run at once. */
+    /* Lower the sampled threshold while operations overlap:
+     * each live scan/extract sees cap/active at the moment a
+     * vendored check samples it. This is a per-operation
+     * threshold, not a process-wide account: nothing tracks
+     * dictionary bytes actually held, so an operation that
+     * sampled alone keeps its grant after a second starts, and
+     * concurrent operations can together hold more than the
+     * cap (staggered samples sum to cap + cap/2 + ...). */
     int active = cia3ds_active_archive_ops.load(std::memory_order_relaxed);
     if (active > 1) bytes /= (uint64_t)active;
     return bytes;
@@ -338,6 +343,21 @@ Peek peek_fd(int fd, bool seekable, Poller *poller) {
             do {
                 back = lseek(fd, cur, SEEK_SET);
             } while (back < 0 && errno == EINTR);
+            if (back != cur) {
+                /* The rewind the seekable peek depends on did not
+                 * land: never hand back a seekable peek whose fd
+                 * is not at cur, or the core would open the
+                 * archive minus its peeked head and refuse a
+                 * valid archive as corrupt. A failed lseek leaves
+                 * the offset unchanged, right after the peeked
+                 * bytes, so downgrading to a non-seekable peek
+                 * replays them from pushback and reads on
+                 * correctly; a seek that landed elsewhere leaves
+                 * the bytes' position unknowable, which is an IO
+                 * error, not pushback. */
+                peek.seekable = false;
+                if (back >= 0) peek.ioError = true;
+            }
             return peek;
         }
         peek.seekable = false;  /* raced into non-seekable */
