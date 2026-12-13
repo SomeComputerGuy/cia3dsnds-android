@@ -3003,13 +3003,17 @@ private fun PackControlsContent(
         return
     }
 
-    val landedSignature = buildList {
+    val landedParts = buildList {
         if (basePart != null) add("base")
         if (state.updateSlot.part != null) add("update")
         state.dlcSlots.filter { it.part != null }.forEach { add("dlc${it.id}") }
-    }.joinToString(",")
+    }
+    val landedSignature = landedParts.joinToString(",")
+    var previousLandedCount by remember { mutableStateOf(0) }
     LaunchedEffect(landedSignature) {
-        if (landedSignature.isNotEmpty()) {
+        val previousCount = previousLandedCount
+        previousLandedCount = landedParts.size
+        if (previousCount > 0 && landedParts.size > previousCount) {
             scrollState.scrollTo(scrollState.maxValue)
         }
     }
