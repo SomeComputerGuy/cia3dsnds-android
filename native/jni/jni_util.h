@@ -6,7 +6,6 @@
 #include <android/log.h>
 
 #include <cerrno>
-#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -27,9 +26,7 @@ inline std::string utf8_sanitised(const std::string &text,
     while (i < text.size()) {
         unsigned char c = (unsigned char)text[i];
         if (c < 0x80) {
-            if (c == '\t') {
-                out.push_back('\t');
-            } else if (c == '\r') {
+            if (c == '\r') {
                 out.append("\\r");
             } else if (c == '\n' && keep_newlines) {
                 out.push_back('\n');
@@ -232,7 +229,6 @@ inline SeedFetcher seed_fetcher(JNIEnv *env, jobject callback) {
 }
 
 inline bool make_dir_p(const std::string &path) {
-    if (path.empty()) return true;
     if (mkdir(path.c_str(), 0700) == 0) return true;
     if (errno == EEXIST) return true;
     __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni", "mkdir %s failed: %s",
