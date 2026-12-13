@@ -119,8 +119,7 @@ sealed interface ArchiveExtract {
 enum class ArchiveKind { Zip, Native }
 
 internal fun keepBytesFor(entryName: String): Int = when {
-    entryName.isCiaName() -> CIA_PREFIX_BYTES
-    entryName.isThreeDsRomName() -> CIA_PREFIX_BYTES
+    entryName.isCiaName() || entryName.isThreeDsRomName() -> CIA_PREFIX_BYTES
     entryName.isNdsRomName() -> NDS_HEADER_PREFIX_BYTES
     else -> 0
 }
@@ -158,10 +157,6 @@ internal class TileCaptureBudget(
         chargeExtra: Boolean = true,
     ): IntArray? {
         if (refused) return null
-        if (proxy && captureMs > timeBudgetMs) {
-            refused = true
-            return null
-        }
         val offset = ndsBannerOffset(headerPrefix) ?: return null
         val end = offset.toLong() + NDS_BANNER_BYTES
         if (entrySize >= 0 && offset >= entrySize) return null
@@ -301,7 +296,7 @@ fun archiveRefusalText(
 
 internal fun archiveEntryTempFile(tmpRoot: File, entryName: String): File {
     val extension = sanitizeArchiveEntryName(entryName, "archive")
-        .substringAfterLast('/').substringAfterLast('.', "")
+        .substringAfterLast('.', "")
         .filter { it.isLetterOrDigit() }.take(10)
     return File(
         tmpRoot,
