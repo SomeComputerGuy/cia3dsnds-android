@@ -654,11 +654,27 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         slotJobs[slotId] = viewModelScope.launch {
             try {
                 for (uri in uris) {
+                    var capturedOutcome: PickOutcome? = null
                     val outcome = try {
                         withContext(Dispatchers.IO) {
                             resolvePickIo(uri, slot, knownBundle)
+                                .also { capturedOutcome = it }
                         }
                     } catch (t: CancellationException) {
+                        (capturedOutcome as? PickOutcome.Part)?.let {
+                            closePartSession(it.info)
+                        }
+                        (capturedOutcome as? PickOutcome.WuaBundle)
+                            ?.bundle?.stagedFile?.let { staged ->
+                                cleanupScope.launch {
+                                    withContext(
+                                        NonCancellable + Dispatchers.IO,
+                                    ) {
+                                        runCatching { staged.delete() }
+                                        LivePackPickTemps.unregister(staged)
+                                    }
+                                }
+                            }
                         throw t
                     } catch (t: Throwable) {
                         Log.e(TAG, "pack pick resolution failed", t)
