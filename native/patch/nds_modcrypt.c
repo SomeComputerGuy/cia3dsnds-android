@@ -22,6 +22,8 @@
 #include "io_util.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -199,6 +201,90 @@ static int modcrypt_xor_segment(mbedtls_aes_context *aes,
     return 0;
 }
 
+/* Reads exactly want bytes at pos into buf, cancel-aware while the
+ * fd stalls: a plain blocking pread on a provider-backed fd (the
+ * sniff path's picked file) parks past Stop, because the progress
+ * poll at the chunk top is only reached once the read returns. With
+ * a progress callback the read therefore runs non-blocking (the
+ * fd's flags are restored on every exit; an fd already non-blocking
+ * keeps its mode) behind poll() slices of 100 ms -- archive_core.cpp's
+ * read_streaming shape, and copy_file.h's write_all guard for the
+ * ready-at-once case: a regular-file proxy polls ready at once yet
+ * stalls inside pread, so the readiness poll alone would break out
+ * into the same blocking read; with O_NONBLOCK set the stalled
+ * pread answers EAGAIN and loops back to the slices. The progress
+ * token is checked on every poll iteration, ready or not, so a
+ * provider that polls ready while pread answers EAGAIN settles as
+ * cancelled within one iteration instead of spinning past Stop.
+ * percent is the caller's chunk-top percentage, repeated while the
+ * chunk is in flight. Returns 0, ECANCELED when progress requested
+ * an abort, or -1 on a read failure (errno preserved). With no
+ * progress callback there is nobody to cancel, and the plain
+ * blocking pread_full keeps its old behaviour. */
+static int pread_full_polled(int fd, uint8_t *buf, size_t want,
+                             uint64_t pos,
+                             int (*progress)(void *ctx, int percent),
+                             void *ctx, int percent) {
+    if (progress == NULL) {
+        return pread_full(fd, buf, want, pos) ? 0 : -1;
+    }
+    int saved_flags = fcntl(fd, F_GETFL, 0);
+    int restore_flags = 0;
+    if (saved_flags >= 0 && (saved_flags & O_NONBLOCK) == 0 &&
+        fcntl(fd, F_SETFL, saved_flags | O_NONBLOCK) == 0) {
+        restore_flags = 1;
+    }
+    int rc = 0;
+    size_t got = 0;
+    while (got < want && rc == 0) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        for (;;) {
+            pfd.revents = 0;
+            int ready;
+            do {
+                ready = poll(&pfd, 1, 100);
+            } while (ready < 0 && errno == EINTR);
+            if (ready < 0) {
+                rc = -1;
+                break;
+            }
+            if (ready > 0 && (pfd.revents & POLLNVAL) != 0) {
+                errno = EBADF;
+                rc = -1;
+                break;
+            }
+            if (progress(ctx, percent) != 0) {
+                rc = ECANCELED;
+                break;
+            }
+            if (ready > 0 &&
+                (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                break;
+            }
+        }
+        if (rc != 0) break;
+        ssize_t n;
+        do {
+            n = pread(fd, buf + got, want - got, (off_t)(pos + got));
+        } while (n < 0 && errno == EINTR);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n <= 0) {
+            rc = -1;
+            break;
+        }
+        got += (size_t)n;
+    }
+    if (restore_flags) {
+        int saved_errno = errno;
+        int rc_flags = fcntl(fd, F_SETFL, saved_flags);
+        (void)rc_flags;
+        errno = saved_errno;
+    }
+    return rc;
+}
+
 int nds_modcrypt_apply(int fd, const uint8_t *header,
                        const struct NdsModcryptArea areas[2],
                        int (*progress)(void *ctx, int percent), void *ctx) {
@@ -241,7 +327,13 @@ int nds_modcrypt_apply(int fd, const uint8_t *header,
                 break;
             }
             size_t want = remaining < MODCRYPT_CHUNK ? remaining : MODCRYPT_CHUNK;
-            if (!pread_full(fd, buf, want, pos) ||
+            int prc = pread_full_polled(fd, buf, want, pos, progress, ctx,
+                                        (int)(done * 100 / total));
+            if (prc == ECANCELED) {
+                rc = ECANCELED;
+                break;
+            }
+            if (prc != 0 ||
                 modcrypt_xor_segment(&aes, header, a, pos - areas[a].offset,
                                      buf, want) != 0 ||
                 !pwrite_full(fd, buf, want, pos)) {
@@ -308,7 +400,9 @@ static const uint8_t kHmacSha1Key[64] = {
  * the 20 bytes at header+digest_off. progress, when non-NULL, is
  * polled at the top of every chunk (mirroring nds_modcrypt_apply)
  * with the percentage of total bytes streamed so far (*done_io,
- * advanced here by each chunk); a nonzero answer aborts. Returns 0,
+ * advanced here by each chunk), and again inside each chunk's read
+ * while the fd stalls (pread_full_polled); a nonzero answer aborts.
+ * Returns 0,
  * ECANCELED when progress requested an abort, or -1 on a
  * read/crypto failure (caller fails the whole detect with EIO; no
  * verdict is drawn from partial evidence). */
@@ -356,7 +450,20 @@ static int binary_digest_matches(int fd, const uint8_t *header,
             return ECANCELED;
         }
         size_t want = remaining < HMAC_CHUNK ? remaining : HMAC_CHUNK;
-        if (!pread_full(fd, buf, want, pos)) {
+        /* Cancel-aware read: on the sniff path fd is the picked
+         * provider's, and a plain blocking pread_full here would
+         * park past Stop for as long as the provider stalls -- the
+         * chunk-top poll above is only reached once it returns. */
+        int prc = pread_full_polled(fd, buf, want, pos, progress, ctx,
+                                    total_bytes > 0
+                                        ? (int)(*done_io * 100 / total_bytes)
+                                        : 0);
+        if (prc == ECANCELED) {
+            mbedtls_md_free(&stored);
+            mbedtls_md_free(&decrypted);
+            return ECANCELED;
+        }
+        if (prc != 0) {
             rc = -1;
             break;
         }
