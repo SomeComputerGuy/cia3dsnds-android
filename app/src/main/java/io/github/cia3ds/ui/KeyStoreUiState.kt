@@ -451,7 +451,9 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
             if (tooLarge) return KeyFilesRead.TooLarge
             currentCoroutineContext().ensureActive()
             val head = readArchiveHeadBytesFromFile(staged)
-            if (detectArchiveKind(head, leaf) == null) {
+            if (WiiuVaultParser.sniff(head, head.size) != null ||
+                detectArchiveKind(head, leaf) == null
+            ) {
                 return readKeyFiles(
                     listOf(host to { staged.inputStream() }),
                     unwrapTitleKey,
