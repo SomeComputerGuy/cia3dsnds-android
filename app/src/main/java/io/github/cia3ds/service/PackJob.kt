@@ -17,7 +17,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
-
 enum class PackPlatform { ThreeDs, WiiU }
 
 enum class PackJobMode { Pack, Unpack }
@@ -59,7 +58,6 @@ data class PackJobRequest(
 enum class WiiuPackSourceKind { Disc, Wua, Folder, ArchivedFolder }
 
 data class WiiuPackPart(
-    val label: String,
     val kind: WiiuPackSourceKind,
     val uri: Uri? = null,
     val treeUri: Uri? = null,

@@ -161,7 +161,6 @@ class PackUiLogicTest {
         assertEquals("game.bcci", unpackPending.request.displayName)
     }
 
-
     @Test
     fun packPillKindWuaBundleIsUnpack() {
         assertEquals(

@@ -25,10 +25,6 @@ androidx-core = { group = "androidx.core", name = "core", version.ref = "core" }
 androidx-core-splashscreen = { group = "androidx.core", name = "core-splashscreen", version.ref = "splashscreen" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
-# The real org.json implementation for unit tests: the mockable
-# android.jar stubs every org.json method as "not mocked", which
-# would make the key store's keys.json round trip untestable on
-# the JVM. Test classpath only; the app keeps the platform JSON.
 org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
 
 [plugins]

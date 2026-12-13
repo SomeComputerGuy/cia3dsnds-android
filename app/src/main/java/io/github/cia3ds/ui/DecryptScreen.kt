@@ -192,7 +192,6 @@ import java.util.Locale
 
 enum class InputMode { None, SingleFile, Archive, MultiPick, WiiuFolder }
 
-
 enum class WiiuProbeFailure { Engine, Corrupt, NotDisc }
 
 internal fun wiiuProbeFailureFor(info: WiiuInfo): WiiuProbeFailure? = when {
@@ -281,8 +280,6 @@ internal fun wiiuCandidatesFingerprint(dbKeys: List<String>, titleIds: LongArray
     titleIds.forEach { mix(it) }
     return hash
 }
-
-
 
 private data class BatchSpaceCandidate(
     val name: String,

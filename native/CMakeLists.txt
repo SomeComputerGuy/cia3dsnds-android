@@ -171,7 +171,6 @@ add_library(ndstool_static STATIC
 )
 target_include_directories(ndstool_static PUBLIC ${NDSTOOL_ROOT}/source)
 
-
 set(ZSTD_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/lib)
 file(GLOB ZSTD_SOURCES
     "${ZSTD_ROOT}/common/*.c"
@@ -185,7 +184,6 @@ target_include_directories(zstd_static PUBLIC
     ${ZSTD_ROOT}/compress
     ${ZSTD_ROOT}/decompress
 )
-target_compile_options(zstd_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 target_compile_definitions(zstd_static PRIVATE
     ZSTD_DISABLE_ASM=1
     ZSTD_LEGACY_SUPPORT=0
@@ -198,7 +196,6 @@ add_library(zarchive_static STATIC
     ${ZARCHIVE_ROOT}/src/sha_256.c
 )
 target_include_directories(zarchive_static PUBLIC ${ZARCHIVE_ROOT}/include)
-target_compile_options(zarchive_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 target_link_libraries(zarchive_static PUBLIC zstd_static)
 
 set(LIBLZMA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/liblzma)

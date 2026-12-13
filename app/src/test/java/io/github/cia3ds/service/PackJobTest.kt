@@ -238,7 +238,6 @@ class PackJobTest {
         inputSizeBytes: Long = 0L,
         stagedBytes: Long = 0L,
     ): WiiuPackPart = WiiuPackPart(
-        label = "base",
         kind = WiiuPackSourceKind.Disc,
         displayName = "game.wux",
         sizeBytes = sizeBytes,

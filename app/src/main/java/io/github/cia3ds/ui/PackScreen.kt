@@ -188,7 +188,6 @@ data class PackPartInfo(
     val contentSize: Long,
     val gameName: String?,
     val icon: Bitmap?,
-    val inputNeedsStaging: Boolean = false,
     val wiiuKind: WiiuPackSourceKind? = null,
     val wiiuUri: Uri? = null,
     val wiiuTreeUri: Uri? = null,
@@ -1888,9 +1887,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             if (ordered.isEmpty() || ordered.first().first != "base") {
                 return null
             }
-            val wiiuParts = ordered.map { (label, info) ->
+            val wiiuParts = ordered.map { (_, info) ->
                 WiiuPackPart(
-                    label = label,
                     kind = info.wiiuKind ?: return null,
                     uri = info.wiiuUri,
                     treeUri = info.wiiuTreeUri,

@@ -223,7 +223,6 @@ fun chooseOriginSlot(hasBase: Boolean, hasUpdate: Boolean): PartSlot = when {
     else -> PartSlot.Dlc
 }
 
-
 fun classifyWiiuPartSlot(titleId: String): PartSlot? = when (tidHigh(titleId)) {
     "00050000" -> PartSlot.Base
     "0005000e" -> PartSlot.Update
