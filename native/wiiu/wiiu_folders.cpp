@@ -152,6 +152,7 @@ private:
         size_t done = 0;
         while (done < len) {
             if (knownSize != UINT64_MAX && off + done >= knownSize) {
+                if (clusterIndex != 0) return WiiuReadStatus::IoError;
                 std::memset(buf + done, 0, len - done);
                 break;
             }
@@ -164,6 +165,7 @@ private:
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) return WiiuReadStatus::IoError;
             if (n == 0) {
+                if (clusterIndex != 0) return WiiuReadStatus::IoError;
                 std::memset(buf + done, 0, len - done);
                 break;
             }
