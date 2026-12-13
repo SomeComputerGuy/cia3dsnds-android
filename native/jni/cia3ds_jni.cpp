@@ -423,7 +423,11 @@ bool splice_region(const std::string &part_path,
      * validated [dst_offset, dst_offset+len) against the partition
      * and capped len at the region's declared size, so a splice can
      * never write past its region. No flush: the file lives in the
-     * work dir and is deleted with it. */
+     * work dir and is deleted with it. The destination close is
+     * still checked (copy_range_to_path's close_dest_checked): a
+     * delayed writeback failure surfacing at close (full cache
+     * volume during a large partition splice) must fail the splice
+     * here, not read back as a good partition by the rebuild. */
     if (lseek(dst, (off_t)dst_offset, SEEK_SET) == (off_t)-1) {
         close(src); close(dst); return false;
     }
@@ -431,8 +435,7 @@ bool splice_region(const std::string &part_path,
     out.total = len;
     bool ok = copy_range_to_fd(src, 0, len, dst, out, opts);
     close(src);
-    close(dst);
-    return ok;
+    return copy_file_detail::close_dest_checked(dst, ok, out);
 }
 
 struct NcchRegions {
