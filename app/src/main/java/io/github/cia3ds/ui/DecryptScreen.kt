@@ -349,6 +349,21 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // then on) or drops out as all-duplicates, and with every new
     // input (resetForNewInput).
     var additionalAccepting by mutableStateOf(false)
+    // True while a single-file pick is being gathered (its
+    // name+size query on IO in acceptPickedUris): nothing is
+    // installed yet, so the input still reads as the previous
+    // one -- without this term in inputLocked the Start pill
+    // would offer a start against that previous input, and the
+    // gather's install would then land under the dispatched
+    // job. Set synchronously at acceptPickedUris entry (like
+    // additionalAccepting for appends); cleared when the gather
+    // installs (resetForNewInput drops it with the old input,
+    // and the install's own scan/sniff flag takes over in the
+    // same synchronous turn) or settles as a rejection without
+    // installing. A gather superseded by a reset or a newer
+    // pick never clears it: the reset clears it, and the newer
+    // pick owns it from its own entry.
+    var singleAccepting by mutableStateOf(false)
     // The in-flight multi-pick settle scan, if any: a new scan (a
     // fresh pick, or more files added to the current input)
     // cancels it, so two scans never race to publish entries. A
@@ -482,13 +497,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var inputGeneration by mutableStateOf(0)
     var preparingBatch by mutableStateOf(false)
     // The one input-lock rule: while a job (or batch prep) runs, a
-    // space preflight is unconsumed, or an Add files gather is still
-    // collecting its picks, the input cannot change. Every entry
-    // that replaces or appends to the input derives its guard from
-    // this (plus its own scan/sniff window), never re-lists it.
+    // space preflight is unconsumed, or a pick gather is still
+    // collecting its files (a single pick's name+size query, or an
+    // Add files gather ahead of its append scan), the input cannot
+    // change. Every entry that replaces or appends to the input
+    // derives its guard from this (plus its own scan/sniff window),
+    // never re-lists it.
     val inputLocked: Boolean
         get() = isRunning || jobRunning || preparingBatch || checkingSpace ||
-            additionalAccepting || packRunning
+            additionalAccepting || singleAccepting || packRunning
     // True while a start this tab produced is still unlaunched:
     // batch prep running, a space preflight in flight (its
     // PendingStart/PendingSpaceWarning unconsumed keeps
@@ -925,6 +942,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         multiPickScanning = false
         multiPickScanFailed = false
         additionalAccepting = false
+        singleAccepting = false
         multiPickPreviews.clear()
         multiPickPreviewLoading.clear()
         gamePreview = null
@@ -1382,7 +1400,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             return
         }
         val uri = uris.single()
-        acceptJob = viewModelScope.launch {
+        // Lock the input synchronously at entry, like the Add
+        // files gather: until this gather installs, the input
+        // still reads as the previous one, and its Start must
+        // not dispatch against that file (inputLocked above).
+        // The superseded gather cancelled above never clears
+        // the flag: its finally's identity check below keeps it,
+        // and a reset clears it with the input it installs over.
+        singleAccepting = true
+        var gatherJob: Job? = null
+        gatherJob = viewModelScope.launch {
             // Set where an install branch stores grantRelease on
             // this state (incomingGrantRelease); the finally
             // releases it on every path that stored nothing --
@@ -1459,8 +1486,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             }
             } finally {
                 if (!grantTransferred) grantRelease?.invoke()
+                // Clear the entry lock only while this gather
+                // still owns it: an install's reset (or a newer
+                // pick's entry) owns the flag now -- clearing it
+                // here would unlock under them.
+                if (acceptJob === gatherJob) singleAccepting = false
             }
         }
+        acceptJob = gatherJob
     }
 
     // More files picked onto the current input through the left
