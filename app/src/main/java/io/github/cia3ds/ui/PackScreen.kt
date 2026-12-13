@@ -850,7 +850,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         grantRelease: (() -> Unit)? = null,
     ) {
         val slot = slotById(slotId) ?: return
-        var pickGeneration = slot.generation
         slot.error = null
         slot.loading = true
         clearTerminalMirror()
@@ -869,12 +868,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     } catch (t: Throwable) {
                         Log.e(TAG, "pack pick resolution failed", t)
                         null
-                    }
-                    if (slot.generation != pickGeneration) {
-                        (outcome as? PickOutcome.Part)?.let {
-                            closePartSession(it.info)
-                        }
-                        return@launch
                     }
                     when (outcome) {
                         null -> {
@@ -897,7 +890,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                             grantTransferred = true
                         }
                     }
-                    pickGeneration = slot.generation
                 }
             } finally {
                 if (!grantTransferred) grantRelease?.invoke()
