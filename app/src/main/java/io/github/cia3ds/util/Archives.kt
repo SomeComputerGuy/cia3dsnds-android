@@ -549,11 +549,10 @@ internal suspend fun wiiuZipEntryOffsets(
     ctx: Context,
     uri: Uri,
     session: StagedArchiveSession,
-    entryCount: Int,
-): List<Long?>? = withContext(Dispatchers.IO) {
+): Map<String, ZipStoredEntry>? = withContext(Dispatchers.IO) {
     val staged = session.stagedFileFor(uri)
     if (staged != null) {
-        zipStoredDataOffsets(staged)?.takeIf { it.size == entryCount }
+        zipStoredDataOffsets(staged)
     } else {
         var pfd: ParcelFileDescriptor? = null
         try {
@@ -561,7 +560,6 @@ internal suspend fun wiiuZipEntryOffsets(
                 ?: return@withContext null
             pfd = opened
             zipStoredDataOffsets(File("/proc/self/fd/${opened.fd}"))
-                ?.takeIf { it.size == entryCount }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
@@ -577,10 +575,19 @@ internal suspend fun wiiuZipOffsetsFor(
     uri: Uri,
     session: StagedArchiveSession,
     entries: List<ArchiveEntryInfo>,
-): List<Long?>? {
+): Map<String, ZipStoredEntry>? {
     if (entries.firstOrNull()?.kind != ArchiveKind.Zip) return null
-    return wiiuZipEntryOffsets(ctx, uri, session, entries.size)
-        ?.takeIf { offsets -> offsets.any { it != null } }
+    val offsets = wiiuZipEntryOffsets(ctx, uri, session) ?: return null
+    if (offsets.values.none { it.offset != null }) return null
+    val seen = HashSet<String>()
+    for (entry in entries) {
+        if (!seen.add(entry.name)) return null
+        val stored = offsets[entry.name] ?: return null
+        if (stored.size != entry.size) return null
+        if (entry.stored != (stored.offset != null)) return null
+    }
+    if (seen.size != offsets.size) return null
+    return offsets
 }
 
 internal suspend fun readWiiuArchiveRootBytes(
@@ -630,7 +637,7 @@ class WiiuZipFolderAccess(
     entries: List<ArchiveEntryInfo>,
     prefix: String,
     stagedDir: File?,
-    offsets: List<Long?>,
+    offsets: Map<String, ZipStoredEntry>,
 ) : WiiuFolderAccess {
 
     private sealed interface Source {
@@ -658,7 +665,7 @@ class WiiuZipFolderAccess(
             val source = when {
                 stagedFile != null -> Source.Staged(stagedFile)
                 else -> {
-                    val offset = offsets.getOrNull(entry.index) ?: continue
+                    val offset = offsets[entry.name]?.offset ?: continue
                     Source.Stored(offset, entry.size)
                 }
             }

@@ -419,14 +419,16 @@ class ArchivesTest {
             file.writeBytes(out.toByteArray())
             val offsets = zipStoredDataOffsets(file)
             assertEquals(2, offsets?.size)
-            val at = offsets!![0]!!
+            val at = offsets!!["dir/stored.bin"]!!.offset!!
             java.io.RandomAccessFile(file, "r").use { raf ->
                 raf.seek(at)
                 val back = ByteArray(storedData.size)
                 raf.readFully(back)
                 assertArrayEquals(storedData, back)
             }
-            assertEquals(null, offsets[1])
+            assertEquals(null, offsets!!["dir/deflated.bin"]!!.offset)
+            assertEquals(300L, offsets!!["dir/stored.bin"]!!.size)
+            assertEquals(120L, offsets!!["dir/deflated.bin"]!!.size)
             val scanned = runBlocking {
                 scanZipEntries(ByteArrayInputStream(out.toByteArray()))
             }

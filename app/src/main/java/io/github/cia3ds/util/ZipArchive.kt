@@ -188,7 +188,9 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
     }
 }
 
-internal fun zipStoredDataOffsets(zip: File): List<Long?>? {
+internal data class ZipStoredEntry(val offset: Long?, val size: Long)
+
+internal fun zipStoredDataOffsets(zip: File): Map<String, ZipStoredEntry>? {
     fun u16(b: ByteArray, at: Int): Int =
         (b[at].toInt() and 0xFF) or ((b[at + 1].toInt() and 0xFF) shl 8)
     fun u32(b: ByteArray, at: Int): Long {
@@ -209,7 +211,12 @@ internal fun zipStoredDataOffsets(zip: File): List<Long?>? {
         at + 3 < bytes.size &&
             bytes[at] == 0x50.toByte() && bytes[at + 1] == 0x4B.toByte() &&
             bytes[at + 2] == third.toByte() && bytes[at + 3] == fourth.toByte()
-    fun zip64LocalOffset(extra: ByteArray, uncomp32: Long, comp32: Long): Long? {
+    fun zip64Values(
+        extra: ByteArray,
+        uncomp32: Long,
+        comp32: Long,
+        offset32: Long,
+    ): LongArray? {
         var pos = 0
         while (pos + 4 <= extra.size) {
             val id = u16(extra, pos)
@@ -218,10 +225,28 @@ internal fun zipStoredDataOffsets(zip: File): List<Long?>? {
             if (pos + size > extra.size) return null
             if (id == 0x0001) {
                 var at = pos
-                if (uncomp32 == 0xFFFFFFFFL) at += 8
-                if (comp32 == 0xFFFFFFFFL) at += 8
-                if (at + 8 > pos + size) return null
-                return u64(extra, at)
+                fun next(): Long? {
+                    if (at + 8 > pos + size) return null
+                    val value = u64(extra, at)
+                    at += 8
+                    return value
+                }
+                val uncomp = if (uncomp32 == 0xFFFFFFFFL) {
+                    next() ?: return null
+                } else {
+                    uncomp32
+                }
+                val comp = if (comp32 == 0xFFFFFFFFL) {
+                    next() ?: return null
+                } else {
+                    comp32
+                }
+                val offset = if (offset32 == 0xFFFFFFFFL) {
+                    next() ?: return null
+                } else {
+                    offset32
+                }
+                return longArrayOf(uncomp, comp, offset)
             }
             pos += size
         }
@@ -273,7 +298,7 @@ internal fun zipStoredDataOffsets(zip: File): List<Long?>? {
             if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > length) {
                 return null
             }
-            val out = ArrayList<Long?>(total.toInt())
+            val out = mutableMapOf<String, ZipStoredEntry>()
             val central = ByteArray(46)
             val local = ByteArray(30)
             raf.seek(cdOffset)
@@ -294,25 +319,52 @@ internal fun zipStoredDataOffsets(zip: File): List<Long?>? {
                 val isDirectory = nameLen > 0 &&
                     nameBytes[nameLen - 1] == '/'.code.toByte()
                 if (!isDirectory) {
-                    if (method == ZipEntry.STORED) {
-                        var localOffset = u32(central, 42)
-                        if (localOffset == 0xFFFFFFFFL) {
-                            localOffset = zip64LocalOffset(
-                                extra, u32(central, 24), u32(central, 20),
-                            ) ?: return null
-                        }
-                        if (localOffset < 0 || localOffset + 30 > length) {
-                            return null
-                        }
-                        raf.seek(localOffset)
-                        raf.readFully(local)
-                        if (!signatureAt(local, 0, 0x03, 0x04)) return null
-                        out.add(
-                            localOffset + 30L + u16(local, 26) + u16(local, 28),
-                        )
-                    } else {
-                        out.add(null)
+                    val name = String(nameBytes, Charsets.UTF_8)
+                    if (out.containsKey(name)) return null
+                    val uncomp32 = u32(central, 24)
+                    val comp32 = u32(central, 20)
+                    val offset32 = u32(central, 42)
+                    var entrySize = uncomp32
+                    var localOffset = offset32
+                    if (uncomp32 == 0xFFFFFFFFL || comp32 == 0xFFFFFFFFL ||
+                        offset32 == 0xFFFFFFFFL
+                    ) {
+                        val resolved = zip64Values(
+                            extra, uncomp32, comp32, offset32,
+                        ) ?: return null
+                        entrySize = resolved[0]
+                        localOffset = resolved[2]
                     }
+                    if (localOffset < 0 || localOffset + 30 > length) {
+                        return null
+                    }
+                    raf.seek(localOffset)
+                    raf.readFully(local)
+                    if (!signatureAt(local, 0, 0x03, 0x04)) return null
+                    if (u16(local, 8) != method) return null
+                    val localNameLen = u16(local, 26)
+                    val dataOffset = localOffset + 30L + localNameLen +
+                        u16(local, 28)
+                    if (dataOffset > length) return null
+                    raf.seek(localOffset + 30L)
+                    val localName = ByteArray(localNameLen)
+                    raf.readFully(localName)
+                    if (!localName.contentEquals(nameBytes)) return null
+                    val sizesKnown = uncomp32 != 0xFFFFFFFFL &&
+                        comp32 != 0xFFFFFFFFL &&
+                        (u16(central, 8) and 0x08) == 0 &&
+                        (u16(local, 6) and 0x08) == 0
+                    if (sizesKnown &&
+                        (u32(local, 18) != comp32 || u32(local, 22) != uncomp32)
+                    ) {
+                        return null
+                    }
+                    val storedOffset = if (method == ZipEntry.STORED) {
+                        dataOffset
+                    } else {
+                        null
+                    }
+                    out[name] = ZipStoredEntry(storedOffset, entrySize)
                 }
                 raf.seek(nextCentral)
                 i++
