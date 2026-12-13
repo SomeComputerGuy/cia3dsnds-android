@@ -186,10 +186,6 @@ data class BundlePickState(
 
     val allSelected: Boolean get() = entries.isNotEmpty() &&
         selectedCount == entries.size
-
-    fun setSelected(index: Int, checked: Boolean) {
-        selected[index] = checked
-    }
 }
 
 data class PackPendingSpace(
@@ -266,7 +262,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     val packLogLines = mutableStateListOf<String>().apply { addAll(SessionInfo.header()) }
     var mirroredPackLog: BatchLog? = null
     var packLogSeen = 0
-    var packLogEvicted = 0
     val packListState = LazyListState()
     val packLogFollowing = mutableStateOf(true)
 
@@ -315,7 +310,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         packLogLines.addAll(SessionInfo.header())
         mirroredPackLog = null
         packLogSeen = 0
-        packLogEvicted = 0
         packLogFollowing.value = true
     }
 
@@ -325,24 +319,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             mirroredPackLog = log
             packLogLines.clear()
             packLogSeen = 0
-            packLogEvicted = 0
             clearTerminalMirror()
         }
         val read = log.readFrom(packLogSeen)
-        if (!read.resynced && packLogSeen != 0 &&
-            read.evictedBodies != packLogEvicted
-        ) {
-            val whole = log.readFrom(0)
-            packLogLines.clear()
-            packLogLines.addAll(whole.lines)
-            packLogSeen = whole.cursor
-            packLogEvicted = whole.evictedBodies
-        } else {
-            if (read.resynced) packLogLines.clear()
-            if (read.lines.isNotEmpty()) packLogLines.addAll(read.lines)
-            packLogSeen = read.cursor
-            packLogEvicted = read.evictedBodies
-        }
+        if (read.resynced) packLogLines.clear()
+        if (read.lines.isNotEmpty()) packLogLines.addAll(read.lines)
+        packLogSeen = read.cursor
         if (packLogLines.size < sizeBefore) packLogFollowing.value = true
     }
 
@@ -488,22 +470,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearBundle() {
-        releaseIncomingGrant()
-        bumpSelectionGeneration()
-        resetSlot(baseSlot)
-        resetSlot(updateSlot)
-        dlcSlots.toList().forEach { resetSlot(it) }
-        cancelOrphanedSlotJobs()
-        bundle = null
-        platform = null
-        dropPendingStart()
-        dropPendingLowSpace()
-        clearTerminalMirror()
-        packLaunched = false
+        clearAllSlots()
     }
 
     fun setEntrySelected(index: Int, checked: Boolean) {
-        bundle?.setSelected(index, checked)
+        bundle?.let { it.selected[index] = checked }
         dropPendingStart()
         dropPendingLowSpace()
         bumpSelectionGeneration()
