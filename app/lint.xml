@@ -1,6 +1,4 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <lint>
-    <!-- Dead resources must fail lint, not just warn: the vital-only
-         release pass never surfaces them. -->
     <issue id="UnusedResources" severity="error" />
 </lint>

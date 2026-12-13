@@ -8,7 +8,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
-import io.github.cia3ds.util.isUnsafeFileNameChar
 import io.github.cia3ds.util.takeUtf8Bytes
 
 const val DEFAULT_OUTPUT_TEMPLATE = "{name}-decrypted"
@@ -26,118 +25,35 @@ fun saveOutputTemplate(ctx: Context, template: String) {
     ctx.outputPrefs().edit().putString(KEY_TEMPLATE, template).apply()
 }
 
-fun applyTemplate(
-    template: String,
-    name: String,
-    fallbackStem: String,
-    format: OutputFormat,
-): String =
-    applyTemplate(template, name, fallbackStem, format.extension, format.extension)
+fun applyTemplate(template: String, name: String, format: OutputFormat): String =
+    applyTemplate(template, name, format.extension, format.extension)
 
-fun applyTemplate(
-    template: String,
-    name: String,
-    fallbackStem: String,
-    format: NdsOutputFormat,
-): String =
-    applyTemplate(template, name, fallbackStem, format.token(), format.extension)
+fun applyTemplate(template: String, name: String, format: NdsOutputFormat): String =
+    applyTemplate(template, name, format.token(), format.extension)
 
-private fun applyTemplate(
-    template: String,
-    name: String,
-    fallbackStem: String,
-    token: String,
-    extension: String,
-): String {
+private fun applyTemplate(template: String, name: String, token: String, extension: String): String {
     val raw = template.takeIf { it.isNotBlank() } ?: DEFAULT_OUTPUT_TEMPLATE
-    // Single pass over the template: substituted text is appended
-    // verbatim and never re-scanned, so a file actually named
-    // "{format}.cia" keeps its name ("{format}-decrypted.cia")
-    // instead of having the "{format}" inside its name substituted
-    // as if it were template.
-    val body = StringBuilder(raw.length + name.length + token.length)
-    var i = 0
-    while (i < raw.length) {
-        when {
-            raw.startsWith("{name}", i) -> {
-                body.append(name)
-                i += "{name}".length
-            }
-            raw.startsWith("{format}", i) -> {
-                body.append(token)
-                i += "{format}".length
-            }
-            else -> {
-                body.append(raw[i])
-                i += 1
-            }
-        }
-    }
-    // The built stem is handed to SAF createFile verbatim below,
-    // so it is made a safe single file name first, here at the
-    // one place every output name (batch prep, single decrypt,
-    // the settings example) is built: path separators, the FAT
-    // set a destination SD card refuses (`:*?"<>|` -- legal in a
-    // picked ext4/cloud name, so they must not ride to createFile
-    // only to fail there, stranding the item and its cleanup
-    // deleting the completed output under the provider's mangled
-    // name), C0/DEL/C1 controls and the line-separator/bidi
-    // overrides the panel escape also masks are stripped (a picked
-    // display name or a typed template carrying any of them would
-    // otherwise fail every output creation, or land under a
-    // provider-mangled name), a blank or "." / ".." stem falls
-    // back to the caller's localized fallback stem, and the stem
-    // is capped so stem + "." + extension fits the 255 UTF-8 bytes
-    // the entry sanitiser in util/FileNames caps at -- whole
-    // characters only, beside the appended extension. The
-    // trailing-extension strip runs AFTER the filter: a name
-    // ending ".cia" plus a stripped control would otherwise keep
-    // its extension through the strip and double-extend to
-    // ".cia.cia". It runs again after the stem truncation below:
-    // a cut landing right after an embedded ".cia" (247 a's +
-    // ".cia" + 50 b's at the 251-byte stem cap) would otherwise
-    // double-extend the same way.
-    val extBytes = ".$extension".toByteArray(Charsets.UTF_8).size
-    var result = body.toString()
-        .filter { !it.isUnsafeFileNameChar() }
+    var body = raw
+        .replace("{name}", name)
+        .replace("{format}", token)
+        .filter { it.code >= 0x20 && it.code != 0x7F && it !in "/\\:*?\"<>|" }
     val trailingToken = ".$token"
     val trailingExtension = ".$extension"
     when {
-        result.endsWith(trailingToken, ignoreCase = true) ->
-            result = result.dropLast(trailingToken.length)
-        result.endsWith(trailingExtension, ignoreCase = true) ->
-            result = result.dropLast(trailingExtension.length)
+        body.endsWith(trailingToken, ignoreCase = true) ->
+            body = body.dropLast(trailingToken.length)
+        body.endsWith(trailingExtension, ignoreCase = true) ->
+            body = body.dropLast(trailingExtension.length)
     }
-    val cleaned = result
-        .let { stem ->
-            val usable = if (stem.isBlank() || stem == "." || stem == "..") {
-                fallbackStem
-            } else {
-                stem
-            }
-            usable.takeUtf8Bytes((255 - extBytes).coerceAtLeast(0))
+    val extBytes = ".$extension".toByteArray(Charsets.UTF_8).size
+    val cleaned = body.let { stem ->
+        val usable = if (stem.isBlank() || stem == "." || stem == "..") {
+            "decrypted"
+        } else {
+            stem
         }
-        // The post-truncation strip (see the comment above): the
-        // cut can expose a trailing token/extension the pre-cut
-        // strip could not see, and the appended extension would
-        // double it. Loop, for a cut landing after a doubled
-        // embedded token.
-        .let { stem ->
-            var out = stem
-            while (out.endsWith(trailingToken, ignoreCase = true) ||
-                out.endsWith(trailingExtension, ignoreCase = true)
-            ) {
-                out = if (out.endsWith(trailingToken, ignoreCase = true)) {
-                    out.dropLast(trailingToken.length)
-                } else {
-                    out.dropLast(trailingExtension.length)
-                }
-            }
-            out
-        }
-        .let { stem ->
-            if (stem.isBlank() || stem == "." || stem == "..") fallbackStem else stem
-        }
+        usable.takeUtf8Bytes((255 - extBytes).coerceAtLeast(0))
+    }
     return "$cleaned.$extension"
 }
 
