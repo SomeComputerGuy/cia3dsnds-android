@@ -828,9 +828,6 @@ internal suspend fun scanZipEntries(
                         } else {
                             null
                         }
-                        if (size > maxEntryBytes) {
-                            throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
-                        }
                         if (size > maxTotalBytes - totalDecompressed) {
                             throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
                         }
@@ -881,11 +878,6 @@ internal suspend fun scanZipEntries(
                                 rawName = entry.name,
                             ),
                         )
-                    } else {
-                        val drained = zin.discardCancellable(
-                            minOf(maxEntryBytes, maxTotalBytes - totalDecompressed),
-                        )
-                        totalDecompressed += drained
                     }
                     zin.closeEntry()
                     entry = zin.nextEntry
@@ -899,8 +891,6 @@ internal suspend fun scanZipEntries(
                     runCatching { zin.close() }
                 }
             }
-        } catch (e: ZipCopyLimitExceeded) {
-            throw ZipScanRefusal(e.settledRefusal ?: ArchiveRefusal.EntryTooLarge)
         } catch (e: ZipScanRefusal) {
             throw e
         } catch (e: ZipException) {
