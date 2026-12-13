@@ -1160,6 +1160,23 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
             NdsVerdict.Unknown, extractedBytes = extractedBytes,
         )
     }
+    // What a refused whole extract charges (see
+    // SettledArchiveEntry): the refused temp is gone but the CPU
+    // it spent is not refunded, so a sized entry charges its
+    // declared size -- at most the wholeCap left, by the gate
+    // above -- as the head leg charges its cap, instead of the
+    // nothing that would hand the next entry the same remaining
+    // budget to inflate again. A sizeless entry has no declared
+    // size to charge: it charges what remained (the archive
+    // total in an unbounded settle, where the charge is never
+    // read). A not-enough-space refusal inflates nothing (the
+    // space precheck refuses before a byte is written) and
+    // charges nothing.
+    val wholeRefusalCharge = if (entry.size >= 0) {
+        entry.size
+    } else {
+        minOf(wholeCap, MAX_ARCHIVE_TOTAL_BYTES)
+    }
     val extracted = try {
         extractArchiveEntryToTemp(
             ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
@@ -1173,13 +1190,18 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
         // contract (Unknown for this entry) even against a reader
         // that throws anyway.
         return SettledArchiveEntry(
-            NdsVerdict.Unknown, extractedBytes = extractedBytes,
+            NdsVerdict.Unknown, extractedBytes = extractedBytes + wholeRefusalCharge,
         )
     }
     if (extracted is ArchiveExtract.Refused) {
         return SettledArchiveEntry(
             NdsVerdict.Unknown, extracted,
-            extractedBytes = extractedBytes,
+            extractedBytes = extractedBytes +
+                if (extracted.reason == ArchiveRefusal.NotEnoughSpace) {
+                    0L
+                } else {
+                    wholeRefusalCharge
+                },
         )
     }
     val tmp = (extracted as ArchiveExtract.Extracted).file
