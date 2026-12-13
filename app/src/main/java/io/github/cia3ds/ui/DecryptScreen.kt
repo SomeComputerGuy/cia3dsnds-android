@@ -4964,10 +4964,6 @@ private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifi
         ArchiveIconKind.Lzma -> R.drawable.file_icon_zip_no_label to "LZMA"
         ArchiveIconKind.Unknown -> R.drawable.file_icon_zip_no_label to null
     }
-    // The icon's own 72:96 shape, centred in whatever box the
-    // caller gives (the square game-icon slot, the small badge
-    // box): an Image fitted by the painter's intrinsic size
-    // alone overflows the slot and clips its left edge.
     Box(modifier, contentAlignment = Alignment.Center) {
         BoxWithConstraints(Modifier.aspectRatio(72f / 96f).fillMaxHeight()) {
             Image(
@@ -4977,12 +4973,6 @@ private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifi
                 modifier = Modifier.fillMaxSize(),
             )
             if (label != null) {
-                // Fit the label to the band left of the fold (x
-                // 6..38 of 72): at the set's own size a four-letter
-                // label runs over the dog-ear, so measure it and
-                // scale it down to the band. At badge size the
-                // band and the glyphs shrink together, and the
-                // same fit holds.
                 val density = LocalDensity.current
                 val baseFontSize = with(density) { (maxHeight * 0.21f).toSp() }
                 val labelStyle = TextStyle(
@@ -5010,13 +5000,6 @@ private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifi
     }
 }
 
-// The placeholder cartridge for a tile whose game bytes were not
-// read: the converted placeholder artwork (a dark DS card, a light
-// 3DS card with its side tab, each with the blue label panel) with
-// its DS/3DS label drawn here in the panel, white and bold like the
-// artwork's. Sized to the slot like ArchiveFormatIcon (the icon's
-// own square shape centred in the box); the card colours are the
-// artwork's own, in either theme.
 @Composable
 private fun PlaceholderGameIcon(threeDs: Boolean, modifier: Modifier = Modifier) {
     Box(modifier, contentAlignment = Alignment.Center) {
@@ -5043,17 +5026,6 @@ private fun PlaceholderGameIcon(threeDs: Boolean, modifier: Modifier = Modifier)
     }
 }
 
-// One tile group's viewport in the controls card's plain
-// verticalScroll column: a bounded LazyColumn, so only the tiles
-// in its viewport compose and measure however many the group
-// holds (an archive can carry 10,000 entries; the column
-// composed and measured every one on every layout pass). The
-// viewport's height is the group's estimated full height below
-// the cap (tileGroupHeight), so the measured-box height the
-// portrait split sizes the card from keeps its meaning: exact
-// enough while the content fits under the cap, and past it the
-// group scrolls inside its capped viewport while the column
-// scrolls around it.
 @Composable
 private fun <T> TileGroupList(
     entries: List<T>,
@@ -5071,17 +5043,6 @@ private fun <T> TileGroupList(
     }
 }
 
-// A tile group's viewport height: its tiles at their estimated
-// height, capped at the share the portrait card itself is capped
-// at, past which the group scrolls inside the viewport instead of
-// growing the measured content. The estimate is PreviewCard's real
-// maximum, so a tallest tile (two-line title over a subtitle and
-// badge, or over a two-line subtitle) is never clipped at the
-// viewport's edge: 16dp of vertical padding around the text
-// column -- two titleSmall lines (2 x 20sp) plus two bodySmall
-// lines (2 x 16sp), 72sp of text that scales with the font scale
-// while the padding does not -- or around the 48dp icon slot beside
-// a shorter column, whichever is taller.
 @Composable
 private fun tileGroupHeight(count: Int, cap: Dp): Dp {
     if (count <= 0) return 0.dp
@@ -5091,13 +5052,6 @@ private fun tileGroupHeight(count: Int, cap: Dp): Dp {
     return if (estimated.value < cap.value) estimated else cap
 }
 
-// One game inside a picked archive, under its archive card: the
-// same cards plain files get (the banner card for a captured
-// banner, with the archive's badge), a header-only or 3DS-prefix
-// tile on the placeholder cartridge with the real text the scan
-// read, and the file-list placeholder for an entry no capture read.
-// No X: archive entries are removed by removing the archive (the
-// header card's X).
 @Composable
 private fun ArchiveEntryTileCard(
     entry: ArchiveEntryInfo,
@@ -5177,8 +5131,6 @@ private fun GamePreviewCard(
         ?: fileName
     PreviewCard(
         title = title,
-        // The titleId the title fell back to is not repeated in
-        // the subtitle under itself.
         subtitle = titleSubtitleParts(
             preview?.kind,
             preview?.version,
@@ -5199,13 +5151,8 @@ private fun GamePreviewCard(
 private fun NdsPreviewCard(
     info: NdsInfo,
     clear: ClearAction?,
-    // Set only for a single-entry archive's card: the archive's
-    // format badge on the banner icon (or the format icon itself
-    // when the ROM carried no banner). A direct file passes none.
     archiveIcon: ArchiveIconKind? = null,
 ) {
-    // FilterQuality.None keeps the 32x32 banner pixels sharp
-    // (nearest-neighbour) at 48dp.
     val title = info.bannerTitle.takeIf { it.isNotBlank() }
         ?: info.title.takeIf { it.isNotBlank() }
         ?: info.gamecode.takeIf { it.isNotBlank() }
@@ -5213,7 +5160,6 @@ private fun NdsPreviewCard(
     PreviewCard(
         title = title,
         subtitle = buildList {
-            // Not repeated when it already is the title.
             if (info.gamecode != title) {
                 info.gamecode.takeIf { it.isNotBlank() }?.let { add(it) }
             }
@@ -5232,10 +5178,6 @@ private fun NdsPreviewCard(
     )
 }
 
-// The X on a loaded input's tile.
-// A data class so a tile's params compare equal across
-// recompositions (with a remembered onClick): without equality
-// every service tick would recompose and re-wrap every tile.
 internal data class ClearAction(val onClick: () -> Unit, val enabled: Boolean)
 
 @Composable
@@ -5294,9 +5236,6 @@ private fun DecryptMetadata.subtitleText(alreadyDecryptedLabel: String): String 
         addAll(titleSubtitleParts(kind, version, titleId))
     }.joinToString("  ·  ")
 
-// runCatching for async callers: a CancellationException from the block
-// propagates instead of being swallowed, so a superseded launch/effect
-// stops instead of writing its stale result into state.
 internal inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
     try {
         Result.success(block())
@@ -5306,15 +5245,6 @@ internal inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
         Result.failure(t)
     }
 
-// Name+size for one picked Uri in a single provider query:
-// DocumentFile.name and .length() each query the provider
-// separately (two queries per file -- hundreds for a large
-// multi-pick). DISPLAY_NAME/SIZE are the DocumentsContract
-// column names, which media-style providers carry under the
-// same names. Fallbacks keep the old behavior when the provider
-// reports neither: the name falls back to the Uri's last segment
-// (below), the size to -1 (unknown, never a measured-looking 0).
-// Callers run this on IO.
 private fun queryPickedNameAndSize(ctx: Context, uri: Uri): Pair<String?, Long> {
     val queried = runCatchingCancellable {
         ctx.contentResolver.query(
@@ -5326,11 +5256,6 @@ private fun queryPickedNameAndSize(ctx: Context, uri: Uri): Pair<String?, Long> 
             null, null, null,
         )?.use { cursor ->
             if (cursor.moveToFirst()) {
-                // Each column resolved on its own: a provider
-                // without SIZE (or without DISPLAY_NAME) reports
-                // -1 for the missing one, and the other value
-                // must survive -- reading by position would throw
-                // for the missing column and lose both.
                 val nameIndex = cursor.getColumnIndex(
                     DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                 )
@@ -5349,35 +5274,14 @@ private fun queryPickedNameAndSize(ctx: Context, uri: Uri): Pair<String?, Long> 
             }
         }
     }.getOrNull()
-    // The name fallback (a provider without DISPLAY_NAME still
-    // gets a classifiable name from the Uri's last segment) lives
-    // here so every caller keeps it by construction.
     val (name, size) = queried ?: (null to -1L)
     return (name ?: uri.lastPathSegment) to size
 }
 
-// The sniff of one direct file (a single pick or a multi-pick
-// settle): the file is already on disk behind its uri, so no temp
-// copy is needed the way an archive entry's is. Batch prep's retry of an
-// unsettled multi-pick entry sniffs the same way in BatchPrep.
 private suspend fun sniffDirectNds(ctx: Context, uri: Uri): NdsSniffResult =
     runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(uri) }
         .getOrElse { NdsSniffResult.Failed(it.message ?: "NDS sniff failed") }
 
-// Whether an incoming VIEW delivery is a ROM bundle bound for the
-// Pack tab (Q3): by bundle name when the provider gives one, else
-// by content -- a renamed bundle (tar content, any extension) is
-// settled by its first 512-byte tar header alone (a ROM/container
-// file's first block does not parse as one), so the probe never
-// lists or sniffs-enriches the whole archive the Pack pick then
-// lists exactly once. A failed name query falls back to the
-// uri's last segment for the name check (the resolvePickIo
-// shape), so only a failed content read settles nothing (null,
-// logged here or in isBundlePrefix): the caller drops the
-// delivery with the incoming_open_failed toast instead of
-// forwarding it as a settled non-bundle on a transient provider
-// error, or leaving it pending where no effect key would ever
-// re-probe it.
 internal suspend fun isIncomingBundle(ctx: Context, uri: Uri): Boolean? {
     val name = runCatchingCancellable {
         DocumentFile.fromSingleUri(ctx, uri)?.name
@@ -5397,9 +5301,6 @@ sealed interface PendingSpaceWarning {
     val available: Long
     val needed: Long
 
-    // inputBytes is the size the space check already queried for
-    // the input: Continue hands it to the launch instead of
-    // querying the provider again.
     data class Single(
         val output: Uri,
         val inputBytes: Long,
@@ -5417,20 +5318,7 @@ sealed interface PendingSpaceWarning {
     ) : PendingSpaceWarning
 }
 
-// A start cleared by the ViewModel's async space check (or a
-// finished batch prep) that the composable must perform with its
-// current notification launcher and bound service: handing a
-// composition lambda or a tap-time service into a viewModelScope
-// coroutine would call them after an async gap, when the launcher
-// may be unregistered and the service destroyed. The composable
-// consumes the event synchronously (see the pendingStart effect).
 sealed interface PendingStart {
-    // inputBytes is the size the space check already charged.
-    // format/ndsFormat are the tap-time snapshot the check charged
-    // for (see onSingleOutputPicked): dispatch runs exactly that
-    // job, never a later chip position. ignoreLowSpace is only
-    // set by a low-space Continue consumption, never by a check
-    // that cleared.
     data class Single(
         val output: Uri,
         val inputBytes: Long,
@@ -5456,10 +5344,6 @@ sealed interface PendingStart {
 private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes: Long): String =
     "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
 
-// The skipped-entry names for the archive log line, capped so a
-// huge archive cannot flood it: the first 20 names in scan order,
-// then the caller's "+N more" for the rest (the tile already
-// carries the total count).
 internal fun archiveSkippedNamesText(
     names: List<String>,
     moreText: (extra: Int) -> String,
@@ -5477,9 +5361,6 @@ private const val ARCHIVE_SKIPPED_LOG_CAP = 20
 
 private const val TAG = "cia3ds-ui"
 
-// The ? help button every help row shares: the outlined-?
-// icon at 20.dp inside a standard IconButton (its 48.dp touch
-// target), labelled for accessibility by the caller.
 @Composable
 internal fun HelpButton(contentDescription: String, onClick: () -> Unit) {
     IconButton(onClick = onClick) {
@@ -5491,11 +5372,6 @@ internal fun HelpButton(contentDescription: String, onClick: () -> Unit) {
     }
 }
 
-// The dialog every ? opens: its title, one paragraph per help
-// line, and the usual OK dismiss. With hangingIndent, a line
-// starting "• " is a bullet: the bullet stands alone and the
-// text after it wraps under itself, not under the bullet, at a
-// narrow width.
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun HelpDialog(
@@ -5511,14 +5387,6 @@ internal fun HelpDialog(
         },
         title = { Text(title) },
         text = {
-            // Bounded and scrollable: the dialog measures its
-            // buttons and title first and gives the text only the
-            // remaining window height, so the longest help (the
-            // accepted-formats list) would clip its last lines
-            // unreachable in landscape without the bound -- the
-            // cap (400dp, past the longest text at the default
-            // font scale) is what the column scrolls inside, and
-            // a shorter window binds it tighter still.
             Column(
                 modifier = Modifier
                     .heightIn(max = 400.dp)
@@ -5530,33 +5398,11 @@ internal fun HelpDialog(
                         Row {
                             Text("•", style = MaterialTheme.typography.bodyMedium)
                             Spacer(Modifier.width(8.dp))
-                            // One Text per word, trailing space
-                            // included, in a flow row: a word
-                            // (an extension like ".tar.zst") then
-                            // wraps whole, so the line breaker can
-                            // only break at the spaces between
-                            // words, never inside a word after a
-                            // '.'. The words' own semantics are
-                            // replaced by the whole line's text,
-                            // exactly as the single Text read.
-                            val body = line.substring(2)
-                            val words = body.split(" ")
-                            FlowRow(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clearAndSetSemantics { text = AnnotatedString(body) },
-                            ) {
-                                words.forEachIndexed { index, word ->
-                                    Text(
-                                        text = if (index < words.lastIndex) {
-                                            "$word "
-                                        } else {
-                                            word
-                                        },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                    )
-                                }
-                            }
+                            Text(
+                                line.substring(2),
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f),
+                            )
                         }
                     } else {
                         Text(line, style = MaterialTheme.typography.bodyMedium)
@@ -5567,21 +5413,6 @@ internal fun HelpDialog(
     )
 }
 
-// One output-format section: its heading and selector, with the
-// per-format explanations in a help dialog instead of under the
-// chips. When the shortened heading ("3DS Output:"), the selector
-// and the help button all fit the available width on one row they
-// share it -- heading left, selector after it, help at the row's
-// end; otherwise the heading keeps its full wording over the
-// centred selector, as before. The fit is decided in the single
-// measure pass below -- heading width from the text measurer,
-// selector and help button from measuring them loose, before any
-// heading text is composed -- so the first frame already has its
-// final height and nothing below the heading jumps when the row
-// enters composition. Neither measured width depends on the
-// layout chosen -- the selector is the same row either way -- so
-// the decision settles instead of flipping back and forth, and a
-// larger font scale breaks to the stacked layout sooner.
 @Composable
 private fun FormatSection(
     inlineLabel: String,
@@ -5598,18 +5429,9 @@ private fun FormatSection(
         )
     }
     val textMeasurer = rememberTextMeasurer()
-    // Read here, in composition: the measure pass below is not a
-    // composable context, and the heading style is a composition
-    // local.
     val labelStyle = MaterialTheme.typography.labelLarge
     SubcomposeLayout(modifier = Modifier.fillMaxWidth()) { constraints ->
         val maxWidth = constraints.maxWidth
-        // The selector and the help button first, measured loose
-        // at the available width: their widths decide the layout
-        // (the shorter heading's from the text measurer, as the
-        // inline row's fit has always been decided), and neither
-        // depends on the layout chosen, so the decision below
-        // needs no second pass.
         val selector = subcompose("selector") { content() }.single()
             .measure(Constraints(maxWidth = maxWidth))
         val helpButtonPlaceable = subcompose("help") { helpButton() }.single()
@@ -5663,12 +5485,6 @@ private fun FormatSection(
     }
 }
 
-// The one 3DS output selector. Shared by the single-file and
-// multi-pick layouts so the row reads and behaves identically in
-// both (see FormatSection for the inline/stacked choice). A flow
-// row, not a plain row: just over the wide breakpoint the
-// controls card is narrow, and three chips that do not fit must
-// wrap instead of clipping the last one off the card's edge.
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ThreeDsFormatRow(
@@ -5707,11 +5523,6 @@ private fun ThreeDsFormatRow(
     }
 }
 
-// The one NDS output selector, the NDS twin of ThreeDsFormatRow:
-// the .nds/.dsi chips pick the extension, the Trim checkbox picks
-// whether the output is cut down to the used size. A flow row
-// like its twin: on a narrow controls card the Trim toggle wraps
-// below the chips instead of clipping off the card's edge.
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NdsFormatRow(
@@ -5745,9 +5556,6 @@ private fun NdsFormatRow(
                     label = { Text(".${f.extension}") },
                 )
             }
-            // One toggleable row: the checkbox and its label are a
-            // single 48dp-tall target, locked while a job runs
-            // like the chips beside it.
             Row(
                 modifier = Modifier
                     .heightIn(min = 48.dp)
