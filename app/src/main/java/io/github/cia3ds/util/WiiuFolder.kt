@@ -128,7 +128,9 @@ private suspend fun buildWiiuFolderTitleFromListing(
             var size = 0L
             var files = 0
             var sizeUnknown = false
-            for (i in 0 until access.fileCount()) {
+            val count = access.fileCount()
+            if (count < 0) return WiiuFolderPrep.Failed
+            for (i in 0 until count) {
                 currentCoroutineContext().ensureActive()
                 files++
                 val fileSize = access.fileSize(i)
