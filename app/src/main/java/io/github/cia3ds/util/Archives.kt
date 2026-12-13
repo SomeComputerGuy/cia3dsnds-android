@@ -762,22 +762,10 @@ suspend fun scanArchive(
             return ArchiveScan.Refused(refusal)
         }
     }
-    val stagedFile = when (val source = session.sourceFor(ctx, uri, archiveName)) {
-        is ArchiveSource.Staged -> source.file
-        is ArchiveSource.Refused -> return ArchiveScan.Refused(source.reason)
-        ArchiveSource.InPlace -> null
-    }
-    val scanHead = head ?: if (stagedFile != null) {
-        try {
-            readArchiveHeadBytesFromFile(stagedFile).also { session.recordHeadFor(uri, it) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
-        }
-    } else {
-        return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
-    }
+    val source = session.sourceFor(ctx, uri, archiveName)
+    if (source is ArchiveSource.Refused) return ArchiveScan.Refused(source.reason)
+    val scanHead = head ?: session.headFor(uri)
+        ?: return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
     if (head == null) {
         multiVolumeHeadRefusal(scanHead, archiveName)?.let { refusal ->
             return ArchiveScan.Refused(refusal)
