@@ -1109,6 +1109,7 @@ private var nextGroupedFolderSeq = 0L
 private data class GroupedFolderOrigin(
     val latestSeq: Long,
     val appCreated: Boolean,
+    val createdModifiedMs: Long = 0L,
 )
 
 private fun groupedFolderIsDeleting(uri: Uri): Boolean = false
@@ -1118,7 +1119,11 @@ internal fun adoptedFolderKeepsAppCreated(
     existingCreatedModifiedMs: Long,
     folderModifiedMs: Long,
     folderNonEmpty: Boolean?,
-): Boolean = existingAppCreated && folderNonEmpty == false
+): Boolean =
+    existingAppCreated &&
+        folderNonEmpty == false &&
+        existingCreatedModifiedMs != 0L &&
+        folderModifiedMs == existingCreatedModifiedMs
 
 internal fun groupedFolderAdoptableByIntent(
     folderName: String?,
@@ -1143,11 +1148,25 @@ private fun claimGroupedFolderLocked(
     } else {
         maxOf(existing?.latestSeq ?: 0L, seq)
     }
-    val appCreated = createdHere || (existing != null && adoptedFolderKeepsAppCreated(
-        existing.appCreated, 0L, folderModifiedMs, folderNonEmpty,
-    ))
-    groupedFolderAdoption[key] = GroupedFolderOrigin(effectiveSeq, appCreated)
-    return effectiveSeq to appCreated
+    val origin = if (createdHere) {
+        if (existing?.appCreated == true) {
+            GroupedFolderOrigin(effectiveSeq, true, existing.createdModifiedMs)
+        } else {
+            GroupedFolderOrigin(effectiveSeq, true, folderModifiedMs)
+        }
+    } else if (existing != null && adoptedFolderKeepsAppCreated(
+            existing.appCreated,
+            existing.createdModifiedMs,
+            folderModifiedMs,
+            folderNonEmpty,
+        )
+    ) {
+        GroupedFolderOrigin(effectiveSeq, true, existing.createdModifiedMs)
+    } else {
+        GroupedFolderOrigin(effectiveSeq, false)
+    }
+    groupedFolderAdoption[key] = origin
+    return effectiveSeq to origin.appCreated
 }
 
 private fun groupedFolderLastModified(dir: DocumentFile): Long =
