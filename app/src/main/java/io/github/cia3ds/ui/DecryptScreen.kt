@@ -1651,8 +1651,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 // scan's failure no longer describes the showing
                 // lists (the files it failed on never landed), so
                 // drop its flag with this no-op -- otherwise it
-                // resurfaces as the scan-failed message when the
-                // entries are later removed down to empty.
+                // keeps showing as scan-failed over them, and
+                // resurfaces when the entries are later removed
+                // down to empty.
                 multiPickScanFailed = false
                 additionalAccepting = false
                 return@launch
@@ -2205,9 +2206,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // scan's failure (the archive twin clears its
                     // refusal at its publish the same way, in
                     // startArchiveScan): without this the flag
-                    // outlives the successful scan and flips the
-                    // empty-selection message back to scan-failed
-                    // once every entry is removed again.
+                    // outlives the successful scan and keeps
+                    // showing scan-failed over the lists it just
+                    // published (and back as the empty-selection
+                    // message once every entry is removed again).
                     multiPickScanFailed = false
                 }
             } catch (t: CancellationException) {
@@ -3203,7 +3205,8 @@ fun DecryptScreen(
 
         // The per-pick message lines: a rejected pick, an archive
         // refusal or empty scan, a multi-pick with nothing to
-        // convert, and the unsettled-verdict results. They render
+        // convert or whose settle scan failed, and the
+        // unsettled-verdict results. They render
         // pinned below the scrolling content in the controls card
         // (see controlsCard), just above its Add files button
         // and clear-files icon -- at the bottom of the card when there is no
@@ -3248,7 +3251,17 @@ fun DecryptScreen(
                     }
                 }
                 if (inputMode == InputMode.MultiPick) {
-                    if (!multiPickScanning && multiPickEntries.isEmpty()) {
+                    // The scan-failed arm is not gated on the
+                    // entries being empty: a failed append scan
+                    // publishes nothing over a showing selection,
+                    // and this message is its only showing -- the
+                    // no-convertible arm alone keeps that gate.
+                    // While a scan is running neither shows:
+                    // publish clears the flag, a failure sets it
+                    // again.
+                    if (!multiPickScanning &&
+                        (multiPickScanFailed || multiPickEntries.isEmpty())
+                    ) {
                         Text(
                             stringResource(
                                 if (multiPickScanFailed) {
