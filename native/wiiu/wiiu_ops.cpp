@@ -276,6 +276,10 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
         out.state = "notwiiu";
         return 0;
     }
+    if (det == WiiuDetect::IoError) {
+        out.probeFailed = true;
+        return kWiiuIo;
+    }
     if (det == WiiuDetect::Corrupt) {
         out.isWiiu = true;
         out.state = "corrupt";
@@ -507,6 +511,7 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
     std::string product, hint;
     WiiuDetect det = wiiuDetect(image, product, hint);
     if (det == WiiuDetect::NotWiiu) return kWiiuNotWiiu;
+    if (det == WiiuDetect::IoError) return kWiiuIo;
     if (det == WiiuDetect::Corrupt) return kWiiuCorrupt;
     if (image.isWux()) return kWiiuNotWiiu;
 
@@ -638,6 +643,7 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
     std::string product, hint;
     WiiuDetect det = wiiuDetect(image, product, hint);
     if (det == WiiuDetect::NotWiiu) return kWiiuNotWiiu;
+    if (det == WiiuDetect::IoError) return kWiiuIo;
     if (det == WiiuDetect::Corrupt) return kWiiuCorrupt;
 
     const uint64_t imageSize = image.imageSize();
@@ -693,6 +699,7 @@ int wiiuPrepareDisc(int inFd,
     WiiuDetect det = wiiuDetect(disc.image, disc.productCode,
                                 disc.regionHint);
     if (det == WiiuDetect::NotWiiu) return kWiiuNotWiiu;
+    if (det == WiiuDetect::IoError) return kWiiuIo;
     if (det == WiiuDetect::Corrupt) return kWiiuCorrupt;
 
     int discIdx = -1;

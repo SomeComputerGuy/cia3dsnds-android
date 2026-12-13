@@ -154,6 +154,7 @@ enum class WiiuDetect {
     NotWiiu,
     Wiiu,
     Corrupt,
+    IoError,
 };
 
 WiiuDetect wiiuDetect(WudImage &image, std::string &productCode,

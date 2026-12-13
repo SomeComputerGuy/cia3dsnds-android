@@ -204,6 +204,7 @@ WiiuDetect wiiuDetect(WudImage &image, std::string &productCode,
     uint8_t magic[4];
     WiiuReadStatus st = image.readAt(0x10000, magic, 4);
     if (st == WiiuReadStatus::OutOfBounds) return WiiuDetect::NotWiiu;
+    if (st == WiiuReadStatus::IoError) return WiiuDetect::IoError;
     if (st != WiiuReadStatus::Ok) return WiiuDetect::Corrupt;
     if (be32(magic) != kHeaderBMagic) return WiiuDetect::NotWiiu;
     return WiiuDetect::Wiiu;
