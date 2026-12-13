@@ -155,10 +155,6 @@ internal suspend fun extractNativeEntryToTemp(
     val callback = NativeExtractCallback(job)
     val tmp = archiveEntryTempFile(tmpRoot, entryName)
     session.trackTempFile(tmp)
-    archiveExtractSpaceRefusal(tmpRoot, expectedSize, maxBytes)?.let { reason ->
-        session.untrackTempFile(tmp)
-        return ArchiveExtract.Refused(reason)
-    }
     val result = try {
         tmpRoot.mkdirs()
         val stagedFile = session.stagedFileFor(archiveUri)
