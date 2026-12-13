@@ -58,8 +58,7 @@ fun spaceChargeBytes(
     zipTemp: Boolean = false,
     stagedArchiveBytes: Long = 0L,
 ): Pair<Long, Long> {
-    val staged = stagedArchiveBytes.coerceAtLeast(0L)
-    if (inputSizeBytes < 0L) return staged to 0L
+    if (inputSizeBytes < 0L) return stagedArchiveBytes to 0L
     val totalNeededBytes = (inputSizeBytes * spaceHeadroomMultiplier(
         isNds = isNds,
         isTwlCia = isTwlCia,
@@ -67,7 +66,7 @@ fun spaceChargeBytes(
         zipTemp = zipTemp,
     )).toLong()
     val destNeededBytes = minOf(inputSizeBytes, totalNeededBytes)
-    return (totalNeededBytes - destNeededBytes + staged) to destNeededBytes
+    return (totalNeededBytes - destNeededBytes + stagedArchiveBytes) to destNeededBytes
 }
 
 internal data class SpaceVolume(val availableBytes: Long, val fsid: Long?)
