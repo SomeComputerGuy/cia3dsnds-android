@@ -405,28 +405,8 @@ jobject make_failed_nds_info_result(JNIEnv *env) {
     return make_nds_info_result(env, "", nullptr, false, true);
 }
 
-/* Takes g_process_mutex in short try_lock slices, polling cancelled
- * between slices (and once more after acquiring, for a fire that
- * landed in the acquiring slice), so a pick sniff queued behind a
- * running job settles promptly when its token fires instead of
- * waiting out the job and then running its slow leg for nobody.
- * Returns false -- lock not held -- when cancelled fires; the
- * caller returns a failed info result then, never the
- * settled-not-NDS null. cancelled may be null. Job entry points do
- * not use this: queueing behind earlier jobs is their design. */
-bool lock_process_mutex_polling(const std::function<bool()> &cancelled,
-                                std::unique_lock<std::mutex> &lock) {
-    lock = std::unique_lock<std::mutex>(g_process_mutex, std::defer_lock);
-    while (!lock.try_lock()) {
-        if (cancelled && cancelled()) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    if (cancelled && cancelled()) {
-        lock.unlock();
-        return false;
-    }
-    return true;
-}
+/* lock_process_mutex_polling (cancel_flag.h) is the cancel-polled
+ * way to take g_process_mutex for the slow paths below. */
 
 /* The plain-ROM info tail, shared by the lock-free regular-fd path
  * and the staged pipe path in nativeNdsInfo. NotRom is the settled

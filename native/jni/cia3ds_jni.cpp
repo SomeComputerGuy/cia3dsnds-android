@@ -1565,7 +1565,20 @@ jobject preview_impl(
     jobject seedFetcherCallback,
     jobject sniffCancelCallback) {
 
-    std::lock_guard<std::mutex> lock(g_process_mutex);
+    /* This preview's own token, built before the lock so taking
+     * g_process_mutex below can poll it: a preview started behind a
+     * running job would otherwise park on the blocking lock for the
+     * whole job, ignore Stop, and then run its sniff for a caller
+     * already gone (the ndsInfo slow paths' shape). A fire while
+     * queued settles as the plain null below, like every other
+     * failed preview; Kotlin's re-check after this call propagates
+     * the cancellation. */
+    CancelPoller sniff_cancel = cancel_poller(env, sniffCancelCallback);
+    std::unique_lock<std::mutex> lock;
+    if (!lock_process_mutex_polling(
+            [&]() -> bool { return sniff_cancel.cancelled(); }, lock)) {
+        return nullptr;
+    }
 
     std::string seeddb_path;
     std::string tmp_dir;
@@ -1592,7 +1605,6 @@ jobject preview_impl(
      * so a cancelled sniff cannot poison a job queued behind this
      * preview. Jobs clear the global flag in Kotlin before entering
      * native (see nativeClearCancel). */
-    CancelPoller sniff_cancel = cancel_poller(env, sniffCancelCallback);
 
     /* Sniff inFd directly (pread, as nativeCiaProfile does). A pipe
      * fd cannot be pread at all, so it still gets no preview here:

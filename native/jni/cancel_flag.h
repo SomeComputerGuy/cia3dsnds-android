@@ -3,7 +3,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <functional>
 #include <mutex>
+#include <thread>
 
 /* Set by nativeCancel, cleared by nativeClearCancel, polled between
  * steps by the job entry points (nativeDecryptCia, nativeProcessNds,
@@ -52,3 +55,29 @@ extern std::atomic<bool> g_cancel;
  * (nativeIsTwlCia/nativeIsNdsRomPrefix/nativeIsBundlePrefix).
  * Defined in cia3ds_jni.cpp. */
 extern std::mutex g_process_mutex;
+
+/* Takes g_process_mutex in short try_lock slices, polling cancelled
+ * between slices (and once more after acquiring, for a fire that
+ * landed in the acquiring slice), so a pick sniff, preview or bundle
+ * list queued behind a running job settles promptly when its own
+ * token fires instead of waiting out the job and then running its
+ * slow leg for nobody. Returns false -- lock not held -- when
+ * cancelled fires; the caller returns its settled cancelled shape
+ * then, never the settled success/not-found verdict. cancelled may
+ * be null. Job entry points do not use this: queueing behind
+ * earlier jobs is their design (their stop survives into the polls
+ * inside, the flag being cleared in Kotlin before the call, never
+ * after the lock). */
+inline bool lock_process_mutex_polling(const std::function<bool()> &cancelled,
+                                       std::unique_lock<std::mutex> &lock) {
+    lock = std::unique_lock<std::mutex>(g_process_mutex, std::defer_lock);
+    while (!lock.try_lock()) {
+        if (cancelled && cancelled()) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (cancelled && cancelled()) {
+        lock.unlock();
+        return false;
+    }
+    return true;
+}

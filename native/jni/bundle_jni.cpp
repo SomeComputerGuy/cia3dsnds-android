@@ -33,8 +33,10 @@
  * lister serializes likewise but polls its own per-call token
  * (jni_util.h CancelPoller: the caller job's cancellation,
  * never g_cancel, so a running job's stop cannot abort an
- * uncancelled list queued behind it on the mutex) in the walk,
- * between enrichment sniffs and inside them (per CIA content);
+ * uncancelled list queued behind it on the mutex) while taking
+ * the mutex (lock_process_mutex_polling, cancel_flag.h), in the
+ * walk, between enrichment sniffs and inside them (per CIA
+ * content);
  * nativeIsBundlePrefix
  * does neither -- it touches no shared state, like the other
  * prefix tests (cancel_flag.h). None of them clears the flag
@@ -512,7 +514,38 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeBundleFinish(
 namespace {
 
 jobject list_bundle_result(JNIEnv *env, jint inFd, jobject jListCancel) {
-    std::lock_guard<std::mutex> lock(g_process_mutex);
+    /* The list's own token (jni_util.h CancelPoller: the caller
+     * job's cancellation, never g_cancel), as nativeNdsInfo's
+     * slow paths poll theirs: this walk blocks on
+     * g_process_mutex behind a running job, and the global flag
+     * would read that job's stop -- or a stale flag a cancelled
+     * job left set -- as this pick's own cancellation. The poller
+     * is built first so taking the mutex itself polls the token
+     * (lock_process_mutex_polling, cancel_flag.h): a list started
+     * behind a running job would otherwise park on the blocking
+     * lock for the whole job, ignore Stop, and then walk for a
+     * caller already gone. A fire while queued settles as the
+     * BUNDLE_CANCELLED result the walk's own cancel settles below,
+     * never a null (null is the not-a-bundle shape). */
+    CancelPoller list_cancel = cancel_poller(env, jListCancel);
+    std::function<bool()> cancelled = [&]() -> bool {
+        return list_cancel.cancelled();
+    };
+    std::unique_lock<std::mutex> lock;
+    if (!lock_process_mutex_polling(cancelled, lock)) {
+        jclass cls = nullptr;
+        jobject result = make_bundle_result(
+            env, "io/github/cia3ds/jni/Cia3ds$BundleListResult", cls);
+        if (!result) return nullptr;
+        if (!set_bundle_int_field(env, cls, result, "error", "I",
+                                  BUNDLE_CANCELLED)) {
+            env->DeleteLocalRef(cls);
+            env->DeleteLocalRef(result);
+            return nullptr;
+        }
+        env->DeleteLocalRef(cls);
+        return result;   // error set, arrays stay null
+    }
 
     if (inFd < 0) return nullptr;
     struct stat st;
@@ -520,16 +553,6 @@ jobject list_bundle_result(JNIEnv *env, jint inFd, jobject jListCancel) {
 
     std::vector<BundleListEntry> listed;
     bool more_than_50 = false;
-    /* The list's own token (jni_util.h CancelPoller: the caller
-     * job's cancellation, never g_cancel), as nativeNdsInfo's
-     * slow paths poll theirs: this walk blocks on
-     * g_process_mutex behind a running job, and the global flag
-     * would read that job's stop -- or a stale flag a cancelled
-     * job left set -- as this pick's own cancellation. */
-    CancelPoller list_cancel = cancel_poller(env, jListCancel);
-    std::function<bool()> cancelled = [&]() -> bool {
-        return list_cancel.cancelled();
-    };
     int rc = bundle_list_fd(inFd, (uint64_t)st.st_size, listed,
                             more_than_50, cancelled);
 
