@@ -4982,7 +4982,7 @@ private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifi
                 )
                 val bandWidthPx = with(density) { (maxWidth * (32f / 72f)).toPx() }
                 val measuredWidthPx = textMeasurer.measure(AnnotatedString(label), labelStyle).size.width
-                val fittedStyle = if (measuredWidthPx > bandWidthPx && measuredWidthPx > 0) {
+                val fittedStyle = if (measuredWidthPx > bandWidthPx) {
                     labelStyle.copy(fontSize = baseFontSize * (bandWidthPx / measuredWidthPx))
                 } else {
                     labelStyle
@@ -5287,14 +5287,11 @@ internal suspend fun isIncomingBundle(ctx: Context, uri: Uri): Boolean? {
         DocumentFile.fromSingleUri(ctx, uri)?.name
     }.getOrNull() ?: uri.lastPathSegment
     if (name != null && name.isBundleName()) return true
-    return try {
-        Cia3ds.get(ctx).isBundlePrefix(uri)
-    } catch (t: CancellationException) {
-        throw t
-    } catch (t: Throwable) {
-        Log.e(TAG, "incoming bundle probe failed", t)
-        null
-    }
+    return runCatchingCancellable { Cia3ds.get(ctx).isBundlePrefix(uri) }
+        .getOrElse { t ->
+            Log.e(TAG, "incoming bundle probe failed", t)
+            null
+        }
 }
 
 sealed interface PendingSpaceWarning {
@@ -5372,7 +5369,6 @@ internal fun HelpButton(contentDescription: String, onClick: () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun HelpDialog(
     title: String,
