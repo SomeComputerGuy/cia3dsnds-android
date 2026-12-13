@@ -230,6 +230,19 @@ class DecryptUiStateTest {
 
         multi.multiPickScanning = false
         assertTrue(multi.canClearFiles)
+
+        // A multi-pick whose settle scan threw before publishing
+        // anything still counts as the showing input for clearing:
+        // its lists are empty, but the trash beside Add files must
+        // stay reachable to leave it, and stays disabled while the
+        // scan window is still open like every other clear.
+        val failed = DecryptUiState(Application())
+        failed.inputMode = InputMode.MultiPick
+        failed.multiPickScanFailed = true
+        assertTrue(failed.hasFilesAdded)
+        assertTrue(failed.canClearFiles)
+        failed.multiPickScanning = true
+        assertFalse(failed.canClearFiles)
     }
 
     @Test

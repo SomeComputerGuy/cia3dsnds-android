@@ -783,11 +783,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     // True when at least one file is added to the Decrypt tab: a
     // single file, a picked archive, or any multi-pick entry or
-    // skipped tile. The clear controls in the pinned bottom row
-    // (see controlsCard) key on this through canClearFiles.
+    // skipped tile. A multi-pick whose settle scan threw before
+    // publishing anything counts too: its entries and skipped lists
+    // are empty, but the pick is still the showing input, so the
+    // clear control must stay reachable to leave it (the Add files
+    // append beside it starts from those same empty lists). The
+    // clear controls in the pinned bottom row (see controlsCard)
+    // key on this through canClearFiles.
     val hasFilesAdded: Boolean
         get() = singleFileUri != null || pickedArchiveUri != null ||
-            multiPickEntries.isNotEmpty() || multiPickSkipped.isNotEmpty()
+            multiPickEntries.isNotEmpty() || multiPickSkipped.isNotEmpty() ||
+            (inputMode == InputMode.MultiPick && multiPickScanFailed &&
+                !multiPickScanning)
 
     // The pinned bottom row's one enable rule (Add files and
     // the trash icon beside it -- see
@@ -1622,6 +1629,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     ),
                     scrollToEnd = true,
                 )
+                // Nothing was added and no scan ran: an earlier
+                // scan's failure no longer describes the showing
+                // lists (the files it failed on never landed), so
+                // drop its flag with this no-op -- otherwise it
+                // resurfaces as the scan-failed message when the
+                // entries are later removed down to empty.
+                multiPickScanFailed = false
                 additionalAccepting = false
                 return@launch
             }
@@ -2169,6 +2183,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // above lets only this, the latest scan land.
                     multiPickEntries = multiPickEntries + entries
                     multiPickSkipped = multiPickSkipped + skipped
+                    // A scan that published supersedes any earlier
+                    // scan's failure (the archive twin clears its
+                    // refusal at its publish the same way, in
+                    // startArchiveScan): without this the flag
+                    // outlives the successful scan and flips the
+                    // empty-selection message back to scan-failed
+                    // once every entry is removed again.
+                    multiPickScanFailed = false
                 }
             } catch (t: CancellationException) {
                 throw t
@@ -3025,9 +3047,19 @@ fun DecryptScreen(
         // files and the trash icon beside it, so neither can act
         // while a job is in flight or
         // a scan/sniff for the showing input is still running.
+        // A multi-pick whose settle scan threw before publishing
+        // anything shows the row too, though its entries and
+        // skipped lists are both empty: Add files appends onto
+        // those empty lists and the trash clears the dead pick,
+        // and without the row neither is reachable -- the pick
+        // button shows only with no input loaded and no tile
+        // carries a clear X, so the user could not leave or
+        // refill the selection at all.
         val showInputButton = when (inputMode) {
             InputMode.SingleFile -> singleFileUri != null
-            InputMode.MultiPick -> multiPickEntries.isNotEmpty() || multiPickSkipped.isNotEmpty()
+            InputMode.MultiPick -> multiPickEntries.isNotEmpty() ||
+                multiPickSkipped.isNotEmpty() ||
+                (multiPickScanFailed && !multiPickScanning)
             else -> false
         }
         val inputButtonEnabled = state.inputControlsEnabled && !packPreStartBusy
