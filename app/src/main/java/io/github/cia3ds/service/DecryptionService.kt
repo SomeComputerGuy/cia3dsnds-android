@@ -515,7 +515,7 @@ class DecryptionService : Service() {
                 // Nothing ran for any item: take back every
                 // pre-created output (a deferred batch item
                 // created nothing yet, so there is none).
-                items.forEach { deleteOutput(it) }
+                items.forEach { deleteOutput(it, logToken = batchLogToken) }
                 startJobLog(header, batchLogToken)
                 appendJobLog(errLine)
                 settleDone(batchLog, failedResults)
@@ -850,7 +850,7 @@ class DecryptionService : Service() {
                         // it does not. From here at most this one
                         // file exists unfinished if the process
                         // dies mid-item.
-                        val outputUri = item.output ?: createDeferredItemOutput(item)
+                        val outputUri = item.output ?: createDeferredItemOutput(item, batchLogToken)
                             ?.let { (uri, isPart) ->
                                 createdOutputUris[index] = uri
                                 if (isPart) {
@@ -1197,7 +1197,7 @@ class DecryptionService : Service() {
                         } catch (e: CancellationException) {
                             throw e
                         } catch (t: Throwable) {
-                            DecryptResult.Failure(t.message ?: "crash")
+                            DecryptResult.Failure(t.message ?: getString(R.string.error_unexpected))
                         }
                         // Lazy, like the staging probe inside it:
                         // the branches above (a pre-sniff low, a
@@ -1354,7 +1354,7 @@ class DecryptionService : Service() {
                         // survive looking like a real decrypt: a
                         // ".part" never does, and the final-name
                         // file is taken back with it.
-                        deleteOutput(item, createdOutputUris.remove(index))
+                        deleteOutput(item, createdOutputUris.remove(index), batchLogToken)
                         partOutputNames.remove(index)
                     }
                     if (r is DecryptResult.Failure) failed += 1
@@ -1400,7 +1400,7 @@ class DecryptionService : Service() {
                 // Items whose result already landed are past the
                 // cut and keep their (successful) outputs.
                 unfinishedItems(items, results.size).forEachIndexed { off, it ->
-                    deleteOutput(it, createdOutputUris[results.size + off])
+                    deleteOutput(it, createdOutputUris[results.size + off], batchLogToken)
                 }
                 // End the item sections first: the cancel lines
                 // below are job-level lines, so they land in the
@@ -1437,7 +1437,7 @@ class DecryptionService : Service() {
                 val failure = DecryptResult.Failure(t.message ?: getString(R.string.error_unexpected))
                 val cutOff = unfinishedItems(items, results.size)
                 cutOff.forEachIndexed { off, it ->
-                    deleteOutput(it, createdOutputUris[results.size + off])
+                    deleteOutput(it, createdOutputUris[results.size + off], batchLogToken)
                 }
                 val finalResults = results.toList() +
                     cutOff.map { BatchResult(it.displayName, failure) }
@@ -1567,7 +1567,7 @@ class DecryptionService : Service() {
                         try {
                             withContext(NonCancellable + Dispatchers.IO) {
                                 unfinishedItems(items, completedCount.get())
-                                    .forEach { deleteOutput(it) }
+                                    .forEach { deleteOutput(it, logToken = batchLogToken) }
                             }
                         } finally {
                             // The staged archive copy ends here too:
@@ -1675,7 +1675,7 @@ class DecryptionService : Service() {
                         try {
                             withContext(NonCancellable + Dispatchers.IO) {
                                 if (request.mode == PackJobMode.Pack) {
-                                    request.output?.let { deleteDocument(it) }
+                                    request.output?.let { deleteDocument(it, packLogToken) }
                                 }
                             }
                         } finally {
@@ -1782,7 +1782,7 @@ class DecryptionService : Service() {
             summary.forEach { appendJobLog(it) }
             stopJobLog(logToken)
             if (request.mode == PackJobMode.Pack) {
-                request.output?.let { deleteDocument(it) }
+                request.output?.let { deleteDocument(it, logToken) }
             }
             _batchLog.value = batchLog
             _packState.value = PackState.Done(
@@ -1964,9 +1964,9 @@ class DecryptionService : Service() {
                 // document, as settleFailure does: a provider may
                 // refuse deleting a document still open.
                 closeBundleOut()
-                request.output?.let { deleteDocument(it) }
+                request.output?.let { deleteDocument(it, logToken) }
             } else {
-                currentUnpackUri?.let { deleteDocument(it) }
+                currentUnpackUri?.let { deleteDocument(it, logToken) }
             }
             batchLog.closeSections()
             if (request.mode == PackJobMode.Unpack) {
@@ -2029,9 +2029,9 @@ class DecryptionService : Service() {
                 // still open, leaving the partial bundle under its
                 // finished name (see closeBundleOut).
                 closeBundleOut()
-                request.output?.let { deleteDocument(it) }
+                request.output?.let { deleteDocument(it, logToken) }
             } else {
-                currentUnpackUri?.let { deleteDocument(it) }
+                currentUnpackUri?.let { deleteDocument(it, logToken) }
                 currentUnpackUri = null
                 // End the item section first, as on the cancel
                 // path: the kept-files lines are job-level lines
@@ -3257,7 +3257,13 @@ class DecryptionService : Service() {
     // below does for batch outputs. Returns whether the document
     // is gone: the one caller that must not proceed over a
     // stranded file (createDeferredItemOutput's probe) checks it.
-    private fun deleteDocument(uri: Uri): Boolean {
+    // The failure line goes through the caller's job token
+    // (appendJobLogToken, like every job-body line): a job
+    // unwinding after a recreated service's job claimed the log
+    // drops it instead of splicing it into the successor's saved
+    // log under a queue-time stamp. A null token (no job claimed
+    // a log) keeps the queued caller-line append.
+    private fun deleteDocument(uri: Uri, logToken: Any?): Boolean {
         val result = runCatching {
             DocumentFile.fromSingleUri(this, uri)?.delete()
         }
@@ -3269,10 +3275,11 @@ class DecryptionService : Service() {
                     (failure?.message ?: "delete refused"),
                 failure,
             )
-            LogStream.appendUiLine(
-                this,
-                "ERR: could not delete document $uri",
-            )
+            if (logToken != null) {
+                appendJobLogToken(logToken, "ERR: could not delete document $uri")
+            } else {
+                LogStream.appendUiLine(this, "ERR: could not delete document $uri")
+            }
         }
         return result.getOrNull() == true
     }
@@ -3281,8 +3288,8 @@ class DecryptionService : Service() {
     // the file the service created at the item's start when one
     // is handed, else a pre-created output. A delete that fails
     // is only a leftover unfinished file; never let it fail the
-    // job.
-    private fun deleteOutput(item: BatchItem, createdUri: Uri? = null) {
+    // job. The failure line is token-checked like deleteDocument's.
+    private fun deleteOutput(item: BatchItem, createdUri: Uri? = null, logToken: Any?) {
         val out = createdUri ?: item.output ?: return
         // A delete() that refuses (returns false without throwing,
         // or yields no document at all) leaks the unfinished file
@@ -3299,10 +3306,17 @@ class DecryptionService : Service() {
                     (failure?.message ?: "delete refused"),
                 failure,
             )
-            LogStream.appendUiLine(
-                this,
-                "ERR: could not delete output for ${item.displayName}",
-            )
+            if (logToken != null) {
+                appendJobLogToken(
+                    logToken,
+                    "ERR: could not delete output for ${item.displayName}",
+                )
+            } else {
+                LogStream.appendUiLine(
+                    this,
+                    "ERR: could not delete output for ${item.displayName}",
+                )
+            }
         }
     }
 
@@ -3320,7 +3334,10 @@ class DecryptionService : Service() {
     // Returns the created uri and whether it is the ".part" one,
     // or null when no file could be created (or the provider
     // uniquified the direct name, taken back below).
-    private fun createDeferredItemOutput(item: BatchItem): Pair<Uri, Boolean>? {
+    private fun createDeferredItemOutput(
+        item: BatchItem,
+        logToken: Any?,
+    ): Pair<Uri, Boolean>? {
         val dirUri = item.outputDirUri ?: return null
         val finalName = item.outputName ?: return null
         val dir = runCatching { DocumentFile.fromTreeUri(this, dirUri) }.getOrNull()
@@ -3337,7 +3354,7 @@ class DecryptionService : Service() {
         // the final name beside it -- an empty "<name>.part"
         // stranded next to the real output is the leak this
         // check exists to close.
-        if (!deleteDocument(part.uri)) return null
+        if (!deleteDocument(part.uri, logToken)) return null
         val direct = dir.createFile("application/octet-stream", finalName) ?: return null
         // The provider may have uniquified the reserved name in
         // the gap since prep (another app or the user took it):
@@ -3355,8 +3372,12 @@ class DecryptionService : Service() {
         if (actualName != null && actualName != finalName) {
             val err = getString(R.string.error_renamed_name, actualName, finalName)
             android.util.Log.e(TAG, err)
-            LogStream.appendUiLine(this, "ERR: $err")
-            deleteDocument(direct.uri)
+            if (logToken != null) {
+                appendJobLogToken(logToken, "ERR: $err")
+            } else {
+                LogStream.appendUiLine(this, "ERR: $err")
+            }
+            deleteDocument(direct.uri, logToken)
             return null
         }
         return direct.uri to false
