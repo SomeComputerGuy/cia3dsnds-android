@@ -1752,7 +1752,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun onSingleOutputPicked(outUri: Uri) {
-        if (checkingSpace) return
+        if (checkingSpace) {
+            deleteOutputAsync(outUri)
+            return
+        }
         checkingSpace = true
         val pickGeneration = inputGeneration
         val inputBytes = if (inputMode == InputMode.SingleFile) {
