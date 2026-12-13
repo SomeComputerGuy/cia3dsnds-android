@@ -8,7 +8,6 @@ import org.junit.Test
 
 class WiiuKeyParserTest {
 
-    // Random test values, not real keys.
     private val keyA = "00112233445566778899aabbccddeeff"
     private val keyB = "ffeeddccbbaa99887766554433221100"
     private val keyC = "0123456789abcdef0123456789abcdef"
@@ -51,8 +50,6 @@ class WiiuKeyParserTest {
 
     @Test
     fun tabTitleIdAndKeyWithHashCommentNoSpace() {
-        // The shape real-world title-key lists use: tab between
-        // title ID and key, comment glued to the key with '#'.
         val result = WiiuKeyParser.parseText("0005000010101C00\t$keyA#Mario Kart 8")
         assertEquals(keyA, result.keys[0].key)
         assertEquals("0005000010101c00", result.keys[0].titleId)
@@ -194,16 +191,12 @@ class WiiuKeyParserTest {
 
     @Test
     fun binary1024ByteFileIsNotAKeyFile() {
-        // A 1024-byte binary file gets no special meaning any more:
-        // it is not a key file, and nothing is parsed out of it.
         val result = WiiuKeyParser.parseFile(ByteArray(1024), "dump.bin")
         assertEquals(emptyList<ParsedKey>(), result.keys)
     }
 
     @Test
     fun textFileOf1024BytesParsesAsText() {
-        // Content decides, not byte count: 1024 bytes of key text
-        // is a key file.
         val head = "$keyA # Game A\n"
         val padding = "# pad\n".repeat(200)
         val text = (head + padding).take(1024)
@@ -214,8 +207,6 @@ class WiiuKeyParserTest {
 
     @Test
     fun sixteenByteTextSnippetIsNotABinaryKey() {
-        // 16 printable bytes go down the text path (and parse as
-        // a junk line), not in as a garbage binary key.
         val result = WiiuKeyParser.parseFile("0123456789abcdef".toByteArray(Charsets.UTF_8), "snip.txt")
         assertEquals(emptyList<ParsedKey>(), result.keys)
         assertEquals(1, result.ignoredLines)

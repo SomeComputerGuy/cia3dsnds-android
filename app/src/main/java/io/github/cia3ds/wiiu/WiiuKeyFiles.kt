@@ -17,8 +17,6 @@ sealed interface KeyFilesRead {
         val skippedPersonalized: Int,
     ) : KeyFilesRead
 
-    // A text key file past the 1 MiB cap (its own long-standing
-    // message), and a vault source past one of its caps.
     data object TextTooLarge : KeyFilesRead
     data object TooLarge : KeyFilesRead
     data object Corrupt : KeyFilesRead
@@ -27,25 +25,8 @@ sealed interface KeyFilesRead {
 
 private const val MAX_KEY_FILE_BYTES = 1024 * 1024
 
-// The peek size: one tar header, which is also the Pushback buffer
-// size and the vault sniff's peek (WiiuVaultParser.HEADER_BYTES).
 private const val PEEK_BYTES = 512
 
-// Reads every picked file by content: the first 512 bytes of each
-// are peeked and pushed back, then the file is treated as a vault
-// package (gzip or plain tar), a loose json, one ticket, or -
-// anything else - exactly as before (text keys under the 1 MiB cap,
-// a 16-byte binary key). Vault results merge
-// into the same batch; the first failure ends the read and the
-// caller stores nothing. A gzip file whose decompressed stream is
-// not a tar, and a '[' file that does not parse as JSON, fall back
-// to that text treatment instead of failing the batch: the sniff
-// claims formats by their first bytes, and text can share them.
-// `unwrapTitleKey` is called only when a ticket actually needs it.
-// Each source is a display name with the opener for its stream, so
-// the dispatch runs on plain streams (and unit tests) with no
-// content resolver in sight; the caller owns opening and closing
-// (the opener's stream is closed here once read).
 suspend fun readKeyFiles(
     sources: List<Pair<String, () -> InputStream?>>,
     unwrapTitleKey: (encryptedKey: ByteArray, titleId: ByteArray) -> ByteArray?,
@@ -61,9 +42,6 @@ suspend fun readKeyFiles(
         skippedPersonalized += result.skippedPersonalized
     }
 
-    // The text treatment, for the unclaimed branch and for the two
-    // fallbacks above: parses the bytes, merges any keys, and
-    // returns the failure to stop the batch with, or null.
     fun textKeys(bytes: ByteArray, source: String): KeyFilesRead? {
         val parsed = WiiuKeyParser.parseFile(bytes, source)
         ignoredLines += parsed.ignoredLines
@@ -71,11 +49,6 @@ suspend fun readKeyFiles(
         return null
     }
 
-    // Peeks up to PEEK_BYTES from `stream` into `buffer` and pushes
-    // them back, so the caller reads the stream from its start. The
-    // one copy of the peek loop: each caller maps a failure here to
-    // its own error kind. Returns the pushback stream and how many
-    // bytes were peeked (the buffer holds them).
     suspend fun peek512(
         stream: InputStream,
         buffer: ByteArray,
@@ -92,12 +65,6 @@ suspend fun readKeyFiles(
         return pushed to read
     }
 
-    // A gzip file: a package when its decompressed stream starts
-    // with a tar header (or an empty tar's zero block), parsed as
-    // one; anything else is a gzipped text key file and takes the
-    // text treatment on the decompressed bytes. A stream that is
-    // not gzip at all behind the magic is Corrupt, as a package
-    // claimed by content failing to decompress always was.
     suspend fun readGzipped(
         raw: InputStream,
         source: String,
@@ -109,8 +76,6 @@ suspend fun readKeyFiles(
         } catch (e: Exception) {
             throw VaultImportException(VaultImportError.Corrupt)
         }
-        // use{}: closing the gzip stream ends its Inflater; closing
-        // only the raw stream underneath would leave that to GC.
         return gunzipped.use {
             val head = ByteArray(PEEK_BYTES)
             val (pushed, headRead) = try {
@@ -178,10 +143,6 @@ suspend fun readKeyFiles(
                                 name,
                             )
                         } catch (e: VaultImportException) {
-                            // Claimed as JSON by its first bytes but
-                            // does not parse as one: fall back to the
-                            // text parser on the same bytes (within
-                            // the text cap), never a hard failure.
                             if (e.error != VaultImportError.Corrupt ||
                                 bytes.size > MAX_KEY_FILE_BYTES
                             ) {

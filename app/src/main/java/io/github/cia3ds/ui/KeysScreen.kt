@@ -53,9 +53,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
     val loadError by store.loadError.collectAsState()
     val busy by keyStoreState.busy.collectAsState()
 
-    // Null until the first load lands: emptyList would render
-    // "No keys stored yet" over a database that simply has not
-    // been read yet.
     var keys by remember { mutableStateOf<List<WiiuKey>?>(null) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -68,10 +65,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
         selected = selected.intersect(loaded.mapTo(HashSet()) { it.key })
     }
 
-    // Every outcome lands here, successes included: a result
-    // that arrived while this screen was composed must not be
-    // consumed and dropped (it is buffered in the view model
-    // until some screen collects it, and this is that screen).
     LaunchedEffect(Unit) {
         keyStoreState.messages.collect { outcome ->
             storeResult = outcome
@@ -79,9 +72,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
     }
 
     val loadedKeys = keys.orEmpty()
-    // Filtering runs over the whole stored list (which can be
-    // several thousand rows), so it is remembered on the keys and
-    // the trimmed query instead of redoing the scan per recompose.
     val trimmedQuery = query.trim()
     val filtered = remember(loadedKeys, trimmedQuery) {
         if (trimmedQuery.isEmpty()) {
@@ -99,9 +89,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
     val filteredKeys = remember(filtered) { filtered.mapTo(HashSet()) { it.key } }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        // The keys help, reachable in every state (empty, filtered
-        // or populated): one ? at the row's right end, like
-        // Settings' Keys row.
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -123,8 +110,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Select all/none act on the rows the filter currently
-            // shows, so a search can pick out one game's keys.
             TextButton(
                 onClick = { selected = selected + filteredKeys },
                 enabled = filtered.isNotEmpty(),
@@ -177,9 +162,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
             )
         }
 
-        // `keys == null` is the not-loaded-yet state: until the
-        // first load lands there is nothing true to show, least
-        // of all "no keys match your search".
         if (keys == null) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -198,10 +180,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                 modifier = Modifier.fillMaxSize().padding(top = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                // An unreadable database is not an empty one: while
-                // the store could not load, say so instead of
-                // claiming no keys are stored (and do not send the
-                // user to add keys over it).
                 if (loadError) {
                     Text(
                         stringResource(R.string.wiiu_keys_unreadable),
@@ -310,9 +288,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                         confirmDelete = false
                         val toDelete = selected
                         storeResult = null
-                        // The delete runs in the app-level view
-                        // model (it survives leaving this screen);
-                        // the selection clears only when it lands.
                         keyStoreState.deleteKeys(toDelete) { deleted ->
                             if (deleted) selected = selected - toDelete
                         }
@@ -333,10 +308,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
     }
 }
 
-// The keys help: one ? button opening the bulleted pop-up, in the
-// one place both key screens share (button, state and dialog
-// together, like FormatHeader). Settings' Keys row and this
-// screen's header row both use it, in every state.
 @Composable
 internal fun KeysHelpButton() {
     var showHelp by remember { mutableStateOf(false) }
@@ -363,8 +334,6 @@ private fun matchLine(row: WiiuKey): String {
         KeyRole.Title -> stringResource(R.string.wiiu_match_title)
         null -> return stringResource(R.string.wiiu_not_matched)
     }
-    // A title key is identified by the title it unlocked: its name
-    // when the probe learned one, else the title ID it is stored with.
     val suffix = when (row.role) {
         KeyRole.Title -> row.matchedName ?: row.titleId ?: ""
         else -> listOfNotNull(row.matchedProduct, row.matchedName).joinToString(" ")
