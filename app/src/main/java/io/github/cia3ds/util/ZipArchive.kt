@@ -891,12 +891,8 @@ internal suspend fun scanZipEntries(
                     runCatching { zin.close() }
                 }
             }
-        } catch (e: ZipScanRefusal) {
-            throw e
         } catch (e: ZipException) {
             throw ZipScanRefusal(zipRefusalForMessage(e.message) ?: ArchiveRefusal.Damaged)
-        } catch (e: CancellationException) {
-            throw e
         }
         out
 }
