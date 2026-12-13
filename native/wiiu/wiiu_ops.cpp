@@ -305,6 +305,14 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
 
     int rc = loadProvenDisc(disc, candidates[discIdx].key,
                             std::move(partitions), env);
+    if (rc == kWiiuCancelled) {
+        out.probeFailed = true;
+        return kWiiuCancelled;
+    }
+    if (rc == kWiiuIo) {
+        out.probeFailed = true;
+        return kWiiuIo;
+    }
     if (rc != 0) {
         out.state = "corrupt";
         return 0;
