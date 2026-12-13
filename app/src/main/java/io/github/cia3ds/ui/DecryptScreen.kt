@@ -3551,18 +3551,10 @@ fun DecryptScreen(
                 return@LaunchedEffect
             }
             false -> {
-                // Identity-checked: a delivery cleared or
-                // superseded since this effect read it must not
-                // be spent (nor a successor consumed unseen).
-                if (!consumeIncomingIfCurrent(incomingUriState, incoming)) {
-                    return@LaunchedEffect
-                }
+                incomingUriState.value = null
                 state.acceptPickedUris(
                     listOf(uri), R.string.single_pick_rejected_other,
                     fromViewDelivery = true,
-                    // The delivery's grant share moves to the
-                    // pick it installs (released at that
-                    // input's reset), never at this consume.
                     grantRelease = incoming.releaseGrant,
                 )
                 return@LaunchedEffect
@@ -3572,24 +3564,9 @@ fun DecryptScreen(
         val bundle = withContext(Dispatchers.IO) {
             isIncomingBundle(ctx, uri)
         }
-        // The probe suspended: a pick or job started meanwhile
-        // owns the input now, and consuming this delivery would
-        // overwrite it. Leave it pending (without a verdict) for
-        // the gate above when the job ends, exactly as a delivery
-        // that arrives already locked.
         if (state.inputLocked) {
             return@LaunchedEffect
         }
-        // An unsettled probe (null: the read failed, logged in
-        // the probe) settles the delivery by dropping it, with
-        // the same toast a dead restored grant gets: leaving it
-        // pending without a verdict would strand it forever --
-        // this effect's keys never move again, so nothing would
-        // re-probe -- while consuming it as a settled non-bundle
-        // would misroute a bundle on a transient provider error.
-        // Identity-checked: a delivery cleared or superseded in
-        // the probe gap owns the slot's truth now and gets no
-        // toast for a drop that was not this copy's.
         if (bundle == null) {
             if (dropIncomingIfCurrent(incomingUriState, incoming)) {
                 Toast.makeText(
@@ -3599,10 +3576,6 @@ fun DecryptScreen(
             return@LaunchedEffect
         }
         if (bundle) {
-            // Identity-checked stamp: the probe suspended, and
-            // a Clear (or a superseding delivery) in the gap
-            // owns the slot now -- stamping the captured copy
-            // back in would resurrect a cleared delivery.
             if (!stampIncomingIfCurrent(
                     incomingUriState, incoming, incoming.copy(isBundle = true),
                 )
@@ -3612,33 +3585,17 @@ fun DecryptScreen(
             onBundleIncoming()
             return@LaunchedEffect
         }
-        // Forward only: the name lookup and install run on
-        // IO in the state (acceptPickedUris), generation-guarded.
         if (!consumeIncomingIfCurrent(incomingUriState, incoming)) {
             return@LaunchedEffect
         }
         state.acceptPickedUris(
-                    listOf(uri), R.string.single_pick_rejected_other,
-                    fromViewDelivery = true,
-                    // The delivery's grant share moves to the
-                    // pick it installs (released at that
-                    // input's reset), never at this consume.
-                    grantRelease = incoming.releaseGrant,
-                )
+            listOf(uri), R.string.single_pick_rejected_other,
+            fromViewDelivery = true,
+            grantRelease = incoming.releaseGrant,
+        )
     }
 }
 
-// Drop a still-pending VIEW delivery for a file the user just
-// cleared (see clearAllFiles): the reset released the installed
-// pick's grant share, but a delivery that arrived while the input
-// was locked can still be sitting in the slot -- and is saved by
-// onSaveInstanceState across a restore -- so its consuming effect
-// would reinstall the cleared file once the lock lifts. Writing
-// null consumes the slot like a tab consume does (promoting a
-// queued delivery into it, which the loop then re-checks), so the
-// dropped delivery's own grant share is released first: nothing
-// will open the uri under it. A pending delivery for any other
-// file is left alone.
 internal fun dropPendingDeliveriesForUris(
     slot: MutableState<IncomingFile?>,
     clearedUris: Set<Uri>,
@@ -3651,70 +3608,10 @@ internal fun dropPendingDeliveriesForUris(
     }
 }
 
-// Only this tab's own job log may be caught up: a held
-// Done/Cancelled must never adopt the other tab's job log (the
-// service holds its one BatchLog per job and its terminal state
-// indefinitely, so a Pack job's log can be the current one while
-// this tab's Done is still held). At a terminal state the log
-// qualifies by kind and ownership -- a Decrypt job's log (never a
-// pack job's, tagged on the BatchLog at creation) for the job
-// kind this state launched (singleJob/batchJob, set by the launch
-// paths) -- or by being the very instance already mirrored while
-// the job ran here. Ownership, not having-seen-Running, is what
-// admits a job whose Running pass the StateFlow conflated away
-// (an instant-fail job, or a tab switch in its first frames):
-// its whole log would otherwise be dropped here while the
-// terminal branches below apply its outcome.
-internal fun mayCatchUpDecryptLog(
-    bs: BatchState?,
-    isBatchJob: Boolean,
-    jobLog: BatchLog?,
-    mirroredBatchLog: BatchLog?,
-    mirroredSingleLog: BatchLog?,
-    ownsBatchJob: Boolean,
-    ownsSingleJob: Boolean,
-): Boolean {
-    if (jobLog == null || jobLog.isPackJob) return false
-    return when {
-        bs is BatchState.Running -> true
-        isBatchJob -> jobLog === mirroredBatchLog || ownsBatchJob
-        else -> jobLog === mirroredSingleLog || ownsSingleJob
-    }
-}
-
-// Mirror a service job into DecryptUiState: the single-file
-// fields, the batch log lines (pulled from the service's
-// append-only BatchLog by cursor whenever its conflated version
-// flow moves -- however many lines that spans, and catching up
-// lines emitted while this screen was in Settings/About), the
-// running-batch snapshot the action bar reads, and a finished
-// batch's results/cancel, so all of it survives leaving this
-// composition and the finished service's destruction alike.
-// Keyed on the service state (a StateFlow, so a fresh bind
-// replays its current value and re-attaches here).
-//
-// Ownership: a Running job is always adopted (inputSwitchDisabled
-// blocks any new input while it runs, so it cannot be stale), and
-// loads its log. A held Done/Cancelled is mirrored only for a job
-// this state launched or adopted while running (singleJob /
-// batchJob); after resetForNewInput clears those flags a held
-// terminal state must not resurrect onto the new input. There is
-// deliberately no adoption for a finished job when no input is
-// loaded: a finished job stopSelf'd its service, so a fresh bind
-// reads the new instance's Idle, never that Done -- such a
-// branch could never run. Its display, when this state launched
-// it, is already in the mirrors above.
 @Composable
 private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
     val ctx = LocalContext.current
     val bs = service?.state?.collectAsState()?.value
-    // The Pack tab's job mirror twin: a running pack job disables
-    // Decrypt inputs (inputLocked) and stops an incoming
-    // delivery from being consumed here while it runs. The whole
-    // Running payload forwards, exactly as PackMirror does --
-    // percent always, status only when the job publishes a
-    // non-empty one (a job's empty-status ticks must not blank
-    // the last wording), cleared when no pack job runs.
     val ps = service?.packState?.collectAsState()?.value
     LaunchedEffect(ps) {
         val running = ps as? PackState.Running
@@ -3733,25 +3630,9 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
     LaunchedEffect(bs, jobLog, logVersion) {
         state.jobRunning = bs is BatchState.Running
         state.runningBatch = bs as? BatchState.Running
-        // isRunning mirrors the same way, derived fresh on every
-        // pass: a single job that finished while this tab was
-        // off-screen stopSelf'd its service, so the returning bind
-        // replays only Idle, and a carried-over true would keep
-        // inputLocked set (pickers, Clear, Start) until process
-        // death. Deriving it here also covers the terminal arms'
-        // ownership-guard early returns below, which therefore
-        // never have to clear it on their way out.
         state.isRunning = bs is BatchState.Running && !bs.isBatch
-        // Settled = this pass replayed a bound service's state
-        // (bs non-null): the incoming-intent effect waits for it
-        // before consuming against this state (see DecryptScreen).
         state.serviceMirrorSettled = bs != null
         val bs = bs ?: return@LaunchedEffect
-        // The dispatcher's own classification (BatchState.isBatch),
-        // never a count guess: a batch whose prep yielded exactly
-        // one item must still mirror as a batch (finished summary,
-        // no re-armed start pill), and a one-item single job never
-        // as a batch.
         val isBatchJob = when (bs) {
             is BatchState.Running -> bs.isBatch
             is BatchState.Done -> bs.isBatch
@@ -3759,22 +3640,18 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
             BatchState.Idle -> false
         }
         if (bs is BatchState.Running && isBatchJob) state.batchJob = true
-        // Catch the log mirrors up first (cursor reads, a no-op
-        // when already current), so terminal branches below see
-        // every line -- including ones emitted between the last
-        // Running pass and this Done/Cancelled. Gated to this
-        // tab's own job log (mayCatchUpDecryptLog): a held
-        // terminal must not pull the other tab's job log in.
-        if (mayCatchUpDecryptLog(
-                bs, isBatchJob, jobLog,
-                state.mirroredBatchLog, state.mirroredSingleLog,
-                state.batchJob, state.singleJob,
-            )
-        ) {
-            if (isBatchJob) {
-                state.catchUpBatchLog(jobLog!!)
-            } else {
-                state.catchUpSingleLog(jobLog!!)
+        if (jobLog != null && !jobLog.isPackJob) {
+            val ownLog = when {
+                bs is BatchState.Running -> true
+                isBatchJob -> jobLog === state.mirroredBatchLog || state.batchJob
+                else -> jobLog === state.mirroredSingleLog || state.singleJob
+            }
+            if (ownLog) {
+                if (isBatchJob) {
+                    state.catchUpBatchLog(jobLog)
+                } else {
+                    state.catchUpSingleLog(jobLog)
+                }
             }
         }
         when (bs) {
@@ -3782,10 +3659,6 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 if (isBatchJob) return@LaunchedEffect
                 state.singleJob = true
                 state.isRunning = true
-                // Adopt the launched format too: a job adopted
-                // after relaunch never went through a launch
-                // here, so without this the fallback warning
-                // below would read the Cia default until Done.
                 state.requestedFormat = bs.requestedFormat
                 state.percent = bs.currentPercent
                 state.metadata = bs.currentMetadata
@@ -3806,21 +3679,6 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 state.isRunning = false
                 state.lastResult = r.result
                 state.metadata = r.metadata
-                // The item's one log copy lives in the BatchLog
-                // section; the catch-up above already mirrored it
-                // incrementally, this makes the finished body exact.
-                // One read from offset 0 returns the whole body with
-                // its offset from the same moment.
-                // The outcome wording the service did not log lands
-                // as the log's last line (the bar keeps its own
-                // Done/Failed/Cancelled pill): the already-decrypted
-                // outcomes are the service's own per-item lines
-                // (nothing-to-do, converted), so the mirror adds
-                // nothing for them. Both the body replacement and
-                // the added line happen once per job, guarded by
-                // the job's identity (singleOutcomeLoggedFor): a
-                // replayed pass must neither strip the line through
-                // replaceLogBody nor add it again.
                 val outcomeKey: Any = bs
                 if (state.singleOutcomeLoggedFor !== outcomeKey) {
                     if (jobLog != null && jobLog === state.mirroredSingleLog) {
@@ -3833,9 +3691,6 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                     }
                     val outcomeLine = when (val result = r.result) {
                         is DecryptResult.Success ->
-                            // An already-decrypted input this run
-                            // only converted already has the
-                            // service's converted line per item.
                             if (r.metadata.alreadyDecrypted) {
                                 null
                             } else {
@@ -3865,9 +3720,6 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 if (bs.isBatch) {
                     if (!state.batchJob) return@LaunchedEffect
                     state.batchCancelled = true
-                    // Keep the results the run finished before the
-                    // cut for the finished display below; the pill
-                    // still reads cancelled (batchCancelled wins there).
                     state.finishedBatchResults = bs.results
                     state.cancelReason = bs.reason
                     state.isRunning = false
@@ -3877,17 +3729,7 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 state.isRunning = false
                 state.lastResult = DecryptResult.Cancelled
                 state.cancelReason = bs.reason
-                // A foreground-time-limit cancel must not read as
-                // "cancelled by user": both the bar and the log
-                // line carry the limit wording for it, once each.
                 val timeLimit = bs.reason == CancelReason.ForegroundTimeLimit
-                // The catch-up above already mirrored the log up
-                // to the cancel (BatchState.Cancelled carries no
-                // log copy); the service owns the time-limit line
-                // (logged just before its cancelled marker), so
-                // the mirror adds only the user-cancel line, once
-                // per job by the same identity guard as the Done
-                // outcome above.
                 val outcomeKey: Any = bs
                 if (state.singleOutcomeLoggedFor !== outcomeKey) {
                     if (!timeLimit) {
@@ -3897,37 +3739,15 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 }
             }
             BatchState.Idle -> {
-                // A fresh bind's Idle (the finished job's service was
-                // destroyed while this tab was away; see the ownership
-                // note above): this instance holds no terminal state
-                // of ours to mirror, so the single-job ownership ends
-                // with it. The mirrored log and result stay for
-                // display, and a job launched or adopted from here
-                // sets singleJob again. batchJob deliberately stays
-                // set across it: it is also the finished batch's
-                // display flag, kept across the service's destruction.
                 state.singleJob = false
             }
         }
     }
 }
 
-// The job's log panel, reading only DecryptUiState mirrors: a
-// leaf, so log ticks recompose it without touching the controls
-// (tiles included) beside it. A multi-item job renders the batch
-// view even when this state has no batch input loaded (relaunched
-// while a batch runs or after it ended, while this state launched
-// it); a finished batch renders from the mirrors above, so it is
-// still here after a Settings/About round-trip destroyed the
-// service that produced it. Outcome lines for anything no service
-// log line covers are appended to this log itself (see
-// appendLogLine), never shown over it.
 @Composable
 private fun JobLogPanel(state: DecryptUiState, modifier: Modifier = Modifier) {
     val batchJobView = state.batchJob || state.runningBatch?.isBatch == true
-    // The mirrored whole-batch log (header, one section per item,
-    // the summary at the end); the session-header logLines only
-    // stand in before the first catch-up lands.
     val lines = if (batchJobView) state.batchLogLines.ifEmpty { state.logLines }
         else state.logLines
     LogPanel(
@@ -3938,16 +3758,6 @@ private fun JobLogPanel(state: DecryptUiState, modifier: Modifier = Modifier) {
     )
 }
 
-// The bar along the bottom: the start button and the progress in
-// one. Tap it to start, it fills while the job runs and says how
-// the job ended; tapping it while a job runs (or while a batch is
-// being prepared) asks first (onStopTap). A leaf reading only
-// DecryptUiState mirrors, so a progress tick recomposes this bar
-// alone. A finished batch (finishedBatchResults) shows its
-// summary bar instead of re-arming the start button for the same
-// input, and a cancelled batch shows its cancelled pill over the
-// results it finished before the cut; resetForNewInput clearing
-// the mirror is what re-arms it.
 @Composable
 private fun JobActionBar(
     state: DecryptUiState,
@@ -3962,25 +3772,11 @@ private fun JobActionBar(
 ) {
     val bs = state.runningBatch
     val scheme = MaterialTheme.colorScheme
-    // A pack job's pill labels its stop for the bundle job, as
-    // the Pack tab's pill does (stop_action); a decrypt job's
-    // keeps its own name.
     val stopLabel = stringResource(
         if (state.packRunning) R.string.stop_action else R.string.stop_decrypting,
     )
     val tapToStop = stringResource(R.string.tap_to_stop)
-    // The batch arm's name and the running arms' status strings can
-    // carry a provider-controlled name (an archive entry's, a bundle
-    // part's): panelLine-mask those arguments here, as the tiles and
-    // the log do -- ProgressPill draws its label verbatim, and a
-    // crafted name's bidi/line controls would otherwise reorder or
-    // break the one line that is always on screen.
     val pill: ProgressPillState = when {
-        // A stopped job whose native call is still returning is
-        // still Running in the service: its bar says so, without
-        // a tap (Stop already happened; a second tap would do
-        // nothing) and without offering a new start. Checked
-        // before both running pills below, single and batch.
         bs != null && bs.stopping -> ProgressPillState(
             fill = if (bs.isBatch) {
                 ((bs.index + bs.currentPercent.coerceIn(0, 100) / 100f) / bs.total.coerceAtLeast(1))
@@ -3990,16 +3786,12 @@ private fun JobActionBar(
             fillColor = scheme.primary,
             label = stringResource(R.string.progress_stopping),
         )
-        // The batch pill (index/total/percent/name) is for batch
-        // jobs only: a single job's Running also lands in
-        // runningBatch, and showing the batch label for it hid
-        // the single progress/status branch below entirely.
         bs != null && bs.isBatch -> ProgressPillState(
             fill = ((bs.index + bs.currentPercent.coerceIn(0, 100) / 100f) / bs.total.coerceAtLeast(1)),
             fillColor = scheme.primary,
             label = stringResource(
                 R.string.batch_running,
-                bs.index + 1, bs.total, bs.currentPercent, panelLine(bs.currentName),
+                bs.index + 1, bs.total, bs.currentPercent, bs.currentName,
             ),
             trailingHint = tapToStop,
             onClick = onStopTap,
@@ -4013,19 +3805,6 @@ private fun JobActionBar(
             onClick = onStopTap,
             onClickLabel = stopLabel,
         )
-        // A Bundle job running on the other tab locks every
-        // control here (inputLocked): say so instead of a stale
-        // finished pill over the locked input, ahead of the
-        // finished and start pills below. Tap-to-stop goes
-        // through the same dialog, whose confirm cancels the
-        // service job -- bundle job included.
-        // A pack job already stopping (Stop tapped on either
-        // tab): say so without a tap, exactly as the stopping
-        // decrypt pill above and the Pack tab's pill do -- a
-        // second tap would only re-open the stop dialog over a
-        // job already settling. Both pack pills fill and label
-        // from the mirrored percent/status, as the Pack tab's
-        // do.
         state.packRunning && state.packStopping -> ProgressPillState(
             fill = state.packPercent / 100f,
             fillColor = scheme.primary,
@@ -4039,7 +3818,7 @@ private fun JobActionBar(
                     stringResource(
                         R.string.progress_percent_status,
                         state.packPercent,
-                        panelLine(it),
+                        it,
                     )
                 }
                 ?: stringResource(R.string.progress_percent, state.packPercent),
@@ -4055,7 +3834,7 @@ private fun JobActionBar(
                     stringResource(
                         R.string.progress_percent_status,
                         state.percent,
-                        panelLine(it),
+                        it,
                     )
                 }
                 ?: stringResource(R.string.progress_percent, state.percent),
@@ -4063,11 +3842,6 @@ private fun JobActionBar(
             onClick = onStopTap,
             onClickLabel = stopLabel,
         )
-        // Checked before the finished-summary pill: a cancelled
-        // batch mirrors the results it finished before the cut,
-        // but its pill still reads
-        // cancelled (or the foreground time limit), never a done
-        // summary over the items that never ran.
         state.batchCancelled -> ProgressPillState(
             1f,
             if (state.cancelReason == CancelReason.ForegroundTimeLimit) {
@@ -4094,9 +3868,6 @@ private fun JobActionBar(
                 label = stringResource(R.string.batch_done_summary, ok, skipped, failed),
             )
         }
-        // Ownership, not the input's isBatch, gates the finished
-        // single pills: a 1-item batch's mirrors are batch-owned
-        // (finishedBatchResults above), never lastResult.
         !state.batchJob && state.lastResult is DecryptResult.Success ->
             ProgressPillState(1f, scheme.primary, stringResource(R.string.progress_done))
         !state.batchJob && state.lastResult is DecryptResult.AlreadyDecrypted ->
@@ -4129,18 +3900,9 @@ private fun JobActionBar(
             fill = 0f,
             fillColor = scheme.primary,
             label = when {
-                // The output is picked and its space preflight is
-                // still running (canStart already greys the pill
-                // out): say so instead of sitting on the start
-                // label, as the detecting/unsettled labels do.
                 state.checkingSpace -> stringResource(R.string.space_checking)
                 singleDetecting -> stringResource(R.string.nds_format_detecting)
                 singleUnsettled -> stringResource(R.string.nds_format_unsettled)
-                // The multi-pick settle scan's progress is stated
-                // here: on a fresh pick no tile exists yet while it
-                // runs (its entries land together at the end), and
-                // on an append the bar still says the scan is
-                // running instead of offering a start over it.
                 state.multiPickScanning -> stringResource(R.string.archive_scanning)
                 else -> actionLabel
             },
@@ -4151,10 +3913,6 @@ private fun JobActionBar(
     ProgressPill(pill, modifier = Modifier.fillMaxWidth())
 }
 
-// One multi-pick 3DS tile: reads its own preview from the state's
-// maps, so one file's preview landing recomposes only its tile,
-// and a service tick recomposes none of them (the maps are not
-// touched by job state, and the clear callback is remembered).
 @Composable
 private fun MultiPickGameTile(
     state: DecryptUiState,
@@ -4187,39 +3945,17 @@ internal fun PreviewCard(
     subtitle: String,
     icon: Bitmap?,
     badge: String? = null,
-    // Subtitles stay on one line (ellipsised) unless a caller
-    // asks for more: the skipped-archive reason wraps to two
-    // lines instead of cutting mid-word at a narrow tile.
     subtitleMaxLines: Int = 1,
     loading: Boolean = false,
     reserveIconSlot: Boolean = true,
     filterQuality: FilterQuality = FilterQuality.Low,
-    // A scan progress bar along the tile's bottom edge, inside
-    // the card: the archive tile's scanning state, never a loose
-    // line above the tile.
     scanning: Boolean = false,
     clear: ClearAction? = null,
-    // The picked archive's format icon (see archiveIconKindOf):
-    // drawn in the icon slot when the tile has no game icon of
-    // its own (an archive tile, a skipped multi-pick archive),
-    // and -- with archiveBadge -- as the small badge on the game
-    // icon when it has one (a single-entry archive's game card).
-    // A plain game tile passes neither.
     archiveIcon: ArchiveIconKind? = null,
     archiveBadge: Boolean = false,
-    // An unsupported (or unidentified) file's tile: a red X in
-    // the icon slot, at the game icons' size and place, instead
-    // of an empty slot. Takes the slot over an archive icon --
-    // the skipped-archive tiles that keep theirs never set it.
     unsupported: Boolean = false,
-    // The placeholder cartridge for a tile whose game bytes were
-    // not read (true = 3DS, false = NDS): drawn in the icon slot
-    // when there is no game icon and no format icon, with the
-    // archive badge on it like a game icon's.
     placeholderIsThreeDs: Boolean? = null,
 ) {
-    // Wrapped once per distinct bitmap: asImageBitmap() per
-    // recomposition would re-wrap every tile icon on each tick.
     val imageBitmap = remember(icon) { icon?.asImageBitmap() }
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -4227,20 +3963,11 @@ internal fun PreviewCard(
             containerColor = MaterialTheme.colorScheme.surfaceVariant,
         ),
     ) {
-        // A scan in flight draws its bar along the tile's bottom
-        // edge, inside the tile (clipped to its shape), so nothing
-        // is inserted above the tile and the layout does not jump
-        // when the scan starts or ends.
         Box(modifier = Modifier.clip(MaterialTheme.shapes.medium)) {
             Row(
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // The 3DS card always reserves the 48dp slot (spinner
-                // while reading, empty when there is no icon); the NDS
-                // card is text-only without a banner icon. An archive
-                // tile's format icon takes the same slot at the same
-                // size, scanning or settled.
                 if (icon != null || reserveIconSlot || archiveIcon != null
                     || unsupported || placeholderIsThreeDs != null
                 ) {
@@ -4251,9 +3978,6 @@ internal fun PreviewCard(
                         contentAlignment = Alignment.Center,
                     ) {
                         if (imageBitmap != null) {
-                            // Low is the bitmap Image default (the 3DS
-                            // card); the NDS card passes None for sharp
-                            // 32x32 banner pixels.
                             Image(
                                 bitmap = imageBitmap,
                                 contentDescription = null,
@@ -4270,13 +3994,6 @@ internal fun PreviewCard(
                                 )
                             }
                         } else if (unsupported) {
-                            // Decorative, like the game and archive
-                            // icons above: the tile's subtitle already
-                            // carries the verdict ("Not a supported
-                            // game or archive", "Not identified yet"),
-                            // so the X itself announces nothing --
-                            // least of all a verdict the subtitle
-                            // does not say.
                             Icon(
                                 imageVector = Icons.Filled.Cancel,
                                 contentDescription = null,
@@ -4310,14 +4027,8 @@ internal fun PreviewCard(
                     Spacer(Modifier.width(12.dp))
                 }
                 Column(modifier = Modifier.weight(1f)) {
-                    // Display only: a title/subtitle/badge can carry
-                    // a provider or entry name, and a crafted name's
-                    // bidi/C1 controls would reorder the tile
-                    // visually (a VIEW sender controls its names).
-                    // panelLine masks the panel-control set, as the
-                    // log does; clean strings pass through unchanged.
                     Text(
-                        text = panelLine(title),
+                        text = title,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 2,
@@ -4325,7 +4036,7 @@ internal fun PreviewCard(
                     )
                     if (subtitle.isNotEmpty()) {
                         Text(
-                            text = panelLine(subtitle),
+                            text = subtitle,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = subtitleMaxLines,
@@ -4334,7 +4045,7 @@ internal fun PreviewCard(
                     }
                     if (badge != null) {
                         Text(
-                            text = panelLine(badge),
+                            text = badge,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.tertiary,
                             maxLines = 1,
@@ -4362,16 +4073,6 @@ internal fun PreviewCard(
     }
 }
 
-// One archive format's file icon in the game-icon slot (or, at
-// badge size, on a game icon): the converted vivid icon for the
-// format (see archiveIconKindOf). ZST/LZMA have no icon in the
-// set, so they take the zip icon's body with its label removed
-// and their type drawn here in the same top bar the set's labels
-// sit in (glyphs at x 6..38 of 72, y 6..21 of 96), white and bold
-// like them, scaled off the box so the badge draws it too. The
-// drawn label is measured and scaled down to that band, so a
-// long one ("LZMA") stops at the fold instead of running over
-// the dog-ear; Unknown takes the same body with no label drawn.
 @Composable
 private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifier) {
     val textMeasurer = rememberTextMeasurer()
