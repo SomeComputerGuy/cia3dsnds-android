@@ -2218,7 +2218,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             )
             pendingLowSpace = PackPendingSpace(
                 request, low?.available ?: 0L,
-                if (unknownCharge) -1L else low?.needed ?: -1L,
+                low?.needed ?: -1L,
             )
         } else {
             pendingStart = pending
