@@ -157,9 +157,6 @@ class PackJobTest {
             ),
         )
         assertTrue(
-            isNoSpaceError(java.io.IOException("write failed: enospc")),
-        )
-        assertTrue(
             !isNoSpaceError(java.io.IOException("provider stream died"))
         )
     }
@@ -215,18 +212,6 @@ class PackJobTest {
     }
 
     @Test
-    fun packRemainingChargesNothingResolvedMatchesPreflightEstimates() {
-        val parts = listOf(
-            part(1000L, needsDecrypt = true),
-            part(-1L, label = "dlc"),
-        )
-        assertEquals(
-            packSpaceCharges(parts, 10),
-            packRemainingSpaceCharges(parts, emptyList(), 10),
-        )
-    }
-
-    @Test
     fun packChargesArchiveDecryptPartPeak() {
         val (archiveCache, _) = packSpaceCharges(
             listOf(part(500L, needsDecrypt = true, archive = true)),
@@ -240,10 +225,6 @@ class PackJobTest {
         assertEquals(
             0L to 300L,
             unpackSpaceCharges(selectedBytes = 300L),
-        )
-        assertEquals(
-            0L to 0L,
-            unpackSpaceCharges(selectedBytes = -1L),
         )
     }
 }

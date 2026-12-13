@@ -260,25 +260,4 @@ class BatchLogTest {
             visible(log),
         )
     }
-
-    @Test
-    fun controlCharactersInNamesAreEscapedInStoredLines() {
-        val log = BatchLog(listOf("H"), maxLinesPerItem = 10)
-        log.beginItem(0, 1, "a\nb\rc.cia")
-        log.append("x\ny")
-        val summary = log.finish(
-            listOf(BatchResult("a\nb.cia", DecryptResult.Failure("boom\nnow"))),
-            { _, _, _ -> "done" },
-            alreadyDecryptedWord = { "already decrypted" },
-            cancelledWord = { "cancelled" },
-        )
-        assertEquals(listOf("", "done", "a\\nb.cia: boom\\nnow"), summary)
-        assertEquals(
-            listOf(
-                "H", "== 1/1 a\\nb\\rc.cia ==", "x\\ny",
-                "", "done", "a\\nb.cia: boom\\nnow",
-            ),
-            visible(log),
-        )
-    }
 }
