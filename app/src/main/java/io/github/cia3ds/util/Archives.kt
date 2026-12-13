@@ -612,7 +612,11 @@ internal fun archiveEntryTempFile(tmpRoot: File, entryName: String): File {
 // Throws IOException when the uri cannot be opened at all;
 // CancellationException propagates.
 internal suspend fun readArchiveHeadBytes(ctx: Context, uri: Uri, maxBytes: Int = 512): ByteArray {
-    val input = ctx.contentResolver.openInputStream(uri)
+    // Cancellable open (openInputStreamCancellable): the close-on-
+    // cancel handler readHeadBytes installs covers only the reads,
+    // so a cancel during a blocked provider open would otherwise
+    // land only once the open returned.
+    val input = openInputStreamCancellable(ctx, uri)
         ?: throw IOException("could not open archive: $uri")
     return input.use { stream -> readHeadBytes(stream, maxBytes) }
 }
@@ -2077,7 +2081,11 @@ internal suspend fun stageArchiveToCache(
     val stage = File(tmpRoot, UUID.randomUUID().toString() + ".stage")
     session?.trackTempFile(stage)
     return try {
-        val input = ctx.contentResolver.openInputStream(uri)
+        // Cancellable open (openInputStreamCancellable): the
+        // close-on-cancel handler copyArchiveStage installs covers
+        // only the reads, so a cancel during a blocked provider
+        // open would otherwise land only once the open returned.
+        val input = openInputStreamCancellable(ctx, uri)
             ?: throw IOException("could not open archive: $uri")
         val copied = input.use { stream ->
             stage.outputStream().use { out ->

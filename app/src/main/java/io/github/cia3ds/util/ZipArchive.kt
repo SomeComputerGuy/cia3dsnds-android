@@ -1620,7 +1620,11 @@ internal suspend fun scanZipArchive(
         session.evictSeekableZip(uri)
     }
     currentCoroutineContext().ensureActive()
-    val input = ctx.contentResolver.openInputStream(uri)
+    // Cancellable open (openInputStreamCancellable): the
+    // close-on-cancel handler scanZipEntries installs covers only
+    // the reads, so a cancel during a blocked provider open would
+    // otherwise land only once the open returned.
+    val input = openInputStreamCancellable(ctx, uri)
         ?: throw IOException("could not open zip: $uri")
     val entries = try {
         withHeadTiles(
@@ -1872,8 +1876,13 @@ internal suspend fun extractZipEntryToTemp(
     if (found == null) {
         found = try {
             tmpRoot.mkdirs()
+            // The provider open is cancellable (openInputStream-
+            // Cancellable): the close-on-cancel handler
+            // extractZipEntry installs covers only the reads, so a
+            // cancel during a blocked provider open would otherwise
+            // land only once the open returned.
             val copied = (stagedFile?.inputStream()
-                ?: ctx.contentResolver.openInputStream(zipUri))?.use { input ->
+                ?: openInputStreamCancellable(ctx, zipUri))?.use { input ->
                 tmp.outputStream().use { os ->
                     extractZipEntry(
                         input, entryIndex, os, zipExtractLimit(entrySize), maxBytes,
