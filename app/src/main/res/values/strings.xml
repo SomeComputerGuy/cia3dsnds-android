@@ -102,7 +102,6 @@
     <string name="nds_format_detecting">Detecting file type…</string>
     <string name="nds_format_unsettled">Could not tell whether this file is 3DS or NDS, so decrypting is not available.</string>
     <string name="nds_format_retry">Retry</string>
-    <string name="preview_unsettled">Could not read the preview of this file, so its tile is showing without one.</string>
     <string name="batch_done_summary">Done: %1$d ok / %2$d skipped / %3$d failed</string>
     <string name="multi_pick_no_convertible">None of the picked files can be converted.</string>
     <string name="multi_pick_scan_failed">Could not read the picked files.</string>
@@ -297,11 +296,9 @@
     <string name="pack_error_stage_no_space">Not enough free space to stage %1$s. Free space or choose another source, then try again.</string>
     <string name="pack_error_stage">Could not stage %1$s.</string>
     <string name="pack_error_no_output">Bundle creation produced no output.</string>
-    <string name="pack_error_unpack_no_file">Unpack produced no file.</string>
     <string name="pack_error_no_decrypt_format">No decrypt format for %1$s.</string>
     <string name="pack_error_position_output">Could not position the bundle output.</string>
     <string name="pack_error_read_position">Could not read the bundle output position.</string>
-    <string name="pack_error_truncate_output">Could not truncate the bundle output.</string>
     <string name="pack_error_close_output">Could not close the bundle output file.</string>
     <plurals name="pack_unpack_cancelled_kept">
         <item quantity="one">Cancelled — %1$d finished file kept</item>
