@@ -655,6 +655,7 @@ static jint wiiu_folders_to_wua_impl(
     int rc = kWiiuNotWiiu;
     std::deque<FolderAccessAdapter> adapters;
     std::vector<WiiuFolderTitle> folderTitles;
+    bool folderReadFailed = false;
     bool ok = titles != nullptr;
     if (ok) {
         jsize n = env->GetArrayLength(titles);
@@ -670,6 +671,7 @@ static jint wiiu_folders_to_wua_impl(
                 WiiuFolderTitle folderTitle;
                 ok = elem && readFolderTitle(env, elem, adapters.back(),
                                              folderTitle);
+                if (elem && !ok) folderReadFailed = true;
                 if (elem) env->DeleteLocalRef(elem);
                 if (ok) folderTitles.push_back(std::move(folderTitle));
             }
@@ -679,6 +681,8 @@ static jint wiiu_folders_to_wua_impl(
     if (ok) {
         rc = wiiuFoldersToWua((int)outFd, folderTitles, guard.candidates,
                               wiiuBundledCommonKey(), wenv);
+    } else if (folderReadFailed) {
+        rc = kWiiuIo;
     } else {
         for (const auto &adapter : adapters) {
             if (adapter.failed) {
@@ -794,6 +798,7 @@ static jint wiiu_bundle_to_wua_impl(
     int rc = kWiiuNotWiiu;
     std::deque<FolderAccessAdapter> adapters;
     std::vector<WiiuTitleSource> titleSources;
+    bool folderReadFailed = false;
     bool ok = sources != nullptr;
     if (ok) {
         jsize n = env->GetArrayLength(sources);
@@ -842,6 +847,7 @@ static jint wiiu_bundle_to_wua_impl(
                     WiiuFolderTitle folderTitle;
                     ok = readFolderTitle(env, folderObj, adapters.back(),
                                          folderTitle);
+                    if (!ok) folderReadFailed = true;
                     if (ok) {
                         titleSources.push_back(std::move(folderTitle));
                     }
@@ -857,6 +863,8 @@ static jint wiiu_bundle_to_wua_impl(
     if (ok) {
         rc = wiiuBundleToWua((int)outFd, titleSources, guard.candidates,
                              wiiuBundledCommonKey(), wenv);
+    } else if (folderReadFailed) {
+        rc = kWiiuIo;
     } else {
         for (const auto &adapter : adapters) {
             if (adapter.failed) {
