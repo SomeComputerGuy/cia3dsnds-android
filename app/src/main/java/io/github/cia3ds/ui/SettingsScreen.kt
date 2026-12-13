@@ -103,6 +103,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
         username = ""
         password = ""
         token = ""
+        showUrlHelp = false
     }
 
     LaunchedEffect(Unit) {
