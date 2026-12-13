@@ -2697,11 +2697,16 @@ class DecryptionService : Service() {
             getString(R.string.notif_pack_done_title) to
                 getString(R.string.notif_pack_done_text, outputLabel)
         } else {
+            val count = if (request.platform == PackPlatform.WiiU) {
+                request.wiiuUnpackTitles.size
+            } else {
+                request.unpackEntries.size
+            }
             getString(R.string.notif_unpack_done_title) to
                 resources.getQuantityString(
                     R.plurals.notif_unpack_done_text,
-                    request.unpackEntries.size,
-                    request.unpackEntries.size,
+                    count,
+                    count,
                 )
         }
         postDoneNotification(title, text)
