@@ -694,6 +694,33 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         slot.error = null
     }
 
+    // Cancels slot jobs keyed by a slot no screen lists any
+    // more: a supersede that spared its landing job (resetSlot's
+    // exceptJob) then dropped that job's origin DLC slot
+    // (installBundle, a base replacement), leaving the entry
+    // keyed by an unlisted id while the spared batch goes on
+    // resolving and can still land over a later clear. No listed
+    // slot's reset can reach such an entry, so the
+    // whole-selection supersedes sweep them here, after their
+    // own resets (which cancel and join-capture every listed
+    // slot's job as before); exceptJob, the landing job itself,
+    // keeps resolving its batch.
+    private fun cancelOrphanedSlotJobs(exceptJob: Job? = null) {
+        val listedIds = mutableSetOf(baseSlot.id, updateSlot.id)
+        dlcSlots.forEach { listedIds += it.id }
+        val orphans = slotJobs.entries.filter { (slotId, job) ->
+            job !== exceptJob && slotId !in listedIds
+        }
+        if (orphans.isEmpty()) return
+        orphans.forEach { (slotId, job) ->
+            slotJobs.remove(slotId)
+            job.cancel()
+        }
+        // Rereads anyLoading (see its getter): the cancelled
+        // jobs no longer count as loading.
+        slotJobsVersion += 1
+    }
+
     // The trailing empty DLC selector exists exactly while the
     // last DLC slot is filled (or there is none yet): parts may be
     // picked in any order, so a DLC selector is offered even
@@ -707,14 +734,16 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     fun clearAllSlots() {
         releaseIncomingGrant()
         bumpSelectionGeneration()
-        // No slotJobs sweep here: resetSlot below cancels each
-        // slot's job itself and captures it for the join before
-        // its part session closes (clearing the map first would
-        // leave those closes joining nothing).
+        // resetSlot below cancels each listed slot's job itself
+        // and captures it for the join before its part session
+        // closes; cancelOrphanedSlotJobs after the clear cancels
+        // entries keyed by slots no longer listed (a spared
+        // job's dropped origin), which no reset can reach.
         resetSlot(baseSlot)
         resetSlot(updateSlot)
         dlcSlots.toList().forEach { resetSlot(it) }
         dlcSlots.clear()
+        cancelOrphanedSlotJobs()
         bundle = null
         platform = null
         dropPendingStart()
@@ -753,8 +782,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     fun clearBundle() {
         releaseIncomingGrant()
         bumpSelectionGeneration()
-        // No slotJobs sweep here, as in clearAllSlots: resetSlot
-        // cancels and captures each slot's job itself.
+        // As in clearAllSlots: resetSlot cancels and captures
+        // each listed slot's job itself, and
+        // cancelOrphanedSlotJobs after the resets cancels
+        // entries keyed by slots no longer listed.
         // Reset every slot as clearAllSlots does: a cancelled
         // re-pick never reaches the generation-mismatch clear
         // in resolvePick (the CancellationException rethrows
@@ -764,6 +795,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         resetSlot(baseSlot)
         resetSlot(updateSlot)
         dlcSlots.toList().forEach { resetSlot(it) }
+        cancelOrphanedSlotJobs()
         bundle = null
         platform = null
         dropPendingStart()
@@ -989,6 +1021,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     resetSlot(updateSlot, exceptJob)
                     dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
                     dlcSlots.clear()
+                    // Entries keyed by slots this replacement no
+                    // longer lists (exceptJob's own origin among
+                    // them, spared) end here too: see
+                    // cancelOrphanedSlotJobs.
+                    cancelOrphanedSlotJobs(exceptJob)
                 }
                 bundle = null
                 platform = PackPlatform.ThreeDs
@@ -1094,14 +1131,18 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         dropPendingStart()
         dropPendingLowSpace()
         bumpSelectionGeneration()
-        // No slotJobs sweep here: resetSlot(base/update/DLC,
-        // exceptJob) below cancels each other slot's job itself
-        // and joins it before its part session closes, sparing
-        // exceptJob (and its entry) as it goes.
+        // resetSlot(base/update/DLC, exceptJob) below cancels
+        // each other listed slot's job itself and joins it
+        // before its part session closes, sparing exceptJob (and
+        // its entry) as it goes; cancelOrphanedSlotJobs after
+        // the clear cancels entries keyed by slots no longer
+        // listed, exceptJob's own dropped origin among them
+        // (spared, so its batch continues).
         resetSlot(baseSlot, exceptJob)
         resetSlot(updateSlot, exceptJob)
         dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
         dlcSlots.clear()
+        cancelOrphanedSlotJobs(exceptJob)
         // A picked bundle ends any standing refusal episode:
         // bundle mode never composes the verdict footer (its
         // card branch renders no footer), so the verdict effect
@@ -1170,9 +1211,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // the container sniff and carries container/ncchVersion/
         // contentSize back with the name/icon, so the pick never
         // sniffs the same file twice.
-        val preview = previewOrNull(runCatchingCancellable { engine.preview(uri) }.getOrNull())
+        val previewSniff =
+            runCatchingCancellable { engine.preview(uri) }.getOrNull()
+        previewFailedRefusal(previewSniff)?.let { return it }
+        val preview = previewOrNull(previewSniff)
         if (preview == null) {
             val nds = runCatchingCancellable { engine.ndsInfo(uri) }.getOrNull()
+            ndsFailedRefusal(nds)?.let { return it }
             if (nds is NdsSniffResult.Nds) return refused(R.string.pack_refuse_nds)
             if (!name.isPackRomName()) {
                 return refused(R.string.pack_refuse_unsupported)
@@ -1225,9 +1270,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     return refused(R.string.pack_refuse_unsupported)
                 }
                 val stagedUri = Uri.fromFile(staged)
-                val stagedPreview = previewOrNull(runCatchingCancellable {
+                val stagedSniff = runCatchingCancellable {
                     engine.preview(stagedUri)
-                }.getOrNull())
+                }.getOrNull()
+                previewFailedRefusal(stagedSniff)?.let { return it }
+                val stagedPreview = previewOrNull(stagedSniff)
                 if (stagedPreview != null) {
                     return PickOutcome.Part(
                         packInfoFrom(
@@ -1242,6 +1289,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 val stagedNds = runCatchingCancellable {
                     engine.ndsInfo(stagedUri)
                 }.getOrNull()
+                ndsFailedRefusal(stagedNds)?.let { return it }
                 if (stagedNds is NdsSniffResult.Nds) {
                     return refused(R.string.pack_refuse_nds)
                 }
@@ -1325,16 +1373,46 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     // The settled preview of a pack pick sniff, or null when it
-    // settled not-a-3DS. A Failed sniff logs its reason and also
-    // reads null here -- the pick then falls through to the NDS
-    // sniff and the unsupported refusal below, exactly as a settled
-    // null did; the distinction is kept out of the settled caches
-    // (DecryptScreen) where a failure cached as settled would stick.
-    private fun previewOrNull(sniff: PreviewSniffResult?): GamePreview? {
-        if (sniff is PreviewSniffResult.Failed) {
-            Log.e(TAG, "pack preview failed: ${sniff.reason}")
-        }
-        return (sniff as? PreviewSniffResult.Preview)?.preview
+    // settled not-a-3DS. A Failed sniff never reaches here: the
+    // pick sites surface it as its own could-not-read refusal
+    // (previewFailedRefusal below) instead of falling through to
+    // the NDS sniff and the unsupported refusal, so a sniff that
+    // failed to settle (seed-db setup, cannot open the input)
+    // never reads as a settled not-a-3DS verdict.
+    private fun previewOrNull(sniff: PreviewSniffResult?): GamePreview? =
+        (sniff as? PreviewSniffResult.Preview)?.preview
+
+    // A Failed preview/NDS sniff as the pick's refusal: its own
+    // could-not-read wording, never the unsupported fall-through
+    // a settled verdict reaches. The cannot-open arm (the
+    // reason Cia3ds.preview/ndsInfo return when the provider
+    // refuses the open) keeps the open-input wording; every
+    // other failure (seed-db setup, a native sniff failure)
+    // reads as unreadable. The reason itself stays logcat-only:
+    // it is an internal detail, not user wording.
+    private fun couldNotReadRefusal(reason: String): PickOutcome.Refused =
+        refused(
+            if (reason == "cannot open input") {
+                R.string.pack_error_open_input
+            } else {
+                R.string.pack_refuse_unreadable
+            },
+        )
+
+    private fun previewFailedRefusal(
+        sniff: PreviewSniffResult?,
+    ): PickOutcome.Refused? {
+        val failed = sniff as? PreviewSniffResult.Failed ?: return null
+        Log.e(TAG, "pack preview failed: ${failed.reason}")
+        return couldNotReadRefusal(failed.reason)
+    }
+
+    private fun ndsFailedRefusal(
+        sniff: NdsSniffResult?,
+    ): PickOutcome.Refused? {
+        val failed = sniff as? NdsSniffResult.Failed ?: return null
+        Log.e(TAG, "pack NDS sniff failed: ${failed.reason}")
+        return couldNotReadRefusal(failed.reason)
     }
 
     private fun packInfoFrom(
@@ -1482,9 +1560,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 null -> return extractThrew(headResult.exceptionOrNull())
             }
             try {
-                val headPreview = previewOrNull(runCatchingCancellable {
+                val headSniff = runCatchingCancellable {
                     engine.preview(Uri.fromFile(headTmp))
-                }.getOrNull())
+                }.getOrNull()
+                previewFailedRefusal(headSniff)?.let { return it }
+                val headPreview = previewOrNull(headSniff)
                 if (headPreview != null) {
                     // A truncated head cannot vouch that every later
                     // content/partition is decrypted, so it never
@@ -1548,9 +1628,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 }
                 try {
                     val tmpUri = Uri.fromFile(tmp)
-                    val preview = previewOrNull(runCatchingCancellable { engine.preview(tmpUri) }.getOrNull())
+                    val sniff = runCatchingCancellable {
+                        engine.preview(tmpUri)
+                    }.getOrNull()
+                    previewFailedRefusal(sniff)?.let { return it }
+                    val preview = previewOrNull(sniff)
                     if (preview == null) {
                         val nds = runCatchingCancellable { engine.ndsInfo(tmpUri) }.getOrNull()
+                        ndsFailedRefusal(nds)?.let { return it }
                         if (nds is NdsSniffResult.Nds) return refused(R.string.pack_refuse_nds)
                         return refused(R.string.pack_refuse_unsupported)
                     }
@@ -2366,10 +2451,17 @@ private fun PackCollectVerdict(state: PackUiState) {
     val anyLoading = state.anyLoading
     val match = state.matchOutcome()
     val refusal = (match as? MatchOutcome.Refused)?.refusal
+    val hasOptional = state.updateSlot.part != null ||
+        state.dlcSlots.any { it.part != null }
+    val hasSlotError = state.baseSlot.error != null ||
+        state.updateSlot.error != null ||
+        state.dlcSlots.any { it.error != null }
+    val verdict =
+        bundleVerdict(match, hasOptional, hasSlotError, anyPart, anyLoading)
     // The refusal's one-line reason, logged the moment this
-    // refusal first reads. The effect stays registered ahead of
-    // the early returns below so a refusal ending while this
-    // composition lives (the slots cleared) ends the logged
+    // refusal first reads Invalid. The effect stays registered
+    // ahead of the early returns below so a refusal ending while
+    // this composition lives (the slots cleared) ends the logged
     // episode in the surviving state; a bundle picked ends it
     // in installBundle instead, because bundle mode never
     // composes this footer, so the effect cannot observe that
@@ -2377,22 +2469,33 @@ private fun PackCollectVerdict(state: PackUiState) {
     // tab switch or a rotation would cause when this
     // composition is recreated with the same refusal standing.
     // Recompositions and unrelated state ticks do not repeat it
-    // either: the effect key is the wording.
+    // either: the effect keys are the wording, the verdict and
+    // the loading gate.
+    //
+    // The wording is gated on the verdict itself, not the raw
+    // matcher refusal: while any pick still loads the verdict
+    // reads None, and a refusal a later file in the same batch
+    // supersedes (a demo base landed first, the real base next)
+    // must never log -- it never read Invalid. While loading
+    // the effect skips logRefusalOnce entirely instead of
+    // calling it with null, which would end a standing refusal's
+    // episode and re-log it unchanged after the batch; the
+    // loading key re-runs the effect when the batch settles, so
+    // a refusal still standing then logs (once) as before.
     val refusalText =
-        if (state.bundle != null) null else refusal?.let { refusalMessage(it) }
-    LaunchedEffect(refusalText) {
-        state.logRefusalOnce(refusalText)
+        if (state.bundle != null || verdict != BundleVerdict.Invalid) {
+            null
+        } else {
+            refusal?.let { refusalMessage(it) }
+        }
+    LaunchedEffect(refusalText, verdict, anyLoading) {
+        if (!anyLoading) {
+            state.logRefusalOnce(refusalText)
+        }
     }
     if (state.bundle != null) return
     if (!anyPart && !anyLoading) return
-    val hasOptional = state.updateSlot.part != null ||
-        state.dlcSlots.any { it.part != null }
-    val hasSlotError = state.baseSlot.error != null ||
-        state.updateSlot.error != null ||
-        state.dlcSlots.any { it.error != null }
-    when (
-        bundleVerdict(match, hasOptional, hasSlotError, anyPart, anyLoading)
-    ) {
+    when (verdict) {
         BundleVerdict.Valid -> Text(
             text = stringResource(R.string.pack_match_ok),
             style = MaterialTheme.typography.bodyMedium,
