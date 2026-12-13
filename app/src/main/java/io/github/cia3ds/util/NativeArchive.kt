@@ -47,8 +47,10 @@ private fun sanitizedNativeEntryName(nameBytes: ByteArray, archiveName: String?)
     )
 
 // The scan callback: prefixBytesFor is asked once per entry with
-// its raw name bytes, and answers from the same name policy the
-// zip scan uses (a raw entry derives its name first);
+// its sanitised entry name (the streaming zip scan asks with the
+// sanitised name too, so a "game.nds." entry asks for its header
+// bytes on both readers), and answers from the same name policy
+// the zip scan uses (a raw entry derives its name first);
 // tileWindowFor answers the same entry's banner window from its
 // retained prefix under the scan's tile budget (see Archives.kt);
 // keepGoing polls the calling coroutine's job, about every MiB.
@@ -81,7 +83,7 @@ private class NativeScanCallback(
     private var lastWindowAskNanos = 0L
 
     override fun prefixBytesFor(name: ByteArray): Int =
-        keepBytesFor(decodeNativeEntryName(name, archiveName))
+        keepBytesFor(sanitizedNativeEntryName(name, archiveName))
 
     override fun entryHead(
         name: ByteArray, head: ByteArray, entryIndex: Int, entrySize: Long,
@@ -110,7 +112,7 @@ private class NativeScanCallback(
             tileBudget.noteCaptureTime((now - lastWindowAskNanos) / 1_000_000L)
         }
         lastWindowAskNanos = now
-        if (!decodeNativeEntryName(name, archiveName).isNdsRomName()) return null
+        if (!sanitizedNativeEntryName(name, archiveName).isNdsRomName()) return null
         return tileBudget.windowFor(prefix, -1L)
     }
 

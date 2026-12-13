@@ -640,9 +640,26 @@ bool ends_with_ext_ci(const std::string &s, const std::string &ext) {
     return true;
 }
 
+/* The leaf with trailing dots and spaces come off in one pass,
+ * the sanitiser's trimEnd (util/FileNames.kt
+ * sanitizeArchiveEntryName): an interleaved ending such as
+ * "game.cci. . " stops a trim of one class at the other, so both
+ * classes come off together. Taken after the unsafe strip (the
+ * sanitiser filters first, then trims) and before the extension
+ * is read below, so a leaf like "game.cci " or "game.cci." caps
+ * beside the extension the sanitiser keeps, not beside the
+ * trailing copy it trimmed away. */
+std::string leaf_trimmed_end(const std::string &leaf) {
+    size_t end = leaf.size();
+    while (end > 0 && (leaf[end - 1] == '.' || leaf[end - 1] == ' '))
+        --end;
+    return leaf.substr(0, end);
+}
+
 /* The leaf capped at 255 bytes in the caller's sanitiser form
  * (util/FileNames.kt sanitizeArchiveEntryName): the unsafe set
- * stripped first (leaf_stripped_unsafe above), then the stem's first
+ * stripped first (leaf_stripped_unsafe above), trailing dots and
+ * spaces trimmed next (leaf_trimmed_end above), then the stem's first
  * bytes beside the extension, the excess off the stem's end, and
  * an extension filling the cap takes the whole leaf's first 255
  * bytes -- never the leaf's last 255 bytes above. The
@@ -656,11 +673,13 @@ bool ends_with_ext_ci(const std::string &s, const std::string &ext) {
  * character: a trailing sequence the cut broke is dropped. A
  * trailing copy of the extension the stem cut exposes is
  * stripped again after the cut (in a loop, as the sanitiser
- * does), so the appended extension never doubles. */
+ * does), so the appended extension never doubles. Both capped
+ * returns trim trailing dots and spaces again, as the sanitiser
+ * does: a cut can land inside an interior dot/space run. */
 std::string leaf_capped_255(const std::string &name) {
     size_t slash = name.find_last_of("/\\");
-    std::string leaf = leaf_stripped_unsafe(
-        slash == std::string::npos ? name : name.substr(slash + 1));
+    std::string leaf = leaf_trimmed_end(leaf_stripped_unsafe(
+        slash == std::string::npos ? name : name.substr(slash + 1)));
     if (leaf.size() <= 255) return leaf;
     auto unsplit = [](std::string part) {
         size_t i = part.size();
@@ -690,11 +709,11 @@ std::string leaf_capped_255(const std::string &name) {
              * loop, or the appended ext doubles it. */
             while (!ext.empty() && ends_with_ext_ci(stem, ext))
                 stem.resize(stem.size() - ext.size());
-            return stem + ext;
+            return leaf_trimmed_end(stem + ext);
         }
     }
     leaf.resize(255);
-    return unsplit(std::move(leaf));
+    return leaf_trimmed_end(unsplit(std::move(leaf)));
 }
 
 bool entry_is_encrypted(struct archive_entry *entry) {
