@@ -951,7 +951,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun storeNdsSniff(generation: Int, result: NdsSniffResult) {
-        if (generation != inputGeneration) return
         ndsVerdict = when (result) {
             is NdsSniffResult.Nds -> NdsVerdict.Nds(result.info)
             NdsSniffResult.NotNds -> NdsVerdict.NotNds
