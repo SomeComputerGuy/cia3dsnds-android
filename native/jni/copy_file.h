@@ -83,10 +83,12 @@
  * says where (open/read/write/flush; a destination close failure
  * counts as flush), and `copied`/`total` say how far it got (total
  * is the source size when the source is a regular file, else the
- * caller's total_hint when one was given, else 0; the hint feeds
- * progress only and is never the expected byte count, so a wrong
- * hint cannot fail a good copy; range copies accumulate into an
- * outcome the caller presets).
+ * caller's total_hint when one was given, else 0; total_hint is
+ * only the progress denominator -- the count a non-regular source
+ * is verified against is copy_fd_to_path's separate `expected`,
+ * which the stage-then-trust callers pass as that same reported
+ * size; range copies accumulate into an outcome the caller
+ * presets).
  * Callers turn this into the log line and user message with
  * emit_copy_error; the copy helpers themselves stay quiet. */
 
@@ -109,9 +111,15 @@ struct CopyOutcome {
  * stalled (the poll slices in copy_loop/write_all), and
  * `has_max_bytes` caps how many bytes this copy may write: a chunk
  * that would take the copy past `max_bytes` is refused before it is
- * written, as an ENOSPC write error, so a non-regular source that
- * streams past every size its caller knows stops at the cap instead
- * of filling the destination volume. The *_to_path staging helpers
+ * written, so a non-regular source that streams past every size its
+ * caller knows stops at the cap instead of filling the destination
+ * volume. The refusal's shape follows where the cap came from
+ * (`max_bytes_from_reported`): a cap brought down to near the
+ * reported source size (below the measured free space) refuses as
+ * an EIO read error -- the source streamed past the size it
+ * reported, the same verdict copy_loop's end-of-stream count check
+ * gives a shorter overrun -- while a free-space or caller-set cap
+ * refuses as an ENOSPC write error. The *_to_path staging helpers
  * set the cap themselves (see staging_cap_bytes below); max_bytes is
  * counted over this copy's own bytes, exactly like copy_loop's
  * expected count, so a caller that already wrote a prefix passes the
@@ -122,6 +130,11 @@ struct CopyOptions {
     std::function<bool()> cancelled;
     bool has_max_bytes = false;
     uint64_t max_bytes = 0;
+    /* True when max_bytes was brought down to near a reported
+     * source size by staging_cap_bytes (strictly below the measured
+     * free space), so a refusal at the cap blames the source stream,
+     * not the destination volume. Caller-set caps leave it false. */
+    bool max_bytes_from_reported = false;
 };
 
 namespace copy_file_detail {
@@ -394,13 +407,26 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
              * it: a write past the measured free space would fail
              * ENOSPC inside write_all anyway, and a source streaming
              * past its reported size stops here, at the cap, instead
-             * of after the volume filled. The subtraction form keeps
-             * the comparison overflow-free at any copied count. */
+             * of after the volume filled. Which cap bound the copy
+             * decides the blame: a reported-size cap (below the
+             * measured free space) means the source streamed past
+             * the size it reported, so the refusal takes the same
+             * EIO/read shape as the end-of-stream count mismatch
+             * below -- the remedy is re-picking the input, not
+             * freeing space that is not short; only a free-space (or
+             * caller-set) cap is a write-side ENOSPC. The subtraction
+             * form keeps the comparison overflow-free at any copied
+             * count. */
             uint64_t already = out.copied - start_copied;
             if (already > opts.max_bytes
                 || (uint64_t)n > opts.max_bytes - already) {
-                out.error = ENOSPC;
-                out.phase = CopyPhase::Write;
+                if (opts.max_bytes_from_reported) {
+                    out.error = EIO;
+                    out.phase = CopyPhase::Read;
+                } else {
+                    out.error = ENOSPC;
+                    out.phase = CopyPhase::Write;
+                }
                 return false;
             }
         }
@@ -469,8 +495,15 @@ inline uint64_t path_free_bytes(const std::string &path) {
  * gigabytes then refuses after ~1 MiB instead of filling the cache
  * volume, where an unreported size keeps the whole free-space cap.
  * Mirrors copyArchiveStage's capBytes (util/Archives.kt). 0 (no cap)
- * when the free space could not be measured. */
-inline uint64_t staging_cap_bytes(const std::string &path, uint64_t reported) {
+ * when the free space could not be measured. *from_reported says
+ * whether the returned cap is that near-reported bound (strictly
+ * below the measured free space), which is what copy_loop's cap
+ * refusal uses to blame the source stream instead of the volume;
+ * at an exact tie the free-space bound is reported, since the
+ * crossing chunk exhausts either measure. */
+inline uint64_t staging_cap_bytes(const std::string &path, uint64_t reported,
+                                  bool &from_reported) {
+    from_reported = false;
     uint64_t free_bytes = path_free_bytes(path);
     if (free_bytes == 0) return 0;
     if (reported == 0) return free_bytes;
@@ -478,7 +511,11 @@ inline uint64_t staging_cap_bytes(const std::string &path, uint64_t reported) {
     uint64_t near_reported = reported > UINT64_MAX - kSlack
                                  ? UINT64_MAX
                                  : reported + kSlack;
-    return free_bytes < near_reported ? free_bytes : near_reported;
+    if (near_reported < free_bytes) {
+        from_reported = true;
+        return near_reported;
+    }
+    return free_bytes;
 }
 
 /* Sets the staging cap on opts unless the caller already set one:
@@ -486,10 +523,12 @@ inline uint64_t staging_cap_bytes(const std::string &path, uint64_t reported) {
 inline void apply_staging_cap(const std::string &path, uint64_t reported,
                               CopyOptions &opts) {
     if (opts.has_max_bytes) return;
-    uint64_t cap = staging_cap_bytes(path, reported);
+    bool from_reported = false;
+    uint64_t cap = staging_cap_bytes(path, reported, from_reported);
     if (cap != 0) {
         opts.has_max_bytes = true;
         opts.max_bytes = cap;
+        opts.max_bytes_from_reported = from_reported;
     }
 }
 
