@@ -1627,21 +1627,6 @@ internal suspend fun extractZipEntryToTemp(
     val tmp = archiveEntryTempFile(tmpRoot, entryName)
     session.trackTempFile(tmp)
     var refusal = ArchiveRefusal.Unreadable
-    suspend fun copyFromZip(seekable: SeekableZip): Boolean {
-        tmpRoot.mkdirs()
-        return tmp.outputStream().use { os ->
-            when (val result = extractSeekableZipEntry(
-                seekable.zipFile, entryIndex, entrySize, os, maxBytes,
-                seekable.entries, entryName, fallbackBase,
-            )) {
-                is SeekableZipExtract.Copied -> true
-                is SeekableZipExtract.Refused -> {
-                    refusal = result.reason
-                    false
-                }
-            }
-        }
-    }
     val stagedFile = session.stagedFileFor(zipUri)
     val seekable = try {
         if (stagedFile != null) {
@@ -1664,7 +1649,19 @@ internal suspend fun extractZipEntryToTemp(
     var found: Boolean? = null
     if (seekable != null) {
         found = try {
-            copyFromZip(seekable)
+            tmpRoot.mkdirs()
+            tmp.outputStream().use { os ->
+                when (val result = extractSeekableZipEntry(
+                    seekable.zipFile, entryIndex, entrySize, os, maxBytes,
+                    seekable.entries, entryName, fallbackBase,
+                )) {
+                    is SeekableZipExtract.Copied -> true
+                    is SeekableZipExtract.Refused -> {
+                        refusal = result.reason
+                        false
+                    }
+                }
+            }
         } catch (t: CancellationException) {
             session.dropTempFile(tmp)
             throw t
