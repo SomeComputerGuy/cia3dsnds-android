@@ -112,6 +112,7 @@ import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
+import io.github.cia3ds.jni.PreviewSniffResult
 import io.github.cia3ds.jni.TitleKind
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
@@ -941,6 +942,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         kind = kind,
         alreadyDecrypted = alreadyDecrypted,
         isNcsd = isNcsd,
+        container = container,
     )
 
     // The single-file already-decrypted decision on what the
@@ -1592,13 +1594,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             if (!singlePreviewFetched) {
-                // The runCatching result rides along: a settled
-                // not-a-3DS answer is a success carrying null and
-                // marks the preview fetched, but a failed fetch
-                // (the exception fold below) must not -- marking it
-                // fetched would skip the preview fetch forever for
-                // this selection, where leaving it unfetched lets
-                // the failed-sniff retry fetch it again.
+                // The tri-state result decides what settles: a
+                // settled preview and a settled not-a-3DS answer
+                // both mark the preview fetched, but a Failed sniff
+                // must not -- marking it fetched would skip the
+                // preview fetch forever for this selection, where
+                // leaving it unfetched lets the retry fetch it again.
                 val result = withContext(Dispatchers.IO) {
                     runCatchingCancellable { Cia3ds.get(appContext).preview(uri) }
                 }
@@ -1606,9 +1607,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 result.exceptionOrNull()?.let {
                     Log.e(TAG, "single preview failed", it)
                 }
-                if (result.isSuccess) {
-                    gamePreview = result.getOrNull()
-                    singlePreviewFetched = true
+                when (val sniff = result.getOrNull()) {
+                    is PreviewSniffResult.Preview -> {
+                        gamePreview = sniff.preview
+                        singlePreviewFetched = true
+                    }
+                    PreviewSniffResult.Not3ds -> {
+                        gamePreview = null
+                        singlePreviewFetched = true
+                    }
+                    is PreviewSniffResult.Failed -> {
+                        Log.e(TAG, "single preview failed: ${sniff.reason}")
+                    }
+                    null -> Unit
                 }
             }
             previewLoading = false
@@ -2087,17 +2098,25 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     result.exceptionOrNull()?.let {
                         Log.e(TAG, "multi-pick preview failed", it)
                     }
-                    // Cached only on success (a settled null counts):
-                    // a failed fetch cached under the uri would read
-                    // as fetched forever (the pending filter and the
-                    // removal carry-over both key on the map), where
-                    // leaving it uncached lets the next load refetch.
+                    // Cached only when settled (a settled not-3DS
+                    // counts, cached as null): a Failed sniff cached
+                    // under the uri would read as fetched forever
+                    // (the pending filter and the removal carry-over
+                    // both key on the map), where leaving it uncached
+                    // lets the next load refetch.
+                    val sniff = result.getOrNull()
+                    if (sniff is PreviewSniffResult.Failed) {
+                        Log.e(TAG, "multi-pick preview failed: ${sniff.reason}")
+                    }
+                    val settled = sniff is PreviewSniffResult.Preview ||
+                        sniff is PreviewSniffResult.Not3ds
                     if (inputGeneration == loadGeneration &&
                         multiPickPreviewJobs[entry.uri] === previewJob &&
                         entry.uri !in multiPickPreviews &&
-                        result.isSuccess
+                        settled
                     ) {
-                        multiPickPreviews[entry.uri] = result.getOrNull()
+                        multiPickPreviews[entry.uri] =
+                            (sniff as? PreviewSniffResult.Preview)?.preview
                     }
                 } catch (t: CancellationException) {
                     throw t

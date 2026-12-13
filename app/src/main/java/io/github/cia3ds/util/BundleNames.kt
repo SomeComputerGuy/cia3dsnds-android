@@ -15,9 +15,12 @@ import java.util.Locale
 
 // The characters a bundle entry title may not carry (Azahar's
 // sanitise set, shared by the entry namer, the bundle file name
-// and the unpack file name below).
+// and the unpack file name below, widened to the provider-bound
+// name set in FileNames: C1 controls and the bidi/line separators
+// a crafted title or entry name could otherwise smuggle into a
+// bundle entry name or an unpacked file name).
 private fun isEntryTitleCharBad(c: Char): Boolean =
-    c.code < 0x20 || c.code == 0x7F || c in "/\\:*?\"<>|"
+    c.isUnsafeFileNameChar()
 
 fun sanitiseTitleForEntry(title: String): String =
     title.map { if (isEntryTitleCharBad(it)) '_' else it }.joinToString("")
@@ -112,15 +115,17 @@ fun suggestedBundleFileName(displayStem: String, extension: String): String {
 
 // The file name an unpacked entry is written under in the chosen
 // folder: the entry's own name with the sanitise set replaced by
-// '_' (Azahar's extractor does the same), leading dots stripped
-// (so no hidden file and no ".." can be formed), "file" when
-// nothing usable remains, and the whole name capped at the 255
-// UTF-8 byte provider limit, stem-truncated beside its extension,
-// so createFile never refuses a long bundled entry name. No
+// '_' (Azahar's extractor does the same), leading/trailing dots
+// and spaces stripped in any order (so no hidden file, no ".."
+// and no dots-space residue can be formed), "file" when nothing
+// usable remains, and the whole name capped at the 255 UTF-8
+// byte provider limit, stem-truncated beside its extension, so
+// createFile never refuses a long bundled entry name. No
 // subfolders are ever created: a '/'
 // in a foreign entry name already became '_' above.
 fun sanitiseUnpackFileName(entryName: String): String {
-    val cleaned = sanitiseTitleForEntry(entryName).trimStart('.')
+    val cleaned = sanitiseTitleForEntry(entryName)
+        .trim { it == '.' || it == ' ' }
     val name = cleaned.ifBlank { "file" }
     if (name.toByteArray(Charsets.UTF_8).size <= 255) return name
     // Past the cap: the stem gives way beside the extension, like

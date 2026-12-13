@@ -68,6 +68,7 @@ import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.GamePreview
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.OutputFormat
+import io.github.cia3ds.jni.PreviewSniffResult
 import io.github.cia3ds.jni.TitleKind
 import io.github.cia3ds.service.BatchLog
 import io.github.cia3ds.service.BatchSource
@@ -307,6 +308,27 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     var pendingPickSlotId by mutableStateOf<Int?>(null)
 
     private val slotJobs = mutableMapOf<Int, Job>()
+
+    // Bumped when a slot pick job ends (resolvePicks' finally):
+    // the anyLoading getter below reads it so a spared job's end
+    // re-reads the gates even though its own slot may no longer
+    // be composed to trigger them.
+    private var slotJobsVersion by mutableStateOf(0)
+
+    // True while any slot pick still resolves: the slots' own
+    // loading flags, plus every still-active slot job. The jobs
+    // matter for the spared case resetSlot keeps loading set on
+    // a slot object a supersede then drops from dlcSlots
+    // (installBundle, a base replacement): the flag leaves every
+    // composed list with the object, so the gates would read
+    // idle while the spared loop still resolves and lands.
+    val anyLoading: Boolean
+        get() {
+            slotJobsVersion
+            return baseSlot.loading || updateSlot.loading ||
+                dlcSlots.any { it.loading } ||
+                slotJobs.values.any { it.isActive }
+        }
 
     // The never-cancelled scope the take-back cleanups run on
     // (deleteOutputAsync, closePartSession): both owe a picker-
@@ -588,6 +610,17 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     private fun dropPendingLowSpace() {
         pendingLowSpace?.request?.output?.let { deleteOutputAsync(it) }
         pendingLowSpace = null
+    }
+
+    // A pending start/warning holds a picker-created output no
+    // job will write once this state is cleared (the activity
+    // finishing while unbound): take both back here, on
+    // cleanupScope like every other drop above, or the empty
+    // outputs strand in user storage.
+    override fun onCleared() {
+        dropPendingStart()
+        dropPendingLowSpace()
+        super.onCleared()
     }
 
     // An archive part's staged-copy session ends with the part:
@@ -878,6 +911,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 if (slotJobs[slotId] === coroutineContext[Job]) {
                     slot.loading = false
                 }
+                // Rereads anyLoading (see its getter): this job
+                // no longer counts as loading, spared or not.
+                slotJobsVersion += 1
             }
         }
     }
@@ -1120,7 +1156,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // the container sniff and carries container/ncchVersion/
         // contentSize back with the name/icon, so the pick never
         // sniffs the same file twice.
-        val preview = runCatchingCancellable { engine.preview(uri) }.getOrNull()
+        val preview = previewOrNull(runCatchingCancellable { engine.preview(uri) }.getOrNull())
         if (preview == null) {
             val nds = runCatchingCancellable { engine.ndsInfo(uri) }.getOrNull()
             if (nds is NdsSniffResult.Nds) return refused(R.string.pack_refuse_nds)
@@ -1175,9 +1211,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     return refused(R.string.pack_refuse_unsupported)
                 }
                 val stagedUri = Uri.fromFile(staged)
-                val stagedPreview = runCatchingCancellable {
+                val stagedPreview = previewOrNull(runCatchingCancellable {
                     engine.preview(stagedUri)
-                }.getOrNull()
+                }.getOrNull())
                 if (stagedPreview != null) {
                     return PickOutcome.Part(
                         packInfoFrom(
@@ -1274,6 +1310,19 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         return copied
     }
 
+    // The settled preview of a pack pick sniff, or null when it
+    // settled not-a-3DS. A Failed sniff logs its reason and also
+    // reads null here -- the pick then falls through to the NDS
+    // sniff and the unsupported refusal below, exactly as a settled
+    // null did; the distinction is kept out of the settled caches
+    // (DecryptScreen) where a failure cached as settled would stick.
+    private fun previewOrNull(sniff: PreviewSniffResult?): GamePreview? {
+        if (sniff is PreviewSniffResult.Failed) {
+            Log.e(TAG, "pack preview failed: ${sniff.reason}")
+        }
+        return (sniff as? PreviewSniffResult.Preview)?.preview
+    }
+
     private fun packInfoFrom(
         source: BatchSource,
         displayName: String,
@@ -1327,10 +1376,18 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         } catch (t: CancellationException) {
             session.close()
             throw t
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "pack archive scan failed", t)
             session.close()
             return PickOutcome.Refused(
-                archiveRefusalText(appContext, ArchiveRefusal.Unreadable),
+                archiveRefusalText(
+                    appContext,
+                    if (isNoSpaceError(t)) {
+                        ArchiveRefusal.NotEnoughSpace
+                    } else {
+                        ArchiveRefusal.Unreadable
+                    },
+                ),
             )
         }
         var handedOff = false
@@ -1367,6 +1424,27 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     archiveRefusalText(appContext, extract.reason, extract.neededBytes, extract.limitBytes),
                 )
             }
+            // An extract that threw instead of refusing (the
+            // extract itself reports ordinary failures as
+            // Refused): log the cause instead of folding it to
+            // the generic unsupported refusal, with a full
+            // volume reading as the space refusal (isNoSpaceError,
+            // the pipe-head path's rule), never as unsupported --
+            // a dead provider or a full cache is not a format the
+            // entry's bytes failed to settle.
+            fun extractThrew(failure: Throwable?): PickOutcome.Refused {
+                if (failure != null) {
+                    Log.w(TAG, "pack archive extract failed", failure)
+                    if (isNoSpaceError(failure)) {
+                        return PickOutcome.Refused(
+                            archiveRefusalText(
+                                appContext, ArchiveRefusal.NotEnoughSpace,
+                            ),
+                        )
+                    }
+                }
+                return refused(R.string.pack_refuse_unsupported)
+            }
             // Bounded head first: the headers (and ordinarily the
             // ExeFS icon) live in the entry's first bytes, so the
             // preview settles most picks without inflating a
@@ -1376,26 +1454,23 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             // before it ever runs. A head preview that settles
             // nothing (ExeFS past the head, or not a 3DS container
             // at all) falls back to the whole-entry extract below.
-            val headTmp = when (
-                val head = runCatchingCancellable {
-                    extractArchiveEntryToTemp(
-                        appContext, uri, archiveName, entry.index, entry.name,
-                        entrySize = entry.size,
-                        kind = entry.kind, session = session,
-                        maxBytes = PACK_ARCHIVE_HEAD_BYTES,
-                    )
-                }.getOrNull()
-            ) {
+            val headResult = runCatchingCancellable {
+                extractArchiveEntryToTemp(
+                    appContext, uri, archiveName, entry.index, entry.name,
+                    entrySize = entry.size,
+                    kind = entry.kind, session = session,
+                    maxBytes = PACK_ARCHIVE_HEAD_BYTES,
+                )
+            }
+            val headTmp = when (val head = headResult.getOrNull()) {
                 is ArchiveExtract.Extracted -> head.file
                 is ArchiveExtract.Refused -> return extractRefused(head)
-                null -> {
-                    return refused(R.string.pack_refuse_unsupported)
-                }
+                null -> return extractThrew(headResult.exceptionOrNull())
             }
             try {
-                val headPreview = runCatchingCancellable {
+                val headPreview = previewOrNull(runCatchingCancellable {
                     engine.preview(Uri.fromFile(headTmp))
-                }.getOrNull()
+                }.getOrNull())
                 if (headPreview != null) {
                     // A truncated head cannot vouch that every later
                     // content/partition is decrypted, so it never
@@ -1445,24 +1520,21 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 if (headTmp.length() < PACK_ARCHIVE_HEAD_BYTES) {
                     return refused(R.string.pack_refuse_unsupported)
                 }
-                val tmp = when (
-                    val whole = runCatchingCancellable {
-                        extractArchiveEntryToTemp(
-                            appContext, uri, archiveName, entry.index, entry.name,
-                            entrySize = entry.size,
-                            kind = entry.kind, session = session,
-                        )
-                    }.getOrNull()
-                ) {
+                val wholeResult = runCatchingCancellable {
+                    extractArchiveEntryToTemp(
+                        appContext, uri, archiveName, entry.index, entry.name,
+                        entrySize = entry.size,
+                        kind = entry.kind, session = session,
+                    )
+                }
+                val tmp = when (val whole = wholeResult.getOrNull()) {
                     is ArchiveExtract.Extracted -> whole.file
                     is ArchiveExtract.Refused -> return extractRefused(whole)
-                    null -> {
-                        return refused(R.string.pack_refuse_unsupported)
-                    }
+                    null -> return extractThrew(wholeResult.exceptionOrNull())
                 }
                 try {
                     val tmpUri = Uri.fromFile(tmp)
-                    val preview = runCatchingCancellable { engine.preview(tmpUri) }.getOrNull()
+                    val preview = previewOrNull(runCatchingCancellable { engine.preview(tmpUri) }.getOrNull())
                     if (preview == null) {
                         val nds = runCatchingCancellable { engine.ndsInfo(tmpUri) }.getOrNull()
                         if (nds is NdsSniffResult.Nds) return refused(R.string.pack_refuse_nds)
@@ -2269,8 +2341,7 @@ private fun PackCollectVerdict(state: PackUiState) {
     val anyPart = state.baseSlot.part != null ||
         state.updateSlot.part != null ||
         state.dlcSlots.any { it.part != null }
-    val anyLoading = state.baseSlot.loading || state.updateSlot.loading ||
-        state.dlcSlots.any { it.loading }
+    val anyLoading = state.anyLoading
     val match = state.matchOutcome()
     val refusal = (match as? MatchOutcome.Refused)?.refusal
     // The refusal's one-line reason, logged the moment this
@@ -2424,8 +2495,7 @@ private fun PackControlsContent(
     val basePart = state.baseSlot.part
     val anyPart = basePart != null || state.updateSlot.part != null ||
         state.dlcSlots.any { it.part != null }
-    val anyLoading = state.baseSlot.loading || state.updateSlot.loading ||
-        state.dlcSlots.any { it.loading }
+    val anyLoading = state.anyLoading
     if (!anyPart && !anyLoading) {
         Button(
             enabled = !inputSwitchDisabled,
@@ -2791,8 +2861,7 @@ private fun PackActionBar(
 ) {
     val scheme = MaterialTheme.colorScheme
     val bundle = state.bundle
-    val anyLoading = state.baseSlot.loading || state.updateSlot.loading ||
-        state.dlcSlots.any { it.loading }
+    val anyLoading = state.anyLoading
     val match = state.matchOutcome()
     val canPack = !inputSwitchDisabled && serviceBound && !anyLoading &&
         !state.checkingSpace &&

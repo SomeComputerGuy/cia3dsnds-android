@@ -113,9 +113,18 @@ struct CiaTmdLayout {
  * change that), or Short (a read ran past the available bytes, so
  * more bytes could still settle it). The prefix reader needs the
  * distinction: a settled-invalid prefix must not be staged whole
- * just to relearn the verdict. The fd readers treat Invalid and
- * Short alike, both as a failed layout. */
+ * just to relearn the verdict. The fd CIA sniff keeps it too (a
+ * Short settles unsettled there, never an NCSD probe). */
 enum class CiaTmdLayoutStatus { Ok, Invalid, Short };
+
+/* How the fd CIA sniff settled: Ok (a verdict was reached), Invalid
+ * (the bytes already in hand rule a CIA out, or the cancel token
+ * fired mid-walk -- the caller re-polls it either way), or Short
+ * (a truncated CIA: the header is valid but the TMD walk ran past
+ * the available bytes, so the bytes at +0x100 are still CIA
+ * header/cert space and must not be probed as NCSD/NCCH -- the
+ * tile-prefix twin settles the same way). */
+enum class CiaSniffStatus { Ok, Invalid, Short };
 
 template <typename ReadAt>
 CiaTmdLayoutStatus read_cia_tmd_layout(const ReadAt &read_at,
@@ -334,15 +343,17 @@ bool encrypted_content_needs_seed(int fd, uint64_t base, uint64_t length,
     return true;
 }
 
-bool sniff_cia(int fd, uint64_t base, uint64_t length,
+CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
                SniffedMetadata &out, bool want_needs_seed,
                const std::function<bool()> *cancelled) {
     auto fd_read = [&](uint8_t *dst, size_t n, uint64_t off) {
         return pread_bounded(fd, dst, n, base, length, off);
     };
     CiaTmdLayout tmd;
-    if (read_cia_tmd_layout(fd_read, tmd) != CiaTmdLayoutStatus::Ok) {
-        return false;
+    CiaTmdLayoutStatus layout = read_cia_tmd_layout(fd_read, tmd);
+    if (layout != CiaTmdLayoutStatus::Ok) {
+        return layout == CiaTmdLayoutStatus::Short
+               ? CiaSniffStatus::Short : CiaSniffStatus::Invalid;
     }
 
     if (tmd.simple) {
@@ -364,7 +375,7 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
         }
         out.already_decrypted = (tmd.simple_ncch_flags & 0x04) != 0;
         out.valid = true;
-        return true;
+        return CiaSniffStatus::Ok;
     }
 
     uint16_t num_contents = tmd.num_contents;
@@ -398,6 +409,10 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
     bool title_key_tried = false;
     bool title_key_ok = false;
     uint8_t title_key[16] = {0};
+    /* The claimed-extent end the walk reaches (content_off plus the
+     * included contents' cumulative sizes), saturating on overflow;
+     * 0 stays "unavailable" unless the walk advances content_pos. */
+    uint64_t claimed_end = 0;
     {
         /* The record table is read in one bulk pread (read_cia_records);
          * the bitarray is the layout's header read above. A failed bulk
@@ -415,7 +430,7 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
              * content headers while Stop waits. Settled nothing:
              * return false with out untouched (the caller resets
              * it, and its own next poll reports the cancellation). */
-            if (cancelled && (*cancelled)()) return false;
+            if (cancelled && (*cancelled)()) return CiaSniffStatus::Invalid;
             /* Once the verdict is settled false (an encrypted
              * content, or a plain NCCH without NoCrypto / with an
              * unreadable header) and the seed OR is settled too
@@ -518,6 +533,8 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
             }
             content_pos += size;
         }
+        claimed_end = content_pos > UINT64_MAX - tmd.content_off
+                      ? UINT64_MAX : tmd.content_off + content_pos;
     }
 
     out.container = "cia";
@@ -542,8 +559,9 @@ bool sniff_cia(int fd, uint64_t base, uint64_t length,
     out.already_decrypted = out.is_twl_cia
         ? (saw_content && !any_encrypted)
         : (saw_content && saw_ncch && !any_encrypted && ncch_decrypted);
+    out.claimed_size = claimed_end;
     out.valid = true;
-    return true;
+    return CiaSniffStatus::Ok;
 }
 
 /* An NCCH's content size in bytes: content_blk_size (u32 at +0x04)
@@ -594,6 +612,7 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
     bool seed_known_clear = false;
     bool seed_unknown = false;
     NcsdHeader header;
+    uint64_t claimed_end = 0;
     if (parse_ncsd_header(ncsd, header)) {
         bool any = false;
         bool all = true;
@@ -611,6 +630,9 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
             uint64_t len = 0;
             bool extent_ok = ncsd_partition_extent(
                 header, header.partitions[i], off, len);
+            if (extent_ok && off + len > claimed_end) {
+                claimed_end = off + len;
+            }
             uint8_t ncch[0x100];
             bool readable = extent_ok && off <= UINT64_MAX - 0x100
                     && pread_bounded(fd, ncch, sizeof(ncch), base,
@@ -663,6 +685,7 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
             : (seed_known_clear && !seed_unknown ? 0 : -1);
     }
     out.already_decrypted = ncch_decrypted;
+    out.claimed_size = claimed_end;
     out.valid = true;
     return true;
 }
@@ -697,6 +720,7 @@ bool sniff_ncch(int fd, uint64_t base, uint64_t length,
     out.title_version = "0";
     out.ncch_version = version;
     out.content_size = ncch_content_size(ncch);
+    out.claimed_size = out.content_size;
     /* The NoCrypto flag bit the CIA/NCSD walks test. is_twl_cia
      * stays at its false default: this branch is a bare NCCH,
      * never a CIA, and the TWL question is the title-id test the
@@ -722,17 +746,39 @@ bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
                               const std::function<bool()> *cancelled) {
     out = SniffedMetadata{};
     if (fd < 0) return false;
-    if (sniff_cia(fd, base_offset, length, out, want_needs_seed, cancelled)) return true;
+    CiaSniffStatus cia = sniff_cia(fd, base_offset, length, out,
+                                   want_needs_seed, cancelled);
+    if (cia == CiaSniffStatus::Ok) return true;
     out = SniffedMetadata{};
     /* A cancel that fired inside sniff_cia's walk settles nothing
      * here either: do not spend the remaining container attempts
      * (and do not let one settle a verdict) once the caller has
      * cancelled -- it re-checks its token at its next poll point. */
     if (cancelled && (*cancelled)()) return false;
-    if (sniff_ncsd(fd, base_offset, length, out, want_needs_seed)) return true;
+    /* A truncated CIA (valid header, TMD past the available bytes)
+     * settles unsettled here, like the tile twin: the bytes at
+     * +0x100 are still CIA header/cert space, so probing them for
+     * NCSD/NCCH could mislabel the file. Only a settled Invalid
+     * earns those probes. */
+    if (cia == CiaSniffStatus::Short) return false;
+    if (sniff_ncsd(fd, base_offset, length, out, want_needs_seed)) {
+        /* The NCSD/NCCH sniffs take no token: a cancel firing
+         * inside one must not settle a verdict after it. */
+        if (cancelled && (*cancelled)()) {
+            out = SniffedMetadata{};
+            return false;
+        }
+        return true;
+    }
     out = SniffedMetadata{};
     if (cancelled && (*cancelled)()) return false;
-    if (sniff_ncch(fd, base_offset, length, out, want_needs_seed)) return true;
+    if (sniff_ncch(fd, base_offset, length, out, want_needs_seed)) {
+        if (cancelled && (*cancelled)()) {
+            out = SniffedMetadata{};
+            return false;
+        }
+        return true;
+    }
     out = SniffedMetadata{};
     return false;
 }

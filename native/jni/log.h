@@ -52,7 +52,8 @@ struct Log {
                        || (unsigned char)line[first] >= 0x80)) {
                 ++first;
             }
-            if (!line.empty() && line.compare(first, 5, "META:") != 0) {
+            if (!line.empty() && first < line.size()
+                && line.compare(first, 5, "META:") != 0) {
                 emit(line);
             }
             if (nl == std::string::npos) break;

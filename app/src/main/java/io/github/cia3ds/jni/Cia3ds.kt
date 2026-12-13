@@ -46,6 +46,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         tmpDir: String,
         originalName: String,
         wantCci: Boolean,
+        inputSizeHint: Long,
         progress: NativeProgressCallback?,
         log: NativeLogCallback?,
         seedFetcher: NativeSeedFetcherCallback?,
@@ -188,6 +189,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
         outputPfd: ParcelFileDescriptor? = null,
         format: OutputFormat,
         originalName: String,
+        // The caller-known input size (see processNds), handed to
+        // native for its pipe-backed staging count check: non-positive
+        // means unknown and native verifies no count.
+        inputSizeBytes: Long = -1L,
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
     ): DecryptResult {
@@ -236,6 +241,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 tmpDir,
                 originalName,
                 format.useNcsdRebuild,
+                inputSizeBytes.takeIf { it > 0 } ?: -1L,
                 pcb,
                 lcb,
                 scb,
@@ -288,12 +294,17 @@ class Cia3ds private constructor(private val appCtx: Context) {
         output: Uri,
         format: OutputFormat,
         originalName: String,
+        // The caller-known input size for native's pipe staging
+        // (see decrypt): the batch service passes its item's
+        // inputSizeBytes, -1 when no size is known.
+        inputSizeBytes: Long = -1L,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         decrypt(
             input = input,
             output = output,
             format = format,
             originalName = originalName,
+            inputSizeBytes = inputSizeBytes,
             progressEmit = progressEmit,
             logEmit = logEmit,
         )
@@ -309,12 +320,14 @@ class Cia3ds private constructor(private val appCtx: Context) {
         outputPfd: ParcelFileDescriptor,
         format: OutputFormat,
         originalName: String,
+        inputSizeBytes: Long = -1L,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         decrypt(
             input = input,
             outputPfd = outputPfd,
             format = format,
             originalName = originalName,
+            inputSizeBytes = inputSizeBytes,
             progressEmit = progressEmit,
             logEmit = logEmit,
         )
@@ -495,6 +508,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     kind = TitleKind.fromNative(profile.kind),
                     alreadyDecrypted = profile.alreadyDecrypted,
                     isNcsd = profile.isNcsd,
+                    container = profile.container,
                 )
             }
         } catch (t: CancellationException) {
@@ -1177,25 +1191,30 @@ class Cia3ds private constructor(private val appCtx: Context) {
         close()
     }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 
-    // A failure (seed-db setup, open, native) is logged, then
-    // thrown -- never folded into the settled not-a-3DS null this
-    // returns for a non-3DS input (the ndsInfo shape: explicit
-    // failure, never a settled verdict), because the single and
-    // multi-pick preview caches key their fetched state on the
-    // call's success and a folded failure would read as fetched
-    // forever for that selection. Cancellation propagates: the
-    // per-call sniff token below carries this call's job
-    // cancellation into the native sniff walk and icon run, and
-    // the isCancelled recheck after it throws instead of
-    // returning a preview for a caller already gone.
-    suspend fun preview(input: Uri): GamePreview? = withContext(Dispatchers.IO) {
+    // The tri-state result of Cia3ds.preview: a settled 3DS preview,
+    // a settled not-3DS verdict, or a sniff that failed to settle
+    // either way (seed-db setup, open or native failure). A failure
+    // is explicit, never folded into the settled not-a-3DS verdict
+    // (the ndsInfo shape): the single and multi-pick preview caches
+    // settle only the two settled arms, so a folded failure would
+    // read as fetched forever for that selection, and the Pack
+    // tab folds both Not3ds and Failed to its fall-through. Callers
+    // must re-sniff or surface Failed -- never treat it as Not3ds.
+    // Cancellation still propagates: the per-call sniff token below
+    // carries this call's job cancellation into the native sniff
+    // walk and icon run, and the isCancelled recheck after it throws
+    // instead of returning a preview for a caller already gone.
+    suspend fun preview(input: Uri): PreviewSniffResult = withContext(Dispatchers.IO) {
         try {
             ensureSeedDb()
             currentCoroutineContext().ensureActive()
             val tmpDir = appCtx.cacheDir.resolve("cia3ds-preview")
                 .apply { mkdirs() }.absolutePath
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
-                ?: throw IOException("cannot open input")
+                ?: run {
+                    Log.e("Cia3ds", "preview: cannot open input")
+                    return@withContext PreviewSniffResult.Failed("cannot open input")
+                }
             pfd.use {
                 // The job collecting this preview: its cancellation
                 // is what the seed callback below polls between CDN
@@ -1229,7 +1248,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 if (callerJob.isCancelled) {
                     throw CancellationException()
                 }
-                r ?: return@use null
+                r ?: return@use PreviewSniffResult.Not3ds
                 // A missing or failed icon never fails the preview
                 // itself: the metadata above is the verdict.
                 val icon = r.iconRgba?.takeIf { bytes -> bytes.size == 48 * 48 * 4 }?.let { bytes ->
@@ -1239,24 +1258,26 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         }
                     }.getOrNull()
                 }
-                GamePreview(
-                    name = r.name.takeIf { n -> n.isNotBlank() },
-                    titleId = r.titleId,
-                    kind = TitleKind.fromNative(r.kind),
-                    version = r.version,
-                    icon = icon,
-                    alreadyDecrypted = r.alreadyDecrypted,
-                    isNcsd = r.isNcsd,
-                    container = r.container,
-                    ncchVersion = r.ncchVersion,
-                    contentSize = r.contentSize,
+                PreviewSniffResult.Preview(
+                    GamePreview(
+                        name = r.name.takeIf { n -> n.isNotBlank() },
+                        titleId = r.titleId,
+                        kind = TitleKind.fromNative(r.kind),
+                        version = r.version,
+                        icon = icon,
+                        alreadyDecrypted = r.alreadyDecrypted,
+                        isNcsd = r.isNcsd,
+                        container = r.container,
+                        ncchVersion = r.ncchVersion,
+                        contentSize = r.contentSize,
+                    )
                 )
             }
         } catch (t: CancellationException) {
             throw t
         } catch (t: Throwable) {
             Log.e("Cia3ds", "preview failed", t)
-            throw t
+            PreviewSniffResult.Failed(t.message ?: "3DS preview failed")
         }
     }
 
@@ -1362,6 +1383,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
         @JvmField var kind: String = ""
         @JvmField var alreadyDecrypted: Boolean = false
         @JvmField var isNcsd: Boolean = false
+        // The sniffed container ("cia"/"ncsd"), carried whole like
+        // PreviewResult's: the no-op decision reads it so a bare
+        // NCCH can never settle as a same-container skip.
+        @JvmField var container: String = ""
     }
 
     class NdsInfoResult {
@@ -1498,6 +1523,12 @@ data class CiaProfile(
     val kind: TitleKind = TitleKind.Unknown,
     val alreadyDecrypted: Boolean = false,
     val isNcsd: Boolean = false,
+    // The sniffed container ("cia"/"ncsd"/"ncch", empty when a
+    // caller built the profile without one): a bare NCCH is
+    // refused by the decrypt pipeline, so it must never read as a
+    // same-container no-op on isNcsd alone (see OutputFormat.isNoOp
+    // and alreadyDecryptedNoOp).
+    val container: String = "",
 )
 
 // The tri-state of a carried 3DS header profile (the 3DS twin of
@@ -1676,6 +1707,17 @@ enum class NdsAreaState {
     }
 }
 
+// The tri-state result of Cia3ds.preview, the 3DS twin of
+// NdsSniffResult below: a settled preview, a settled not-3DS
+// verdict, or a sniff that failed to settle either way. Callers
+// cache the settled two and must re-sniff or surface Failed --
+// never treat it as Not3ds.
+sealed interface PreviewSniffResult {
+    data class Preview(val preview: GamePreview) : PreviewSniffResult
+    data object Not3ds : PreviewSniffResult
+    data class Failed(val reason: String) : PreviewSniffResult
+}
+
 // The tri-state result of Cia3ds.ndsInfo: a settled NDS verdict
 // (with its info), a settled not-NDS verdict, or a sniff that
 // failed to settle either way. Callers cache the settled two and
@@ -1845,7 +1887,16 @@ fun alreadyDecryptedNoOp(
         ndsFormat.isNoOp(info, inputExtensionOf(inputName))
     } ?: false
     NdsVerdict.NotNds -> profile?.let { p ->
-        format.isNoOp(p.isNcsd, p.kind, p.alreadyDecrypted)
+        // A bare NCCH is refused by the decrypt pipeline (native
+        // rc 12), however NoCrypto it reads: it is never a
+        // same-container no-op, whatever format was asked for.
+        // Deciding isNoOp from isNcsd alone read a decrypted NCCH
+        // to .cia as same-container and skipped it with no output.
+        if (p.container == "ncch") {
+            false
+        } else {
+            format.isNoOp(p.isNcsd, p.kind, p.alreadyDecrypted)
+        }
     } ?: false
     NdsVerdict.Unknown -> false
 }

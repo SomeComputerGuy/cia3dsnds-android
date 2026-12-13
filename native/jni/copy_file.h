@@ -347,6 +347,25 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
      * in flush_dest. */
     constexpr uint64_t kDropStride = 64 * 1024 * 1024;
     std::unique_ptr<char[]> buf(new char[kBuf]);
+    /* A range (pread) copy with a cancel hook polls cancel-aware
+     * between chunks below, so its source runs non-blocking for the
+     * copy's duration (the guard restores the flags on every exit,
+     * write_all's dest pattern): a plain blocking pread on an
+     * appfuse proxy fd -- S_ISREG, so it reaches this branch -- parks
+     * past Stop under g_process_mutex, and the loop-top check above
+     * is only reached once a read returns. Regular files ignore
+     * O_NONBLOCK and read straight through; an fd already
+     * non-blocking keeps its mode. */
+    FdFlagsGuard pread_flags_guard;
+    if (use_pread && opts.cancelled) {
+        int flags = fcntl(in_fd, F_GETFL, 0);
+        if (flags >= 0 && (flags & O_NONBLOCK) == 0
+            && fcntl(in_fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+            pread_flags_guard.fd = in_fd;
+            pread_flags_guard.flags = flags;
+            pread_flags_guard.active = true;
+        }
+    }
     const uint64_t start_copied = out.copied;
     uint64_t src_anchor = 0, dst_anchor = 0, dropped = 0;
     bool src_drops = false, dst_drops = false;
@@ -375,7 +394,26 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
             want = (size_t)std::min<uint64_t>(kBuf, expected - range_off);
         }
         ssize_t n;
-        if (use_pread) {
+        if (use_pread && opts.cancelled) {
+            /* Poll-sliced pread (the sequential branch's shape): wait
+             * cancel-aware, then one pread; an EAGAIN after a ready
+             * poll (a spurious ready on a FUSE fd) loops back to the
+             * wait instead of failing the copy. Without a cancel hook
+             * the plain blocking pread below keeps its old behaviour. */
+            for (;;) {
+                if (!wait_ready(in_fd, POLLIN, opts, out, CopyPhase::Read)) {
+                    return false;
+                }
+                do {
+                    n = pread(in_fd, buf.get(), want,
+                              (off_t)(range_start + range_off));
+                } while (n < 0 && errno == EINTR);
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    continue;
+                }
+                break;
+            }
+        } else if (use_pread) {
             do {
                 n = pread(in_fd, buf.get(), want,
                           (off_t)(range_start + range_off));
@@ -384,13 +422,11 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
             /* Sequential read: wait cancel-aware so a stalled pipe
              * provider (no bytes, no EOF) cannot hold the job past
              * Stop -- the loop-top check above is only reached once
-             * a read returns. Range (pread) copies read regular
-             * files only, where a stalled provider cannot park the
-             * read the same way, and keep the plain call. A
-             * non-blocking source (or a spurious POLLIN on a FUSE
-             * fd) can still answer EAGAIN after the wait said
-             * ready; loop back to the wait instead of failing the
-             * copy, mirroring write_all's EAGAIN handling. */
+             * a read returns. (Range copies poll-slice the same way
+             * above.) A non-blocking source (or a spurious POLLIN
+             * on a FUSE fd) can still answer EAGAIN after the wait
+             * said ready; loop back to the wait instead of failing
+             * the copy, mirroring write_all's EAGAIN handling. */
             for (;;) {
                 if (!wait_ready(in_fd, POLLIN, opts, out, CopyPhase::Read)) {
                     return false;
@@ -552,6 +588,11 @@ inline int open_dest(const std::string &path, CopyOutcome &out) {
  * there). An earlier copy failure keeps its own error. */
 inline bool close_dest_checked(int dest, bool ok, CopyOutcome &out) {
     if (close(dest) == 0) return ok;
+    /* An EINTR close has already released the fd on Linux: the copy
+     * completed and the descriptor is gone whatever the signal did,
+     * and retrying close could close an unrelated fd that reused
+     * the number. Not a flush failure. */
+    if (errno == EINTR) return ok;
     if (ok) {
         out.error = errno;
         out.phase = CopyPhase::Flush;
