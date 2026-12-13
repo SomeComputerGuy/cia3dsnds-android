@@ -2,14 +2,17 @@
 
 package io.github.cia3ds.ui
 
+import android.app.Application
 import io.github.cia3ds.jni.BundleEntry
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.TitleKind
 import io.github.cia3ds.service.BatchLog
 import io.github.cia3ds.service.PackJobMode
+import io.github.cia3ds.service.PackJobRequest
 import io.github.cia3ds.service.PackState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -125,5 +128,36 @@ class PackUiLogicTest {
         )
         assertFalse(mayCatchUpPackLog(running, decryptLog, seen, false))
         assertFalse(mayCatchUpPackLog(done, decryptLog, decryptLog, true))
+    }
+
+    @Test
+    fun continueLowSpaceSetsIgnoreLowSpaceOnTheRequest() {
+        val state = PackUiState(Application())
+        val packRequest = PackJobRequest(
+            mode = PackJobMode.Pack,
+            displayName = "out.bcci",
+        )
+        assertFalse(packRequest.ignoreLowSpace)
+        state.pendingLowSpace = PackPendingSpace(packRequest, 10L, 100L)
+        state.continueLowSpace()
+        assertNull(state.pendingLowSpace)
+        val packPending = state.pendingStart
+        assertTrue(packPending is PackPendingStart.Pack)
+        assertTrue(packPending!!.request.ignoreLowSpace)
+        assertEquals("out.bcci", packPending.request.displayName)
+
+        state.pendingStart = null
+        val unpackRequest = PackJobRequest(
+            mode = PackJobMode.Unpack,
+            displayName = "game.bcci",
+        )
+        assertFalse(unpackRequest.ignoreLowSpace)
+        state.pendingLowSpace = PackPendingSpace(unpackRequest, 10L, 100L)
+        state.continueLowSpace()
+        assertNull(state.pendingLowSpace)
+        val unpackPending = state.pendingStart
+        assertTrue(unpackPending is PackPendingStart.Unpack)
+        assertTrue(unpackPending!!.request.ignoreLowSpace)
+        assertEquals("game.bcci", unpackPending.request.displayName)
     }
 }

@@ -1222,7 +1222,7 @@ class DecryptionService : Service() {
                     ) { it in engineStagedParts }
                     val volumes = resolveSpaceVolumes(this@DecryptionService, output)
                     val check = volumes.checkFreeSpace(cacheBytes, destBytes)
-                    if (check is SpaceCheckResult.Low) {
+                    if (!request.ignoreLowSpace && check is SpaceCheckResult.Low) {
                         val err = "space preflight failed: " +
                             "neededBytes=${check.needed} availableBytes=${check.available}"
                         android.util.Log.e(TAG, err)
@@ -1297,7 +1297,7 @@ class DecryptionService : Service() {
                         resolveSpaceVolumes(this@DecryptionService, output)
                     }
                     val check = volumes.checkFreeSpace(cacheBytes, destBytes)
-                    if (check is SpaceCheckResult.Low) {
+                    if (!request.ignoreLowSpace && check is SpaceCheckResult.Low) {
                         val err = "space recheck failed: " +
                             "neededBytes=${check.needed} availableBytes=${check.available}"
                         android.util.Log.e(TAG, err)
@@ -1861,7 +1861,7 @@ class DecryptionService : Service() {
                     )
                     val volumes = resolveSpaceVolumes(this@DecryptionService, treeUri)
                     val check = volumes.checkFreeSpace(cacheBytes, destBytes)
-                    if (check is SpaceCheckResult.Low) {
+                    if (!request.ignoreLowSpace && check is SpaceCheckResult.Low) {
                         val err = "space preflight failed: " +
                             "neededBytes=${check.needed} availableBytes=${check.available}"
                         android.util.Log.e(TAG, err)

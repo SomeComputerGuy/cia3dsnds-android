@@ -1213,10 +1213,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     fun continueLowSpace() {
         val warning = pendingLowSpace ?: return
         pendingLowSpace = null
+        val request = warning.request.copy(ignoreLowSpace = true)
         pendingStart = if (warning.request.mode == PackJobMode.Pack) {
-            PackPendingStart.Pack(warning.request)
+            PackPendingStart.Pack(request)
         } else {
-            PackPendingStart.Unpack(warning.request)
+            PackPendingStart.Unpack(request)
         }
     }
 

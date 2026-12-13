@@ -45,6 +45,7 @@ data class PackJobRequest(
     val metadata: ByteArray = ByteArray(0),
     val bundleUri: Uri? = null,
     val unpackEntries: List<UnpackEntryRequest> = emptyList(),
+    val ignoreLowSpace: Boolean = false,
 )
 
 sealed interface PackState {
