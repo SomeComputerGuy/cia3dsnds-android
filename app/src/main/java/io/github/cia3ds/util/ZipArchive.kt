@@ -7,9 +7,14 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import io.github.cia3ds.jni.NdsVerdict
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
@@ -179,7 +184,8 @@ private suspend fun sessionSeekableZip(
     // park on the provider) must not go on to cache the fresh
     // reader -- or, when the opener returned nothing, fall through
     // to the streaming scan -- behind the cancellation. The opener
-    // itself registers its own close-on-cancel (see openSeekableZip).
+    // itself awaits its detached open cancellably (see
+    // openSeekableZip), so a cancel during it lands here at once.
     currentCoroutineContext().ensureActive()
     val fresh = opener() ?: run {
         currentCoroutineContext().ensureActive()
@@ -695,24 +701,43 @@ internal fun openZipFileOrRefuse(file: File): ZipFile? {
 }
 
 private suspend fun openSeekableZip(ctx: Context, uri: Uri): SeekableZip? {
+    // The whole open -- the descriptor open, the CEN count and
+    // the ZipFile constructor (and seekableZipOf's enumeration) --
+    // runs on its own detached async under the cancellable-await
+    // pattern (openInputStreamCancellable): every step reads
+    // through /proc/self/fd/<fd> in a new open file description,
+    // so closing the descriptor on cancellation (the handler this
+    // replaced) breaks none of them -- the count and constructor
+    // keep parking in the provider past Stop, and the checks
+    // after them run only once a parked read returns. Awaiting
+    // the detached open settles a cancellation at once instead;
+    // the blocked open keeps its thread until the provider
+    // answers, and an abandoned open closes its reader on
+    // arrival, never handing it to the dead caller. A delivered
+    // reader is the caller's to close; a refusal
+    // (ZipScanRefusal) or an open failure propagates as the
+    // blocking open's did.
+    val opened = CoroutineScope(
+        currentCoroutineContext() + Dispatchers.IO + NonCancellable,
+    ).async {
+        openSeekableZipBlocking(ctx, uri)
+    }
+    try {
+        return opened.await()
+    } catch (t: CancellationException) {
+        opened.invokeOnCompletion { cause ->
+            if (cause == null) {
+                runCatching { runBlocking { opened.await() }?.close() }
+            }
+        }
+        throw t
+    }
+}
+
+private fun openSeekableZipBlocking(ctx: Context, uri: Uri): SeekableZip? {
     val pfd = runCatching { ctx.contentResolver.openFileDescriptor(uri, "r") }.getOrNull() ?: return null
-    // The descriptor is closed on cancellation from here on (the
-    // withStreamCloseOnCancel shape, on a bare child Job): the CEN
-    // count and the ZipFile constructor below read through
-    // /proc/self/fd on the provider, and a stalled provider parks
-    // them with no stream yet existing for a handler to close.
-    // Closing the descriptor breaks those reads instead of
-    // outliving Stop; the handler is disposed before the reader is
-    // handed over, so a normal open keeps its descriptor. The
-    // openFileDescriptor call above is the one binder-bound step
-    // no close can break (nothing exists to close yet); the check
-    // right after it settles a cancel that landed during it.
-    val parent = currentCoroutineContext()[Job]
-    val closer = parent?.let { Job(it) }
-    val handle = closer?.invokeOnCompletion { runCatching { pfd.close() } }
     var zip: ZipFile? = null
     try {
-        currentCoroutineContext().ensureActive()
         val file = File("/proc/self/fd/${pfd.fd}")
         if (!file.isFile) {
             runCatching { pfd.close() }
@@ -728,27 +753,17 @@ private suspend fun openSeekableZip(ctx: Context, uri: Uri): SeekableZip? {
             runCatching { pfd.close() }
             return null
         }
-        currentCoroutineContext().ensureActive()
         val seekable = seekableZipOf(zip, pfd)
         zip = null
         return seekable
-    } catch (e: CancellationException) {
-        // seekableZipOf owns (and closes) zip and descriptor only
-        // once it returns; a cancel before that leaves both here.
-        zip?.let { runCatching { it.close() } }
-        runCatching { pfd.close() }
-        throw e
     } catch (t: Throwable) {
-        // Any other failure leaving the descriptor here (a throw
-        // out of the count/constructor past their own mapping)
-        // closes both on the way out, never leaking the descriptor
-        // the disposed handler no longer owns.
+        // Any failure leaving the descriptor here (a throw out of
+        // the count/constructor past their own mapping, or out of
+        // seekableZipOf, which already closed both) closes both
+        // on the way out, never leaking either.
         zip?.let { runCatching { it.close() } }
         runCatching { pfd.close() }
         throw t
-    } finally {
-        handle?.dispose()
-        closer?.cancel()
     }
 }
 
@@ -944,8 +959,12 @@ private suspend fun scanZipEntriesUnwrapped(
         // ZipInputStream would inflate the current entry's unread
         // remainder to its end on close -- past every cap and
         // cancellation check above -- so an abort closes the
-        // underlying stream instead and only a scan that read to
-        // the end-of-central-directory closes the zin itself.
+        // underlying stream first (the closeEntry drain then reads
+        // a closed stream and fails fast instead of inflating)
+        // and still closes the zin under runCatching, so its
+        // inflater ends here rather than at GC finalization; only
+        // a scan that read to the end-of-central-directory closes
+        // the zin itself.
         val zin = ZipInputStream(pushed)
         var completed = false
         try {
@@ -1093,6 +1112,7 @@ private suspend fun scanZipEntriesUnwrapped(
                 zin.close()
             } else {
                 runCatching { pushed.close() }
+                runCatching { zin.close() }
             }
         }
     } catch (e: ZipCopyLimitExceeded) {
@@ -1189,8 +1209,12 @@ private suspend fun extractZipEntryUnwrapped(
     // head stopped short, a copy limit -- would otherwise drain
     // the current entry's unread remainder through the inflater
     // on close, uncapped. An abort closes the underlying stream
-    // instead; only a copy that read its entry to the end (or the
-    // loop that reached the end entry) closes the zin itself.
+    // first (the closeEntry drain then reads a closed stream and
+    // fails fast instead of inflating) and still closes the zin
+    // under runCatching, so its inflater ends here rather than
+    // at GC finalization; only a copy that read its entry to the
+    // end (or the loop that reached the end entry) closes the
+    // zin itself.
     val zin = ZipInputStream(input)
     var completed = false
     try {
@@ -1258,6 +1282,7 @@ private suspend fun extractZipEntryUnwrapped(
             zin.close()
         } else {
             runCatching { input.close() }
+            runCatching { zin.close() }
         }
     }
     return -1L
