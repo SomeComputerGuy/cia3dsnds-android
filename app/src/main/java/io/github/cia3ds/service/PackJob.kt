@@ -10,6 +10,7 @@ import android.os.StatFs
 import android.system.OsConstants
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.OutputFormat
+import io.github.cia3ds.util.openInputStreamCancellable
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.Job
@@ -400,13 +401,17 @@ suspend fun stageUriToTemp(
         StatFs((dest.parentFile ?: ctx.cacheDir).path).availableBytes
     }.getOrNull()
         ?: throw IOException("pack staging: could not measure cache free space")
-    val input = ctx.contentResolver.openInputStream(uri) ?: return -1L
+    val input = openInputStreamCancellable(ctx, uri) ?: return -1L
     var copied = 0L
     // Close the tracked input on cancellation: ensureActive()
     // below only runs between reads, so a stalled SAF pipe wedges
     // this read forever and Stop never lands (the pack job never
-    // clears). The close hangs off a bare child job of this
-    // coroutine's job, never the job itself: a completion handler
+    // clears). The open above is cancellable the same way
+    // (openInputStreamCancellable): a Stop while the provider's
+    // open itself is blocked lands at its await, and the stream
+    // is closed on arrival instead of being copied. The close
+    // hangs off a bare child job of this coroutine's job, never
+    // the job itself: a completion handler
     // on the job itself fires only once that job completes --
     // after the blocked read it is meant to break -- while the
     // child is cancelled (and completes) the moment its parent

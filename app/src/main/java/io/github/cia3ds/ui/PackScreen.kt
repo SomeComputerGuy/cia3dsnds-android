@@ -110,6 +110,7 @@ import io.github.cia3ds.util.classifyPartSlot
 import io.github.cia3ds.util.extractArchiveEntryToTemp
 import io.github.cia3ds.util.formatBytes
 import io.github.cia3ds.util.inputNeedsStaging
+import io.github.cia3ds.util.openInputStreamCancellable
 import io.github.cia3ds.util.isArchiveName
 import io.github.cia3ds.util.isBundleName
 import io.github.cia3ds.util.isDsiWareTitleId
@@ -1351,16 +1352,19 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         dest: File,
         maxBytes: Long,
     ): Long {
-        val input = appContext.contentResolver.openInputStream(uri) ?: return -1L
+        val input = openInputStreamCancellable(appContext, uri) ?: return -1L
         dest.parentFile?.mkdirs()
         var copied = 0L
         // Close the tracked input on cancellation, as
         // stageUriToTemp does: ensureActive() below only runs
         // between reads, so a stalled SAF pipe wedges this read
         // forever and clearing the slot never lands (the caller's
-        // finally deleting the staged temp never runs). The close
-        // hangs off a bare child job of this coroutine's job,
-        // never the job itself: a completion handler on the job
+        // finally deleting the staged temp never runs). The open
+        // above is cancellable the same way
+        // (openInputStreamCancellable): a cancel while the
+        // provider's open itself is blocked lands at its await.
+        // The close hangs off a bare child job of this coroutine's
+        // job, never the job itself: a completion handler on the job
         // itself fires only once that job completes -- after the
         // blocked read it is meant to break -- while the child is
         // cancelled (and completes) the moment its parent is,

@@ -17,9 +17,14 @@ import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -636,6 +641,43 @@ internal suspend fun <T> withStreamCloseOnCancel(stream: InputStream, block: sus
     } finally {
         handle.dispose()
         closer.cancel()
+    }
+}
+
+// Opens uri's stream so a cancellation lands even while the
+// provider's own open is blocked: openInputStream blocks its
+// thread inside the provider with no stream yet for a close to
+// break, so a cancellation can only take effect once the open
+// returns (ensureActive between reads never runs). The open runs
+// on its own detached async (NonCancellable replaces the Job, as
+// SeedFetcher's DNS lookup does: a child Job of this coroutine
+// cannot be abandoned, because the parent cannot complete until
+// it does) and this call awaits it -- a cancel throws
+// CancellationException at the await while the blocked open keeps
+// its thread until the provider answers. An abandoned open closes
+// its stream on arrival (the completion handler below), never
+// handing it to the dead caller; a delivered stream is the
+// caller's to close, exactly as a direct openInputStream, and a
+// provider refusal (null) or an open failure (IOException)
+// passes through unchanged.
+internal suspend fun openInputStreamCancellable(
+    ctx: Context,
+    uri: Uri,
+): InputStream? {
+    val opened = CoroutineScope(
+        currentCoroutineContext() + Dispatchers.IO + NonCancellable,
+    ).async {
+        ctx.contentResolver.openInputStream(uri)
+    }
+    try {
+        return opened.await()
+    } catch (t: CancellationException) {
+        opened.invokeOnCompletion { cause ->
+            if (cause == null) {
+                runCatching { runBlocking { opened.await() }?.close() }
+            }
+        }
+        throw t
     }
 }
 
