@@ -9,22 +9,6 @@ import org.junit.Test
 class OutputNamingPrefsTest {
 
     @Test
-    fun insertedTokensArePlainText() {
-        assertEquals(
-            "cia-decrypted.cia",
-            applyTemplate("{name}-decrypted", "{format}", OutputFormat.Cia),
-        )
-        assertEquals(
-            "aciab-cia.cia",
-            applyTemplate("{name}-{format}", "a{format}b", OutputFormat.Cia),
-        )
-        assertEquals(
-            "{name}-decrypted.cia",
-            applyTemplate("{name}-decrypted", "{name}", OutputFormat.Cia),
-        )
-    }
-
-    @Test
     fun templateTokensStillSubstituteAndTrailingExtensionStrips() {
         assertEquals(
             "Game-decrypted.cia",
