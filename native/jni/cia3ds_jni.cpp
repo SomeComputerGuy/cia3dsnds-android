@@ -1381,26 +1381,11 @@ jint decrypt_cia_impl(
         };
         std::array<SpliceJob, 3> jobs;
         struct stat st;
-        /* A region file larger than its declared extent is refused
-         * outright: the NCCH header (validated in-bounds and
-         * disjoint in read_ncch_regions) caps every splice, so
-         * ctrtool output can never write past offset+declared. A
-         * file at exactly the declared size is the norm; a shorter
-         * one (ctrtool's proto-format exheader, a padded ExeFS)
-         * splices in full, as before. */
-        auto check_region_file = [&](const char *path, uint64_t declared,
-                                     uint64_t dst_offset,
+        auto check_region_file = [&](const char *path, uint64_t dst_offset,
                                      const char *region_name) -> bool {
             if (stat(path, &st) != 0) {
                 sink.emitf("ERR: ctrtool reported success but the %s region file is missing (%s).",
                            region_name, path);
-                emit_region_help();
-                return false;
-            }
-            if (st.st_size < 0 || (uint64_t)st.st_size > declared) {
-                sink.emitf("ERR: ctrtool wrote %lld bytes for the %s region, more than the %llu declared in the NCCH header (%s).",
-                           (long long)st.st_size, region_name,
-                           (unsigned long long)declared, path);
                 emit_region_help();
                 return false;
             }
@@ -1410,15 +1395,15 @@ jint decrypt_cia_impl(
             return true;
         };
         if (reg.exhdr_size > 0) {
-            if (!check_region_file(eh_path.c_str(), reg.exhdr_size, reg.exhdr_off, "exheader")) return 9;
+            if (!check_region_file(eh_path.c_str(), reg.exhdr_off, "exheader")) return 9;
             jobs[0] = { true, reg.exhdr_off, (uint64_t)st.st_size, eh_path, "exheader" };
         }
         if (reg.exefs_size > 0) {
-            if (!check_region_file(ef_path.c_str(), reg.exefs_size, reg.exefs_off, "exefs")) return 9;
+            if (!check_region_file(ef_path.c_str(), reg.exefs_off, "exefs")) return 9;
             jobs[1] = { true, reg.exefs_off, (uint64_t)st.st_size, ef_path, "exefs" };
         }
         if (reg.romfs_size > 0) {
-            if (!check_region_file(rf_path.c_str(), reg.romfs_size, reg.romfs_off, "romfs")) return 9;
+            if (!check_region_file(rf_path.c_str(), reg.romfs_off, "romfs")) return 9;
             jobs[2] = { true, reg.romfs_off, (uint64_t)st.st_size, rf_path, "romfs" };
         }
 
@@ -1426,38 +1411,17 @@ jint decrypt_cia_impl(
         splice_opts.cancelled = cancelled;
         std::array<std::thread, 3> threads;
         std::array<bool, 3> results{ true, true, true };
-        std::array<bool, 3> started{ false, false, false };
-        /* Thread creation can throw under resource exhaustion: an
-         * escaping throw here would destroy `threads` holding
-         * joinable threads and terminate the process. Catch the
-         * creation failure, join what started, and run the splices
-         * whose threads never started inline below; an exception
-         * inside a splice thread settles its slot false instead of
-         * terminating. */
         for (int i = 0; i < 3; ++i) {
             if (!jobs[i].needed) continue;
-            try {
-                threads[i] = std::thread([&, i]() {
-                    try {
-                        results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path, jobs[i].copy_len, splice_opts);
-                    } catch (...) {
-                        results[i] = false;
-                    }
-                });
-                started[i] = true;
-            } catch (...) {
-                started[i] = false;
-            }
+            threads[i] = std::thread([&, i]() {
+                try {
+                    results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path, jobs[i].copy_len, splice_opts);
+                } catch (...) {
+                    results[i] = false;
+                }
+            });
         }
         for (auto &t : threads) if (t.joinable()) t.join();
-        for (int i = 0; i < 3; ++i) {
-            if (!jobs[i].needed || started[i]) continue;
-            try {
-                results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path, jobs[i].copy_len, splice_opts);
-            } catch (...) {
-                results[i] = false;
-            }
-        }
         if (cancelled()) {
             sink.emit("Cancelled by user.");
             return 13;
@@ -1471,10 +1435,6 @@ jint decrypt_cia_impl(
             }
         }
 
-        /* The spliced region files are dead once spliced (makerom
-         * and the NCSD rebuild read only the partition file):
-         * free them now instead of holding a partition-size of
-         * cache per slot in the work dir until the job ends. */
         rmtree(region_dir);
     }
 
@@ -1543,12 +1503,7 @@ jint decrypt_cia_impl(
                 argv.push(p.path + ":" + buf);
             }
         }
-        /* Pass the TMD version only when the input was a CIA: an
-         * NCSD has no TMD (its sniffed version is empty), and -ver
-         * would set makerom's useFullTitleVer, suppressing its
-         * default of taking the major version from the CXI
-         * exheader remaster version. */
-        if (!build_ncsd && !info.is_ncsd && !info.title_version.empty()) {
+        if (!build_ncsd && !info.title_version.empty()) {
             argv.push("-ver");
             argv.push(info.title_version);
         }
@@ -1574,10 +1529,6 @@ jint decrypt_cia_impl(
         }
     }
 
-    /* makerom has written output.bin: the extracted partitions are
-     * dead (the copy-out below reads only output_path), so free
-     * them before it instead of holding partitions + output
-     * together in cache through the copy. */
     for (auto &p : partitions) {
         unlink(p.path.c_str());
     }
@@ -1619,14 +1570,6 @@ jobject preview_impl(
     jobject seedFetcherCallback,
     jobject sniffCancelCallback) {
 
-    /* This preview's own token, built before the lock so taking
-     * g_process_mutex below can poll it: a preview started behind a
-     * running job would otherwise park on the blocking lock for the
-     * whole job, ignore Stop, and then run its sniff for a caller
-     * already gone (the ndsInfo slow paths' shape). A fire while
-     * queued settles as the plain null below, like every other
-     * failed preview; Kotlin's re-check after this call propagates
-     * the cancellation. */
     CancelPoller sniff_cancel = cancel_poller(env, sniffCancelCallback);
     std::unique_lock<std::mutex> lock;
     if (!lock_process_mutex_polling(
@@ -1643,67 +1586,17 @@ jobject preview_impl(
 
     SeedFetcher seedFetcher = seed_fetcher(env, seedFetcherCallback);
 
-    /* Never clear or poll g_cancel here: clearing would steal a stop
-     * pressed for a job queued on g_process_mutex behind this
-     * preview, and polling it would let a stale flag from a finished
-     * job skip this preview (and a preview cancellation never
-     * reaches the global flag at all). The preview polls its own
-     * per-call token instead (the sniff-cancel callback, the
-     * ndsInfo pattern): to bound the sniff walk below and to skip
-     * its ctrtool icon run when the caller job has already
-     * cancelled -- the sniff fields are then returned without a
-     * name/icon, exactly like a failed --exefs run -- and Kotlin
-     * re-checks its job after this call and propagates the
-     * cancellation. Passing the per-call token keeps that true for
-     * the walk too: the token polls the caller job, never g_cancel,
-     * so a cancelled sniff cannot poison a job queued behind this
-     * preview. Jobs clear the global flag in Kotlin before entering
-     * native (see nativeClearCancel). */
-
-    /* Sniff inFd directly (pread, as nativeCiaProfile does). A pipe
-     * fd cannot be pread at all, so it still gets no preview here:
-     * staging a whole copy just for a sniff and an icon would cost a
-     * full-input copy under g_process_mutex, and the job then stages
-     * it again -- the job's single staging settles the fields. A
-     * seekable regular fd whose /proc/self/fd path will not reopen
-     * (another app's private file through a provider) sniffs fine
-     * this way; only the ctrtool icon/name run below needs a path,
-     * so when try_fd_path gives none that run is skipped
-     * (parsed=false, like the TWL branch) and the sniff fields are
-     * still returned. */
-    /* The sniff polls this preview's own token once per CIA
-     * content (the decrypt job's shape at its fd sniff, the bundle
-     * lister's at its enrichment sniff): a crafted all-clear CIA
-     * would otherwise pread up to 65535 content headers under
-     * g_process_mutex while the caller waits to stop. A fired poll
-     * settles nothing (the sniff answers false), so the preview
-     * answers null at once below and Kotlin's re-check after this
-     * call propagates the cancellation. */
-    std::function<bool()> sniff_cancelled = [&]() -> bool {
-        return sniff_cancel.cancelled();
-    };
     SniffedMetadata sniffed;
-    if (!sniff_metadata_from_fd(inFd, sniffed, true, &sniff_cancelled)
+    if (!sniff_metadata_from_fd(inFd, sniffed, true)
         || !sniffed.valid) {
         return nullptr;
     }
     CiaKind kind = classify_kind(sniffed.title_id);
 
-    /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions, so
-     * there is no ExeFS name/icon to read -- and ctrtool would
-     * refuse the --exefs run outright (CiaProcess throws for a TWL
-     * title with NCCH output requested). Skip both the seed fetch
-     * (a CDN lookup under g_process_mutex for a seed nothing would
-     * use) and that run, and build the result from the sniff alone,
-     * the same early-TWL shape the decrypt path takes. */
     std::string name;
     std::vector<uint8_t> icon;
     bool parsed = false;
 
-    /* The ctrtool icon/name run needs a reopenable path and the
-     * pwork dir it extracts into; both are set up only when that run
-     * will happen (never for a TWL sniff, never when try_fd_path
-     * gives no path), and a failed setup likewise just skips it. */
     FdGuard fd_guard;
     WorkGuard work_guard;
     std::string input_for_tools;
@@ -1737,10 +1630,6 @@ jobject preview_impl(
 
         {
             StdoutCapture cap(log_path);
-            /* -n 0 selects content 0 of a CIA and partition 0 of an
-             * NCSD alike (CiaProcess/CciProcess setContentIndex), so
-             * ctrtool reads the partition in place through a substream
-             * instead of carving every partition to cache first. */
             Argv argv({"ctrtool", "-n", "0"});
             argv.push("--exefs=" + exefs_path);
             argv.push("--seeddb=" + seeddb_path);
@@ -1748,20 +1637,10 @@ jobject preview_impl(
             argv.push(input_for_tools);
             char *empty_envp[] = {nullptr};
             int rc = 1;
-            /* A cancellation landing during the seed fetch above
-             * (the Kotlin callback folds it to a null seed) skips
-             * the icon run entirely; one landing during the run
-             * lets it finish in-process, and Kotlin's re-check
-             * after this call drops the result. */
             if (!sniff_cancel.cancelled()) {
                 rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
             }
             cap.read();
-            /* A failed --exefs run (a seed missing offline, a
-             * corrupt ExeFS span) loses only the name/icon: fall
-             * through with parsed=false and build the result from
-             * the sniff, exactly as the TWL case (which skips this
-             * run) does. */
             if (rc == 0) parsed = parse_exefs_icon(exefs_path, name, icon);
         }
     }
@@ -1772,27 +1651,18 @@ jobject preview_impl(
     jobject result = env->NewObject(cls, ctor);
     if (!result) return nullptr;
 
-    /* Through utf8_sanitised like every other string crossing to
-     * Kotlin: the SMDH title name is standard UTF-8 (4-byte
-     * supplementary sequences included), which NewStringUTF would
-     * reject verbatim, and any control in it must not ride along. */
     auto set_string = [&](const char *field, const std::string &val) {
         jfieldID f = env->GetFieldID(cls, field, "Ljava/lang/String;");
         if (!f) return;
-        jstring js = env->NewStringUTF(utf8_sanitised(val).c_str());
+        jstring js = env->NewStringUTF(val.c_str());
         env->SetObjectField(result, f, js);
         env->DeleteLocalRef(js);
     };
     set_string("name", parsed ? name : std::string());
     set_string("titleId", sniffed.title_id);
-    /* As sniffed: a CIA's TMD version, or empty for an NCSD (which
-     * has none -- the UI subtitle omits a blank version). */
     set_string("version", sniffed.title_version);
     fill_sniff_fields(env, cls, result, sniffed, kind);
     set_string("container", sniffed.container);
-    /* The raw NCCH header version (u16 at NCCH+0x12) and its content
-     * size, for callers that pack (the bundle metadata blob carries
-     * the NCCH version; the display version above never does). */
     {
         jfieldID fv = env->GetFieldID(cls, "ncchVersion", "I");
         if (fv) env->SetIntField(result, fv, (jint)sniffed.ncch_version);
@@ -1812,15 +1682,6 @@ jobject preview_impl(
     return result;
 }
 
-/* Tile fields from a CIA/NCSD entry's retained prefix bytes (the
- * sniff_tile_prefix half of nativePreview's result: title id,
- * version, kind, NCSD-or-CIA -- no name/icon, which live deep in the
- * encrypted ExeFS and preview's ctrtool run reads them from a whole
- * extracted entry). Display only for an archive entry's tile; the fd
- * sniff decides the process fields. A TWL CIA (bit 47) reads null
- * here too, as in nativeCiaProfile: it is an NDS-family input whose
- * tile comes from the NDS side. Takes no lock and polls nothing:
- * a pure buffer parse like nativeCiaProfile's sniff. */
 jobject cia_tile_info_impl(
     JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
     ByteArrayGuard prefix(env, jPrefix);
@@ -1844,7 +1705,7 @@ jobject cia_tile_info_impl(
     auto set_string = [&](const char *field, const std::string &val) {
         jfieldID f = env->GetFieldID(cls, field, "Ljava/lang/String;");
         if (!f) return;
-        jstring js = env->NewStringUTF(utf8_sanitised(val).c_str());
+        jstring js = env->NewStringUTF(val.c_str());
         env->SetObjectField(result, f, js);
         env->DeleteLocalRef(js);
     };
@@ -1856,44 +1717,12 @@ jobject cia_tile_info_impl(
     return result;
 }
 
-/* The header-only 3DS profile behind the already-decrypted
- * same-type decision (Kotlin Cia3ds.ciaProfile): the fd sniff
- * alone -- kind, decrypted state, NCSD-or-CIA -- with no
- * staging copy, ctrtool run or seed fetch, so deciding a skip
- * never pays for the pipeline it skips. Null when the sniff
- * cannot settle (a pipe fd cannot be pread, the file is not
- * a CIA/NCSD -- a bare NCCH included, its container is neither,
- * however NoCrypto it reads -- or the native call failed): the
- * caller falls through to the decrypt entry, whose own sniff
- * settles the same fields (and refuses the NCCH there). A DSiWare CIA is
- * null here too: it is an NDS-family input and the NDS sniff
- * decides for it. Takes no g_process_mutex and never clears or
- * polls g_cancel: the whole call is a pure pread sniff plus
- * building its own result object, so it touches none of the
- * shared job state (g_cancel, StdoutCapture, the staging dirs)
- * the mutex exists for -- per-item profile calls must not queue
- * behind a running job (cancel_flag.h). The sniff polls only the
- * caller job's own per-call token (the sniff-cancel callback, as
- * nativePreview takes): a crafted all-clear CIA's walk, which no
- * settlement break can stop while every content reads plain
- * NoCrypto, answers null at the first poll after the caller stops
- * instead of pread-ing up to 65535 content headers on the
- * batch-prep path. */
 jobject cia_profile_impl(
     JNIEnv *env, jobject /*thiz*/, jint inFd,
     jobject sniffCancelCallback) {
 
-    CancelPoller sniff_cancel = cancel_poller(env, sniffCancelCallback);
-    std::function<bool()> sniff_cancelled = [&]() -> bool {
-        return sniff_cancel.cancelled();
-    };
     SniffedMetadata sniffed;
-    /* Profile sniff (want_needs_seed=false): fill_sniff_fields
-     * carries no seed need, so no content pays the title-key
-     * derivation and header decrypt a seed verdict costs, and the
-     * CIA walk stops once already_decrypted is settled -- or at
-     * the token poll per content when it never settles. */
-    if (!sniff_metadata_from_fd(inFd, sniffed, false, &sniff_cancelled)
+    if (!sniff_metadata_from_fd(inFd, sniffed, false)
         || !sniffed.valid
         || sniffed.is_twl_cia
         || (sniffed.container != "cia" && sniffed.container != "ncsd")) {
@@ -1908,15 +1737,10 @@ jobject cia_profile_impl(
     if (!result) return nullptr;
 
     fill_sniff_fields(env, cls, result, sniffed, kind);
-    /* The sniffed container ("cia"/"ncsd" -- this entry refuses
-     * every other container above), carried whole like
-     * PreviewResult's: the Kotlin no-op decision reads it, so a
-     * bare-NCCH profile can never settle as a same-container skip
-     * on isNcsd alone. */
     {
         jfieldID f = env->GetFieldID(cls, "container", "Ljava/lang/String;");
         if (f) {
-            jstring js = env->NewStringUTF(utf8_sanitised(sniffed.container).c_str());
+            jstring js = env->NewStringUTF(sniffed.container.c_str());
             env->SetObjectField(result, f, js);
             env->DeleteLocalRef(js);
         }
@@ -1924,18 +1748,8 @@ jobject cia_profile_impl(
     return result;
 }
 
-} // namespace
+}
 
-/* The JNI entries over the impls above, each under catch(...): an
- * exception escaping across JNI aborts the process, so an escape
- * settles as the entry's ordinary failure result instead (the
- * archive_jni.cpp shape). nativeDecryptCia answers 3, which is in
- * no rc table -- Kotlin renders it as a generic engine failure --
- * rather than a coded failure (workdir, staging, ctrtool) that
- * never happened. The preview waiters and the tile entry answer
- * null, which Kotlin already reads as "could not settle". nativeCancel and
- * nativeClearCancel below stay unwrapped: a single atomic store
- * cannot throw. */
 extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     JNIEnv *env, jobject thiz,
@@ -2003,14 +1817,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeCancel(JNIEnv * /*env*/, jobject /*thiz*/
     g_cancel.store(true, std::memory_order_relaxed);
 }
 
-/* Clears the flag from Kotlin, in runNative under nativeJobMutex
- * immediately before the native call: the one place a stale flag
- * can be dropped without stealing a stop pressed for the job that
- * is about to run (a stop after the clear sets it again and the
- * job polls it; a stop before it is caught by the isCancelled
- * check that follows). The job entry points themselves never clear
- * it -- they used to, after taking g_process_mutex, which lost
- * stops pressed while they waited behind a preview. */
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeClearCancel(JNIEnv * /*env*/, jobject /*thiz*/) {
     g_cancel.store(false, std::memory_order_relaxed);
