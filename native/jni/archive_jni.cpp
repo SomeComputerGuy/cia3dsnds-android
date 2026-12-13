@@ -144,19 +144,15 @@ bool setup_callbacks(JNIEnv *env, jobject callback, JniCallbacks &out) {
     return true;
 }
 
-bool apply_callback_failure(const JniCallbacks &cb, ArchiveStatus &status,
+void apply_callback_failure(const JniCallbacks &cb, ArchiveStatus &status,
                             std::string &message) {
     if (cb.keepFailed) {
         status = ArchiveStatus::CANCELLED;
         message.clear();
-        return true;
-    }
-    if (cb.prefixFailed) {
+    } else if (cb.prefixFailed) {
         status = ArchiveStatus::IO_ERROR;
         message.clear();
-        return true;
     }
-    return false;
 }
 
 jstring message_string(JNIEnv *env, const std::string &message) {
