@@ -1,10 +1,4 @@
-/* Android bionic has no iconv. Only UTF-8<->UTF-8 (case-insensitive
- * "UTF-8"/"UTF8" on both sides) is supported, as an identity byte
- * copy; iconv_open rejects every other pair with (iconv_t)-1/EINVAL,
- * and iconv fails closed (-1/EINVAL for a null output buffer,
- * -1/E2BIG when the output cannot take all the input, including
- * when outbytesleft is null) instead of consuming input without
- * copying it. */
+/* Android bionic has no iconv; all paths are UTF-8, so conversions are no-ops. */
 #ifndef CIA3DS_ICONV_SHIM_H
 #define CIA3DS_ICONV_SHIM_H
 
