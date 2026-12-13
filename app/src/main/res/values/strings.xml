@@ -209,6 +209,7 @@
     <string name="pack_choose_game_or_dlc">Choose game or DLC…</string>
     <string name="pack_choose_update_or_dlc">Choose update or DLC…</string>
     <string name="pack_choose_dlc">Choose DLC (.cia)…</string>
+    <string name="pack_choose_dlc_wiiu">Choose DLC…</string>
     <string name="pack_base_label">Base game</string>
     <string name="pack_update_label">Update</string>
     <string name="pack_dlc_label">DLC</string>

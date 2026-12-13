@@ -197,6 +197,91 @@ class PackUiLogicTest {
         )
     }
 
+    // -- packPillKind: the bottom bar's start label. A picked
+    // .wua bundle reads the Unpack branch exactly like a 3DS
+    // bundle (the wua titles' checked state gates canUnpack in
+    // PackActionBar, not this kind), including while listing.
+
+    @Test
+    fun packPillKindWuaBundleIsUnpack() {
+        assertEquals(
+            PackPillKind.Unpack,
+            packPillKind(
+                hasBundle = false,
+                hasWuaBundle = true,
+                baseLoading = false,
+                basePresent = false,
+                hasOptionalPart = false,
+            ),
+        )
+        assertEquals(
+            PackPillKind.LoadingBundle,
+            packPillKind(
+                hasBundle = false,
+                hasWuaBundle = true,
+                baseLoading = true,
+                basePresent = false,
+                hasOptionalPart = false,
+            ),
+        )
+    }
+
+    @Test
+    fun packPillKindCollectBranches() {
+        assertEquals(
+            PackPillKind.Unpack,
+            packPillKind(
+                hasBundle = true,
+                hasWuaBundle = false,
+                baseLoading = false,
+                basePresent = false,
+                hasOptionalPart = false,
+            ),
+        )
+        assertEquals(
+            PackPillKind.NeedBase,
+            packPillKind(
+                hasBundle = false,
+                hasWuaBundle = false,
+                baseLoading = false,
+                basePresent = false,
+                hasOptionalPart = true,
+            ),
+        )
+        assertEquals(
+            PackPillKind.PickBase,
+            packPillKind(
+                hasBundle = false,
+                hasWuaBundle = false,
+                baseLoading = false,
+                basePresent = false,
+                hasOptionalPart = false,
+            ),
+        )
+        assertEquals(
+            PackPillKind.Pack,
+            packPillKind(
+                hasBundle = false,
+                hasWuaBundle = false,
+                baseLoading = false,
+                basePresent = true,
+                hasOptionalPart = true,
+            ),
+        )
+        // A base still probing reads Pack, as before: the
+        // tile carries the loading bar.
+        assertEquals(
+            PackPillKind.Pack,
+            packPillKind(
+                hasBundle = false,
+                hasWuaBundle = false,
+                baseLoading = true,
+                basePresent = false,
+                hasOptionalPart = false,
+            ),
+        )
+    }
+
     @Test
     fun packWiiuStringsSayWhatExists() {
         // The folder button launches OpenDocumentTree only, and

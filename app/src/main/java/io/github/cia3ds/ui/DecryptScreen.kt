@@ -3654,6 +3654,7 @@ fun DecryptScreen(
                     failedMessage = state.wiiuFailureText()?.let {
                         wiiuFailureTextString(it, wiiuFolderError)
                     },
+                    keyFeedback = state.wiiuKeyFeedback,
                 )
             } else if (inputMode == InputMode.SingleFile) {
                 if (info != null) {
@@ -4820,12 +4821,12 @@ private fun JobActionBar(
                 // card's short key line and its ? pop-up, not a
                 // second line under the pill.
                 wiiuBlocked -> stringResource(R.string.wiiu_cant_decrypt)
-                // The one failure mapping the card reads too (see
-                // wiiuFailureTextOf): a folder-corrupt settle says
-                // corrupt here, not a read failure.
-                wiiuFailureText != null -> wiiuFailureTextString(
-                    wiiuFailureText, state.wiiuFolderError,
-                )
+                // A settled Wii U failure: the card carries the
+                // specific wording (see wiiuFailureTextOf), so
+                // the pill reads the generic failed label only --
+                // the same sentence twice, on the card and here,
+                // was duplication, not emphasis.
+                wiiuFailureText != null -> stringResource(R.string.progress_failed)
                 // The output is picked and its space preflight is
                 // still running (canStart already greys the pill
                 // out): say so instead of sitting on the start
@@ -4850,16 +4851,11 @@ private fun JobActionBar(
             dimmed = wiiuBlocked,
         )
     }
-    Column(modifier = Modifier.fillMaxWidth()) {
-        ProgressPill(pill, modifier = Modifier.fillMaxWidth())
-        state.wiiuKeyFeedback?.let { feedback ->
-            Text(
-                text = feedback,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.tertiary,
-            )
-        }
-    }
+    // The blocked-tap feedback renders on the card's key line
+    // (keyFeedback above), not under this pill: at the screen's
+    // bottom edge in landscape it sat hard against the edge,
+    // away from the reason it refers to.
+    ProgressPill(pill, modifier = Modifier.fillMaxWidth())
 }
 
 // One multi-pick 3DS tile: reads its own preview from the state's
@@ -5325,9 +5321,10 @@ private fun NdsPreviewCard(
 }
 
 // The one rendering of a settled Wii U failure kind (see
-// wiiuFailureTextOf): the preview card's failed line and the
-// bottom-bar pill's label both read this, so a corrupt folder
-// settle says corrupt in both places, never a read failure.
+// wiiuFailureTextOf), read by the preview card's failed line
+// only: a corrupt folder settle says corrupt there, never a
+// read failure. The bottom-bar pill stays generic (Failed),
+// so the specific sentence appears once.
 @Composable
 private fun wiiuFailureTextString(text: WiiuFailureText, folderError: String?): String =
     when (text) {
@@ -5431,6 +5428,10 @@ private fun WiiuPreviewCard(
     // re-probe runs, exactly like PreviewCard's loading branch.
     loading: Boolean = false,
     failedMessage: String? = null,
+    // The blocked-tap feedback ("Still no matching key"): shown
+    // on this card's key line, where the reason it refers to
+    // sits, never as a loose line under the bottom-bar pill.
+    keyFeedback: String? = null,
 ) {
     var showKeysHelp by remember { mutableStateOf(false) }
     Card(
@@ -5517,7 +5518,12 @@ private fun WiiuPreviewCard(
                         WiiuContainer.Unknown -> ""
                     }
                     val productLine = buildList {
-                        info.productCode.ifBlank { null }?.let { add(it) }
+                        // The product code is the heading when
+                        // the disc carries no title name: never
+                        // repeat it as the subtitle's first part.
+                        if (!heading.equals(info.productCode, ignoreCase = true)) {
+                            info.productCode.ifBlank { null }?.let { add(it) }
+                        }
                         info.regionHint.ifBlank { null }?.let { add(it) }
                     }.joinToString("  ·  ")
                     // One subtitle line that fits: the product
@@ -5596,6 +5602,13 @@ private fun WiiuPreviewCard(
                                 onClick = { showKeysHelp = true },
                             )
                         }
+                    }
+                    keyFeedback?.let { feedback ->
+                        Text(
+                            text = feedback,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
                     }
                 }
             }

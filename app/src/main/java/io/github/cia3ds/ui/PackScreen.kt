@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -436,6 +437,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     var packLogSeen = 0
     val packListState = LazyListState()
     val packLogFollowing = mutableStateOf(true)
+
+    // The collect card's scroll position, held here like the
+    // log's list state so a part landing can scroll its tile
+    // into view (PackControlsContent's landed effect).
+    val packControlsScrollState = ScrollState(0)
 
     var showStopDialog by mutableStateOf(false)
     var pendingLowSpace by mutableStateOf<PackPendingSpace?>(null)
@@ -2956,10 +2962,12 @@ fun PackScreen(
                     PackControlsCard(
                         Modifier.fillMaxWidth().weight(if (bundleMode) 1.35f else 1f),
                         scrollable = !bundleMode,
+                        scrollState = state.packControlsScrollState,
                         footer = { PackCollectVerdict(state) },
                     ) {
                         PackControlsContent(
                             state = state,
+                            scrollState = state.packControlsScrollState,
                             inputSwitchDisabled = inputSwitchDisabled,
                             launchPick = ::launchPick,
                             launchFolderPick = ::launchFolderPick,
@@ -2975,10 +2983,12 @@ fun PackScreen(
                     PackControlsCard(
                         Modifier.weight(1f).fillMaxHeight(),
                         scrollable = !bundleMode,
+                        scrollState = state.packControlsScrollState,
                         footer = { PackCollectVerdict(state) },
                     ) {
                         PackControlsContent(
                             state = state,
+                            scrollState = state.packControlsScrollState,
                             inputSwitchDisabled = inputSwitchDisabled,
                             launchPick = ::launchPick,
                             launchFolderPick = ::launchFolderPick,
@@ -3063,6 +3073,9 @@ private fun PackControlsCard(
     // count), which owns the card's scroll itself; collect mode
     // keeps the plain verticalScroll column.
     scrollable: Boolean = true,
+    // Collect mode's scroll state (PackUiState's), so a part
+    // landing can scroll the new tile into view.
+    scrollState: ScrollState = rememberScrollState(),
     // Pinned at the card's bottom, below the scrollable stack
     // (collect mode's match verdict), so it stays in one place
     // under every slot and never scrolls away.
@@ -3081,7 +3094,7 @@ private fun PackControlsCard(
                 Column(
                     modifier = Modifier.weight(1f).fillMaxWidth()
                         .clipToBounds()
-                        .verticalScroll(rememberScrollState()),
+                        .verticalScroll(scrollState),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     content()
@@ -3171,6 +3184,7 @@ private fun PackCollectVerdict(state: PackUiState) {
 @Composable
 private fun PackControlsContent(
     state: PackUiState,
+    scrollState: ScrollState,
     inputSwitchDisabled: Boolean,
     launchPick: (Int) -> Unit,
     launchFolderPick: (Int) -> Unit,
@@ -3397,6 +3411,21 @@ private fun PackControlsContent(
     // match verdict renders in the controls card's footer
     // (PackCollectVerdict), pinned at the bottom of the block
     // below the button.
+    // A part landing scrolls the stack to its end, so the tile
+    // just picked (and the choose buttons under it) is in view
+    // instead of below the card's fold; the signature changes
+    // only when a part appears, so reading back up the stack
+    // afterwards is never fought.
+    val landedSignature = buildList {
+        if (basePart != null) add("base")
+        if (state.updateSlot.part != null) add("update")
+        state.dlcSlots.filter { it.part != null }.forEach { add("dlc${it.id}") }
+    }.joinToString(",")
+    LaunchedEffect(landedSignature) {
+        if (landedSignature.isNotEmpty()) {
+            scrollState.scrollTo(scrollState.maxValue)
+        }
+    }
     Text(
         stringResource(R.string.pack_base_label),
         style = MaterialTheme.typography.labelLarge,
@@ -3484,7 +3513,15 @@ private fun PackControlsContent(
                         R.string.pack_choose_game_or_dlc
                     listOf(ChooseKind.Update, ChooseKind.Dlc) ->
                         R.string.pack_choose_update_or_dlc
-                    else -> R.string.pack_choose_dlc
+                    // The DLC-only label names the file kind:
+                    // .cia for a 3DS selection, unadorned in Wii U
+                    // mode, where the slot takes Wii U parts and
+                    // the folder button below says how else to add.
+                    else -> if (state.platform == PackPlatform.WiiU) {
+                        R.string.pack_choose_dlc_wiiu
+                    } else {
+                        R.string.pack_choose_dlc
+                    }
                 },
             ),
         )
@@ -3765,6 +3802,34 @@ private fun PackLogPanel(state: PackUiState, modifier: Modifier = Modifier) {
     )
 }
 
+// The bottom bar's start label for the current selection,
+// before any job runs or finishes: a bundle still listing, a
+// bundle (3DS .bcci or Wii U .wua alike) ready to unpack, parts
+// picked but no base yet, nothing picked, or a collect ready
+// to pack. Factored out of PackActionBar so the .wua unpack
+// branch -- twin of the 3DS bundle branch -- is unit-tested.
+internal enum class PackPillKind {
+    LoadingBundle,
+    Unpack,
+    NeedBase,
+    PickBase,
+    Pack,
+}
+
+internal fun packPillKind(
+    hasBundle: Boolean,
+    hasWuaBundle: Boolean,
+    baseLoading: Boolean,
+    basePresent: Boolean,
+    hasOptionalPart: Boolean,
+): PackPillKind = when {
+    (hasBundle || hasWuaBundle) && baseLoading -> PackPillKind.LoadingBundle
+    hasBundle || hasWuaBundle -> PackPillKind.Unpack
+    !basePresent && !baseLoading && hasOptionalPart -> PackPillKind.NeedBase
+    !basePresent && !baseLoading -> PackPillKind.PickBase
+    else -> PackPillKind.Pack
+}
+
 // The Pack bottom bar: the running pill, the finished job's
 // terminal pill (until the next slot change), else the start
 // button for the current mode -- PackActionBar modelled on
@@ -3795,6 +3860,14 @@ private fun PackActionBar(
         !state.checkingSpace &&
         ((bundle != null && bundle.selectedCount > 0) ||
             (wuaBundle != null && wuaBundle.selectedCount > 0))
+    val pillKind = packPillKind(
+        hasBundle = bundle != null,
+        hasWuaBundle = wuaBundle != null,
+        baseLoading = state.baseSlot.loading,
+        basePresent = state.baseSlot.part != null,
+        hasOptionalPart = state.updateSlot.part != null ||
+            state.dlcSlots.any { it.part != null },
+    )
 
     val pill: ProgressPillState = when {
         state.packRunning && state.packStopping -> ProgressPillState(
@@ -3862,14 +3935,19 @@ private fun PackActionBar(
         }
         // A bundle still listing: the tile carries the bar, the
         // bottom bar carries the wording (no extra row anywhere).
-        bundle != null && state.baseSlot.loading -> ProgressPillState(
+        // A picked .wua bundle reads the same branches as a 3DS
+        // bundle (packPillKind): its titles checked, the Unpack
+        // pill starts the Wii U unpack job (canUnpack above);
+        // none checked leaves the pill disabled, with the
+        // select-at-least-one line in the list saying so.
+        pillKind == PackPillKind.LoadingBundle -> ProgressPillState(
             fill = 0f,
             fillColor = scheme.primary,
             label = stringResource(R.string.pack_loading_bundle),
             isButton = true,
             onClick = null,
         )
-        bundle != null -> ProgressPillState(
+        pillKind == PackPillKind.Unpack -> ProgressPillState(
             fill = 0f,
             fillColor = scheme.primary,
             label = stringResource(R.string.pack_action_unpack),
@@ -3878,9 +3956,7 @@ private fun PackActionBar(
         )
         // Parts picked but no base game yet: the verdict spot
         // stays empty, this bar says what is missing.
-        state.baseSlot.part == null && !state.baseSlot.loading &&
-            (state.updateSlot.part != null ||
-                state.dlcSlots.any { it.part != null }) ->
+        pillKind == PackPillKind.NeedBase ->
             ProgressPillState(
                 fill = 0f,
                 fillColor = scheme.primary,
@@ -3888,7 +3964,7 @@ private fun PackActionBar(
                 isButton = true,
                 onClick = null,
             )
-        state.baseSlot.part == null && !state.baseSlot.loading -> ProgressPillState(
+        pillKind == PackPillKind.PickBase -> ProgressPillState(
             fill = 0f,
             fillColor = scheme.primary,
             label = stringResource(R.string.pack_pick_base),

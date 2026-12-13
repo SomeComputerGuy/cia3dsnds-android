@@ -23,6 +23,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -30,6 +31,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -38,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -396,11 +399,31 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
             },
             title = { Text(stringResource(R.string.wiiu_import_url)) },
             text = {
+                // The scroll viewport is capped to what the
+                // window leaves outside title and buttons, so in
+                // a short landscape window the dialog itself fits
+                // the screen: every auth option and field stays
+                // reachable by scrolling, and no field's border
+                // is clipped at the dialog's edge. Uncapped, the
+                // column measured its full height and the dialog
+                // surface ran off the top and bottom of the window.
+                // Landscape also compacts the stack (tighter gaps,
+                // 40dp radio rows): at 8dp/48dp the expanded Basic
+                // fields straddle the viewport edge even capped,
+                // while compacted the whole stack fits inside it.
+                val urlConfig = LocalConfiguration.current
+                val urlLandscape = urlConfig.screenWidthDp > urlConfig.screenHeightDp
+                val urlTextMaxHeight =
+                    (urlConfig.screenHeightDp - 160)
+                        .coerceAtLeast(200).dp
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(max = urlTextMaxHeight)
                         .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(
+                        if (urlLandscape) 4.dp else 8.dp,
+                    ),
                 ) {
                     Text(
                         stringResource(R.string.wiiu_url_label),
@@ -459,11 +482,13 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                         text = stringResource(R.string.wiiu_auth_none),
                         selected = authChoice == UrlAuthChoice.None,
                         onSelect = { authChoice = UrlAuthChoice.None },
+                        compact = urlLandscape,
                     )
                     AuthChoiceRow(
                         text = stringResource(R.string.wiiu_auth_basic),
                         selected = authChoice == UrlAuthChoice.Basic,
                         onSelect = { authChoice = UrlAuthChoice.Basic },
+                        compact = urlLandscape,
                     )
                     if (authChoice == UrlAuthChoice.Basic) {
                         OutlinedTextField(
@@ -487,6 +512,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                         text = stringResource(R.string.wiiu_auth_bearer),
                         selected = authChoice == UrlAuthChoice.Bearer,
                         onSelect = { authChoice = UrlAuthChoice.Bearer },
+                        compact = urlLandscape,
                     )
                     if (authChoice == UrlAuthChoice.Bearer) {
                         OutlinedTextField(
@@ -564,15 +590,31 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
 }
 
 @Composable
-private fun AuthChoiceRow(text: String, selected: Boolean, onSelect: () -> Unit) {
+private fun AuthChoiceRow(
+    text: String,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    // Landscape dialog compaction (see the URL dialog): 40dp
+    // rows so the expanded auth fields fit the capped scroll
+    // viewport whole. Portrait keeps the full 48dp rows.
+    compact: Boolean = false,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 48.dp)
+            .heightIn(min = if (compact) 40.dp else 48.dp)
             .clickable { onSelect() },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        RadioButton(selected = selected, onClick = onSelect)
+        if (compact) {
+            CompositionLocalProvider(
+                LocalMinimumInteractiveComponentSize provides 40.dp,
+            ) {
+                RadioButton(selected = selected, onClick = onSelect)
+            }
+        } else {
+            RadioButton(selected = selected, onClick = onSelect)
+        }
         Text(text)
     }
 }
