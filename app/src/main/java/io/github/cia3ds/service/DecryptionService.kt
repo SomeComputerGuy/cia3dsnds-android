@@ -2290,18 +2290,24 @@ class DecryptionService : Service() {
         // The close is checked, like deleteTempChecked: a
         // refused close swallowed here would strand that partial
         // bundle with no log line naming why its delete failed.
-        fun closeBundleOut() {
+        // Returns whether the close held (no fd held counts as
+        // held): settleSuccess reads it, so a provider failing
+        // the final close settles as failure over its partial
+        // bundle instead of success; the failure and cancel
+        // paths delete regardless and ignore it.
+        fun closeBundleOut(): Boolean {
             val pfd = bundleOutPfd
             bundleOutPfd = null
-            if (pfd != null) {
-                val failure = runCatching { pfd.close() }.exceptionOrNull()
-                if (failure != null) {
-                    val err = "could not close bundle output file"
-                    android.util.Log.e(TAG, err, failure)
-                    addLog("ERR: $err")
-                    appendJobLog("ERR: $err")
-                }
+            if (pfd == null) return true
+            val failure = runCatching { pfd.close() }.exceptionOrNull()
+            if (failure != null) {
+                val err = "could not close bundle output file"
+                android.util.Log.e(TAG, err, failure)
+                addLog("ERR: $err")
+                appendJobLog("ERR: $err")
+                return false
             }
+            return true
         }
         // Unpack bookkeeping: every entry file created, the ones
         // finished (kept on failure/cancel), and the one currently
@@ -2386,7 +2392,9 @@ class DecryptionService : Service() {
             // a no-op once stop() below has closed the writer.)
             temps.forEach { deleteTempChecked(it) }
             stopJobLog(logToken)
-            _packState.value = PackState.Cancelled(request.mode, cancelReason)
+            _packState.value = PackState.Cancelled(
+                request.mode, cancelReason, completedUnpackNames.size,
+            )
             stopForegroundIfOwner()
         }
 
@@ -2455,8 +2463,8 @@ class DecryptionService : Service() {
 
         fun settleSuccess(outputLabel: String) {
             if (settled) return
-            settled = true
             if (!thisJob.isActive) {
+                settled = true
                 // The settleFailure twin above: a Stop in the
                 // gap before this publish settles the job as
                 // cancelled (partial output taken back by
@@ -2465,6 +2473,21 @@ class DecryptionService : Service() {
                 publishCancelled()
                 return
             }
+            // Pack: close the held output fd (checked) before
+            // settling success, not in the job finally after
+            // Done is published. A provider failing the final
+            // close with delayed ENOSPC would otherwise leave
+            // Done Success over a partial bundle; downgrade to
+            // the failure settle instead, which deletes the
+            // output before publishing (its own close is then
+            // a no-op). Unpack holds no bundle fd.
+            if (request.mode == PackJobMode.Pack && !closeBundleOut()) {
+                settleFailure(
+                    DecryptResult.Failure(getString(R.string.pack_error_close_output))
+                )
+                return
+            }
+            settled = true
             val summary = batchLog.finish(
                 listOf(BatchResult(request.displayName, DecryptResult.Success)),
                 packSummaryLine(request, outputLabel),

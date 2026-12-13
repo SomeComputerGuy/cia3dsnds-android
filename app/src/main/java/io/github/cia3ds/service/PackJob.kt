@@ -116,9 +116,14 @@ sealed interface PackState {
     // pack job killed by Android's foreground-service time limit
     // must not read as a plain user cancel after relaunch. The
     // default keeps the existing publish sites' shape.
+    // unpackedCount is Done's twin: the finished unpack entries
+    // a cancelled unpack kept, so the pill can say so without
+    // matching log text; 0 in pack mode and from the backstop
+    // (a job cancelled before its body ran kept nothing).
     data class Cancelled(
         val mode: PackJobMode,
         val reason: CancelReason = CancelReason.User,
+        val unpackedCount: Int = 0,
     ) : PackState
 }
 

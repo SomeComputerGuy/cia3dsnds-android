@@ -3306,13 +3306,12 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
                 state.lastPackResult = DecryptResult.Cancelled
                 state.lastPackMode = ps.mode
                 // Q7: a cancelled unpack keeps its finished
-                // files, one "kept:" log line each (the same
-                // lines in the panel below); count them here so
-                // the pill says they were kept, not only
-                // "Cancelled". The log already carries the
-                // cancelled line itself.
+                // files; the count rides the terminal state
+                // (Done's unpackedCount twin), so the pill says
+                // they were kept, not only "Cancelled". The log
+                // already carries the cancelled line itself.
                 val keptCount = if (ps.mode == PackJobMode.Unpack) {
-                    state.packLogLines.count { it.startsWith("kept: ") }
+                    ps.unpackedCount
                 } else {
                     0
                 }
