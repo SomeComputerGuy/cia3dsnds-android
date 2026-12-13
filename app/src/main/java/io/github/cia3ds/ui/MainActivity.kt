@@ -193,6 +193,40 @@ private class QueuedIncomingState(
         { newValue -> value = newValue }
 }
 
+// Identity-checked slot writes for consumers that suspended
+// between reading the slot and writing back (the tabs' bundle
+// probe): a write lands only when the slot still holds the very
+// delivery the caller read (===, the shape the preview loaders
+// use). A cleared or superseded delivery -- the user confirmed
+// Clear mid-probe, dropPendingDeliveriesForUris nulled the slot
+// and released its share -- reads back false instead of a null
+// write consuming a successor unseen, a stamp resurrecting the
+// cleared file, or the stale copy's already-spent releaseGrant
+// being installed as a live pick's share. No suspension sits
+// between the check and the write (both run synchronously on
+// the main thread, like every slot write), so the pair is
+// atomic against the other writers (onNewIntent, the clear
+// path). False means: leave the delivery alone, the slot's
+// current holder (or its emptiness) is the truth now.
+internal fun consumeIncomingIfCurrent(
+    slot: MutableState<IncomingFile?>,
+    delivery: IncomingFile,
+): Boolean {
+    if (slot.value !== delivery) return false
+    slot.value = null
+    return true
+}
+
+internal fun stampIncomingIfCurrent(
+    slot: MutableState<IncomingFile?>,
+    delivery: IncomingFile,
+    stamped: IncomingFile,
+): Boolean {
+    if (slot.value !== delivery) return false
+    slot.value = stamped
+    return true
+}
+
 class MainActivity : ComponentActivity() {
 
     private var incomingUriState: MutableState<IncomingFile?>? = null

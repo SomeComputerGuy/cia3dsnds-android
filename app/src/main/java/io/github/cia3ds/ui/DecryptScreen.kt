@@ -3958,7 +3958,12 @@ fun DecryptScreen(
                 return@LaunchedEffect
             }
             false -> {
-                incomingUriState.value = null
+                // Identity-checked: a delivery cleared or
+                // superseded since this effect read it must not
+                // be spent (nor a successor consumed unseen).
+                if (!consumeIncomingIfCurrent(incomingUriState, incoming)) {
+                    return@LaunchedEffect
+                }
                 state.acceptPickedUris(
                     listOf(uri), R.string.single_pick_rejected_other,
                     fromViewDelivery = true,
@@ -3991,13 +3996,24 @@ fun DecryptScreen(
             return@LaunchedEffect
         }
         if (bundle) {
-            incomingUriState.value = incoming.copy(isBundle = true)
+            // Identity-checked stamp: the probe suspended, and
+            // a Clear (or a superseding delivery) in the gap
+            // owns the slot now -- stamping the captured copy
+            // back in would resurrect a cleared delivery.
+            if (!stampIncomingIfCurrent(
+                    incomingUriState, incoming, incoming.copy(isBundle = true),
+                )
+            ) {
+                return@LaunchedEffect
+            }
             onBundleIncoming()
             return@LaunchedEffect
         }
         // Forward only: the name lookup and install run on
         // IO in the state (acceptPickedUris), generation-guarded.
-        incomingUriState.value = null
+        if (!consumeIncomingIfCurrent(incomingUriState, incoming)) {
+            return@LaunchedEffect
+        }
         state.acceptPickedUris(
                     listOf(uri), R.string.single_pick_rejected_other,
                     fromViewDelivery = true,
