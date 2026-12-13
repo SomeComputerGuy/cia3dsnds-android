@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 
 package io.github.cia3ds.service
 
@@ -129,7 +130,7 @@ private fun listChildren(ctx: Context, targetDir: DocumentFile): List<ListedChil
 }
 
 internal fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> =
-    listChildren(ctx, targetDir)?.mapNotNull { child ->
+    listChildren(ctx, targetDir)?.map { child ->
         child.name.lowercase(Locale.ROOT)
     }?.toSet() ?: targetDir.listFiles()
         .mapNotNull { it.name?.lowercase(Locale.ROOT) }
@@ -222,9 +223,10 @@ private fun findExistingGroupedFolder(
 private fun groupedFolderKey(uri: Uri): String {
     val documentId = try {
         DocumentsContract.getDocumentId(uri)
-    } catch (e: Exception) {
-        return uri.toString()
-    }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        null
+    } ?: return uri.toString()
     return "${uri.authority}\u0000$documentId"
 }
 
@@ -245,7 +247,6 @@ private fun reserveBatchOutputName(
     }
     return resolveBatchOutputName(candidate, usedOutNames, existingOutNames)
 }
-
 
 suspend fun buildBatchItemsForArchive(
     ctx: Context,
