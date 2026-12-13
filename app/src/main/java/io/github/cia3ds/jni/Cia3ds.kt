@@ -858,18 +858,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
         nativeCall: (IntArray, Int, NativeProgressCallback, NativeLogCallback) -> Int,
         mapResult: (Int) -> DecryptResult,
     ): DecryptResult {
-        val logGeneration = LogStream.currentJobGeneration()
         nativeJobMutex.lock()
         try {
             val callerJob = currentCoroutineContext().job
             val cancelJob = Job(callerJob)
-            val handlerDone = CompletableDeferred<Unit>()
             val cancelHandle = cancelJob.invokeOnCompletion {
-                try {
-                    runCatching { nativeCancel() }
-                } finally {
-                    handlerDone.complete(Unit)
-                }
+                runCatching { nativeCancel() }
             }
             try {
                 return withContext(NonCancellable + Dispatchers.IO) {
@@ -889,7 +883,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         try {
                             val pcb = NativeProgressCallback { pct, msg -> progressEmit(pct, msg) }
                             val lcb = NativeLogCallback { line ->
-                                LogStream.append(line, logGeneration)
+                                LogStream.append(line)
                                 logEmit(line)
                             }
                             nativeClearCancel()
@@ -929,7 +923,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 }
             } finally {
                 cancelJob.cancel()
-                withContext(NonCancellable) { handlerDone.await() }
                 cancelHandle.dispose()
             }
         } finally {
