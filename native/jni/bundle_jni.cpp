@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <jni.h>
-#include <android/log.h>
 
 #include <cerrno>
 #include <cctype>
@@ -19,37 +18,8 @@
 #include "jni_util.h"
 #include "metadata_sniff.h"
 
-/* JNI plumbing for the bundle entry points (the session writer's
- * nativeBundleBegin/Append/Placeholder/Patch/Pad/Finish,
- * nativeListBundle, nativeIsBundlePrefix,
- * nativeUnpackEntry): the
- * tar core lives in bundle.h, the container sniff in
- * metadata_sniff.*, and this file only moves fds, arrays and
- * callbacks across the boundary -- the same split as
- * cia3ds_jni.cpp/nds_jni.cpp. The job halves of the session
- * writer and the unpack entry point
- * serialize on g_process_mutex and poll
- * g_cancel (the session steps through the copy options); the
- * lister serializes likewise but polls its own per-call token
- * (jni_util.h CancelPoller: the caller job's cancellation,
- * never g_cancel, so a running job's stop cannot abort an
- * uncancelled list queued behind it on the mutex) while taking
- * the mutex (lock_process_mutex_polling, cancel_flag.h), in the
- * walk, between enrichment sniffs and inside them (per CIA
- * content);
- * nativeIsBundlePrefix
- * does neither -- it touches no shared state, like the other
- * prefix tests (cancel_flag.h). None of them clears the flag
- * (Kotlin clears it under nativeJobMutex immediately before a
- * job call; the read-only sniffs never clear it, like
- * nativePreview, and the lister never polls it at all). */
-
 namespace {
 
-/* Case-insensitive ROM-container suffix test for the lister's
- * display enrichment (Azahar's own main/CIA selection stays
- * case-sensitive lowercase; this only decides what to sniff for
- * the listing, never what Azahar would pick). */
 bool ends_with_rom_extension(const std::string &name) {
     std::string lower = name;
     for (char &c : lower) c = (char)tolower((unsigned char)c);
@@ -63,10 +33,6 @@ bool ends_with_rom_extension(const std::string &name) {
         || ends(".zcxi");
 }
 
-/* Constructs one native-filled result object (FindClass + no-arg
- * ctor, the PreviewResult pattern). *cls_out receives the class
- * while it is still needed for GetFieldID; the caller deletes its
- * local ref when done. Null on any JNI failure. */
 jobject make_bundle_result(JNIEnv *env, const char *class_name,
                            jclass &cls_out) {
     cls_out = nullptr;
@@ -155,8 +121,6 @@ jlongArray make_long_array(JNIEnv *env,
         return nullptr;
     }
     if (!values.empty()) {
-        /* The values ride in a jlong scratch buffer: sizes and
-         * offsets are file quantities, far inside jlong range. */
         std::vector<jlong> buf(values.size());
         for (size_t i = 0; i < values.size(); ++i) buf[i] = (jlong)values[i];
         env->SetLongArrayRegion(arr, 0, (jsize)buf.size(), buf.data());
@@ -207,12 +171,6 @@ bool set_bundle_array_field(JNIEnv *env, jclass cls, jobject result,
     return true;
 }
 
-} // namespace
-
-namespace {
-
-/* The session steps' shared failure tail: the same log lines the
- * one-shot pack writer emitted, then the rc itself. */
 int bundle_session_fail(const LogSink &sink, const CopyOutcome &out,
                         int rc) {
     if (rc == BUNDLE_CANCELLED) {
@@ -241,34 +199,11 @@ CopyOptions bundle_session_opts(ProgressReporter &progress,
     return opts;
 }
 
-bool bundle_session_cancelled() {
-    return g_cancel.load(std::memory_order_relaxed);
 }
 
-} // namespace
-
-/* The session writer's steps (bundle.h): one output fd held by
- * the caller across the whole pack job, one entry-point call per
- * step, each call serializing like every other job entry point.
- * begin writes the metadata entry; append streams one produced
- * entry; placeholder+patch+pad are the seekable-output trio that
- * lets a decrypt pipeline write its entry bytes straight into the
- * bundle at the data offset (the caller seeks to it, runs the
- * decrypt with this fd as its output, measures the produced size
- * from the fd position, then patches the header over the
- * placeholder); finish writes the end blocks and flushes, once,
- * like the one-shot writer did. Progress percents are per-step
- * (the append's over its entry bytes); the service maps them onto
- * the job's slices. */
-
-/* The session/list/unpack entry bodies, factored out of their JNI
- * entries so each entry runs under catch(...): an exception escaping
- * across JNI (a bad_alloc from a copy or the marshalling below)
- * aborts the process, so the thin entries settle any escape as
- * BUNDLE_IO_ERROR (JNI_FALSE for the prefix test) instead -- the
- * nativeListBundle shape this file already had. */
-static jint bundle_begin_impl(
-    JNIEnv *env, jobject /*thiz*/, jint outFd, jbyteArray metadata,
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeBundleBegin(
+    JNIEnv *env, jobject, jint outFd, jbyteArray metadata,
     jint entryCount, jobject progressCallback, jobject logCallback) {
 
     std::lock_guard<std::mutex> lock(g_process_mutex);
@@ -300,22 +235,8 @@ static jint bundle_begin_impl(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeBundleBegin(
-    JNIEnv *env, jobject thiz, jint outFd, jbyteArray metadata,
-    jint entryCount, jobject progressCallback, jobject logCallback) {
-    try {
-        return bundle_begin_impl(env, thiz, outFd, metadata, entryCount,
-                                 progressCallback, logCallback);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeBundleBegin: exception escaped");
-        return BUNDLE_IO_ERROR;
-    }
-}
-
-static jint bundle_append_impl(
-    JNIEnv *env, jobject /*thiz*/, jint outFd, jint inFd,
+Java_io_github_cia3ds_jni_Cia3ds_nativeBundleAppend(
+    JNIEnv *env, jobject, jint outFd, jint inFd,
     jstring jName, jlong size, jobject progressCallback,
     jobject logCallback) {
 
@@ -342,23 +263,8 @@ static jint bundle_append_impl(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeBundleAppend(
-    JNIEnv *env, jobject thiz, jint outFd, jint inFd,
-    jstring jName, jlong size, jobject progressCallback,
-    jobject logCallback) {
-    try {
-        return bundle_append_impl(env, thiz, outFd, inFd, jName, size,
-                                  progressCallback, logCallback);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeBundleAppend: exception escaped");
-        return BUNDLE_IO_ERROR;
-    }
-}
-
-static jint bundle_placeholder_impl(
-    JNIEnv *env, jobject /*thiz*/, jint outFd, jobject progressCallback,
+Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePlaceholder(
+    JNIEnv *env, jobject, jint outFd, jobject progressCallback,
     jobject logCallback) {
 
     std::lock_guard<std::mutex> lock(g_process_mutex);
@@ -379,37 +285,21 @@ static jint bundle_placeholder_impl(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePlaceholder(
-    JNIEnv *env, jobject thiz, jint outFd, jobject progressCallback,
-    jobject logCallback) {
-    try {
-        return bundle_placeholder_impl(env, thiz, outFd, progressCallback,
-                                       logCallback);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeBundlePlaceholder: exception escaped");
-        return BUNDLE_IO_ERROR;
-    }
-}
-
-static jint bundle_patch_impl(
-    JNIEnv *env, jobject /*thiz*/, jint outFd, jlong offset,
-    jstring jName, jlong size, jobject progressCallback,
+Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePatch(
+    JNIEnv *env, jobject, jint outFd, jlong offset,
+    jstring jName, jlong size, jobject,
     jobject logCallback) {
 
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
-    ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
-    (void)progress;
 
     std::string name;
     if (outFd < 0 || offset < 0 || size < 0 || !jName
         || !jstring_to_string(env, jName, name)) {
         return BUNDLE_IO_ERROR;
     }
-    if (bundle_session_cancelled()) {
+    if (g_cancel.load(std::memory_order_relaxed)) {
         sink.emit("Cancelled by user.");
         return BUNDLE_CANCELLED;
     }
@@ -423,23 +313,8 @@ static jint bundle_patch_impl(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePatch(
-    JNIEnv *env, jobject thiz, jint outFd, jlong offset,
-    jstring jName, jlong size, jobject progressCallback,
-    jobject logCallback) {
-    try {
-        return bundle_patch_impl(env, thiz, outFd, offset, jName, size,
-                                 progressCallback, logCallback);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeBundlePatch: exception escaped");
-        return BUNDLE_IO_ERROR;
-    }
-}
-
-static jint bundle_pad_impl(
-    JNIEnv *env, jobject /*thiz*/, jint outFd, jlong size,
+Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePad(
+    JNIEnv *env, jobject, jint outFd, jlong size,
     jobject progressCallback, jobject logCallback) {
 
     std::lock_guard<std::mutex> lock(g_process_mutex);
@@ -457,22 +332,8 @@ static jint bundle_pad_impl(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeBundlePad(
-    JNIEnv *env, jobject thiz, jint outFd, jlong size,
-    jobject progressCallback, jobject logCallback) {
-    try {
-        return bundle_pad_impl(env, thiz, outFd, size, progressCallback,
-                               logCallback);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeBundlePad: exception escaped");
-        return BUNDLE_IO_ERROR;
-    }
-}
-
-static jint bundle_finish_impl(
-    JNIEnv *env, jobject /*thiz*/, jint outFd, jlong totalWritten,
+Java_io_github_cia3ds_jni_Cia3ds_nativeBundleFinish(
+    JNIEnv *env, jobject, jint outFd, jlong totalWritten,
     jobject progressCallback, jobject logCallback) {
 
     std::lock_guard<std::mutex> lock(g_process_mutex);
@@ -494,39 +355,12 @@ static jint bundle_finish_impl(
     return BUNDLE_OK;
 }
 
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeBundleFinish(
-    JNIEnv *env, jobject thiz, jint outFd, jlong totalWritten,
-    jobject progressCallback, jobject logCallback) {
-    try {
-        return bundle_finish_impl(env, thiz, outFd, totalWritten,
-                                  progressCallback, logCallback);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeBundleFinish: exception escaped");
-        return BUNDLE_IO_ERROR;
-    }
-}
-
-namespace {
-
-jobject list_bundle_result(JNIEnv *env, jint inFd, jobject jListCancel) {
-    /* The list's own token (jni_util.h CancelPoller: the caller
-     * job's cancellation, never g_cancel), as nativeNdsInfo's
-     * slow paths poll theirs: this walk blocks on
-     * g_process_mutex behind a running job, and the global flag
-     * would read that job's stop -- or a stale flag a cancelled
-     * job left set -- as this pick's own cancellation. The poller
-     * is built first so taking the mutex itself polls the token
-     * (lock_process_mutex_polling, cancel_flag.h): a list started
-     * behind a running job would otherwise park on the blocking
-     * lock for the whole job, ignore Stop, and then walk for a
-     * caller already gone. A fire while queued settles as the
-     * BUNDLE_CANCELLED result the walk's own cancel settles below,
-     * never a null (null is the not-a-bundle shape). */
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeListBundle(JNIEnv *env, jobject,
+                                                  jint inFd,
+                                                  jobject jListCancel) {
     CancelPoller list_cancel = cancel_poller(env, jListCancel);
-    std::function<bool()> cancelled = [&]() -> bool {
+    auto cancelled = [&]() -> bool {
         return list_cancel.cancelled();
     };
     std::unique_lock<std::mutex> lock;
@@ -542,7 +376,7 @@ jobject list_bundle_result(JNIEnv *env, jint inFd, jobject jListCancel) {
             return nullptr;
         }
         env->DeleteLocalRef(cls);
-        return result;   // error set, arrays stay null
+        return result;
     }
 
     if (inFd < 0) return nullptr;
@@ -572,7 +406,7 @@ jobject list_bundle_result(JNIEnv *env, jint inFd, jobject jListCancel) {
     }
     if (rc != BUNDLE_OK) {
         env->DeleteLocalRef(cls);
-        return result;   // error set, arrays stay null
+        return result;
     }
 
     std::vector<std::string> names, title_ids, kinds, versions, containers;
@@ -580,19 +414,13 @@ jobject list_bundle_result(JNIEnv *env, jint inFd, jobject jListCancel) {
     std::vector<bool> decrypted, is_twls;
     names.reserve(listed.size());
     for (const BundleListEntry &entry : listed) {
-        /* The between-entries poll bounds this enrichment loop
-         * itself (the walk above already polled per header); the
-         * sniff's own per-content poll (passed below) bounds one
-         * crafted CIA whose up-to-65535 content headers would
-         * otherwise pread to the end of its walk under
-         * g_process_mutex. */
         if (cancelled()) {
             if (!set_bundle_int_field(env, cls, result, "error", "I",
                                       BUNDLE_CANCELLED)) {
                 return fail();
             }
             env->DeleteLocalRef(cls);
-            return result;   // error set, arrays stay null
+            return result;
         }
         names.push_back(entry.name);
         sizes.push_back(entry.size);
@@ -609,14 +437,8 @@ jobject list_bundle_result(JNIEnv *env, jint inFd, jobject jListCancel) {
             push_none("metadata");
         } else if (ends_with_rom_extension(entry.name)) {
             SniffedMetadata sniff;
-            /* want_needs_seed=false: this enrichment keeps only
-             * title_id/kind/version/container/already_decrypted/
-             * is_twl, so paying the ticket title-key derivation and
-             * a decrypt per encrypted content for a needs_seed
-             * verdict nobody reads would walk every content header
-             * of an all-clear encrypted CIA under g_process_mutex. */
             if (sniff_metadata_at_offset(inFd, entry.offset, entry.size,
-                                         sniff, false, &cancelled)
+                                         sniff, false)
                 && sniff.valid) {
                 title_ids.push_back(sniff.title_id);
                 kinds.push_back(kind_to_suffix(
@@ -690,45 +512,8 @@ jobject list_bundle_result(JNIEnv *env, jint inFd, jobject jListCancel) {
     return result;
 }
 
-} // namespace
-
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeListBundle(JNIEnv *env,
-                                                  jobject /*thiz*/,
-                                                  jint inFd,
-                                                  jobject jListCancel) {
-    /* A bad_alloc escaping across JNI aborts the process: the
-     * lister's allocations (entries, names, the JNI arrays) are
-     * the ones a crafted bundle can inflate, so the walk runs
-     * under catch(...) and settles as the IO error it is (the
-     * caller renders a null result the same way). */
-    try {
-        return list_bundle_result(env, inFd, jListCancel);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        jclass cls = nullptr;
-        jobject result = make_bundle_result(
-            env, "io/github/cia3ds/jni/Cia3ds$BundleListResult", cls);
-        if (!result) return nullptr;
-        if (!set_bundle_int_field(env, cls, result, "error", "I",
-                                  BUNDLE_IO_ERROR)) {
-            env->DeleteLocalRef(cls);
-            env->DeleteLocalRef(result);
-            return nullptr;
-        }
-        env->DeleteLocalRef(cls);
-        return result;
-    }
-}
-
-/* First-header bundle test on a file prefix (see
- * bundle_parse_header): lets the incoming-VIEW probe tell a
- * (possibly renamed) bundle from a ROM by its leading tar block
- * alone, without listing -- and sniffing enrichment for -- the
- * whole archive the Pack tab then lists exactly once. An end
- * record (an empty archive) reads as not a bundle, matching the
- * lister's empty-list verdict. */
-static jboolean bundle_prefix_impl(JNIEnv *env, jobject /*thiz*/,
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeIsBundlePrefix(JNIEnv *env, jobject,
                                    jbyteArray jPrefix) {
     ByteArrayGuard prefix(env, jPrefix);
     if (!prefix.ok() || prefix.len < 512) return JNI_FALSE;
@@ -740,22 +525,9 @@ static jboolean bundle_prefix_impl(JNIEnv *env, jobject /*thiz*/,
     return is_end ? JNI_FALSE : JNI_TRUE;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeIsBundlePrefix(JNIEnv *env,
-                                                     jobject thiz,
-                                                     jbyteArray jPrefix) {
-    try {
-        return bundle_prefix_impl(env, thiz, jPrefix);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeIsBundlePrefix: exception escaped");
-        return JNI_FALSE;
-    }
-}
-
-static jint unpack_entry_impl(
-    JNIEnv *env, jobject /*thiz*/, jint inFd, jint outFd,
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeUnpackEntry(
+    JNIEnv *env, jobject, jint inFd, jint outFd,
     jlong offset, jlong size, jobject progressCallback,
     jobject logCallback) {
 
@@ -807,20 +579,4 @@ static jint unpack_entry_impl(
                (long long)size, (long long)offset);
     progress.post(100, "");
     return BUNDLE_OK;
-}
-
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeUnpackEntry(
-    JNIEnv *env, jobject thiz, jint inFd, jint outFd,
-    jlong offset, jlong size, jobject progressCallback,
-    jobject logCallback) {
-    try {
-        return unpack_entry_impl(env, thiz, inFd, outFd, offset, size,
-                                 progressCallback, logCallback);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeUnpackEntry: exception escaped");
-        return BUNDLE_IO_ERROR;
-    }
 }
