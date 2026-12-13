@@ -183,19 +183,15 @@ class Cia3ds private constructor(private val appCtx: Context) {
             val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
             val fetcher = SeedFetcher(appCtx)
             val scb = NativeSeedFetcherCallback { tid ->
-                try {
-                    runBlocking {
-                        fetcher.fetch(
-                            tid,
-                            { line ->
-                                LogStream.append(line)
-                                logEmit(line)
-                            },
-                            isCancelled = { callerJob.isCancelled },
-                        )
-                    }
-                } catch (e: CancellationException) {
-                    null
+                runBlocking {
+                    fetcher.fetch(
+                        tid,
+                        { line ->
+                            LogStream.append(line)
+                            logEmit(line)
+                        },
+                        isCancelled = { callerJob.isCancelled },
+                    )
                 }
             }
             nativeDecryptCia(
@@ -294,7 +290,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
     fun isNdsRomPrefix(prefix: ByteArray): Boolean = nativeIsNdsRomPrefix(prefix)
 
     fun ndsTileInfo(header: ByteArray, banner: ByteArray?): NdsInfo? {
-        val result = nativeNdsTileInfo(header, banner?.takeIf { it.isNotEmpty() })
+        val result = nativeNdsTileInfo(header, banner)
             ?: return null
         if (result.failed) return null
         val info = NdsInfo.fromNative(result.text) ?: return null
@@ -303,12 +299,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 setPixels(px, 0, 32, 0, 0, 32, 32)
             }
         }
-        return info.copy(
-            secure = NdsAreaState.Unknown,
-            modcrypt = NdsAreaState.Unknown,
-            trimAvailable = false,
-            icon = icon,
-        )
+        return info.copy(icon = icon)
     }
 
     fun ciaTileInfo(prefix: ByteArray): GamePreview? {
