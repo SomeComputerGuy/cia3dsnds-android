@@ -27,19 +27,10 @@ int ncch_flags_mark_decrypted(const char *path) {
 
     unsigned char hdr[NCCH_HEADER_SIZE];
     size_t got = fread(hdr, 1, sizeof(hdr), f);
-    if (got < sizeof(hdr) && ferror(f)) {
-        int err = errno ? errno : EIO;
-        fclose(f);
-        return err;
-    }
     if (got < NCCH_MAGIC_OFFSET + 4
         || memcmp(hdr + NCCH_MAGIC_OFFSET, "NCCH", 4) != 0) {
         fclose(f);
         return 0;
-    }
-    if (got < sizeof(hdr)) {
-        fclose(f);
-        return EIO;
     }
 
     if (fseek(f, NCCH_FLAGS_OTHER_OFFSET, SEEK_SET) != 0) {
