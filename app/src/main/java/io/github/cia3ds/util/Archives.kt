@@ -939,10 +939,14 @@ internal fun classifyArchiveEntryHead(
 // the display tile built from a settling head's bytes while they
 // were in hand (null when no head settled the entry here, so the
 // caller builds it from the entry's retained bytes as before).
+// extractedBytes is what this settle's extractions inflated (the
+// bytes landed, or the cap a refusal spent), charged by the
+// pick-time scan against MAX_ARCHIVE_TOTAL_BYTES across entries.
 internal data class SettledArchiveEntry(
     val verdict: NdsVerdict,
     val refused: ArchiveExtract.Refused? = null,
     val tile: ArchiveEntryTile? = null,
+    val extractedBytes: Long = 0L,
 )
 
 // The settled outcome for one archive entry: the prefix
@@ -963,7 +967,14 @@ internal data class SettledArchiveEntry(
 // settles Unknown for this entry alone -- never a throw that aborts
 // a whole scan -- and rides along as the refusal so callers can show
 // its plain reason (batch prep's skipped entries, the single-entry
-// retry).
+// retry). maxExtractBytes bounds what this settle's extractions may
+// inflate in all (the pick-time scan passes what remains of
+// MAX_ARCHIVE_TOTAL_BYTES, so many heads that settle nothing cannot
+// force a full inflate-and-delete per entry at pick time; past the
+// bound the entry stays Unknown for a later on-demand settle, whose
+// default is unbounded); a budget-truncated extract never settles
+// from its short temp -- a head may still settle from the prefix
+// bytes it did land, as any bounded head does.
 
 internal suspend fun settleArchiveEntryVerdictDetailed(
     ctx: Context,
@@ -971,6 +982,7 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     archiveName: String?,
     entry: ArchiveEntryInfo,
     session: StagedArchiveSession,
+    maxExtractBytes: Long = Long.MAX_VALUE,
 ): SettledArchiveEntry {
     // A verdict a sequential scan already settled from its
     // transient head (see classifyArchiveEntryHead) stands: its
@@ -984,6 +996,10 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     }
     val verdict = classifyArchiveEntryPrefix(ctx, entry)
     if (verdict != NdsVerdict.Unknown) return SettledArchiveEntry(verdict)
+    // What this settle's extractions have inflated so far, against
+    // maxExtractBytes (see sniffTmp: every return carries the
+    // charge at its point, so the pick-time scan can total it).
+    var extractedBytes = 0L
     // The full sniff of one extracted temp (the caller deletes it):
     // a failed sniff stays Unknown.
     suspend fun sniffTmp(tmp: File): SettledArchiveEntry = try {
@@ -993,13 +1009,14 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
                 NdsSniffResult.NotNds -> NdsVerdict.NotNds
                 is NdsSniffResult.Failed -> NdsVerdict.Unknown
             },
+            extractedBytes = extractedBytes,
         )
     } catch (t: Throwable) {
         // ndsInfo already folds its own failures into Failed and lets
         // CancellationException through; this catch is the engine
         // load (Cia3ds.get) failing before the sniff could run.
         if (t is CancellationException) throw t
-        SettledArchiveEntry(NdsVerdict.Unknown)
+        SettledArchiveEntry(NdsVerdict.Unknown, extractedBytes = extractedBytes)
     }
     // Bounded head first: entries past the scan's retained-prefix
     // budget arrive with no prefix and an Unknown verdict, and the
@@ -1045,23 +1062,35 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
     }
     val haveFullPrefix = retainedPrefix != null && bound > 0 &&
         retainedPrefix.size >= bound
-    if (bound > 0 && !haveFullPrefix && !entry.headTried) {
+    // The head may inflate at most the bound and what is left of
+    // this settle's extract budget; at zero left no extraction runs
+    // and the entry stays Unknown below.
+    val headCap = minOf(bound.toLong(), maxExtractBytes - extractedBytes)
+    if (bound > 0 && headCap > 0 && !haveFullPrefix && !entry.headTried) {
         val headExtracted = try {
             extractArchiveEntryToTemp(
                 ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
-                kind = entry.kind, session = session, maxBytes = bound.toLong(),
+                kind = entry.kind, session = session, maxBytes = headCap,
             )
         } catch (t: CancellationException) {
             throw t
         } catch (_: Throwable) {
             // Same contract as the whole extract below: Unknown for
             // this entry, never a throw out of a settle.
-            return SettledArchiveEntry(NdsVerdict.Unknown)
+            return SettledArchiveEntry(
+                NdsVerdict.Unknown, extractedBytes = extractedBytes + headCap,
+            )
         }
         if (headExtracted is ArchiveExtract.Refused) {
-            return SettledArchiveEntry(NdsVerdict.Unknown, headExtracted)
+            // Charge the cap the refused extract was allowed to
+            // inflate: its temp is gone, its CPU was spent.
+            return SettledArchiveEntry(
+                NdsVerdict.Unknown, headExtracted,
+                extractedBytes = extractedBytes + headCap,
+            )
         }
         val headTmp = (headExtracted as ArchiveExtract.Extracted).file
+        extractedBytes += headTmp.length()
         try {
             val headBytes = runCatching { headTmp.readBytes() }.getOrNull()
             val headVerdict = headBytes?.let { bytes ->
@@ -1088,23 +1117,57 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
                         headVerdict,
                     )
                 }
-                return SettledArchiveEntry(headVerdict, tile = tile)
+                return SettledArchiveEntry(
+                    headVerdict, tile = tile, extractedBytes = extractedBytes,
+                )
             }
-            // A head shorter than the bound (or a known-size entry
+            // A head shorter than its cap (or a known-size entry
             // within it) is the whole entry already: sniff it here
-            // instead of extracting the same bytes again. Anything
-            // else falls through to the whole-entry extract below.
-            val headIsWhole = headTmp.length() < bound ||
-                (entry.size >= 0 && entry.size <= bound.toLong())
+            // instead of extracting the same bytes again. A head the
+            // budget cap cut short is neither (it reads to its cap,
+            // not to the entry's end). Anything else falls through
+            // to the whole-entry extract below.
+            val headIsWhole = headTmp.length() < headCap ||
+                (entry.size >= 0 && entry.size <= headCap)
             if (headIsWhole) return sniffTmp(headTmp)
         } finally {
             session.dropTempFile(headTmp)
         }
     }
+    // Past this settle's extract budget no whole entry inflates:
+    // the entry stays Unknown (its on-demand retry settles it) --
+    // the pick-time scan's remaining budget is spent.
+    val wholeCap = if (maxExtractBytes == Long.MAX_VALUE) {
+        Long.MAX_VALUE
+    } else {
+        maxExtractBytes - extractedBytes
+    }
+    if (wholeCap <= 0L) {
+        return SettledArchiveEntry(
+            NdsVerdict.Unknown, extractedBytes = extractedBytes,
+        )
+    }
+    // The budget cap passes to the extract only where it binds
+    // below a known size: a sized entry within the remaining
+    // budget extracts whole exactly as before (its length charges
+    // within the cap), and a sizeless entry keeps the unbounded
+    // extract (its reader caps it per-entry, and its landed length
+    // charges after -- the scan's remaining budget then clamps at
+    // zero for the entries behind it). Passing the cap for a
+    // sizeless entry would also trip the extract's space precheck
+    // at the cap, refusing a small entry on a volume with less
+    // free than the remaining budget.
+    val extractCap = if (wholeCap != Long.MAX_VALUE && entry.size >= 0 &&
+        wholeCap < entry.size
+    ) {
+        wholeCap
+    } else {
+        Long.MAX_VALUE
+    }
     val extracted = try {
         extractArchiveEntryToTemp(
             ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
-            kind = entry.kind, session = session,
+            kind = entry.kind, session = session, maxBytes = extractCap,
         )
     } catch (t: CancellationException) {
         throw t
@@ -1113,14 +1176,34 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
         // throws only cancellation; this catch keeps the settle's
         // contract (Unknown for this entry) even against a reader
         // that throws anyway.
-        return SettledArchiveEntry(NdsVerdict.Unknown)
+        return SettledArchiveEntry(
+            NdsVerdict.Unknown,
+            extractedBytes = extractedBytes +
+                if (extractCap == Long.MAX_VALUE) 0L else extractCap,
+        )
     }
     if (extracted is ArchiveExtract.Refused) {
-        return SettledArchiveEntry(NdsVerdict.Unknown, extracted)
+        return SettledArchiveEntry(
+            NdsVerdict.Unknown, extracted,
+            extractedBytes = extractedBytes +
+                if (extractCap == Long.MAX_VALUE) 0L else extractCap,
+        )
     }
     val tmp = (extracted as ArchiveExtract.Extracted).file
+    extractedBytes += tmp.length()
+    // A temp the budget cap cut short settles nothing: sniffing the
+    // short bytes could settle a verdict the whole entry would not
+    // (or the reverse), so the entry stays Unknown for its retry.
+    val budgetTruncated = extractCap != Long.MAX_VALUE &&
+        entry.size >= 0 && tmp.length() < entry.size
     return try {
-        sniffTmp(tmp)
+        if (budgetTruncated) {
+            SettledArchiveEntry(
+                NdsVerdict.Unknown, extractedBytes = extractedBytes,
+            )
+        } else {
+            sniffTmp(tmp)
+        }
     } finally {
         session.dropTempFile(tmp)
     }
@@ -1185,6 +1268,14 @@ suspend fun scanSettledArchive(
         is ArchiveScan.Refused -> scan
         is ArchiveScan.Entries -> {
             val out = mutableListOf<ArchiveEntryInfo>()
+            // What the settles below have inflated so far, charged
+            // against MAX_ARCHIVE_TOTAL_BYTES across entries like
+            // the scan's own reads: past it, a settle extracts
+            // nothing and its entry stays Unknown (every sized
+            // settle charge is capped at what remained, and a
+            // sizeless settle's landed length is clamped by the
+            // coerce below, so the subtraction cannot underflow).
+            var settleExtractedBytes = 0L
             for (entry in scan.entries.filter { it.name.isSupportedInputName() }) {
                 // Head-settled entries return from the settle
                 // without suspending, so without this check a
@@ -1193,7 +1284,11 @@ suspend fun scanSettledArchive(
                 currentCoroutineContext().ensureActive()
                 val settled = settleArchiveEntryVerdictDetailed(
                     ctx, uri, archiveName, entry, session,
+                    maxExtractBytes =
+                        (MAX_ARCHIVE_TOTAL_BYTES - settleExtractedBytes)
+                            .coerceAtLeast(0L),
                 )
+                settleExtractedBytes += settled.extractedBytes
                 val verdict = settled.verdict
                 out += ArchiveEntryInfo(
                     entry.name,
@@ -1202,9 +1297,11 @@ suspend fun scanSettledArchive(
                     // The tile is built from the retained bytes
                     // before they drop: they stay only on an
                     // unsettled entry (the settling sniff's
-                    // re-check), the banner window never past
-                    // the tile it built.
+                    // re-check, and the banner window beside the
+                    // prefix for a later retry's tile -- past the
+                    // tile built here it would only repeat).
                     prefix = if (verdict == NdsVerdict.Unknown) entry.prefix else null,
+                    banner = if (verdict == NdsVerdict.Unknown) entry.banner else null,
                     // A tile already built from a transient head
                     // (see NativeArchive / ZipArchive) or from the
                     // settle's head bytes stands: those bytes are

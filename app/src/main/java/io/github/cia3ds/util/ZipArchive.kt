@@ -1104,13 +1104,13 @@ private suspend fun extractZipEntryUnwrapped(
             // bounded by what remains of the aggregate skipped
             // budget as well as the per-entry cap, and charged to
             // it, so skipped entries cannot inflate past the
-            // total the scan held the archive to.
+            // total the scan held the archive to. At zero
+            // remaining the drain still runs with limit 0: it
+            // throws only on a nonzero chunk, so a zero-payload
+            // skipped entry at the exact budget passes here as it
+            // does in the scan (which charges after reading).
             val remainingSkipped =
-                if (skippedTotal >= maxTotalBytes) {
-                    throw ZipCopyLimitExceeded(ArchiveRefusal.EntryTooLarge)
-                } else {
-                    maxTotalBytes - skippedTotal
-                }
+                (maxTotalBytes - skippedTotal).coerceAtLeast(0L)
             skippedTotal += zin.discardCancellable(
                 minOf(maxEntryBytes, remainingSkipped),
             )
