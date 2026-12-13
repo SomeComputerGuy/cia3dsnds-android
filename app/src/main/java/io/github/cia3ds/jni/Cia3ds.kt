@@ -1177,15 +1177,17 @@ class Cia3ds private constructor(private val appCtx: Context) {
         close()
     }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 
-    // A failure (seed-db setup, open, native) is logged before the
-    // null it settles as: a swallowed failure reads exactly like the
-    // settled not-a-3DS null this returns for a non-3DS input (the
-    // ndsInfo shape: explicit failure, never folded into the
-    // settled verdict). Cancellation propagates: the per-call sniff
-    // token below carries this call's job cancellation into the
-    // native sniff walk and icon run, and the isCancelled recheck
-    // after it throws instead of returning a preview for a caller
-    // already gone.
+    // A failure (seed-db setup, open, native) is logged, then
+    // thrown -- never folded into the settled not-a-3DS null this
+    // returns for a non-3DS input (the ndsInfo shape: explicit
+    // failure, never a settled verdict), because the single and
+    // multi-pick preview caches key their fetched state on the
+    // call's success and a folded failure would read as fetched
+    // forever for that selection. Cancellation propagates: the
+    // per-call sniff token below carries this call's job
+    // cancellation into the native sniff walk and icon run, and
+    // the isCancelled recheck after it throws instead of
+    // returning a preview for a caller already gone.
     suspend fun preview(input: Uri): GamePreview? = withContext(Dispatchers.IO) {
         try {
             ensureSeedDb()
@@ -1193,10 +1195,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
             val tmpDir = appCtx.cacheDir.resolve("cia3ds-preview")
                 .apply { mkdirs() }.absolutePath
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
-                ?: run {
-                    Log.e("Cia3ds", "preview: cannot open input")
-                    return@withContext null
-                }
+                ?: throw IOException("cannot open input")
             pfd.use {
                 // The job collecting this preview: its cancellation
                 // is what the seed callback below polls between CDN
@@ -1257,7 +1256,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
             throw t
         } catch (t: Throwable) {
             Log.e("Cia3ds", "preview failed", t)
-            null
+            throw t
         }
     }
 
