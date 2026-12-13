@@ -447,14 +447,14 @@ class DecryptionService : Service() {
                                 )
                                 android.util.Log.i(TAG, msg)
                                 addLog(msg)
-                                LogStream.append(msg)
+                                appendJobLog(msg)
                             }
                             SpaceCheckResult.Unknown -> {
                                 val msg =
                                     "space preflight unknown: inputBytes=${item.inputSizeBytes}"
                                 android.util.Log.w(TAG, msg)
                                 addLog(msg)
-                                LogStream.append(msg)
+                                appendJobLog(msg)
                             }
                             is SpaceCheckResult.Low -> Unit
                         }
@@ -465,7 +465,7 @@ class DecryptionService : Service() {
                             val msg = "space preflight skipped: user continued past the low-space warning"
                             android.util.Log.w(TAG, msg)
                             addLog(msg)
-                            LogStream.append(msg)
+                            appendJobLog(msg)
                             return null
                         }
                         val space = checkSpace(0L, destBytes)
@@ -481,6 +481,7 @@ class DecryptionService : Service() {
                     suspend fun collectEngineUpdates(
                         updates: Flow<DecryptUpdate>,
                         sniffedInfo: NdsInfo?,
+                        profile: CiaProfile?,
                     ): DecryptResult {
                         var result: DecryptResult? = null
                         updates.collect { upd ->
@@ -491,7 +492,7 @@ class DecryptionService : Service() {
                                     currentPercent = upd.percent
                                     if (upd.message.isNotEmpty()) currentStatus = upd.message
                                     if (changed) publish()
-                                    if (upd.percent != lastNotifiedPercent) {
+                                    if (items.size == 1 && upd.percent != lastNotifiedPercent) {
                                         lastNotifiedPercent = upd.percent
                                         updateNotification(items.size, index, failed, upd.percent)
                                     }
@@ -508,9 +509,10 @@ class DecryptionService : Service() {
                         }
                         if (result is DecryptResult.Success &&
                             (sniffedInfo?.alreadyDecrypted == true ||
+                                profile?.alreadyDecrypted == true ||
                                 currentMetadata.alreadyDecrypted)
                         ) {
-                            if (sniffedInfo != null) {
+                            if (sniffedInfo != null || profile != null) {
                                 currentMetadata =
                                     currentMetadata.copy(alreadyDecrypted = true)
                             }
@@ -521,12 +523,14 @@ class DecryptionService : Service() {
                             } else {
                                 format.extension
                             }
-                            val line = "Already decrypted; converted to .$ext."
+                            val line = getString(R.string.already_decrypted_converted, ext)
                             addLog(line)
-                            LogStream.append(line)
+                            appendJobLog(line)
                             publish()
                         }
-                        return result ?: DecryptResult.Failure("engine finished without a result")
+                        return result ?: DecryptResult.Failure(
+                            getString(R.string.error_engine_no_result)
+                        )
                     }
 
                     var tempSession: StagedArchiveSession? = null
@@ -697,6 +701,7 @@ class DecryptionService : Service() {
                                         titleIds = candidates.titleIds,
                                     ),
                                     sniffedInfo = null,
+                                    profile = null,
                                 )
                             } catch (e: CancellationException) {
                                 throw e
@@ -722,6 +727,7 @@ class DecryptionService : Service() {
                                         titleIds = candidates.titleIds,
                                     ),
                                     sniffedInfo = null,
+                                    profile = null,
                                 )
                             } catch (e: CancellationException) {
                                 throw e
@@ -793,54 +799,7 @@ class DecryptionService : Service() {
                                         .takeIf { it > 0 } ?: -1L,
                                 )
                             }
-                            var result: DecryptResult? = null
-                            updates.collect { upd ->
-                                when (upd) {
-                                    is DecryptUpdate.Progress -> {
-                                        val changed = upd.percent != currentPercent ||
-                                            (upd.message.isNotEmpty() && upd.message != currentStatus)
-                                        currentPercent = upd.percent
-                                        if (upd.message.isNotEmpty()) currentStatus = upd.message
-                                        if (changed) publish()
-                                        if (items.size == 1 && upd.percent != lastNotifiedPercent) {
-                                            lastNotifiedPercent = upd.percent
-                                            updateNotification(items.size, index, failed, upd.percent)
-                                        }
-                                    }
-                                    is DecryptUpdate.Log -> {
-                                        addLog(upd.line)
-                                    }
-                                    is DecryptUpdate.Metadata -> {
-                                        currentMetadata = upd.metadata
-                                        publish()
-                                    }
-                                    is DecryptUpdate.Finished -> result = upd.result
-                                }
-                            }
-                            if (result is DecryptResult.Success &&
-                                (sniffedInfo?.alreadyDecrypted == true ||
-                                    profile?.alreadyDecrypted == true ||
-                                    currentMetadata.alreadyDecrypted)
-                            ) {
-                                if (sniffedInfo != null || profile != null) {
-                                    currentMetadata =
-                                        currentMetadata.copy(alreadyDecrypted = true)
-                                }
-                                val ext = if (sniffedInfo != null) {
-                                    ndsFormat.extension
-                                } else if (currentMetadata.actualFormat == ActualFormat.Cia) {
-                                    "cia"
-                                } else {
-                                    format.extension
-                                }
-                                val line = getString(R.string.already_decrypted_converted, ext)
-                                addLog(line)
-                                appendJobLog(line)
-                                publish()
-                            }
-                            return result ?: DecryptResult.Failure(
-                                getString(R.string.error_engine_no_result)
-                            )
+                            return collectEngineUpdates(updates, sniffedInfo, profile)
                         }
                         suspend fun runEngineCancellable(): DecryptResult = try {
                             runEngine()
@@ -1404,7 +1363,7 @@ class DecryptionService : Service() {
                         "neededBytes=${spaceCheck.needed} availableBytes=${spaceCheck.available}"
                     android.util.Log.e(TAG, err)
                     addLog("ERR: $err")
-                    LogStream.append("ERR: $err")
+                    appendJobLog("ERR: $err")
                     settleFailure(
                         DecryptResult.Failure(
                             getString(
@@ -1471,7 +1430,7 @@ class DecryptionService : Service() {
                     for (part in request.wiiuParts) {
                         currentCoroutineContext().ensureActive()
                         addLog("packing ${part.displayName}")
-                        LogStream.append("packing ${part.displayName}")
+                        appendJobLog("packing ${part.displayName}")
                         val source = when (part.kind) {
                             WiiuPackSourceKind.Disc, WiiuPackSourceKind.Wua -> {
                                 val uri = part.uri
@@ -1560,9 +1519,6 @@ class DecryptionService : Service() {
                         settleFailure(failure)
                         return
                     }
-                    val totalWeight = request.wiiuParts.sumOf {
-                        it.sizeBytes.coerceAtLeast(0L)
-                    }.coerceAtLeast(1L)
                     val (result, _) = collectFlow(
                         engine.wiiuBundleToWuaAsFlow(
                             output = output,
@@ -1672,7 +1628,7 @@ class DecryptionService : Service() {
                     actualName.lowercase(Locale.ROOT).let { usedNames.add(it) }
                     currentUnpackUri = outFile.uri
                     addLog("unpacking $actualName")
-                    LogStream.append("unpacking $actualName")
+                    appendJobLog("unpacking $actualName")
                     publishPack(
                         unpackPercent(0),
                         getString(R.string.pack_unpacking_entry, actualName),
