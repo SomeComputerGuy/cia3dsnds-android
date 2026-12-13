@@ -2046,9 +2046,7 @@ fun PackScreen(
     ) { uris ->
         val slotId = state.pendingPickSlotId
         state.pendingPickSlotId = null
-        val locked = state.packRunning || state.decryptRunning ||
-            state.preStartBusy || decryptPreStartBusy
-        if (!locked && uris.isNotEmpty() && slotId != null) {
+        if (uris.isNotEmpty() && slotId != null) {
             state.resolvePicks(uris, slotId)
         }
     }
