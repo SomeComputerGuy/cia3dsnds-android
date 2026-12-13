@@ -31,7 +31,10 @@
 
     <string name="single_pick">Choose a file</string>
     <string name="add_files">Add files</string>
-    <string name="clear_all">Clear all</string>
+    <string name="clear_files">Clear files</string>
+    <string name="clear_files_title">Clear all files?</string>
+    <string name="clear_files_message">This removes every file from the list. Decrypted files and the log are kept.</string>
+    <string name="clear_files_cancel">Cancel</string>
     <string name="already_in_list">Already in the list: %1$s</string>
     <string name="action_clear">Clear</string>
     <string name="action_back">Back</string>
@@ -43,6 +46,7 @@
     <string name="single_done">Done. Decrypted file ready.</string>
     <string name="single_done_trimmed">Done. Decrypted and trimmed file ready.</string>
     <string name="status_extracting_archive">Extracting from archive…</string>
+    <string name="status_extracting_entry">Extracting %1$s from archive…</string>
     <string name="single_cancelled">Cancelled.</string>
     <string name="log_cancelled_by_user">Cancelled by user.</string>
     <string name="single_format_fallback">Saved as .cia (cannot rebuild as .%1$s for this title type).</string>
@@ -106,6 +110,7 @@
     <string name="multi_pick_skipped_unsupported_reason">Not a supported game or archive</string>
     <string name="multi_pick_verdict_unsettled">Not identified yet</string>
     <string name="multi_pick_unsettled_all">Could not tell what type any picked file is, so decrypting is not available.</string>
+    <string name="multi_pick_preview_unsettled">Could not read some previews, so those tiles are showing without one.</string>
 
     <string name="about_title">About</string>
     <string name="about_version">Version %1$s</string>
@@ -144,9 +149,17 @@
     <string name="error_fg_limit">Android\'s background time limit was reached. Try again later.</string>
     <string name="error_service_start_failed">could not start the background decrypt service</string>
     <string name="error_service_busy">another job is already running</string>
-    <string name="service_still_stopping">The previous job is still stopping.</string>
     <string name="error_batch_prepare_failed">batch preparation failed</string>
     <string name="error_already_decrypted">Already decrypted, nothing to do.</string>
+    <string name="error_create_output">Could not create the output file for %1$s.</string>
+    <string name="error_rename_output">Could not rename the completed output to %1$s.</string>
+    <string name="error_engine_no_result">Engine finished without a result.</string>
+    <string name="error_engine_load_failed">could not load the native engine</string>
+    <string name="error_unexpected">unexpected error</string>
+    <string name="error_open_input">Could not open the input file.</string>
+    <string name="error_open_output">Could not open the output file.</string>
+    <string name="error_unknown_native">Unknown native error</string>
+    <string name="error_nds_sniff_failed">NDS sniff failed: %1$s.</string>
     <string name="already_decrypted">Already decrypted</string>
     <string name="already_decrypted_converted">Already decrypted; converted to .%1$s.</string>
 
@@ -169,6 +182,9 @@
     </plurals>
     <string name="archive_skipped_log">Skipped in %1$s: %2$s</string>
     <string name="archive_tile_not_checked">From %1$s · not checked yet</string>
+    <string name="fallback_input_name">input</string>
+    <string name="fallback_archive_name">archive</string>
+    <string name="fallback_decrypted_stem">decrypted</string>
     <plurals name="archive_skipped_more">
         <item quantity="one">+%1$d more</item>
         <item quantity="other">+%1$d more</item>
@@ -224,16 +240,16 @@
     <string name="pack_match_ok">Bundle Valid</string>
     <string name="pack_match_invalid">Bundle Invalid</string>
     <string name="pack_need_base_hint">Add the base game to create the bundle.</string>
+    <string name="pack_refuse_missing_id">Could not read a title ID from this file.</string>
     <string name="pack_refuse_base_not_game">The base must be a game title — this is %1$s (%2$s).</string>
     <string name="pack_refuse_base_demo">A demo can\'t be the base of a bundle (%1$s).</string>
     <string name="pack_refuse_base_system">A system title can\'t be the base of a bundle (%1$s).</string>
     <string name="pack_refuse_dsiware">DSiWare titles can\'t go in a bundle (%1$s).</string>
-    <string name="pack_refuse_missing_id">Could not read a title ID from this file.</string>
     <string name="pack_refuse_nds">NDS/DSi ROMs can\'t be bundled — use the Decrypt tab.</string>
     <string name="pack_refuse_unsupported">That isn\'t a supported game, update, DLC or bundle.</string>
+    <string name="pack_refuse_unreadable">Could not read this file.</string>
     <string name="pack_refuse_update_kind">The update slot needs an update title (0004000E…); this is %1$s (%2$s).</string>
     <string name="pack_refuse_update_mismatch">This update is for %1$s, but the base game is %2$s.</string>
-    <string name="pack_refuse_second_update">Already has an update (%1$s) — keep only the newest update.</string>
     <string name="pack_refuse_second_update_not_added">Already has an update (%1$s) — not added. Keep only the newest update.</string>
     <string name="pack_refuse_dlc_kind">The DLC slot needs a DLC title (0004008C…); this is %1$s (%2$s).</string>
     <string name="pack_refuse_dlc_mismatch">This DLC is for %1$s, but the other picked files are for %2$s.</string>
@@ -245,7 +261,6 @@
     <string name="pack_refuse_zip_none">No 3DS ROM found in this archive.</string>
     <string name="pack_refuse_zip_bundle">Archives holding bundles aren\'t supported — pick the bundle file itself.</string>
     <string name="pack_refuse_bundle_corrupt">This bundle is corrupt, or not a ROM bundle.</string>
-    <string name="pack_refuse_bundle_too_many">This bundle has too many files to list here.</string>
     <string name="pack_refuse_encrypted_cxi">An encrypted .cxi/.app base can\'t be packed — the pack job reads .cia and .cci/.3ds files. Pick the .cia, .cci or .3ds instead.</string>
     <string name="pack_refuse_bundle_empty">This bundle has no ROM files to unpack.</string>
     <string name="pack_refuse_wiiu_base_not_game">The base must be a Wii U game title — this is %1$s (%2$s).</string>
@@ -287,6 +302,7 @@
     <string name="pack_preparing_part">Preparing %1$s…</string>
     <string name="pack_preparing_part_copied">Preparing %1$s… (%2$s copied)</string>
     <string name="pack_unpacking_entry">Unpacking %1$s…</string>
+    <string name="pack_unpack_kept_file">Kept: %1$s</string>
     <string name="pack_space_low_title">Low free space</string>
     <string name="pack_space_low_message">About %1$s is available, but creating the bundle may need around %2$s. Free space or choose another destination before starting.</string>
     <string name="pack_unpack_space_low_message">About %1$s is available, but unpacking may need around %2$s. Free space or choose another destination before starting.</string>
@@ -294,8 +310,16 @@
     <string name="pack_unpack_space_low_error">Not enough free space to unpack: estimated need %1$s, available %2$s.</string>
     <string name="pack_error_base_convert">Could not convert the base game to a .cci bundle entry.</string>
     <string name="pack_error_create_file">Could not create an unpacked file in the chosen folder.</string>
+    <string name="pack_error_open_output">Could not open the bundle output file.</string>
+    <string name="pack_error_open_input">Could not open the bundle input file.</string>
     <string name="pack_error_bundle_not_regular">Can\'t unpack this bundle from here. Pick the bundle file itself.</string>
     <string name="pack_error_stage_no_space">Not enough free space to stage %1$s. Free space or choose another source, then try again.</string>
+    <string name="pack_error_stage">Could not stage %1$s.</string>
+    <string name="pack_error_no_output">Bundle creation produced no output.</string>
+    <string name="pack_error_no_decrypt_format">No decrypt format for %1$s.</string>
+    <string name="pack_error_position_output">Could not position the bundle output.</string>
+    <string name="pack_error_read_position">Could not read the bundle output position.</string>
+    <string name="pack_error_close_output">Could not close the bundle output file.</string>
     <plurals name="pack_unpack_cancelled_kept">
         <item quantity="one">Cancelled — %1$d finished file kept</item>
         <item quantity="other">Cancelled — %1$d finished files kept</item>

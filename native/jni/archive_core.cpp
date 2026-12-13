@@ -4,8 +4,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <limits>
 #include <memory>
+#include <time.h>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -16,11 +16,6 @@
 #include "archive_entry.h"
 #include "copy_file.h"
 
-/* The decoder memory limit reaches vendored libarchive through
- * cia3ds_archive_memlimit_bytes() (see LOCAL-PATCHES.md), declared
- * in archive_config.h and defined by whoever links this core: the
- * app (archive_jni.cpp) answers the plain RAM-based default
- * below, with no per-call override. */
 extern "C" uint64_t cia3ds_archive_memlimit_bytes(void);
 
 uint64_t archive_default_mem_limit() {
@@ -28,10 +23,8 @@ uint64_t archive_default_mem_limit() {
     long pageSize = sysconf(_SC_PAGE_SIZE);
     if (pages <= 0 || pageSize <= 0) return uint64_t(128) * 1024 * 1024;
     uint64_t bytes = (uint64_t)pages * (uint64_t)pageSize / 4;
-    if (sizeof(void *) == 4) {
-        const uint64_t cap = uint64_t(512) * 1024 * 1024;
-        if (bytes > cap) bytes = cap;
-    }
+    const uint64_t cap = uint64_t(512) * 1024 * 1024;
+    if (bytes > cap) bytes = cap;
     return bytes;
 }
 
@@ -49,14 +42,6 @@ std::string lowered(const std::string &text) {
     return out;
 }
 
-/* keepGoing cadence: the read callback polls every 1 MiB it serves,
- * and the loops poll() once per header and once per chunk they read
- * (data libarchive decompresses from one compressed chunk would
- * otherwise go unpolled). total counts compressed input bytes
- * served by source_read alone -- peeked pushback included, bytes
- * passed over by a seek excluded -- so the loops never add their
- * decompressed bytes to it; it is progress for the caller, never a
- * size the core relies on. */
 struct Poller {
     ArchiveCallbacks &cb;
     int64_t total = 0;
@@ -73,15 +58,18 @@ struct Poller {
     bool poll() { return cb.keepGoing(total); }
 };
 
-/* One read() from a non-seekable source, waiting cancel-aware: a
- * plain blocking read() on a pipe whose provider stalls (no
- * bytes, no EOF) would never return to the poller, so Stop would
- * hang the job with the mutex held. poll() in short slices wakes
- * to poll keepGoing between slices; with no poller the wait is a
- * plain blocking poll. Returns the read count, -1 on error
- * (errno preserved), or -2 when cancelled. */
 ssize_t read_streaming(int fd, char *buf, size_t request,
                        Poller *poller) {
+    copy_file_detail::FdFlagsGuard flags_guard;
+    if (poller != nullptr) {
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0 && (flags & O_NONBLOCK) == 0
+            && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+            flags_guard.fd = fd;
+            flags_guard.flags = flags;
+            flags_guard.active = true;
+        }
+    }
     struct pollfd pfd;
     pfd.fd = fd;
     pfd.events = POLLIN;
@@ -96,38 +84,33 @@ ssize_t read_streaming(int fd, char *buf, size_t request,
             errno = EBADF;
             return -1;
         }
+        if (poller != nullptr && !poller->poll()) return -2;
         if (ready > 0 &&
             (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-            break;
+            ssize_t n = read(fd, buf,
+                             std::min<size_t>(request, 64 * 1024));
+            if (n < 0 && (errno == EINTR || errno == EAGAIN ||
+                          errno == EWOULDBLOCK)) {
+                if (errno != EINTR) {
+                    struct timespec nap{0, 1000000L};
+                    nanosleep(&nap, nullptr);
+                }
+                continue;
+            }
+            return n;
         }
-        /* A timeout slice: the caller's cancel check, then wait
-         * again. */
-        if (poller != nullptr && !poller->poll()) return -2;
     }
-    ssize_t n;
-    do {
-        n = read(fd, buf, request);
-    } while (n < 0 && errno == EINTR);
-    return n;
 }
 
-/* fd byte source for libarchive: peeked pushback first, then read(2)
- * into a 1 MiB buffer. Seek/skip only on regular files; a
- * non-seekable source is read through. Input page-cache drops
- * behind every 64 MiB are best-effort, like copy_file.h. Every byte
- * served here is accounted to the poller, so data libarchive skips
- * internally (whole entries, the run up to an extract target)
- * still polls keepGoing; seekable skips are a bare lseek and are
- * covered by the per-header poll in the loops instead. */
 struct FdSource {
     int fd = -1;
     bool seekable = false;
     std::vector<uint8_t> pushback;
     size_t pushbackPos = 0;
     std::unique_ptr<char[]> buffer;
-    int64_t fdOffset = 0;     /* absolute offset of the next fd byte */
+    int64_t fdOffset = 0;
     int64_t advisedOffset = 0;
-    int64_t startOffset = 0;  /* archive byte 0 in fd coordinates */
+    int64_t startOffset = 0;
     Poller *poller = nullptr;
     bool cancelled = false;
     bool ioError = false;
@@ -160,20 +143,12 @@ la_ssize_t source_read(struct archive *a, void *clientData,
         return (la_ssize_t)remain;
     }
     ssize_t n;
-    if (src->seekable) {
-        do {
-            n = read(src->fd, src->buffer.get(), 1024 * 1024);
-        } while (n < 0 && errno == EINTR);
-    } else {
-        /* A pipe read waits cancel-aware (read_streaming): a
-         * stalled provider must not hold the job past Stop. */
-        n = read_streaming(src->fd, src->buffer.get(), 1024 * 1024,
-                           src->poller);
-        if (n == -2) {
-            src->cancelled = true;
-            archive_set_error(a, ECANCELED, "cancelled");
-            return -1;
-        }
+    n = read_streaming(src->fd, src->buffer.get(), 1024 * 1024,
+                       src->poller);
+    if (n == -2) {
+        src->cancelled = true;
+        archive_set_error(a, ECANCELED, "cancelled");
+        return -1;
     }
     if (n < 0) {
         src->ioError = true;
@@ -200,32 +175,12 @@ off_t do_lseek(FdSource *src, la_int64_t offset, int whence) {
     return pos;
 }
 
-/* libarchive offsets are relative to the archive start, fd offsets
- * are absolute: rebase by startOffset. The filter seek turns
- * SEEK_CUR into a client SEEK_SET (vendored archive_read.c
- * __archive_read_filter_seek) and probes SEEK_END(0) for the size,
- * so SEEK_SET and SEEK_END are all that reach here. A seekable
- * source peeked with pread, so it holds no pushback to drop. The
- * returned position is archive-relative. */
 la_int64_t source_seek(struct archive *, void *clientData, la_int64_t offset,
                        int whence) {
     FdSource *src = (FdSource *)clientData;
     off_t pos;
     switch (whence) {
         case SEEK_SET:
-            /* A crafted header can hand libarchive a seek offset
-             * near INT64_MAX: the rebase add below must never
-             * overflow into a wrong-but-valid fd position, and a
-             * negative archive-relative position is no position at
-             * all. Reject both before the add. SEEK_END takes its
-             * offset unrebased (a negative there is relative to
-             * the file's end, and lseek itself fails a position
-             * before the file), so no bound is needed there. */
-            if (offset < 0 ||
-                offset > std::numeric_limits<la_int64_t>::max() -
-                              src->startOffset) {
-                return (la_int64_t)ARCHIVE_FAILED;
-            }
             pos = do_lseek(src, src->startOffset + offset, SEEK_SET);
             break;
         case SEEK_END:
@@ -242,15 +197,13 @@ la_int64_t source_seek(struct archive *, void *clientData, la_int64_t offset,
 la_int64_t source_skip(struct archive *, void *clientData,
                        la_int64_t request) {
     FdSource *src = (FdSource *)clientData;
-    if (!src->seekable) return 0;  /* libarchive reads through */
+    if (!src->seekable) return 0;
     if (do_lseek(src, request, SEEK_CUR) < 0) return 0;
     return request;
 }
 
 int source_close(struct archive *, void *) { return ARCHIVE_OK; }
 
-/* Peek at the first kilobyte (7z signature + RAR volume flags live
- * there) without moving a seekable fd: pread, else reads+pushback. */
 struct Peek {
     std::vector<uint8_t> bytes;
     bool seekable = false;
@@ -271,27 +224,17 @@ bool isRarSignature(const uint8_t *p, size_t n, bool rar5) {
     return n >= 7 && std::memcmp(p, sig4, 7) == 0;
 }
 
-/* Appends to out until it holds want bytes or the source ends.
- * Non-seekable reads wait cancel-aware through the poller, so a
- * stalled pipe is cancellable before any header is read too. */
 bool append_read(int fd, std::vector<uint8_t> &out, size_t want,
-                 bool usePread, int64_t at, Poller *poller,
-                 bool &cancelled) {
+                 Poller *poller, bool &cancelled) {
     cancelled = false;
     char buf[1024];
     while (out.size() < want) {
         size_t req = std::min(want - out.size(), sizeof(buf));
-        ssize_t n;
-        if (usePread) {
-            n = pread(fd, buf, req, (off_t)(at + (int64_t)out.size()));
-        } else {
-            n = read_streaming(fd, buf, req, poller);
-            if (n == -2) {
-                cancelled = true;
-                return false;
-            }
+        ssize_t n = read_streaming(fd, buf, req, poller);
+        if (n == -2) {
+            cancelled = true;
+            return false;
         }
-        if (n < 0 && errno == EINTR) continue;
         if (n < 0) return false;
         if (n == 0) break;
         out.insert(out.end(), (const uint8_t *)buf,
@@ -310,27 +253,32 @@ Peek peek_fd(int fd, bool seekable, Poller *poller) {
         } while (cur < 0 && errno == EINTR);
         if (cur >= 0) {
             peek.startOffset = (int64_t)cur;
-            if (!append_read(fd, peek.bytes, 1024, true,
-                             peek.startOffset, poller,
+            if (!append_read(fd, peek.bytes, 1024, poller,
                              peek.cancelled)) {
                 peek.ioError = true;
             }
+            off_t back;
+            do {
+                back = lseek(fd, cur, SEEK_SET);
+            } while (back < 0 && errno == EINTR);
+            if (back != cur) {
+                peek.seekable = false;
+                if (back >= 0) peek.ioError = true;
+            }
             return peek;
         }
-        peek.seekable = false;  /* raced into non-seekable */
+        peek.seekable = false;
     }
-    /* Non-seekable: read 6 bytes first so a 7z pipe is refused
-     * (NEEDS_SEEK) before consuming more of the stream. */
-    if (!append_read(fd, peek.bytes, 6, false, 0, poller,
+    if (!append_read(fd, peek.bytes, 6, poller,
                      peek.cancelled)) {
         peek.ioError = true;
         peek.bytes.clear();
         return peek;
     }
     if (is7zSignature(peek.bytes.data(), peek.bytes.size())) {
-        return peek;  /* caller returns NEEDS_SEEK; rest stays unread */
+        return peek;
     }
-    if (!append_read(fd, peek.bytes, 1024, false, 0, poller,
+    if (!append_read(fd, peek.bytes, 1024, poller,
                      peek.cancelled)) {
         peek.ioError = true;
         peek.bytes.clear();
@@ -351,9 +299,6 @@ bool rar_varint(const uint8_t *p, size_t n, size_t &pos, uint64_t &value) {
     return false;
 }
 
-/* Multi-volume from the first RAR main header (RAR4: HEAD_FLAGS
- * 0x0001 in main block type 0x73; RAR5: archive-flags 0x0001 in
- * main header type 1). Unparsable peek is not evidence. */
 bool rarIsMultiVolume(const uint8_t *p, size_t n) {
     if (isRarSignature(p, n, false)) {
         if (n < 14) return false;
@@ -362,7 +307,7 @@ bool rarIsMultiVolume(const uint8_t *p, size_t n) {
         return (flags & 0x0001) != 0;
     }
     if (isRarSignature(p, n, true)) {
-        size_t pos = 8 + 4;  /* signature + header CRC32 */
+        size_t pos = 8 + 4;
         uint64_t headerSize = 0, type = 0, headerFlags = 0, archiveFlags = 0;
         if (!rar_varint(p, n, pos, headerSize)) return false;
         if (!rar_varint(p, n, pos, type)) return false;
@@ -372,6 +317,11 @@ bool rarIsMultiVolume(const uint8_t *p, size_t n) {
             !rar_varint(p, n, pos, extraSize)) {
             return false;
         }
+        uint64_t dataAreaSize = 0;
+        if ((headerFlags & 0x0002) != 0 &&
+            !rar_varint(p, n, pos, dataAreaSize)) {
+            return false;
+        }
         if (type != 1) return false;
         if (!rar_varint(p, n, pos, archiveFlags)) return false;
         return (archiveFlags & 0x0001) != 0;
@@ -379,17 +329,6 @@ bool rarIsMultiVolume(const uint8_t *p, size_t n) {
     return false;
 }
 
-/* libarchive error -> status, structured first: encryption is
- * libarchive's own query (archive.h:635; the 7z/RAR readers set it
- * before their fatal encrypted errors, and per-entry flags are also
- * checked in the loops), so entry names containing "encrypt" can
- * never misrefuse an archive. The local dictionary prefix is ours
- * and stable. The remaining dictionary texts are exact messages of
- * the pinned vendored decoders with no structured equivalent (xz
- * memlimit in filter_xz.c, zstd frame-too-large, rar5 dictionary
- * cap); a bare ENOMEM is not dictionary-too-large — a genuine
- * allocation failure elsewhere is CORRUPT. "not supported" stays as
- * the last text fallback for pinned unsupported-codec messages. */
 ArchiveStatus map_libarchive_error(struct archive *a,
                                    const std::string &message,
                                    uint64_t &neededBytes) {
@@ -415,8 +354,6 @@ ArchiveStatus map_libarchive_error(struct archive *a,
     return ArchiveStatus::CORRUPT;
 }
 
-/* archive_error_string dereferences its archive (vendored
- * archive_util.c), and a failed archive_read_new leaves none. */
 std::string error_text(struct archive *a) {
     if (a == nullptr) return std::string();
     const char *s = archive_error_string(a);
@@ -430,9 +367,6 @@ struct OpenedArchive {
 
 bool open_archive(OpenedArchive &opened, const Peek &peek) {
     opened.source.buffer.reset(new char[1024 * 1024]);
-    /* One consistent seek state, from the peek: a seekable peek used
-     * pread at startOffset and left the fd there; a downgraded or
-     * non-seekable peek consumed fd bytes into pushback instead. */
     opened.source.seekable = peek.seekable;
     if (peek.seekable) {
         opened.source.startOffset = peek.startOffset;
@@ -477,11 +411,6 @@ bool entry_is_counted(struct archive_entry *entry) {
     return hardlink == nullptr || hardlink[0] == '\0';
 }
 
-/* A not-counted entry whose name the scan reports as dropped: a
- * hardlink (a regular entry carrying a target, counted nowhere --
- * its data is the target's, never this entry's own) and every
- * symlink / fifo / device / socket entry. Directories are neither
- * counted nor dropped: an archive full of them drops nothing. */
 bool entry_is_dropped(struct archive_entry *entry) {
     mode_t type = archive_entry_filetype(entry);
     if (type == AE_IFREG) return !entry_is_counted(entry);
@@ -489,10 +418,6 @@ bool entry_is_dropped(struct archive_entry *entry) {
            type == AE_IFBLK || type == AE_IFSOCK;
 }
 
-/* The leaf's last 255 bytes (after the last '/' or '\'), snapped
- * to a UTF-8 character boundary: the term the retained-name
- * budget keeps past its limit, and the whole of a dropped name
- * the scan retains (the caller sanitises to the same leaf). */
 std::string leaf_tail_255(const std::string &name) {
     size_t slash = name.find_last_of("/\\");
     std::string tail = slash == std::string::npos
@@ -500,8 +425,6 @@ std::string leaf_tail_255(const std::string &name) {
                            : name.substr(slash + 1);
     if (tail.size() > 255) {
         tail.erase(0, tail.size() - 255);
-        /* Snap to a UTF-8 character boundary: never
-         * keep leading continuation bytes. */
         size_t start = 0;
         while (start < tail.size() &&
                (tail[start] & 0xC0) == 0x80)
@@ -509,6 +432,13 @@ std::string leaf_tail_255(const std::string &name) {
         if (start > 0) tail.erase(0, start);
     }
     return tail;
+}
+
+std::string leaf_trimmed_end(const std::string &leaf) {
+    size_t end = leaf.size();
+    while (end > 0 && (leaf[end - 1] == '.' || leaf[end - 1] == ' '))
+        --end;
+    return leaf.substr(0, end);
 }
 
 bool entry_is_encrypted(struct archive_entry *entry) {
@@ -519,62 +449,38 @@ bool entry_is_encrypted(struct archive_entry *entry) {
 
 std::string entry_name(struct archive_entry *entry, bool rawFormat) {
     if (rawFormat) return std::string();
-    /* pathname_utf8 is null (or empty) when libarchive could not
-     * convert the name into the process locale; the raw pathname
-     * bytes are then the best name there is (tar stores raw bytes). */
     const char *utf8 = archive_entry_pathname_utf8(entry);
     const char *name = utf8 != nullptr && utf8[0] != '\0'
         ? utf8
         : archive_entry_pathname(entry);
     if (name == nullptr) return std::string();
-    /* Copy only the last 4096 bytes (strlen scans without
-     * allocating): a crafted pax pathname could otherwise force an
-     * unbounded allocation here, and the scan keeps only that tail
-     * in any case (see archive_scan_fd). */
-    size_t len = std::strlen(name);
-    if (len > 4096) name += len - 4096;
     return std::string(name);
-}
-
-ArchiveStatus finish_with_error(struct archive *a, const FdSource &source,
-                                std::string &message, uint64_t &needed, uint64_t &limit) {
-    if (source.cancelled) {
-        message = "cancelled";
-        needed = 0;
-        limit = 0;
-        return ArchiveStatus::CANCELLED;
-    }
-    if (source.ioError) {
-        message = "read failed";
-        needed = 0;
-        limit = 0;
-        return ArchiveStatus::IO_ERROR;
-    }
-    message = error_text(a);
-    limit = cia3ds_archive_memlimit_bytes();
-    ArchiveStatus status = map_libarchive_error(a, message, needed);
-    return status;
 }
 
 template <typename Outcome>
 void finish_into(OpenedArchive &opened, Outcome &out) {
     uint64_t needed = 0, limit = 0;
-    out.status = finish_with_error(opened.a, opened.source, out.message,
-                                   needed, limit);
+    if (opened.source.cancelled) {
+        out.message = "cancelled";
+        out.status = ArchiveStatus::CANCELLED;
+    } else if (opened.source.ioError) {
+        out.message = "read failed";
+        out.status = ArchiveStatus::IO_ERROR;
+    } else {
+        out.message = error_text(opened.a);
+        limit = cia3ds_archive_memlimit_bytes();
+        out.status = map_libarchive_error(opened.a, out.message, needed);
+    }
     out.neededBytes = needed;
     out.limitBytes = limit;
 }
 
-/* Closes the archive on scope exit, so error paths are one return. */
 struct ArchiveGuard {
     OpenedArchive &opened;
     explicit ArchiveGuard(OpenedArchive &o) : opened(o) {}
     ~ArchiveGuard() { close_archive(opened); }
 };
 
-/* Shared front half of scan and extract: peek, 7z-on-pipe and
- * multi-volume refusals, then open. On failure returns false with
- * out.status (and error fields) set. */
 template <typename Outcome>
 bool prepare_open(int fd, bool seekable, Poller &poller,
                   OpenedArchive &opened, Outcome &out) {
@@ -609,19 +515,11 @@ bool prepare_open(int fd, bool seekable, Poller &poller,
     return true;
 }
 
-/* The format libarchive bid, remembered across headers (it is
- * already known when the first header read reports end-of-archive,
- * which is the empty-archive case). */
 void capture_format(OpenedArchive &opened, std::string &format) {
     const char *fmt = archive_format_name(opened.a);
     if (fmt != nullptr) format = fmt;
 }
 
-/* The bid both scan and extract accept, checked as soon as a
- * header names the format: raw is a plain file unless a compression
- * filter sits behind it, and the zip reader is never registered
- * here, so a zip bids as raw with no filter and is refused the
- * same way. On refusal returns false with out.status set. */
 template <typename Outcome>
 bool check_bid(OpenedArchive &opened, const std::string &format,
                Outcome &out) {
@@ -637,7 +535,7 @@ bool fd_seekable(int fd) {
     return fstat(fd, &st) == 0 && S_ISREG(st.st_mode) != 0;
 }
 
-}  // namespace
+}
 
 ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                                    const ArchiveLimits &limits) {
@@ -648,8 +546,8 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
         return out;
     }
     OpenedArchive opened;
-    ArchiveGuard guard(opened);
     Poller poller{cb};
+    ArchiveGuard guard(opened);
     if (!prepare_open(fd, fd_seekable(fd), poller, opened, out)) return out;
 
     std::vector<char> chunk(64 * 1024);
@@ -657,17 +555,12 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
     std::vector<std::string> droppedNames;
     uint64_t headersSeen = 0;
     uint64_t retainedPrefixBytes = 0;
-    uint64_t retainedNameBytes = 0;
     uint64_t totalCounted = 0;
     for (;;) {
         struct archive_entry *entry = nullptr;
         int r = archive_read_next_header(opened.a, &entry);
         capture_format(opened, out.format);
         if (r == ARCHIVE_EOF) break;
-        /* Every header counts against the cap and polls: counted
-         * entries, directories, links, null entries and retries
-         * alike, so header spam can neither spin uncounted nor
-         * starve the cancel check. */
         if (++headersSeen >
             (uint64_t)std::max<int64_t>(limits.maxEntries, 0)) {
             out.status = ArchiveStatus::TOO_MANY_ENTRIES;
@@ -685,13 +578,6 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
         if (!check_bid(opened, out.format, out)) return out;
         if (entry == nullptr) continue;
         if (!entry_is_counted(entry)) {
-            /* Hardlinks and symlink/other non-regular entries are
-             * not counted (extract indexes counted entries only,
-             * so the indexes stay aligned), but their names are
-             * retained -- leaf tail only, like a budget-spent
-             * entry name -- so the caller can name them as
-             * skipped instead of listing fewer files than the
-             * archive holds. A nameless drop names nothing. */
             if (entry_is_dropped(entry)) {
                 std::string name = leaf_tail_255(
                     entry_name(entry, out.format == "raw"));
@@ -706,31 +592,6 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
         bool rawFormat = out.format == "raw";
         ArchiveEntryInfo info;
         info.name = entry_name(entry, rawFormat);
-        /* Keep only the name's last 4096 bytes, as the Kotlin
-         * sanitiser does with the leaf (util/FileNames.kt): only the
-         * leaf is ever used, and the tail keeps its extension. */
-        if (info.name.size() > 4096)
-            info.name.erase(0, info.name.size() - 4096);
-        /* Aggregate retention budget for names, mirroring the prefix
-         * budget below: an entry keeps its whole name only when it
-         * fits what remains of maxRetainedNameBytes across the
-         * scan; past that it keeps only its leaf's last 255 bytes
-         * (after the last '/' or '\'), enough for the extension and
-         * the caller's 255-byte sanitised leaf, so ordinary archives
-         * keep exact names while a hostile index (10,000 entries
-         * with ~4 KiB pax names) cannot hold ~40 MiB of names here,
-         * to be copied again across JNI before the caller cuts each
-         * to 255 bytes. */
-        {
-            uint64_t remainingName =
-                limits.maxRetainedNameBytes > retainedNameBytes
-                    ? limits.maxRetainedNameBytes - retainedNameBytes
-                    : 0;
-            if ((uint64_t)info.name.size() > remainingName) {
-                info.name = leaf_tail_255(info.name);
-            }
-            retainedNameBytes += info.name.size();
-        }
         bool sizeSet = archive_entry_size_is_set(entry) != 0;
         int64_t declared = sizeSet ? (int64_t)archive_entry_size(entry) : -1;
         if (declared >= 0 && (uint64_t)declared > limits.maxEntryBytes) {
@@ -739,11 +600,6 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
         }
         int wantPrefix = cb.prefixBytesFor(info.name);
         if (wantPrefix < 0) wantPrefix = 0;
-        /* Aggregate retention budget: keep at most
-         * maxRetainedPrefixBytes of prefixes across the whole scan,
-         * and only whole asks -- an entry whose full ask no longer
-         * fits keeps no prefix at all (no partial), like the zip
-         * readers. It is still listed either way. */
         uint64_t remainingPrefix =
             limits.maxRetainedPrefixBytes > retainedPrefixBytes
                 ? limits.maxRetainedPrefixBytes - retainedPrefixBytes
@@ -751,25 +607,13 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
         size_t wantKept = (uint64_t)wantPrefix <= remainingPrefix
                               ? (size_t)wantPrefix
                               : 0;
-        /* An entry with no header size is always counted by
-         * reading through (discarding when no prefix is kept):
-         * the alternative lists it at size -1, and the caller's
-         * space charge then under-reserves the entry until
-         * extraction runs into ENOSPC mid-entry. Reading through
-         * is capped at maxEntryBytes and polls per chunk, like
-         * the raw format always was. */
         bool counting = !sizeSet;
         if (wantKept > 0) info.hasPrefix = true;
-        if (wantKept > 0 || counting) {
+        bool transientHead = wantPrefix > 0 && wantKept == 0;
+        std::vector<uint8_t> head;
+        if (wantKept > 0 || counting || transientHead) {
             info.prefix.reserve(std::min<size_t>(wantKept, 1 << 20));
             uint64_t counted = 0;
-            /* The tile window, asked once the retained prefix is in
-             * hand (the prefix locates it) and collected from the
-             * chunks this loop reads anyway: winOff < 0 until asked
-             * or refused, winEnd the exclusive entry offset to read
-             * to. A window whose length busts the remaining aggregate
-             * budget (prefix bytes already held included) is refused
-             * whole, like a prefix ask. */
             bool askedWindow = false;
             int64_t winOff = -1;
             uint64_t winEnd = 0;
@@ -786,11 +630,6 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                 if (counted > limits.maxEntryBytes) {
                     out.status = ArchiveStatus::ENTRY_TOO_LARGE; return out;
                 }
-                /* The aggregate twin of the per-entry cap above:
-                 * every byte this loop reads through (counted
-                 * entries and kept prefixes alike) charges the
-                 * scan total, so many under-cap entries cannot
-                 * inflate unbounded in aggregate. */
                 totalCounted += (uint64_t)n;
                 if (totalCounted > limits.maxTotalBytes) {
                     out.status = ArchiveStatus::ENTRY_TOO_LARGE; return out;
@@ -800,6 +639,13 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                         wantKept - info.prefix.size());
                     const uint8_t *base = (const uint8_t *)chunk.data();
                     info.prefix.insert(info.prefix.end(), base, base + take);
+                }
+                if (transientHead &&
+                    head.size() < (size_t)wantPrefix) {
+                    size_t take = std::min<size_t>((size_t)n,
+                        (size_t)wantPrefix - head.size());
+                    const uint8_t *base = (const uint8_t *)chunk.data();
+                    head.insert(head.end(), base, base + take);
                 }
                 if (!askedWindow && wantKept > 0
                     && info.prefix.size() >= wantKept) {
@@ -811,9 +657,7 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                     remaining = remaining > info.prefix.size()
                         ? remaining - info.prefix.size() : 0;
                     if (win.first >= 0 && win.second > 0
-                        && (uint64_t)win.second <= remaining
-                        && (uint64_t)win.first
-                            <= UINT64_MAX - (uint64_t)win.second) {
+                        && (uint64_t)win.second <= remaining) {
                         winOff = win.first;
                         winEnd = (uint64_t)win.first + (uint64_t)win.second;
                         info.hasTileWindow = true;
@@ -832,20 +676,22 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                     info.tileWindow.insert(info.tileWindow.end(), base,
                                            base + (to - from));
                 }
-                if (!counting && info.prefix.size() >= wantKept
-                    && (winOff < 0 || counted >= winEnd))
+                if (!counting && info.prefix.size() >= wantKept &&
+                    (!transientHead || head.size() >= (size_t)wantPrefix) &&
+                    (winOff < 0 || counted >= winEnd))
                     break;
             }
             if (counting) declared = (int64_t)counted;
+        }
+        if (transientHead) {
+            cb.entryHead(info.name, head, (int64_t)entries.size(),
+                         declared);
         }
         retainedPrefixBytes += info.prefix.size() + info.tileWindow.size();
         info.size = declared;
         entries.push_back(std::move(info));
     }
 
-    /* No format ever named (and so no entries): not an archive. An
-     * empty archive with a named format legitimately reaches here
-     * with 0 entries and scans OK. */
     if (out.format.empty() && entries.empty()) {
         out.status = ArchiveStatus::NOT_ARCHIVE;
         return out;
@@ -871,8 +717,8 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         return out;
     }
     OpenedArchive opened;
-    ArchiveGuard guard(opened);
     Poller poller{cb};
+    ArchiveGuard guard(opened);
     if (!prepare_open(fd, fd_seekable(fd), poller, opened, out)) return out;
 
     int64_t index = 0;
@@ -886,9 +732,6 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         int r = archive_read_next_header(opened.a, &entry);
         capture_format(opened, format);
         if (r == ARCHIVE_EOF) break;
-        /* Same header cap and per-header poll as scan: the run up
-         * to the target (skipped entries included) is bounded and
-         * cancellable, not only the counted entries. */
         if (++headersSeen >
             (uint64_t)std::max<int64_t>(limits.maxEntries, 0)) {
             out.status = ArchiveStatus::TOO_MANY_ENTRIES;
@@ -901,13 +744,15 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         if (r == ARCHIVE_RETRY) continue;
         if (r < ARCHIVE_WARN) { finish_into(opened, out); return out; }
         if (!check_bid(opened, format, out)) return out;
-        if (entry == nullptr || !entry_is_counted(entry)) continue;
+        if (entry == nullptr) continue;
+        if (!entry_is_counted(entry)) continue;
         if (entry_is_encrypted(entry)) {
             out.status = ArchiveStatus::ENCRYPTED; out.message = "encrypted entry";
             return out;
         }
         if (index++ != entryIndex) continue;
         found = true;
+        out.entryName = entry_name(entry, format == "raw");
         declared = (int64_t)archive_entry_size(entry);
         declaredSet = archive_entry_size_is_set(entry) != 0 && declared >= 0;
         break;
@@ -916,9 +761,6 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         out.status = ArchiveStatus::CORRUPT; out.message = "entry index out of range";
         return out;
     }
-    /* Mirror scan: a declared size over the cap is refused before
-     * a single byte is written, without trusting the caller to have
-     * scanned first. */
     if (declaredSet && (uint64_t)declared > limits.maxEntryBytes) {
         out.status = ArchiveStatus::ENTRY_TOO_LARGE;
         return out;
@@ -926,20 +768,6 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
 
     CopyOutcome copyOut;
     std::vector<char> chunk(256 * 1024);
-    /* No destination page-cache drops here: the destination is a
-     * scratch temp the next stage of the same job immediately
-     * re-reads, which is copy_file.h's no-flush case (the input
-     * side still advises behind in FdSource). */
-    /* A bounded head (maxOutputBytes >= 0) stops the copy at the
-     * cap and returns OK with the head written: short of the
-     * expected/declared size is then the head asked for, not
-     * corruption (the zip readers' head stop). The equality
-     * checks below still bind when the entry ends before the cap
-     * is reached. A zero cap writes nothing. */
-    if (maxOutputBytes == 0) {
-        out.status = ArchiveStatus::OK;
-        return out;
-    }
     for (;;) {
         la_ssize_t n = archive_read_data(opened.a, chunk.data(), chunk.size());
         if (n < 0) {
@@ -957,9 +785,6 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
             out.status = ArchiveStatus::CORRUPT; out.message = "entry larger than expected";
             return out;
         }
-        /* The header's own size binds even when the caller passes
-         * none: a stream cut mid-entry can end without a libarchive
-         * error, and short data is corrupt data. */
         if (declaredSet &&
             copyOut.copied + take > (uint64_t)declared) {
             out.status = ArchiveStatus::CORRUPT; out.message = "entry larger than declared";
@@ -970,7 +795,10 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         }
         if (!copy_file_detail::write_all(outFd, chunk.data(), (size_t)take,
                                          copyOut)) {
-            out.status = ArchiveStatus::IO_ERROR; return out;
+            out.status = copyOut.error == ENOSPC
+                             ? ArchiveStatus::NOT_ENOUGH_SPACE
+                             : ArchiveStatus::IO_ERROR;
+            return out;
         }
         if (!poller.poll()) {
             out.status = ArchiveStatus::CANCELLED; return out;

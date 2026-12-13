@@ -8,17 +8,12 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cstdarg>
 #include <dirent.h>
 #include <fcntl.h>
-#include <fstream>
 #include <functional>
-#include <memory>
-#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -31,8 +26,6 @@ extern "C" {
 #include "aes_armv8.h"
 int makerom_main(int argc, char *argv[]);
 }
-
-#include "mbedtls/aesni.h"
 
 #include "argv.h"
 #include "cancel_flag.h"
@@ -50,9 +43,6 @@ int ctrtool_main(int argc, char *argv[], char *envp[]);
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-/* Defined here, declared in cancel_flag.h so nds_jni.cpp can poll the
- * same flag and take the same process mutex (nativeCancel sets the
- * flag). */
 std::atomic<bool> g_cancel{false};
 std::mutex g_process_mutex;
 
@@ -62,28 +52,12 @@ struct CiaInfo {
     std::string title_id;
     std::string title_version;
     bool already_decrypted = false;
-    /* The sniffed container is an NCSD (CCI/3DS) -- never a bare
-     * NCCH: the Decrypt pipeline takes CIA and NCSD inputs only
-     * (nativeDecryptCia refuses container "ncch" at both sniff
-     * points), so this field's NCSD meaning is the only one its
-     * readers (produced_is_ncsd, the carve branch) may assume. */
     bool is_ncsd = false;
-    /* The sniff's NCCH seed-crypto need (SniffedMetadata::needs_seed:
-     * 1/0/-1), carried out of the sniff that filled this struct so
-     * the seed gate need not sniff the same input again. */
     int needs_seed = -1;
+    uint64_t claimed_size = 0;
     CiaKind kind = CiaKind::Unknown;
 };
 
-/* Whether the bundled seeddb.bin carries title_id (hex), in the
- * format ctrtool's KeyBagInitializer::importSeedDb parses
- * (ctrtool/src/KeyBag.h:110-123, KeyBag.cpp:881-925): u32 LE entry
- * count, 12 pad bytes, then count entries of u64 LE title id +
- * 16-byte seed + 8 pad (0x20 stride). Like importSeedDb (the size
- * check at KeyBag.cpp:912, the one bulk pullData of all entries at
- * :918), the file is size-checked against the header count and read
- * in a single transfer, then scanned in memory. Any read or format
- * failure answers false. */
 bool seeddb_contains(const std::string &seeddb_path,
                      const std::string &title_id_hex) {
     uint64_t want = strtoull(title_id_hex.c_str(), nullptr, 16);
@@ -116,14 +90,6 @@ bool seeddb_contains(const std::string &seeddb_path,
     return found;
 }
 
-/* Names the seed source gated the way ctrtool's NcchProcess uses
- * seeds (ctrtool/src/NcchProcess.cpp:349-364): a seed is consulted
- * only when the NCCH carries OtherFlag_SeededAesKeyY, and the
- * bundled seeddb -- always passed as --seeddb= -- is the only
- * lookup. Unknown (needs_seed == -1: the NCCH header could not be
- * read, even header-only-decrypted for a TMD-encrypted content 0)
- * takes the same path, so the line still names the bundled seeddb
- * for a title whose header the sniff could not read. */
 void log_seed_source(const Log *sink, const std::string &title_id,
                      bool already_decrypted, int needs_seed,
                      const std::string &seeddb_path) {
@@ -139,14 +105,6 @@ void log_seed_source(const Log *sink, const std::string &title_id,
     sink->emit("seed: none found in bundled seeddb.bin");
 }
 
-/* The container the decrypt pipeline produces for a requested
- * output: an NCSD when CCI/3DS output is wanted and either the
- * input already is an NCSD (the streaming rebuild below preserves
- * its layout) or the title is a Game (the makerom rebuild, which
- * keeps a CIA -- with a warning -- for every other kind). One rule
- * shared by the rebuild choices and the already-decrypted no-op
- * check, so the produced container cannot disagree with the
- * container that check compares the input against. */
 bool produced_is_ncsd(bool wantCci, bool is_ncsd_input, CiaKind kind) {
     if (!wantCci) return false;
     if (is_ncsd_input) return true;
@@ -157,41 +115,16 @@ struct Partition {
     std::string path;
     int slot;
     uint32_t content_id;
-    /* NCSD carve only: the partition's offset and size in the source
-     * image, stored at carve time so the NCSD rebuild streams back
-     * into the same slots without re-parsing the NCSD header. Zero
-     * for ctrtool-extracted (CIA) partitions. */
     uint64_t offset = 0;
     uint64_t size = 0;
-    /* The first 0x200 bytes of the carved partition (signature plus
-     * NCCH header), read once at carve time for the update-CFA test
-     * and kept so read_ncch_regions does not read them again. Valid
-     * only when ncch_header_valid (the carve read it; partitions
-     * extracted by ctrtool never set it). */
-    uint8_t ncch_header[0x200] = {};
-    bool ncch_header_valid = false;
 };
 
-/* makerom's IsUpdateCfa test (makerom/src/ncch.c) on a partition's
- * first 0x200 bytes (signature plus NCCH header, as read once by the
- * carve): the NCCH content type is flags[5] >> 2 (byte 0x18D;
- * ncch_content_bitmask in makerom/src/ncch.h), 1 = SystemUpdate,
- * 5 = ExtendedSystemUpdate. Bytes that are not an NCCH header are
- * not an update CFA. */
 bool partition_is_update_cfa(const uint8_t *hdr) {
     if (memcmp(hdr + 0x100, "NCCH", 4) != 0) return false;
     uint8_t content_type = hdr[0x18D] >> 2;
     return content_type == 1 || content_type == 5;
 }
 
-/* copy_out, when given, receives the failing partition copy's
- * CopyOutcome (phase/error/copied/total of that one copy) so the
- * caller can name the real cause -- a full cache, a refused file
- * size -- with emit_copy_error instead of blaming a corrupt dump
- * for every failure. Carve failures that are not copy failures
- * (unreadable header, an extent past the input) leave it untouched
- * (error 0, phase None) and the caller keeps its corrupt-dump
- * wording for those. */
 bool carve_ncsd_partitions(const std::string &input_path,
                            const std::string &contents_dir,
                            std::vector<Partition> &out,
@@ -203,46 +136,22 @@ bool carve_ncsd_partitions(const std::string &input_path,
     if (fd < 0) return false;
     uint8_t hdr[0x100];
     NcsdHeader ncsd;
-    if (!pread_full(fd, hdr, sizeof(hdr), 0x100) || !parse_ncsd_header(hdr, ncsd)) {
+    if (!pread_full(fd, hdr, sizeof(hdr), 0x100)
+        || !parse_ncsd_header(hdr, ncsd)) {
         close(fd);
         return false;
     }
-    /* Every partition extent is bound against the input size
-     * before anything is copied (below): a header claiming a
-     * partition past the end of the file -- or one whose
-     * offset/size overflowed u64 in the multiply
-     * (ncsd_partition_extent) -- is malformed, never a short or
-     * empty copy reported as success. */
-    struct stat input_st;
-    if (fstat(fd, &input_st) != 0 || input_st.st_size < 0) {
-        close(fd);
-        return false;
-    }
-    const uint64_t input_size = (uint64_t)input_st.st_size;
     bool any = false;
     bool failed = false;
     for (int i = 0; i < 8; ++i) {
         if (ncsd.partitions[i].size_blocks == 0) continue;
-        uint64_t off = 0;
-        uint64_t len = 0;
-        if (!ncsd_partition_extent(ncsd, ncsd.partitions[i], off, len)
-            || off > input_size || len > input_size - off) {
-            failed = true;
-            break;
-        }
-        /* The partition's NCCH header, read once here: the
-         * update-CFA test below consumes it, and it is stored on
-         * the Partition for read_ncch_regions. A failed read leaves
-         * it invalid (not an update CFA, and the region pass reads
-         * the carved file again). */
+        uint64_t off = (uint64_t)ncsd.partitions[i].offset_blocks *
+                ncsd.block_size;
+        uint64_t len = (uint64_t)ncsd.partitions[i].size_blocks *
+                ncsd.block_size;
         uint8_t ncch_hdr[0x200];
-        bool ncch_hdr_ok = pread_full(fd, ncch_hdr, sizeof(ncch_hdr), (off_t)off);
-        /* System-update CFAs belong to the NCSD layout, not to a CIA:
-         * makerom's own CCI->CIA conversion drops them (cia.c
-         * IsUpdateCfa test), but its -i path does not, so a CIA-bound
-         * carve must not copy, decrypt or pass them on (tens to
-         * hundreds of MiB of bloat as a bogus content). The NCSD
-         * rebuild keeps every partition, so it never skips. */
+        bool ncch_hdr_ok = skip_update_cfa
+            && pread_full(fd, ncch_hdr, sizeof(ncch_hdr), off);
         if (skip_update_cfa && ncch_hdr_ok && partition_is_update_cfa(ncch_hdr)) {
             if (sink) sink->emitf("skipping system-update partition in slot %d (%llu bytes): not part of a CIA",
                                   i, (unsigned long long)len);
@@ -263,10 +172,6 @@ bool carve_ncsd_partitions(const std::string &input_path,
         p.content_id = (uint32_t)i;
         p.offset = off;
         p.size = len;
-        if (ncch_hdr_ok) {
-            memcpy(p.ncch_header, ncch_hdr, sizeof(p.ncch_header));
-            p.ncch_header_valid = true;
-        }
         out.push_back(std::move(p));
         any = true;
     }
@@ -278,11 +183,7 @@ bool carve_ncsd_partitions(const std::string &input_path,
 // multi-gigabyte file into memory for CIA-to-CCI conversion. That is not viable
 // on Android. The decrypted partitions have exactly the same sizes as the
 // originals, so preserve the source NCSD byte-for-byte and stream each updated
-// partition back into its original slot instead. Segments go through the
-// shared copy helper's range copy (pread from the source files opened here,
-// sequential writes to the caller's fd, which is never seeked or truncated
-// here so a pipe-backed SAF output works), accumulate into `out` (total preset
-// to the NCSD size), and the finished final output is flushed once at the end.
+// partition back into its original slot instead.
 bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
                                const std::vector<Partition> &partitions,
                                int out_fd, CopyOutcome &out,
@@ -296,11 +197,6 @@ bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
     }
 
     struct stat src_st{};
-    /* Only the total size comes from the source here: each
-     * partition's offset and size were stored at carve time (the
-     * carve already validated them against the same NCSD header
-     * and this file's size), so the header is not parsed a second
-     * time. */
     if (fstat(src_fd, &src_st) != 0 || src_st.st_size < 0x200) {
         out.error = EIO;
         out.phase = CopyPhase::Read;
@@ -373,12 +269,6 @@ bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
         out.ok = false;
         return false;
     }
-    if (out.copied != out.total) {
-        out.error = EIO;
-        out.phase = CopyPhase::Read;
-        out.ok = false;
-        return false;
-    }
     return copy_flush_fd(out_fd, out);
 }
 
@@ -391,13 +281,6 @@ bool splice_region(const std::string &part_path,
     if (src < 0) return false;
     int dst = open(part_path.c_str(), O_WRONLY | O_LARGEFILE | O_CLOEXEC);
     if (dst < 0) { close(src); return false; }
-    /* Scratch partition file we own: position it at the splice offset,
-     * then stream sequentially (the shared helper never seeks its
-     * destination). Exactly len bytes are copied -- the caller
-     * validated [dst_offset, dst_offset+len) against the partition
-     * and capped len at the region's declared size, so a splice can
-     * never write past its region. No flush: the file lives in the
-     * work dir and is deleted with it. */
     if (lseek(dst, (off_t)dst_offset, SEEK_SET) == (off_t)-1) {
         close(src); close(dst); return false;
     }
@@ -405,8 +288,7 @@ bool splice_region(const std::string &part_path,
     out.total = len;
     bool ok = copy_range_to_fd(src, 0, len, dst, out, opts);
     close(src);
-    close(dst);
-    return ok;
+    return copy_file_detail::close_dest_checked(dst, ok, out);
 }
 
 struct NcchRegions {
@@ -417,20 +299,18 @@ struct NcchRegions {
     char hdr_hex_100[33];
 };
 
-bool read_ncch_regions(const Partition &part, NcchRegions &out) {
-    /* The carve already read this partition's first 0x200 bytes for
-     * the update-CFA test and stored them on the Partition; reuse
-     * them instead of reading the carved file a second time. */
-    uint8_t hdr_storage[0x200];
-    const uint8_t *hdr = part.ncch_header;
-    if (!part.ncch_header_valid) {
-        FILE *f = fopen(part.path.c_str(), "rb");
-        if (!f) return false;
-        size_t got = fread(hdr_storage, 1, sizeof(hdr_storage), f);
-        fclose(f);
-        if (got != sizeof(hdr_storage)) return false;
-        hdr = hdr_storage;
+enum class NcchRegionsResult { Ok, NotNcch, Bad };
+
+NcchRegionsResult read_ncch_regions(const Partition &part, NcchRegions &out) {
+    uint8_t hdr[0x200];
+    FILE *f = fopen(part.path.c_str(), "rb");
+    if (!f) return NcchRegionsResult::Bad;
+    size_t got = fread(hdr, 1, sizeof(hdr), f);
+    fclose(f);
+    if (got < 0x100 + 4 || memcmp(hdr + 0x100, "NCCH", 4) != 0) {
+        return NcchRegionsResult::NotNcch;
     }
+    if (got != sizeof(hdr)) return NcchRegionsResult::Bad;
     auto rd_u32 = [&](size_t off) -> uint32_t {
         return rd_u32_le(hdr + off);
     };
@@ -441,82 +321,23 @@ bool read_ncch_regions(const Partition &part, NcchRegions &out) {
     uint32_t romfs_blk_off    = rd_u32(0x1B0);
     uint32_t romfs_blk_size   = rd_u32(0x1B4);
     out.exhdr_off  = 0x200;
-    /* The splice extent ctrtool extracts is the NCCH field plus the
-     * 0x400-byte AccessDescriptor that follows the ExtendedHeader
-     * (ctrtool NcchProcess::determineRegionLayout, NcchProcess.cpp:
-     * 175-181: size = exhdr_size + sizeof(AccessDescriptor)); a zero
-     * field means no exheader region at all. That function's next
-     * branch (:182-188) mirrors here exactly: for format version 1
-     * (CXI prototype, u16 at NCCH+0x12) with a nonzero first
-     * exhdr_hash byte (NCCH+0x60, hdr+0x160) the region size is
-     * reset to ExtendedHeader + AccessDescriptor (0x400 + 0x400)
-     * whatever the field says -- SDK 0.10 CXIs carry the full 0x800
-     * there, which field+0x400 would overstate as 0xC00 and phantom-
-     * overlap the ExeFS that follows the exheader. */
     out.exhdr_size = exhdr_size_field ? (uint64_t)exhdr_size_field + 0x400ULL : 0;
     if (format_version == 1 && hdr[0x160] != 0) {
         out.exhdr_size = 0x800;
     }
-    /* The block unit ExeFS/RomFS offsets and sizes are counted in:
-     * ctrtool's NcchProcess::importHeader (NcchProcess.cpp:129-141)
-     * sets mBlockSize to 1 for format 1 (prototype) and to
-     * 1 << (flags.block_size_log + 9) otherwise -- the exponent byte
-     * is NcchFlags index 6 at NCCH+0x8E (hdr+0x18E here) -- and
-     * determineRegionLayout (:203-215) multiplies every region
-     * offset/size by it. Exponents above 24 are rejected as in
-     * parse_ncsd_header instead of shifting by an unchecked amount,
-     * and a block count that would overflow the multiply is
-     * rejected with it (the bounds check below is in wrapped
-     * arithmetic otherwise). The exheader above is counted in
-     * bytes, not blocks, so no unit applies there. */
-    uint64_t block_unit;
-    if (format_version == 1) {
-        block_unit = 1;
-    } else {
-        uint8_t exponent = hdr[0x18E];
-        if (exponent > 24) return false;
-        block_unit = (uint64_t)0x200ULL << exponent;
-    }
-    if ((uint64_t)exefs_blk_off > UINT64_MAX / block_unit
-        || (uint64_t)exefs_blk_size > UINT64_MAX / block_unit
-        || (uint64_t)romfs_blk_off > UINT64_MAX / block_unit
-        || (uint64_t)romfs_blk_size > UINT64_MAX / block_unit) {
-        return false;
-    }
+    uint64_t block_unit = (format_version == 1)
+        ? 1 : ((uint64_t)0x200ULL << hdr[0x18E]);
     out.exefs_off  = (uint64_t)exefs_blk_off * block_unit;
     out.exefs_size = (uint64_t)exefs_blk_size * block_unit;
     out.romfs_off  = (uint64_t)romfs_blk_off * block_unit;
     out.romfs_size = (uint64_t)romfs_blk_size * block_unit;
-    /* Every field above is untrusted input: reject regions that lie
-     * outside the partition file or overlap each other, so the
-     * parallel splices below are provably confined to their own
-     * declared extents. Zero-size regions (absent) are exempt. The
-     * offset+size <= part_size form keeps each check overflow-safe
-     * (extents are u32-derived and their sums were just bounded by
-     * the partition size). */
-    {
-        struct stat part_st;
-        if (stat(part.path.c_str(), &part_st) != 0 || part_st.st_size < 0) return false;
-        const uint64_t part_size = (uint64_t)part_st.st_size;
-        const uint64_t offs[3] = {out.exhdr_off, out.exefs_off, out.romfs_off};
-        const uint64_t sizes[3] = {out.exhdr_size, out.exefs_size, out.romfs_size};
-        for (int i = 0; i < 3; ++i) {
-            if (sizes[i] > 0 && (offs[i] > part_size || sizes[i] > part_size - offs[i])) return false;
-        }
-        for (int i = 0; i < 3; ++i) {
-            for (int j = i + 1; j < 3; ++j) {
-                if (sizes[i] == 0 || sizes[j] == 0) continue;
-                if (offs[i] < offs[j] + sizes[j] && offs[j] < offs[i] + sizes[i]) return false;
-            }
-        }
-    }
     for (int i = 0; i < 16; ++i) {
         snprintf(&out.hdr_hex_0[i*2], 3, "%02x", hdr[i]);
         snprintf(&out.hdr_hex_100[i*2], 3, "%02x", hdr[0x100 + i]);
     }
     out.hdr_hex_0[32] = '\0';
     out.hdr_hex_100[32] = '\0';
-    return true;
+    return NcchRegionsResult::Ok;
 }
 
 bool list_extracted_partitions(const std::string &dir_path,
@@ -524,8 +345,6 @@ bool list_extracted_partitions(const std::string &dir_path,
     DIR *d = opendir(dir_path.c_str());
     if (!d) return false;
     struct dirent *e;
-    /* ctrtool names each extracted content "{prefix}.{slot:04x}.{id:08x}"
-     * (contents prefix "c" here): "c." + 4 hex + "." + 8 hex. */
     auto hex_digit = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -562,9 +381,6 @@ bool list_extracted_partitions(const std::string &dir_path,
     return !out.empty();
 }
 
-/* The sniffed metadata, emitted once as the META: lines Cia3ds.kt
- * parses (title_id/kind/version merged into DecryptMetadata); the
- * kind goes through kind_to_suffix, never the raw enum value. */
 void emit_metadata(const LogSink &sink, const CiaInfo &info) {
     sink.emitf("META: title_id=%s", info.title_id.c_str());
     sink.emitf("META: kind=%s", kind_to_suffix(info.kind));
@@ -572,32 +388,19 @@ void emit_metadata(const LogSink &sink, const CiaInfo &info) {
                info.title_version.empty() ? "0" : info.title_version.c_str());
 }
 
-/* Fill the sniff fields PreviewResult and CiaProfileResult share
- * (kind, alreadyDecrypted, isNcsd) from one sniff: nativePreview
- * and nativeCiaProfile both build their result objects this way,
- * so the field ids are looked up (and null-checked) exactly once
- * here instead of in two copies that drift apart. */
 void fill_sniff_fields(JNIEnv *env, jclass cls, jobject result,
                        const SniffedMetadata &sniffed, CiaKind kind) {
     jfieldID fk = env->GetFieldID(cls, "kind", "Ljava/lang/String;");
-    if (fk) {
-        jstring js = env->NewStringUTF(kind_to_suffix(kind));
-        env->SetObjectField(result, fk, js);
-        env->DeleteLocalRef(js);
-    }
+    jstring js = env->NewStringUTF(kind_to_suffix(kind));
+    env->SetObjectField(result, fk, js);
+    env->DeleteLocalRef(js);
     if (sniffed.already_decrypted) {
         jfieldID fa = env->GetFieldID(cls, "alreadyDecrypted", "Z");
-        if (fa) env->SetBooleanField(result, fa, JNI_TRUE);
+        env->SetBooleanField(result, fa, JNI_TRUE);
     }
-    /* isNcsd is the NCSD container only: a bare NCCH (container
-     * "ncch") is a 3DS title but not an NCSD image, and the Kotlin
-     * already-decrypted no-op compares this field against the
-     * produced container -- reporting true for an NCCH would skip
-     * the job (or misname the container) for a file this pipeline
-     * cannot take at all. */
     if (sniffed.container == "ncsd") {
         jfieldID fn = env->GetFieldID(cls, "isNcsd", "Z");
-        if (fn) env->SetBooleanField(result, fn, JNI_TRUE);
+        env->SetBooleanField(result, fn, JNI_TRUE);
     }
 }
 
@@ -613,23 +416,13 @@ std::string smdh_title_utf8(const uint8_t *title_struct) {
     for (size_t i = 0; i < kSmdhShortLen; ++i) {
         uint32_t c = (uint32_t)title_struct[i * 2] | ((uint32_t)title_struct[i * 2 + 1] << 8);
         if (c == 0) break;
-        if (c >= 0xD800 && c <= 0xDBFF) {
-            bool paired = false;
-            if (i + 1 < kSmdhShortLen) {
-                uint32_t lo = (uint32_t)title_struct[(i + 1) * 2]
-                            | ((uint32_t)title_struct[(i + 1) * 2 + 1] << 8);
-                if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                    c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
-                    ++i;
-                    paired = true;
-                }
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < kSmdhShortLen) {
+            uint32_t lo = (uint32_t)title_struct[(i + 1) * 2]
+                        | ((uint32_t)title_struct[(i + 1) * 2 + 1] << 8);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+                ++i;
             }
-            /* An unpaired surrogate must not reach NewStringUTF as
-             * CESU-8: encode it as U+FFFD like any other invalid
-             * scalar. */
-            if (!paired) c = 0xFFFD;
-        } else if (c >= 0xDC00 && c <= 0xDFFF) {
-            c = 0xFFFD;
         }
         if (c < 0x80) {
             out.push_back((char)c);
@@ -731,16 +524,11 @@ bool parse_exefs_icon(const std::string &exefs_path,
 
 namespace {
 
-/* The decrypt/preview/profile bodies below, factored out of their
- * JNI entries so each entry can run under catch(...): an exception
- * escaping across JNI (a bad_alloc from a copy buffer or a record
- * read) aborts the process, so the thin entries after this block
- * settle any escape as their ordinary failure result instead. */
 jint decrypt_cia_impl(
     JNIEnv *env, jobject /*thiz*/,
     jint inFd, jint outFd,
     jstring jSeedDb, jstring jTmpDir,
-    jstring jOriginalName, jboolean wantCci,
+    jstring jOriginalName, jboolean wantCci, jlong inputSizeHint,
     jobject progressCallback,
     jobject logCallback) {
 
@@ -760,25 +548,9 @@ jint decrypt_cia_impl(
 
     sink.emitf("== cia3ds: decrypt %s (wantCci=%d) ==",
                orig_name.c_str(), (int)wantCci);
-    /* Name the AES backend actually in use: ARMv8 crypto extensions,
-     * AES-NI on x86_64 (mbedtls_aesni_has_support, as aes.c dispatches),
-     * or plain software otherwise. */
-    const char *aes_backend = "software";
-    if (cia3ds_aes_arm_available()) {
-        aes_backend = "ARMv8 crypto";
-    }
-#if defined(MBEDTLS_AESNI_C) && defined(MBEDTLS_HAVE_X86_64)
-    else if (mbedtls_aesni_has_support(MBEDTLS_AESNI_AES)) {
-        aes_backend = "AES-NI";
-    }
-#endif
-    sink.emitf("aes-backend: %s", aes_backend);
+    sink.emitf("aes-backend: %s",
+               cia3ds_aes_arm_available() ? "ARMv8 crypto" : "software");
 
-    /* The cancel flag is cleared by Kotlin in runNative, under
-     * nativeJobMutex before this call (see nativeClearCancel): a
-     * stop pressed while this job waits for g_process_mutex must
-     * survive into the poll below, so this entry point never clears
-     * it itself after taking the lock. */
     auto cancelled = [&]() -> bool {
         return g_cancel.load(std::memory_order_relaxed);
     };
@@ -824,7 +596,8 @@ jint decrypt_cia_impl(
 
     progress.post(2, "Reading metadata");
     SniffedMetadata sniffed;
-    bool sniffed_ok = sniff_metadata_from_fd(inFd, sniffed);
+    bool sniffed_ok = sniff_metadata_from_fd(inFd, sniffed, true);
+    if (!sniffed_ok && bail_if_cancelled()) return 13;
 
     CiaInfo info;
     if (sniffed_ok) {
@@ -833,53 +606,39 @@ jint decrypt_cia_impl(
         info.already_decrypted = sniffed.already_decrypted;
         info.is_ncsd = (sniffed.container == "ncsd");
         info.needs_seed = sniffed.needs_seed;
+        info.claimed_size = sniffed.claimed_size;
         info.kind = classify_kind(info.title_id);
         emit_metadata(sink, info);
     }
 
-    /* This pipeline takes CIA and NCSD inputs only. A bare NCCH
-     * (container "ncch": a CXI/APP, however it was named) is
-     * refused here, before the already-decrypted exit and staging
-     * below could treat it as an NCSD -- the preview and bundle
-     * paths still sniff NCCHs through nativePreview and the bundle
-     * lister; only the Decrypt pipeline refuses them. The
-     * staged-file sniff below asks the same question for pipe
-     * inputs. */
     if (sniffed_ok && sniffed.container != "cia"
         && sniffed.container != "ncsd") {
         emit_not_identified();
         return 12;
     }
 
-    /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions: it is
-     * handled by the NDS path (nativeProcessNds extracts the title
-     * and decrypts/trims it like a cart dump). Never send it down
-     * the NCCH pipeline below. Refused here with its own code (25),
-     * not the NDS path's 24: nothing was attempted on this path, so
-     * the user is told to use the DS path, not that extraction
-     * failed. */
     if (sniffed_ok && sniffed.is_twl_cia) {
         sink.emit("ERR: this is a DSiWare CIA; it is decrypted as a DS/DSi title, not as a 3DS title.");
         return 25;
     }
 
-    /* Already-decrypted input: when the requested output is the
-     * container the input already is (CIA -> CIA, NCSD -> CCI/3DS --
-     * .cci and .3ds are the same NCSD image) there is nothing to
-     * write, so return 10 without touching the output fd. A
-     * container change is a real conversion: the partitions carved
-     * or extracted below are already final (ctrtool passes
-     * NoCrypto NCCH regions through plain -- the
-     * OtherFlag_NoEncryption branch in NcchProcess.cpp -- so the
-     * region pass is skipped for them, see converted_already_decrypted
-     * at the loop), and already_decrypted=1 reports it so the UI
-     * can say the input was already decrypted. The exit is asked
-     * at both sniff points (the fd sniff here and the staged-file
-     * sniff below); the guard keeps the conversion note to one
-     * line. */
     bool converted_already_decrypted = false;
-    auto already_decrypted_exit = [&]() -> bool {
+    uint64_t fd_actual_size = 0;
+    {
+        struct stat in_st;
+        if (fstat(inFd, &in_st) == 0 && S_ISREG(in_st.st_mode)
+            && in_st.st_size > 0) {
+            fd_actual_size = (uint64_t)in_st.st_size;
+        }
+    }
+    auto already_decrypted_exit = [&](uint64_t actual_size) -> bool {
         if (!info.already_decrypted || converted_already_decrypted) {
+            return false;
+        }
+        if (actual_size != 0 && info.claimed_size > actual_size) {
+            sink.emitf("the input's headers claim %llu bytes but the input holds %llu; treating it as truncated.",
+                       (unsigned long long)info.claimed_size,
+                       (unsigned long long)actual_size);
             return false;
         }
         if (produced_is_ncsd(wantCci, info.is_ncsd, info.kind) == info.is_ncsd) {
@@ -892,20 +651,15 @@ jint decrypt_cia_impl(
         return false;
     };
 
-    if (already_decrypted_exit()) return 10;
+    if (already_decrypted_exit(fd_actual_size)) return 10;
 
     FdGuard fd_guard;
 
     {
         int dup_fd = -1;
         std::string p = try_fd_path(inFd, dup_fd);
-        if (!p.empty() && !sniffed_ok) {
-            /* A seekable regular file the fd sniff already rejected:
-             * sniffing the same bytes again cannot identify them as
-             * a CIA/NCSD, so refuse here rather than staging a copy
-             * (a bare NCCH never reaches this branch -- the
-             * container gate above refused it). */
-            close(dup_fd);
+        if (!sniffed_ok && fd_is_seekable_regular(inFd)) {
+            if (dup_fd >= 0) close(dup_fd);
             emit_not_identified();
             return 12;
         }
@@ -922,7 +676,10 @@ jint decrypt_cia_impl(
             copy_opts.progress = [&](int pct) {
                 progress.post(5 + pct * 5 / 100, "Staging input");
             };
-            if (!copy_fd_to_path(inFd, input_path, copy_out, copy_opts)) {
+            uint64_t size_hint = inputSizeHint > 0
+                                 ? (uint64_t)inputSizeHint : 0;
+            if (!copy_fd_to_path(inFd, input_path, copy_out, copy_opts,
+                                 size_hint, size_hint)) {
                 if (copy_out.cancelled) {
                     sink.emit("Cancelled by user.");
                     return 13;
@@ -941,10 +698,6 @@ jint decrypt_cia_impl(
 
     if (bail_if_cancelled()) return 13;
     if (!sniffed_ok) {
-        /* The fd sniff failed (a pipe cannot be pread), so the
-         * input was staged to a regular file above: sniff that
-         * staged file once. Anything it does not identify as a
-         * CIA/NCSD is refused with 12 here. */
         progress.post(10, "Reading metadata");
         SniffedMetadata staged;
         bool staged_ok = false;
@@ -953,17 +706,16 @@ jint decrypt_cia_impl(
             staged_fd.fd = open(input_path_for_tools.c_str(),
                                 O_RDONLY | O_LARGEFILE);
             if (staged_fd.fd >= 0) {
-                staged_ok = sniff_metadata_from_fd(staged_fd.fd, staged)
+                staged_ok = sniff_metadata_from_fd(staged_fd.fd, staged,
+                                                   true)
                          && staged.valid;
             }
         }
+        if (!staged_ok && bail_if_cancelled()) return 13;
         if (!staged_ok) {
             emit_not_identified();
             return 12;
         }
-        /* The staged counterpart of the fd-sniff container gate
-         * above: a pipe-delivered bare NCCH is refused the same
-         * way, before its fields can reach the pipeline. */
         if (staged.container != "cia" && staged.container != "ncsd") {
             emit_not_identified();
             return 12;
@@ -973,30 +725,28 @@ jint decrypt_cia_impl(
         info.already_decrypted = staged.already_decrypted;
         info.is_ncsd = (staged.container == "ncsd");
         info.needs_seed = staged.needs_seed;
+        info.claimed_size = staged.claimed_size;
         info.kind = classify_kind(info.title_id);
         emit_metadata(sink, info);
 
-        /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions, so
-         * it must not enter the NCCH pipeline below either. */
         if (staged.is_twl_cia) {
             sink.emit("ERR: this is a DSiWare CIA; it is decrypted as a DS/DSi title, not as a 3DS title.");
             return 25;
         }
     }
 
-    /* Re-ask the already-decrypted exit before the seed gate: when
-     * the fd sniff failed (a pipe cannot be pread) and the metadata
-     * came from the staged-file sniff, a same-container no-op
-     * must return 10 here. The guard in already_decrypted_exit
-     * keeps this to one line when the first ask already ran. */
-    if (already_decrypted_exit()) return 10;
+    uint64_t staged_actual_size = 0;
+    {
+        struct stat staged_st;
+        if (stat(input_path_for_tools.c_str(), &staged_st) == 0
+            && staged_st.st_size > 0) {
+            staged_actual_size = (uint64_t)staged_st.st_size;
+        }
+    }
+    if (already_decrypted_exit(staged_actual_size)) return 10;
 
     if (bail_if_cancelled()) return 13;
 
-    /* Seed gating reads needs_seed off the sniff that filled info
-     * (the fd sniff above, or the staged-file sniff): -1 when no
-     * sniff settled it takes the same bundled-seeddb path inside
-     * log_seed_source as a title known to need a seed. */
     log_seed_source(&sink, info.title_id, info.already_decrypted,
                     info.needs_seed, seeddb_path);
 
@@ -1007,8 +757,6 @@ jint decrypt_cia_impl(
         sink.emit("input is NCSD (.3ds/.cci); carving partitions directly");
         CopyOptions carve_opts;
         carve_opts.cancelled = cancelled;
-        /* A CIA output drops system-update partitions at carve time
-         * (see carve_ncsd_partitions); an NCSD rebuild keeps them. */
         bool skip_update_cfa = !produced_is_ncsd(wantCci, info.is_ncsd, info.kind);
         CopyOutcome carve_copy;
         if (!carve_ncsd_partitions(input_path_for_tools, contents_dir, partitions,
@@ -1016,16 +764,6 @@ jint decrypt_cia_impl(
             if (cancelled() || carve_copy.cancelled) {
                 sink.emit("Cancelled by user.");
                 return 13;
-            }
-            /* A copy failure (full cache, refused size, lost write
-             * access) names its own errno via emit_copy_error, like
-             * every other copy path; only a carve that never copied
-             * (bad header, extent past the input) is blamed on the
-             * dump below. */
-            if (carve_copy.error != 0) {
-                emit_copy_error(sink, "carve of an NCSD partition to the working file",
-                                carve_copy, false);
-                return 5;
             }
             sink.emit("ERR: could not carve NCCH partitions from this NCSD (.3ds/.cci) file.");
             sink.emit("Most common reasons:");
@@ -1106,13 +844,6 @@ jint decrypt_cia_impl(
     };
 
     if (bail_if_cancelled()) return 13;
-    /* Already-decrypted conversion: every NCCH is NoCrypto and no
-     * content is encrypted (the sniff verdict), and ctrtool passes
-     * NoCrypto regions through plain, so the partitions extracted
-     * above are already final. Running the region pass would copy
-     * every region out with ctrtool and splice the same bytes
-     * back for nothing; go straight to the rebuild. The flag
-     * marking below still runs (one byte per partition). */
     if (converted_already_decrypted) {
         sink.emit("already decrypted: skipping NCCH region pass");
     } else {
@@ -1122,7 +853,12 @@ jint decrypt_cia_impl(
         if (converted_already_decrypted) continue;
         if (bail_if_cancelled()) return 13;
         NcchRegions reg;
-        if (!read_ncch_regions(p, reg)) {
+        NcchRegionsResult regions = read_ncch_regions(p, reg);
+        if (regions == NcchRegionsResult::NotNcch) {
+            sink.emitf("partition slot=%d is not an NCCH; leaving it as extracted", p.slot);
+            continue;
+        }
+        if (regions != NcchRegionsResult::Ok) {
             sink.emitf("ERR: cannot read NCCH header from %s", p.path.c_str());
             emit_region_help();
             return 9;
@@ -1144,14 +880,6 @@ jint decrypt_cia_impl(
         std::string ef_path = region_dir + "/exefs.bin";
         std::string rf_path = region_dir + "/romfs.bin";
 
-        /* Decrypt regions from the partition file itself, for CIA
-         * inputs exactly as for NCSD (carved p.path above, no -n):
-         * the --contents pass already titlekey-decrypted this
-         * content into p.path, and ctrtool's bare-NCCH branch takes
-         * the same --seeddb= keybag (main.cpp sets it on the
-         * NcchProcess branch too). Going back through the container
-         * with -n <slot> would re-derive the titlekey and re-run the
-         * content AES pass over the whole partition. */
         sink.emitf("$ ctrtool --exheader=%s --exefs=%s --romfs=%s --seeddb=%s %s",
                    eh_path.c_str(), ef_path.c_str(), rf_path.c_str(),
                    seeddb_path.c_str(), p.path.c_str());
@@ -1183,26 +911,11 @@ jint decrypt_cia_impl(
         };
         std::array<SpliceJob, 3> jobs;
         struct stat st;
-        /* A region file larger than its declared extent is refused
-         * outright: the NCCH header (validated in-bounds and
-         * disjoint in read_ncch_regions) caps every splice, so
-         * ctrtool output can never write past offset+declared. A
-         * file at exactly the declared size is the norm; a shorter
-         * one (ctrtool's proto-format exheader, a padded ExeFS)
-         * splices in full, as before. */
-        auto check_region_file = [&](const char *path, uint64_t declared,
-                                     uint64_t dst_offset,
+        auto check_region_file = [&](const char *path, uint64_t dst_offset,
                                      const char *region_name) -> bool {
             if (stat(path, &st) != 0) {
                 sink.emitf("ERR: ctrtool reported success but the %s region file is missing (%s).",
                            region_name, path);
-                emit_region_help();
-                return false;
-            }
-            if (st.st_size < 0 || (uint64_t)st.st_size > declared) {
-                sink.emitf("ERR: ctrtool wrote %lld bytes for the %s region, more than the %llu declared in the NCCH header (%s).",
-                           (long long)st.st_size, region_name,
-                           (unsigned long long)declared, path);
                 emit_region_help();
                 return false;
             }
@@ -1212,15 +925,15 @@ jint decrypt_cia_impl(
             return true;
         };
         if (reg.exhdr_size > 0) {
-            if (!check_region_file(eh_path.c_str(), reg.exhdr_size, reg.exhdr_off, "exheader")) return 9;
+            if (!check_region_file(eh_path.c_str(), reg.exhdr_off, "exheader")) return 9;
             jobs[0] = { true, reg.exhdr_off, (uint64_t)st.st_size, eh_path, "exheader" };
         }
         if (reg.exefs_size > 0) {
-            if (!check_region_file(ef_path.c_str(), reg.exefs_size, reg.exefs_off, "exefs")) return 9;
+            if (!check_region_file(ef_path.c_str(), reg.exefs_off, "exefs")) return 9;
             jobs[1] = { true, reg.exefs_off, (uint64_t)st.st_size, ef_path, "exefs" };
         }
         if (reg.romfs_size > 0) {
-            if (!check_region_file(rf_path.c_str(), reg.romfs_size, reg.romfs_off, "romfs")) return 9;
+            if (!check_region_file(rf_path.c_str(), reg.romfs_off, "romfs")) return 9;
             jobs[2] = { true, reg.romfs_off, (uint64_t)st.st_size, rf_path, "romfs" };
         }
 
@@ -1229,13 +942,6 @@ jint decrypt_cia_impl(
         std::array<std::thread, 3> threads;
         std::array<bool, 3> results{ true, true, true };
         std::array<bool, 3> started{ false, false, false };
-        /* Thread creation can throw under resource exhaustion: an
-         * escaping throw here would destroy `threads` holding
-         * joinable threads and terminate the process. Catch the
-         * creation failure, join what started, and run the splices
-         * whose threads never started inline below; an exception
-         * inside a splice thread settles its slot false instead of
-         * terminating. */
         for (int i = 0; i < 3; ++i) {
             if (!jobs[i].needed) continue;
             try {
@@ -1273,10 +979,6 @@ jint decrypt_cia_impl(
             }
         }
 
-        /* The spliced region files are dead once spliced (makerom
-         * and the NCSD rebuild read only the partition file):
-         * free them now instead of holding a partition-size of
-         * cache per slot in the work dir until the job ends. */
         rmtree(region_dir);
     }
 
@@ -1345,12 +1047,7 @@ jint decrypt_cia_impl(
                 argv.push(p.path + ":" + buf);
             }
         }
-        /* Pass the TMD version only when the input was a CIA: an
-         * NCSD has no TMD (its sniffed version is empty), and -ver
-         * would set makerom's useFullTitleVer, suppressing its
-         * default of taking the major version from the CXI
-         * exheader remaster version. */
-        if (!build_ncsd && !info.is_ncsd && !info.title_version.empty()) {
+        if (!build_ncsd && !info.title_version.empty()) {
             argv.push("-ver");
             argv.push(info.title_version);
         }
@@ -1376,10 +1073,6 @@ jint decrypt_cia_impl(
         }
     }
 
-    /* makerom has written output.bin: the extracted partitions are
-     * dead (the copy-out below reads only output_path), so free
-     * them before it instead of holding partitions + output
-     * together in cache through the copy. */
     for (auto &p : partitions) {
         unlink(p.path.c_str());
     }
@@ -1420,7 +1113,12 @@ jobject preview_impl(
     jint inFd, jstring jSeedDb, jstring jTmpDir,
     jobject sniffCancelCallback) {
 
-    std::lock_guard<std::mutex> lock(g_process_mutex);
+    CancelPoller sniff_cancel = cancel_poller(env, sniffCancelCallback);
+    std::unique_lock<std::mutex> lock;
+    if (!lock_process_mutex_polling(
+            [&]() -> bool { return sniff_cancel.cancelled(); }, lock)) {
+        return nullptr;
+    }
 
     std::string seeddb_path;
     std::string tmp_dir;
@@ -1429,51 +1127,17 @@ jobject preview_impl(
         return nullptr;
     }
 
-    /* Never clear or poll g_cancel here: clearing would steal a stop
-     * pressed for a job queued on g_process_mutex behind this
-     * preview, and polling it would let a stale flag from a finished
-     * job skip this preview's icon run (and a preview cancellation
-     * never reaches the global flag at all). The preview polls its
-     * own per-call token instead (the sniff-cancel callback, the
-     * ndsInfo pattern) only to skip its ctrtool icon run when the
-     * caller job has already cancelled -- the sniff fields are then
-     * returned without a name/icon, exactly like a failed --exefs
-     * run -- and Kotlin re-checks its job after this call and
-     * propagates the cancellation. Jobs clear the global flag in
-     * Kotlin before entering native (see nativeClearCancel). */
-    CancelPoller sniff_cancel = cancel_poller(env, sniffCancelCallback);
-
-    /* Sniff inFd directly (pread, as nativeCiaProfile does). A pipe
-     * fd cannot be pread at all, so it still gets no preview here:
-     * staging a whole copy just for a sniff and an icon would cost a
-     * full-input copy under g_process_mutex, and the job then stages
-     * it again -- the job's single staging settles the fields. A
-     * seekable regular fd whose /proc/self/fd path will not reopen
-     * (another app's private file through a provider) sniffs fine
-     * this way; only the ctrtool icon/name run below needs a path,
-     * so when try_fd_path gives none that run is skipped
-     * (parsed=false, like the TWL branch) and the sniff fields are
-     * still returned. */
     SniffedMetadata sniffed;
-    if (!sniff_metadata_from_fd(inFd, sniffed) || !sniffed.valid) {
+    if (!sniff_metadata_from_fd(inFd, sniffed, true)
+        || !sniffed.valid) {
         return nullptr;
     }
     CiaKind kind = classify_kind(sniffed.title_id);
 
-    /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions, so
-     * there is no ExeFS name/icon to read -- and ctrtool would
-     * refuse the --exefs run outright (CiaProcess throws for a TWL
-     * title with NCCH output requested). Skip that run
-     * and build the result from the sniff alone,
-     * the same early-TWL shape the decrypt path takes. */
     std::string name;
     std::vector<uint8_t> icon;
     bool parsed = false;
 
-    /* The ctrtool icon/name run needs a reopenable path and the
-     * pwork dir it extracts into; both are set up only when that run
-     * will happen (never for a TWL sniff, never when try_fd_path
-     * gives no path), and a failed setup likewise just skips it. */
     FdGuard fd_guard;
     WorkGuard work_guard;
     std::string input_for_tools;
@@ -1501,31 +1165,16 @@ jobject preview_impl(
     if (run_icon) {
         {
             StdoutCapture cap(log_path);
-            /* -n 0 selects content 0 of a CIA and partition 0 of an
-             * NCSD alike (CiaProcess/CciProcess setContentIndex), so
-             * ctrtool reads the partition in place through a substream
-             * instead of carving every partition to cache first. */
             Argv argv({"ctrtool", "-n", "0"});
             argv.push("--exefs=" + exefs_path);
             argv.push("--seeddb=" + seeddb_path);
             argv.push(input_for_tools);
             char *empty_envp[] = {nullptr};
             int rc = 1;
-            /* A cancellation landing before the run skips the icon
-             * run entirely; one landing during the run lets it
-             * finish in-process, and Kotlin's re-check after this
-             * call drops the result. (There is no seed fetch here:
-             * the bundled seeddb is the only seed source.) */
             if (!sniff_cancel.cancelled()) {
                 rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
             }
             cap.read();
-            /* A failed --exefs run (a seed missing from the
-             * bundled seeddb, a
-             * corrupt ExeFS span) loses only the name/icon: fall
-             * through with parsed=false and build the result from
-             * the sniff, exactly as the TWL case (which skips this
-             * run) does. */
             if (rc == 0) parsed = parse_exefs_icon(exefs_path, name, icon);
         }
     }
@@ -1545,14 +1194,9 @@ jobject preview_impl(
     };
     set_string("name", parsed ? name : std::string());
     set_string("titleId", sniffed.title_id);
-    /* As sniffed: a CIA's TMD version, or empty for an NCSD (which
-     * has none -- the UI subtitle omits a blank version). */
     set_string("version", sniffed.title_version);
     fill_sniff_fields(env, cls, result, sniffed, kind);
     set_string("container", sniffed.container);
-    /* The raw NCCH header version (u16 at NCCH+0x12) and its content
-     * size, for callers that pack (the bundle metadata blob carries
-     * the NCCH version; the display version above never does). */
     {
         jfieldID fv = env->GetFieldID(cls, "ncchVersion", "I");
         if (fv) env->SetIntField(result, fv, (jint)sniffed.ncch_version);
@@ -1572,17 +1216,7 @@ jobject preview_impl(
     return result;
 }
 
-/* Tile fields from a CIA/NCSD entry's retained prefix bytes (the
- * sniff_tile_prefix half of nativePreview's result: title id,
- * version, kind, NCSD-or-CIA -- no name/icon, which live deep in the
- * encrypted ExeFS and preview's ctrtool run reads them from a whole
- * extracted entry). Display only for an archive entry's tile; the fd
- * sniff decides the process fields. A TWL CIA (bit 47) reads null
- * here too, as in nativeCiaProfile: it is an NDS-family input whose
- * tile comes from the NDS side. Takes no lock and polls nothing:
- * a pure buffer parse like nativeCiaProfile's sniff. */
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeCiaTileInfo(
+jobject cia_tile_info_impl(
     JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
     ByteArrayGuard prefix(env, jPrefix);
     if (!prefix.ok()) return nullptr;
@@ -1617,32 +1251,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeCiaTileInfo(
     return result;
 }
 
-/* The header-only 3DS profile behind the already-decrypted
- * same-type decision (Kotlin Cia3ds.ciaProfile): the fd sniff
- * alone -- kind, decrypted state, NCSD-or-CIA -- with no
- * staging copy or ctrtool run, so deciding a skip
- * never pays for the pipeline it skips. Null when the sniff
- * cannot settle (a pipe fd cannot be pread, the file is not
- * a CIA/NCSD -- a bare NCCH included, its container is neither,
- * however NoCrypto it reads -- or the native call failed): the
- * caller falls through to the decrypt entry, whose own sniff
- * settles the same fields (and refuses the NCCH there). A DSiWare CIA is
- * null here too: it is an NDS-family input and the NDS sniff
- * decides for it. Takes no g_process_mutex and never clears or
- * polls g_cancel: the whole call is a pure pread sniff plus
- * building its own result object, so it touches none of the
- * shared job state (g_cancel, StdoutCapture, the staging dirs)
- * the mutex exists for -- per-item profile calls must not queue
- * behind a running job (cancel_flag.h). */
 jobject cia_profile_impl(
-    JNIEnv *env, jobject /*thiz*/, jint inFd) {
+    JNIEnv *env, jobject /*thiz*/, jint inFd,
+    jobject) {
 
     SniffedMetadata sniffed;
-    /* Profile sniff (want_needs_seed=false): fill_sniff_fields
-     * carries no seed need, so no content pays the title-key
-     * derivation and header decrypt a seed verdict costs, and the
-     * CIA walk stops once already_decrypted is settled. */
-    if (!sniff_metadata_from_fd(inFd, sniffed, false) || !sniffed.valid
+    if (!sniff_metadata_from_fd(inFd, sniffed, false)
+        || !sniffed.valid
         || sniffed.is_twl_cia
         || (sniffed.container != "cia" && sniffed.container != "ncsd")) {
         return nullptr;
@@ -1656,32 +1271,31 @@ jobject cia_profile_impl(
     if (!result) return nullptr;
 
     fill_sniff_fields(env, cls, result, sniffed, kind);
+    {
+        jfieldID f = env->GetFieldID(cls, "container", "Ljava/lang/String;");
+        if (f) {
+            jstring js = env->NewStringUTF(sniffed.container.c_str());
+            env->SetObjectField(result, f, js);
+            env->DeleteLocalRef(js);
+        }
+    }
     return result;
 }
 
-} // namespace
+}
 
-/* The JNI entries over the impls above, each under catch(...): an
- * exception escaping across JNI aborts the process, so an escape
- * settles as the entry's ordinary failure result instead (the
- * archive_jni.cpp shape). nativeDecryptCia answers 3, which is in
- * no rc table -- Kotlin renders it as a generic engine failure --
- * rather than a coded failure (workdir, staging, ctrtool) that
- * never happened. The preview waiters answer null, which Kotlin
- * already reads as "could not settle". nativeCancel and
- * nativeClearCancel below stay unwrapped: a single atomic store
- * cannot throw. */
 extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     JNIEnv *env, jobject thiz,
     jint inFd, jint outFd,
     jstring jSeedDb, jstring jTmpDir,
-    jstring jOriginalName, jboolean wantCci,
+    jstring jOriginalName, jboolean wantCci, jlong inputSizeHint,
     jobject progressCallback,
     jobject logCallback) {
     try {
         return decrypt_cia_impl(env, thiz, inFd, outFd, jSeedDb, jTmpDir,
-                                jOriginalName, wantCci, progressCallback,
+                                jOriginalName, wantCci, inputSizeHint,
+                                progressCallback,
                                 logCallback);
     } catch (...) {
         if (env->ExceptionCheck()) env->ExceptionClear();
@@ -1706,10 +1320,23 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
 }
 
 extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeCiaProfile(
-    JNIEnv *env, jobject thiz, jint inFd) {
+Java_io_github_cia3ds_jni_Cia3ds_nativeCiaTileInfo(
+    JNIEnv *env, jobject thiz, jbyteArray jPrefix) {
     try {
-        return cia_profile_impl(env, thiz, inFd);
+        return cia_tile_info_impl(env, thiz, jPrefix);
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        LOGE("nativeCiaTileInfo: exception escaped the engine");
+        return nullptr;
+    }
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeCiaProfile(
+    JNIEnv *env, jobject thiz, jint inFd,
+    jobject sniffCancelCallback) {
+    try {
+        return cia_profile_impl(env, thiz, inFd, sniffCancelCallback);
     } catch (...) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         LOGE("nativeCiaProfile: exception escaped the engine");
@@ -1722,14 +1349,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeCancel(JNIEnv * /*env*/, jobject /*thiz*/
     g_cancel.store(true, std::memory_order_relaxed);
 }
 
-/* Clears the flag from Kotlin, in runNative under nativeJobMutex
- * immediately before the native call: the one place a stale flag
- * can be dropped without stealing a stop pressed for the job that
- * is about to run (a stop after the clear sets it again and the
- * job polls it; a stop before it is caught by the isCancelled
- * check that follows). The job entry points themselves never clear
- * it -- they used to, after taking g_process_mutex, which lost
- * stops pressed while they waited behind a preview. */
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeClearCancel(JNIEnv * /*env*/, jobject /*thiz*/) {
     g_cancel.store(false, std::memory_order_relaxed);

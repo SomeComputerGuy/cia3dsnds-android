@@ -9,8 +9,6 @@ import org.junit.Test
 
 class NoOpDecisionTest {
 
-    // --- NDS: the Trim checkbox is part of the output type ---
-
     private fun ndsInfo(
         secure: NdsAreaState = NdsAreaState.Decrypted,
         modcrypt: NdsAreaState = NdsAreaState.Unknown,
@@ -41,8 +39,6 @@ class NoOpDecisionTest {
 
     @Test
     fun decryptedNdsTrimOnSkipsOnlyWhenTrimCannotTrim() {
-        // Trim is part of the output type: a trim that can
-        // actually trim is a conversion, not a skip.
         assertFalse(
             ndsNoOp(ndsInfo(trimAvailable = true), "game.nds", NdsOutputFormat.NdsTrimmed)
         )
@@ -61,9 +57,6 @@ class NoOpDecisionTest {
     fun encryptedUnknownAndHomebrewNdsNeverSkip() {
         assertFalse(ndsNoOp(ndsInfo(secure = NdsAreaState.Encrypted), "game.nds"))
         assertFalse(ndsNoOp(ndsInfo(secure = NdsAreaState.Unknown), "game.nds"))
-        // No decryptable area at all is not an already-decrypted
-        // finding -- for a DSi ROM either: no secure area and no
-        // modcrypt areas is treated like homebrew.
         assertFalse(
             ndsNoOp(
                 ndsInfo(secure = NdsAreaState.None, modcrypt = NdsAreaState.None),
@@ -86,10 +79,6 @@ class NoOpDecisionTest {
     @Test
     fun dsiModcryptAbsentToSkipDecryptedNeedsFlagRepair() {
         val dsi = NdsFamily.DsiOnly
-        // Decrypted modcrypt areas still carry header 0x1C bit1, so
-        // they are not done: the modcrypt op opsFor requests for
-        // that state clears the flag (and the output re-sniffs
-        // modcrypt None, which does skip below).
         assertFalse(
             ndsNoOp(
                 ndsInfo(family = dsi, modcrypt = NdsAreaState.Decrypted),
@@ -104,7 +93,6 @@ class NoOpDecisionTest {
                 NdsOutputFormat.Dsi,
             )
         )
-        // Unknown anywhere applicable decides nothing.
         assertFalse(
             ndsNoOp(
                 ndsInfo(family = dsi, modcrypt = NdsAreaState.Unknown),
@@ -119,7 +107,6 @@ class NoOpDecisionTest {
                 NdsOutputFormat.Dsi,
             )
         )
-        // A DSi ROM asked for .nds is a conversion by extension.
         assertFalse(
             ndsNoOp(
                 ndsInfo(family = dsi, modcrypt = NdsAreaState.Decrypted),
@@ -131,16 +118,11 @@ class NoOpDecisionTest {
 
     @Test
     fun twlCiaInputNeverSkips() {
-        // The extension is the container's, not the ROM's:
-        // extracting the SRL is a conversion even when the SRL
-        // inside is already decrypted.
         assertFalse(ndsNoOp(ndsInfo(isTwlCia = true), "game.cia"))
         assertFalse(
             ndsNoOp(ndsInfo(isTwlCia = true), "game.cia", NdsOutputFormat.Dsi)
         )
     }
-
-    // --- 3DS: same container after normalising .3ds/.cci ---
 
     private fun profile(
         isNcsd: Boolean,
@@ -166,10 +148,6 @@ class NoOpDecisionTest {
 
     @Test
     fun decryptedNonGameCiaToRebuildSkipsLikeNative() {
-        // The native pipeline rebuilds a non-Game title asked
-        // for CCI/3DS as a CIA (with its warning), so the
-        // produced container is the input's own CIA: a skip,
-        // mirroring produced_is_ncsd in cia3ds_jni.cpp.
         for (kind in listOf(
             TitleKind.Patch, TitleKind.Demo, TitleKind.System,
             TitleKind.DLC, TitleKind.Unknown,
@@ -191,11 +169,9 @@ class NoOpDecisionTest {
 
     @Test
     fun decryptedNcsdTo3dsOrCciSkipsToCiaConverts() {
-        // .3ds and .cci are the same NCSD container output.
         assertTrue(threeDsNoOp(profile(isNcsd = true), OutputFormat.Cci))
         assertTrue(threeDsNoOp(profile(isNcsd = true), OutputFormat.ThreeDs))
         assertFalse(threeDsNoOp(profile(isNcsd = true), OutputFormat.Cia))
-        // Kind does not matter for an NCSD input.
         assertTrue(
             threeDsNoOp(
                 profile(isNcsd = true, kind = TitleKind.Patch),
@@ -206,8 +182,6 @@ class NoOpDecisionTest {
 
     @Test
     fun cciAndThreeDsDecideIdentically() {
-        // Both rebuild formats write the same NCSD image; only
-        // the file name extension differs.
         for (isNcsd in listOf(false, true)) {
             for (kind in TitleKind.entries) {
                 for (decrypted in listOf(false, true)) {
@@ -238,19 +212,15 @@ class NoOpDecisionTest {
         )
     }
 
-    // --- undecidable inputs run (the service sniff decides) ---
-
     @Test
     fun undecidableVerdictsNeverSkip() {
         val decryptedProfile = profile(isNcsd = true)
-        // A prefix-settled NDS verdict carries no info.
         assertFalse(
             alreadyDecryptedNoOp(
                 NdsVerdict.Nds(), "game.nds",
                 OutputFormat.Cia, NdsOutputFormat.Nds, decryptedProfile,
             )
         )
-        // A 3DS verdict without a profile decides nothing.
         assertFalse(
             alreadyDecryptedNoOp(
                 NdsVerdict.NotNds, "game.cia",
@@ -267,8 +237,6 @@ class NoOpDecisionTest {
 
     @Test
     fun ndsVerdictDecidesOverProfile() {
-        // The family the sniff settled is the family that
-        // decides; a stray 3DS profile must not override it.
         assertTrue(
             alreadyDecryptedNoOp(
                 NdsVerdict.Nds(ndsInfo()), "game.nds",

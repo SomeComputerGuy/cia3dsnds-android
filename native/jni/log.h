@@ -7,12 +7,6 @@
 #include <cstdio>
 #include <string>
 
-/* One log-line sink interface for the JNI layer: emit() is the only
- * primitive, emitf() formats one line and emitBlock() splits a
- * captured block of tool output into trimmed, non-empty lines.
- * JNI-free on purpose, so the non-JNI headers that take a Log
- * (twl_cia.h, copy_file.h) need no JNI headers; jni_util.h's
- * LogSink is the JNI implementation. */
 struct Log {
     virtual ~Log() {}
     virtual void emit(const std::string &line) const = 0;
@@ -43,8 +37,6 @@ struct Log {
     }
 };
 
-/* Drops every line; for the paths that log nowhere (the browse-time
- * info sniff has no log callback). */
 struct NullSink : Log {
     void emit(const std::string &) const override {}
 };

@@ -1,9 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Placeholder 3DS cartridge for archive tiles whose bytes were not
-     read, converted from the approved placeholder artwork (100x100:
-     light card with the side tab, grey contacts, blue label panel;
-     the 3DS label itself is drawn by PlaceholderGameIcon, like
-     ArchiveFormatIcon's). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="100dp"
     android:height="100dp"

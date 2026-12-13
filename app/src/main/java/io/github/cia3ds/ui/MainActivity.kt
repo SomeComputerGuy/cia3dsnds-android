@@ -1,9 +1,9 @@
 package io.github.cia3ds.ui
 
+import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -49,6 +49,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -64,23 +65,23 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.cia3ds.R
 import io.github.cia3ds.prefs.rememberOutputTemplateState
 import io.github.cia3ds.util.LogStream
-import kotlinx.coroutines.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-// A VIEW delivery awaiting the active tab: the uri plus, once a
-// tab has probed it, the bundle verdict that probe settled (null
-// while unprobed), so the tab it forwards to does not open the
-// file again for the same 512-byte answer -- and a probed bundle
-// goes straight to the Pack pick's one list, never a preview.
-data class IncomingFile(val uri: Uri, val isBundle: Boolean? = null)
+data class IncomingFile(
+    val uri: Uri,
+    val isBundle: Boolean? = null,
+    val grantHeld: Boolean = false,
+    val releaseGrant: () -> Unit = {},
+)
 
 val LocalIncomingUri = compositionLocalOf<MutableState<IncomingFile?>> {
     error("LocalIncomingUri not provided")
@@ -90,33 +91,16 @@ val LocalOutputTemplate = compositionLocalOf<MutableState<String>> {
     error("LocalOutputTemplate not provided")
 }
 
-// Saved-state keys for a VIEW delivery still awaiting its tab
-// (see onSaveInstanceState): the uri, and the bundle verdict a
-// tab's probe settled (absent while unprobed). The queued keys
-// twin them for the one delivery queued behind the pending one
-// (see QueuedIncomingState below).
-private const val KEY_PENDING_INCOMING_URI = "pendingIncomingUri"
-private const val KEY_PENDING_INCOMING_IS_BUNDLE = "pendingIncomingIsBundle"
-private const val KEY_QUEUED_INCOMING_URI = "queuedIncomingUri"
-private const val KEY_QUEUED_INCOMING_IS_BUNDLE = "queuedIncomingIsBundle"
+private const val KEY_INCOMING_URIS = "incomingUris"
+private const val KEY_INCOMING_IS_BUNDLE = "incomingIsBundle"
+private const val KEY_INCOMING_GRANT_HELD = "incomingGrantHeld"
+private const val KEY_RESTORED_DECRYPT_GENERATION = "restoredDecryptGeneration"
+private const val KEY_RESTORED_PACK_GENERATION = "restoredPackGeneration"
 
-private const val TAG = "cia3ds-main"
-
-// The pending-delivery slot with a one-deep queue behind it: a
-// second VIEW open while one delivery still awaits its tab (a
-// job running, a sub-screen shown) is queued rather than dropped
-// or replacing the pending delivery unseen, and consuming the
-// pending one -- the tabs clear the slot by setting it null --
-// hands the queued delivery into the slot in its place, so its
-// tab's effect re-runs and consumes it next. The queue holds one
-// delivery: a third open while one is already queued replaces
-// the queued one (newest open wins that slot). All writes stay
-// on the main thread (onNewIntent and the consuming effects), as
-// with the plain state this replaces.
 private class QueuedIncomingState(initial: IncomingFile?) :
     MutableState<IncomingFile?> {
 
-    private val pending = mutableStateOf(initial)
+    private val pending = mutableStateOf(initial, referentialEqualityPolicy())
 
     var queued: IncomingFile? = null
 
@@ -138,65 +122,125 @@ private class QueuedIncomingState(initial: IncomingFile?) :
         { newValue -> value = newValue }
 }
 
+internal fun consumeIncomingIfCurrent(
+    slot: MutableState<IncomingFile?>,
+    delivery: IncomingFile,
+): Boolean {
+    if (slot.value !== delivery) return false
+    slot.value = null
+    return true
+}
+
+internal fun stampIncomingIfCurrent(
+    slot: MutableState<IncomingFile?>,
+    delivery: IncomingFile,
+    stamped: IncomingFile,
+): Boolean {
+    if (slot.value !== delivery) return false
+    slot.value = stamped
+    return true
+}
+
+internal fun dropIncomingIfCurrent(
+    slot: MutableState<IncomingFile?>,
+    delivery: IncomingFile,
+): Boolean {
+    if (slot.value !== delivery) return false
+    delivery.releaseGrant()
+    slot.value = null
+    return true
+}
+
 class MainActivity : ComponentActivity() {
 
-    private var incomingUriState: MutableState<IncomingFile?>? = null
     private var queuedIncomingState: QueuedIncomingState? = null
+    private var heldRestoredDeliveries: List<IncomingFile> = emptyList()
+    private var restoredDecryptGeneration: Int? = null
+    private var restoredPackGeneration: Int? = null
+    companion object {
+        private val heldPersistableGrants = mutableMapOf<Uri, Int>()
+
+        private fun releasePersistableShare(
+            resolver: ContentResolver,
+            uri: Uri,
+            grantHeld: Boolean,
+        ) {
+            if (!grantHeld) return
+            val count = heldPersistableGrants[uri] ?: return
+            if (count > 1) {
+                heldPersistableGrants[uri] = count - 1
+                return
+            }
+            heldPersistableGrants.remove(uri)
+            runCatching {
+                resolver.releasePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+        }
+
+        private var persistedGrantsReconciled = false
+
+        private fun reconcilePersistedGrants(resolver: ContentResolver) {
+            if (persistedGrantsReconciled) return
+            val persisted = runCatching { resolver.persistedUriPermissions }
+                .getOrNull() ?: return
+            persistedGrantsReconciled = true
+            for (permission in persisted) {
+                if (permission.isReadPermission &&
+                    permission.uri !in heldPersistableGrants
+                ) {
+                    runCatching {
+                        resolver.releasePersistableUriPermission(
+                            permission.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // A delivery still pending at save time is restored, so a
-        // recreation (rotation, font/locale change) or process
-        // death while it awaits its tab (a job running, a
-        // sub-screen shown) does not silently drop it. Otherwise
-        // only a fresh create consumes the VIEW intent: on
-        // recreation the same intent is re-delivered, and replaying
-        // a consumed one would reload the file it first opened over
-        // whatever the user has since picked. Later opens arrive
-        // through onNewIntent.
-        val restored = savedInstanceState?.let { state ->
-            restoredPending(
-                state,
-                KEY_PENDING_INCOMING_URI,
-                KEY_PENDING_INCOMING_IS_BUNDLE,
-            )
-        }
-        val restoredQueued = savedInstanceState?.let { state ->
-            restoredPending(
-                state,
-                KEY_QUEUED_INCOMING_URI,
-                KEY_QUEUED_INCOMING_IS_BUNDLE,
-            )
-        }
-        val initial = restored?.uri
-            ?: if (savedInstanceState == null) extractUri(intent) else null
-        // Created here, before setContent, and reused by the
-        // composition below: assigning it inside the composition
-        // left onNewIntent with nowhere to put a VIEW uri that
-        // arrived before the first composition ran, and the uri
-        // was silently dropped.
+        val restoredDeliveries = savedInstanceState?.let { state ->
+            restoredDeliveries(state)
+        }.orEmpty()
+        val initial = if (savedInstanceState == null) extractUri(intent) else null
+        val hasRestored = restoredDeliveries.isNotEmpty()
         val incoming = QueuedIncomingState(
-            restored ?: restoredQueued ?: initial?.let { IncomingFile(it) }
+            if (hasRestored) null else initial?.let { stampedDelivery(it) },
         )
-        if (restored != null) {
-            incoming.queued = restoredQueued
-        }
-        incomingUriState = incoming
         queuedIncomingState = incoming
-        // A fresh VIEW delivery takes a persistable grant where
-        // the sender offered one, so a delivery still awaiting
-        // its tab survives process death and reboot (the saved
-        // uri string alone does not: intent grants clear at
-        // reboot). Restored deliveries re-take where the grant
-        // is still alive and offered, then revalidate below.
-        initial?.let { takePersistableIfOffered(it) }
-        restored?.uri?.let { takePersistableIfOffered(it) }
-        restoredQueued?.uri?.let { takePersistableIfOffered(it) }
-        if (restored != null || restoredQueued != null) {
-            revalidateRestoredDeliveries(restored, restoredQueued)
+        if (hasRestored) {
+            val inheritedShares = heldPersistableGrants.toMap()
+            val adoptedShares = mutableMapOf<Uri, Int>()
+            heldRestoredDeliveries = restoredDeliveries.map { delivery ->
+                val adopted = delivery.grantHeld &&
+                    (adoptedShares[delivery.uri] ?: 0) <
+                    (inheritedShares[delivery.uri] ?: 0)
+                if (adopted) {
+                    adoptedShares[delivery.uri] =
+                        (adoptedShares[delivery.uri] ?: 0) + 1
+                }
+                val taken = adopted || takePersistableIfOffered(delivery.uri)
+                IncomingFile(
+                    delivery.uri,
+                    delivery.isBundle,
+                    grantHeld = taken,
+                    releaseGrant = grantReleaseCallback(delivery.uri, taken),
+                )
+            }
+            restoredDecryptGeneration = savedInstanceState
+                ?.getInt(KEY_RESTORED_DECRYPT_GENERATION, -1)
+                ?.takeIf { it >= 0 }
+            restoredPackGeneration = savedInstanceState
+                ?.getInt(KEY_RESTORED_PACK_GENERATION, -1)
+                ?.takeIf { it >= 0 }
+            revalidateRestoredDeliveries(heldRestoredDeliveries)
         }
+        reconcilePersistedGrants(contentResolver)
         setContent {
             Cia3dsApp(incoming)
         }
@@ -204,93 +248,145 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        // Persist a delivery no tab has consumed yet, so the
-        // recreation restore in onCreate can hand it back instead
-        // of dropping the open. A consumed delivery reads null
-        // here and saves nothing -- the fresh-create rule above
-        // then keeps the re-delivered intent from replaying it.
-        incomingUriState?.value?.let { pending ->
-            outState.putString(KEY_PENDING_INCOMING_URI, pending.uri.toString())
-            pending.isBundle?.let { isBundle ->
-                outState.putBoolean(KEY_PENDING_INCOMING_IS_BUNDLE, isBundle)
-            }
-        }
-        // The delivery queued behind the pending one saves the
-        // same way, so a recreation while both await their tabs
-        // hands both back (the queued one behind the pending).
-        queuedIncomingState?.queued?.let { queued ->
-            outState.putString(KEY_QUEUED_INCOMING_URI, queued.uri.toString())
-            queued.isBundle?.let { isBundle ->
-                outState.putBoolean(KEY_QUEUED_INCOMING_IS_BUNDLE, isBundle)
+        val live = listOfNotNull(
+            queuedIncomingState?.value,
+            queuedIncomingState?.queued,
+        ) + heldRestoredDeliveries
+        if (live.isNotEmpty()) {
+            outState.putStringArray(
+                KEY_INCOMING_URIS,
+                live.map { it.uri.toString() }.toTypedArray(),
+            )
+            outState.putIntArray(
+                KEY_INCOMING_IS_BUNDLE,
+                live.map {
+                    when (it.isBundle) {
+                        true -> 1
+                        false -> 0
+                        null -> -1
+                    }
+                }.toIntArray(),
+            )
+            outState.putIntArray(
+                KEY_INCOMING_GRANT_HELD,
+                live.map { if (it.grantHeld) 1 else 0 }.toIntArray(),
+            )
+            if (heldRestoredDeliveries.isNotEmpty()) {
+                restoredDecryptGeneration?.let {
+                    outState.putInt(KEY_RESTORED_DECRYPT_GENERATION, it)
+                }
+                restoredPackGeneration?.let {
+                    outState.putInt(KEY_RESTORED_PACK_GENERATION, it)
+                }
             }
         }
     }
 
-    private fun restoredPending(
-        state: Bundle,
-        uriKey: String,
-        bundleKey: String,
-    ): IncomingFile? =
-        state.getString(uriKey)?.let { pendingUri ->
+    private fun restoredDeliveries(state: Bundle): List<IncomingFile> {
+        val uris = state.getStringArray(KEY_INCOMING_URIS) ?: return emptyList()
+        val bundles = state.getIntArray(KEY_INCOMING_IS_BUNDLE)
+        val grantsHeld = state.getIntArray(KEY_INCOMING_GRANT_HELD)
+        return uris.mapIndexed { index, uri ->
             IncomingFile(
-                Uri.parse(pendingUri),
-                if (state.containsKey(bundleKey)) {
-                    state.getBoolean(bundleKey)
-                } else {
-                    null
+                Uri.parse(uri),
+                when (bundles?.getOrNull(index)) {
+                    1 -> true
+                    0 -> false
+                    else -> null
                 },
+                grantHeld = grantsHeld?.getOrNull(index) == 1,
             )
         }
+    }
 
-    // Take a persistable read grant on a VIEW uri where the
-    // sender offered one (FLAG_GRANT_PERSISTABLE_URI_PERMISSION):
-    // most VIEW senders do not, and the take then refuses with
-    // SecurityException -- expected, and the delivery keeps the
-    // ordinary temporary grant for this boot. Where it succeeds
-    // the grant survives reboot, which the saved-state restore
-    // above depends on.
-    private fun takePersistableIfOffered(uri: Uri) {
-        runCatching {
+    private fun takePersistableIfOffered(uri: Uri): Boolean {
+        val taken = runCatching {
             contentResolver.takePersistableUriPermission(
                 uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
             )
+        }.isSuccess
+        if (taken) {
+            heldPersistableGrants[uri] = (heldPersistableGrants[uri] ?: 0) + 1
+        }
+        return taken
+    }
+
+    private fun stampedDelivery(uri: Uri): IncomingFile {
+        val taken = takePersistableIfOffered(uri)
+        return IncomingFile(
+            uri,
+            grantHeld = taken,
+            releaseGrant = grantReleaseCallback(uri, taken),
+        )
+    }
+
+    private fun grantReleaseCallback(uri: Uri, grantHeld: Boolean): () -> Unit {
+        val resolver = applicationContext.contentResolver
+        val released = AtomicBoolean(false)
+        return {
+            if (released.compareAndSet(false, true)) {
+                releasePersistableShare(resolver, uri, grantHeld)
+            }
         }
     }
 
-    // Revalidate restored deliveries before a tab consumes one:
-    // a delivery restored after process death + reboot whose
-    // grant was never persistable (or was released) no longer
-    // opens, and consuming it would fail deep in a pick lane
-    // with a generic unreadable error. Probe each restored uri
-    // on IO; drop the dead ones from the slot (queued first, so
-    // clearing a dead pending cannot promote a dead queued into
-    // the slot) and say so once, so the user re-opens the file.
+    override fun onDestroy() {
+        super.onDestroy()
+        if (isFinishing) {
+            val pending = listOfNotNull(
+                queuedIncomingState?.value,
+                queuedIncomingState?.queued,
+            ) + heldRestoredDeliveries
+            pending.forEach { it.releaseGrant() }
+        }
+    }
+
     private fun revalidateRestoredDeliveries(
-        restored: IncomingFile?,
-        restoredQueued: IncomingFile?,
+        restored: List<IncomingFile>,
     ) {
-        val candidates = listOfNotNull(restored?.uri, restoredQueued?.uri).distinct()
+        val candidates = restored.map { it.uri }.distinct()
         if (candidates.isEmpty()) return
+        val decryptState = ViewModelProvider(this)[DecryptUiState::class.java]
+        val packState = ViewModelProvider(this)[PackUiState::class.java]
+        val decryptGeneration = restoredDecryptGeneration
+            ?.takeIf { it <= decryptState.inputChangeGeneration }
+            ?: decryptState.inputChangeGeneration
+        val packGeneration = restoredPackGeneration
+            ?.takeIf { it <= packState.selectionGeneration }
+            ?: packState.selectionGeneration
+        restoredDecryptGeneration = decryptGeneration
+        restoredPackGeneration = packGeneration
         lifecycleScope.launch {
             val dead = withContext(Dispatchers.IO) {
                 candidates.filter { uri ->
                     runCatching {
-                        contentResolver.openFileDescriptor(uri, "r")?.use { }
+                        contentResolver.openFileDescriptor(uri, "r").use { }
                     }.isFailure
                 }
             }
-            if (dead.isEmpty()) return@launch
-            dead.forEach { uri ->
-                Log.w(TAG, "restored incoming uri no longer readable: $uri")
-            }
+            heldRestoredDeliveries = emptyList()
+            val superseded = decryptState.inputChangeGeneration != decryptGeneration ||
+                decryptState.singleAccepting || decryptState.additionalAccepting ||
+                packState.selectionGeneration != packGeneration ||
+                packState.anyLoading
             queuedIncomingState?.let { state ->
-                if (state.queued?.uri in dead) {
-                    state.queued = null
-                }
-                if (state.value?.uri in dead) {
-                    state.value = null
+                for (survivor in restored) {
+                    if (survivor.uri in dead) {
+                        survivor.releaseGrant()
+                        continue
+                    }
+                    if (superseded) {
+                        survivor.releaseGrant()
+                        continue
+                    }
+                    when {
+                        state.value == null -> state.value = survivor
+                        state.queued == null -> state.queued = survivor
+                        else -> survivor.releaseGrant()
+                    }
                 }
             }
+            if (dead.isEmpty()) return@launch
             Toast.makeText(
                 this@MainActivity, R.string.incoming_open_failed, Toast.LENGTH_LONG,
             ).show()
@@ -301,19 +397,12 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         extractUri(intent)?.let { uri ->
-            takePersistableIfOffered(uri)
-            // A delivery still awaiting its tab keeps the slot:
-            // the tabs clear the state only when they consume it,
-            // and that clear hands a queued delivery into the
-            // slot (see QueuedIncomingState), so this open queues
-            // behind it instead of replacing it unseen or being
-            // dropped. With nothing pending it takes the slot
-            // directly.
             val state = queuedIncomingState ?: return@let
-            val delivery = IncomingFile(uri)
+            val delivery = stampedDelivery(uri)
             if (state.value == null) {
                 state.value = delivery
             } else {
+                state.queued?.releaseGrant()
                 state.queued = delivery
             }
         }
@@ -322,13 +411,7 @@ class MainActivity : ComponentActivity() {
     private fun extractUri(intent: Intent?): Uri? {
         if (intent == null) return null
         return when (intent.action) {
-            // Some senders carry the uri only in the clip data,
-            // with intent.data null: fall back to its first item
-            // instead of dropping the delivery silently.
             Intent.ACTION_VIEW -> intent.data
-                ?: intent.clipData
-                    ?.takeIf { it.itemCount > 0 }
-                    ?.getItemAt(0)?.uri
             else -> null
         }
     }
@@ -345,15 +428,6 @@ fun Cia3dsApp(incomingUri: MutableState<IncomingFile?>) {
     ) {
         Cia3dsTheme(pref = themePref.value) {
             var screen by rememberSaveable { mutableStateOf(Screen.Decrypt) }
-            // The persistent Decrypt | Pack tabs inside the 48dp
-            // top bar (no extra row: landscape handhelds have
-            // little height). Decrypt is the default, also after
-            // process death (saveable). Screen.Settings/About
-            // return here -- back from a sub-screen lands on the
-            // active tab, because `tab` is untouched by sub-screen
-            // navigation (the BackHandler and SubScreenTopBar
-            // below both keep setting screen = Screen.Decrypt for
-            // exactly that meaning).
             var tab by rememberSaveable { mutableStateOf(PackTab.Decrypt) }
             val decryptState = viewModel<DecryptUiState>()
             val packState = viewModel<PackUiState>()
@@ -386,11 +460,6 @@ fun Cia3dsApp(incomingUri: MutableState<IncomingFile?>) {
                     }
                 },
             ) { innerPadding ->
-                // Scaffold's content padding already includes the
-                // window insets (no bottom bar, so its bottom is
-                // exactly the navigation-bar inset): adding
-                // navigationBarsPadding() on top would double it
-                // and leave a dead band under the bottom bar.
                 Box(
                     Modifier
                         .fillMaxSize()
@@ -400,25 +469,13 @@ fun Cia3dsApp(incomingUri: MutableState<IncomingFile?>) {
                         Screen.Decrypt -> if (tab == PackTab.Pack) {
                             PackScreen(
                                 packState,
-                                // The Decrypt tab's pre-start phase
-                                // also holds the mutual one-job gate.
                                 decryptState.preStartBusy,
-                                // A non-bundle VIEW delivery on
-                                // the Pack tab switches to Decrypt
-                                // (the inverse of Q3); PackScreen
-                                // leaves it pending for
-                                // DecryptScreen there.
                                 onNonBundleIncoming = { tab = PackTab.Decrypt },
                             )
                         } else {
                             DecryptScreen(
                                 decryptState,
-                                // The Pack tab's pre-start phase
-                                // likewise holds the gate here.
                                 packState.preStartBusy,
-                                // A bundle VIEW delivery switches to
-                                // the Pack tab (Q3); DecryptScreen
-                                // leaves it pending for PackScreen.
                                 onBundleIncoming = { tab = PackTab.Pack },
                             )
                         }
@@ -437,21 +494,10 @@ fun Cia3dsApp(incomingUri: MutableState<IncomingFile?>) {
 
 private enum class Screen { Decrypt, Settings, Keys, About }
 
-// The two tabs inside the main top bar. Decrypt is the default;
-// each tab keeps its own ViewModel state across switches.
 internal enum class PackTab { Decrypt, Pack }
 
-// Clipboard payloads travel through a binder transaction (about 1 MiB
-// in total), so a long log is copied from its tail.
 private const val MAX_CLIPBOARD_LOG_BYTES = 256 * 1024
 
-// The top bar's log icon: a menu to save or copy the latest job
-// log. Save runs the picker MainTabTopBar registered once above
-// its width branch (see LogDropdownMenu); Save/Copy themselves
-// live in LogDropdownMenu below, shared with the overflow menu a
-// narrow top bar shows instead of the separate actions
-// (TopBarOverflowMenu picks Log there and opens the same
-// dropdown).
 @Composable
 private fun LogMenu(onSaveLog: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
@@ -470,21 +516,6 @@ private fun LogMenu(onSaveLog: () -> Unit) {
     }
 }
 
-// The log Save/Copy dropdown. Opening it resolves LogStream's
-// readable file once (the current job's log when it exists and is
-// non-empty, else the previous process's log, else none) to enable
-// the items; Copy then re-resolves when it runs, so it copies the
-// log current at the tap rather than the file judged when the menu
-// opened. Save launches the picker registered once in
-// MainTabTopBar, above its width branch (onSaveLog), so a
-// recreation that flips the branch while the picker is open
-// still delivers the result;
-// the save itself re-resolves the log file when the result
-// lands, for the same reason. The items are disabled while
-// there is no log yet, and a failed save or copy is reported
-// with its own string instead of failing silently; a failed
-// save also takes back the destination the picker created for
-// it, so no empty .txt is left behind looking like a saved log.
 @Composable
 private fun LogDropdownMenu(
     expanded: Boolean,
@@ -494,9 +525,6 @@ private fun LogDropdownMenu(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var logFile by remember { mutableStateOf<java.io.File?>(null) }
-    fun showLogError(resId: Int) {
-        Toast.makeText(ctx, ctx.getString(resId), Toast.LENGTH_LONG).show()
-    }
     LaunchedEffect(expanded) {
         if (expanded) {
             logFile = null
@@ -518,80 +546,44 @@ private fun LogDropdownMenu(
             onClick = {
                 onDismissRequest()
                 scope.launch {
-                    // NonCancellable read: this scope dies with
-                    // the composition (navigating to
-                    // Settings/About), and a cancel landing at
-                    // the read's suspension point must not
-                    // suppress the copy itself. A cancellation
-                    // that still surfaces from the read is
-                    // caught as null below, so the outcome is
-                    // reported as a failed copy in the
-                    // NonCancellable block instead of vanishing
-                    // with the cancelled scope.
-                    val text = try {
-                        withContext(NonCancellable + Dispatchers.IO) {
-                            // Read under LogStream's own lock, the one
-                            // its writers hold (@Synchronized append,
-                            // start's truncate): reading outside it
-                            // races a starting job's in-place truncate
-                            // of current.log -- the copy could get the
-                            // new job's header spliced in, or short-read
-                            // and fail spuriously.
-                            synchronized(LogStream) {
-                                val f = LogStream.readableFile(ctx)
-                                f?.let {
-                                    runCatching {
-                                        java.io.RandomAccessFile(it, "r").use { raf ->
-                                            val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
-                                            raf.seek(start)
-                                            val buf = ByteArray((raf.length() - start).toInt())
-                                            raf.readFully(buf)
-                                            // A tail cut lands at an
-                                            // arbitrary byte: start at
-                                            // the next line boundary so
-                                            // the paste never begins
-                                            // mid-line (or mid-UTF-8
-                                            // character), and mark the
-                                            // truncation for whoever
-                                            // reads the pasted log.
-                                            val tailStart = if (start > 0) {
-                                                val nl = buf.indexOf('\n'.code.toByte())
-                                                if (nl >= 0) nl + 1 else buf.size
-                                            } else {
-                                                0
-                                            }
-                                            val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
-                                            if (start > 0) {
-                                                ctx.getString(R.string.log_copy_truncated) + "\n" + tail
-                                            } else {
-                                                tail
-                                            }
+                    val text = withContext(Dispatchers.IO) {
+                        synchronized(LogStream) {
+                            val f = LogStream.readableFile(ctx)
+                            f?.let {
+                                runCatching {
+                                    java.io.RandomAccessFile(it, "r").use { raf ->
+                                        val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
+                                        raf.seek(start)
+                                        val buf = ByteArray((raf.length() - start).toInt())
+                                        raf.readFully(buf)
+                                        val tailStart = if (start > 0) {
+                                            val nl = buf.indexOf('\n'.code.toByte())
+                                            if (nl >= 0) nl + 1 else buf.size
+                                        } else {
+                                            0
                                         }
-                                    }.getOrNull()
-                                }
+                                        val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
+                                        if (start > 0) {
+                                            ctx.getString(R.string.log_copy_truncated) + "\n" + tail
+                                        } else {
+                                            tail
+                                        }
+                                    }
+                                }.getOrNull()
                             }
                         }
-                    } catch (_: CancellationException) {
-                        null
                     }
-                    withContext(NonCancellable) {
-                        val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
-                        val copied = text != null && clipboard != null && runCatching {
-                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
-                        }.isSuccess
-                        if (!copied) showLogError(R.string.log_copy_failed)
-                    }
+                    val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
+                    val copied = text != null && clipboard != null && runCatching {
+                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
+                    }.isSuccess
+                    if (!copied) Toast.makeText(ctx, ctx.getString(R.string.log_copy_failed), Toast.LENGTH_LONG).show()
                 }
             },
         )
     }
 }
 
-// The one overflow button a narrow top bar shows instead of the
-// three separate actions (MainTabTopBar): Settings, Log and About
-// in a dropdown, in the same order as the icons. Picking Log
-// closes this menu and opens the log dropdown in its place,
-// anchored to the same button, so Save and Copy stay behind it.
 @Composable
 private fun TopBarOverflowMenu(onSettings: () -> Unit, onAbout: () -> Unit, onSaveLog: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
@@ -634,15 +626,6 @@ private fun TopBarOverflowMenu(onSettings: () -> Unit, onAbout: () -> Unit, onSa
     }
 }
 
-// The joined Decrypt | Bundle switch a narrow top bar shows
-// instead of the two tabs (MainTabTopBar), immediately left of
-// the overflow button: both views stay visible with the active
-// one filled, one tap to switch; the segments are the full
-// 48dp bar height, so each touch target stays 48dp. Choosing
-// the active view does nothing -- onTab is not called, so the
-// view is neither reloaded nor reset; choosing the other view
-// switches tab, and each tab keeps its own ViewModel state
-// (picked files, log, running job) across the switch.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TopBarViewSwitcher(tab: PackTab, onTab: (PackTab) -> Unit) {
@@ -650,26 +633,20 @@ private fun TopBarViewSwitcher(tab: PackTab, onTab: (PackTab) -> Unit) {
         SegmentedButton(
             modifier = Modifier.height(48.dp),
             shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-            onClick = {
-                if (tab != PackTab.Decrypt) onTab(PackTab.Decrypt)
-            },
+            onClick = { onTab(PackTab.Decrypt) },
             selected = tab == PackTab.Decrypt,
             label = { Text(stringResource(R.string.tab_decrypt)) },
         )
         SegmentedButton(
             modifier = Modifier.height(48.dp),
             shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-            onClick = {
-                if (tab != PackTab.Pack) onTab(PackTab.Pack)
-            },
+            onClick = { onTab(PackTab.Pack) },
             selected = tab == PackTab.Pack,
             label = { Text(stringResource(R.string.tab_pack)) },
         )
     }
 }
 
-// Shorter than the 64dp Material default: the landscape handheld
-// screen has little height to spare.
 private val TOP_BAR_HEIGHT = 48.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -680,37 +657,14 @@ internal fun MainTabTopBar(
     onSettings: () -> Unit,
     onAbout: () -> Unit,
 ) {
-    // The log Save picker, registered once here, above the width
-    // branch in the bar below: registering it inside either menu
-    // would key the result to that menu's place in the tree, and
-    // a recreation that flips the branch (rotate while the
-    // picker is open) would lose the result and leave the empty
-    // .txt the picker created. Both menus launch through
-    // onSaveLog instead.
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    fun showLogError(resId: Int) {
-        Toast.makeText(ctx, ctx.getString(resId), Toast.LENGTH_LONG).show()
-    }
     val saveLogLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
-                val saved = runCatching {
-                    // Snapshot the log to a cache temp under
-                    // LogStream's own lock, the one its writers
-                    // hold (@Synchronized append, start's
-                    // truncate): resolving and reading outside it
-                    // races a starting job's in-place truncate of
-                    // current.log, which would splice the new job's
-                    // header into the saved log mid-copy. The
-                    // snapshot copy itself is local-disk work; the
-                    // write to the picked document below runs
-                    // after the lock is released, so a slow SD or
-                    // cloud provider no longer stalls every
-                    // LogStream.append from the running job behind
-                    // this copy. The temp is deleted once streamed.
+                val savedOk = runCatching {
                     val snapshot = synchronized(LogStream) {
                         val src = LogStream.readableFile(ctx)
                             ?: error("no log file")
@@ -724,7 +678,7 @@ internal fun MainTabTopBar(
                             }
                             tmp
                         } catch (t: Throwable) {
-                            runCatching { tmp.delete() }
+                            tmp.delete()
                             throw t
                         }
                     }
@@ -735,37 +689,12 @@ internal fun MainTabTopBar(
                             snapshot.inputStream().use { it.copyTo(out) }
                         }
                     } finally {
-                        if (runCatching { snapshot.delete() }.getOrDefault(false) != true) {
-                            android.util.Log.e(
-                                "MainActivity",
-                                "could not delete log-save snapshot ${snapshot.name}",
-                            )
-                        }
+                        snapshot.delete()
                     }
                 }.isSuccess
-                if (!saved) {
-                    // NonCancellable: this scope dies with the
-                    // composition (navigating to Settings/About),
-                    // and a cancel landing here must not suppress
-                    // the empty-document take-back or the failure
-                    // toast. The take-back is checked like every
-                    // other created-document delete: a refused
-                    // delete() would leave the empty .txt behind
-                    // looking like a saved log, silently.
-                    withContext(NonCancellable + Dispatchers.IO) {
-                        val deleted = runCatching {
-                            DocumentFile.fromSingleUri(ctx, uri)?.delete()
-                        }.getOrNull() == true
-                        if (!deleted) {
-                            android.util.Log.e(
-                                "MainActivity",
-                                "could not delete empty saved-log document $uri",
-                            )
-                        }
-                    }
-                    withContext(NonCancellable + Dispatchers.Main) {
-                        showLogError(R.string.log_save_failed)
-                    }
+                if (!savedOk) {
+                    runCatching { DocumentFile.fromSingleUri(ctx, uri)?.delete() }
+                    withContext(Dispatchers.Main) { Toast.makeText(ctx, ctx.getString(R.string.log_save_failed), Toast.LENGTH_LONG).show() }
                 }
             }
         }
@@ -775,16 +704,6 @@ internal fun MainTabTopBar(
             .format(java.util.Date())
         saveLogLauncher.launch("cia3dsnds-log-$ts.txt")
     }
-    // Under 380dp of bar width the three actions collapse into
-    // the one overflow button (TopBarOverflowMenu) and the two
-    // tabs into the joined Decrypt | Bundle switch beside it
-    // (TopBarViewSwitcher), both views always visible. The
-    // title text is dropped there (the logo stays) to make room
-    // for both labels. At 380dp and above — landscape included,
-    // since it is the bar's width that counts — the title and
-    // the separate icons stay exactly as they are. Keyed on the
-    // bar's own width, not the screen's, so a narrow
-    // split-screen pane counts too.
     BoxWithConstraints {
         val compactTitle = maxWidth < 380.dp
         TopAppBar(
@@ -816,16 +735,6 @@ internal fun MainTabTopBar(
                         onSaveLog = onSaveLog,
                     )
                 } else {
-                    // Material3 Tab: proper tab semantics (role, selected,
-                    // position) for accessibility, standalone in the
-                    // actions row. No underline: a standalone Tab draws
-                    // none (the indicator belongs to TabRow), which is
-                    // what the 48dp bar needs. A Tab sizes to the width
-                    // its parent offers (TabRow divides its row between
-                    // tabs), so standalone it must be pinned to its
-                    // content width, or the first tab takes the whole
-                    // actions row and pushes the title, the other tab
-                    // and the icons off screen.
                     Tab(
                         selected = tab == PackTab.Decrypt,
                         onClick = { onTab(PackTab.Decrypt) },

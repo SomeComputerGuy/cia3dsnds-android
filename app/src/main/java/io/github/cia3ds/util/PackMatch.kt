@@ -5,19 +5,6 @@ package io.github.cia3ds.util
 import io.github.cia3ds.jni.TitleKind
 import java.util.Locale
 
-// The pure matching rules for one Pack bundle: which parts may sit
-// together in a bundle Azahar will boot, and why not when they may
-// not. No Android types (only TitleKind), so the rules are JVM
-// unit-testable like BatchPrep's name policy. The truth is the
-// title ID itself: the high 32 bits say what a file is (game
-// 00040000, update 0004000e, DLC 0004008c -- the same derivation
-// TitleKind comes from natively), and the low 32 bits say which
-// game it belongs to (Azahar's update lookup is
-// 0004000E | (program_id & 0xFFFFFFFF), so an update or DLC whose
-// low half differs from the base's would never be served to it).
-
-// One picked part as the matcher sees it: sniffed facts only, in
-// native container terms ("cia" | "ncsd" | "ncch").
 data class MatchPart(
     val titleId: String,
     val kind: TitleKind,
@@ -32,13 +19,12 @@ enum class RefusalKind {
     BaseIsDemo,
     BaseIsSystem,
     BaseIsDsiWare,
-    PartMissingId,
     PartIsDsiWare,
+    PartMissingId,
     UpdateNotCia,
     DlcNotCia,
     UpdateWrongKind,
     UpdateMismatch,
-    SecondUpdate,
     DlcWrongKind,
     DlcMismatch,
     DuplicateTitle,
@@ -54,11 +40,6 @@ data class Refusal(
     val kind: RefusalKind,
     val titleId: String = "",
     val otherTitleId: String = "",
-    // The refused part's own sniffed kind, for the wrong-kind
-    // messages: carried from MatchPart.kind (the native
-    // classify_kind derivation) instead of re-deriving a kind
-    // from the title ID in the UI, where a second hand-copied
-    // high-word table had already drifted from the native one.
     val partKind: TitleKind = TitleKind.Unknown,
 )
 
@@ -68,9 +49,6 @@ sealed interface MatchOutcome {
     data class Refused(val refusal: Refusal) : MatchOutcome
 }
 
-// Azahar lists at most 50 bundle entries (tar_file.cpp GetFileList),
-// metadata included, so a bundle this app writes may hold at most
-// 48 parts besides the metadata and the main ROM.
 const val MAX_BUNDLE_ENTRIES = 50
 
 fun tidHigh(tid: String): String =
@@ -79,22 +57,12 @@ fun tidHigh(tid: String): String =
 fun tidLow32(tid: String): String =
     tid.takeLast(8).lowercase(Locale.ROOT)
 
-// The three part slots, in display order. A pick is sorted into
-// its slot by title-ID high (see classifyPartSlot) whatever
-// chooser it came from, so the parts can be picked in any order
-// and always read Base game, Update, DLC.
 enum class PartSlot {
     Base,
     Update,
     Dlc,
 }
 
-// The slot a part belongs in, from its title ID alone (the same
-// highs matchParts checks): game 00040000, update 0004000e, DLC
-// 0004008c. Null for every other high (and a missing ID): the
-// caller keeps such a pick in the slot it was picked for, so the
-// matcher's wrong-kind / demo / system refusals read as they
-// always have instead of a second hand-copied wording here.
 fun classifyPartSlot(titleId: String): PartSlot? = when (tidHigh(titleId)) {
     "00040000" -> PartSlot.Base
     "0004000e" -> PartSlot.Update
@@ -108,13 +76,6 @@ fun isValidTitleId(tid: String): Boolean =
 fun upperTitleId(tid: String): String =
     tid.uppercase(Locale.ROOT)
 
-// DSiWare (TWL) title IDs carry bit 47 in the high word; the sniff's
-// isTwl flag derives from it too, and this checks the ID itself so
-// a part whose sniff said nothing still refuses correctly. Bit 47
-// of the 64-bit ID is bit 15 of the high 32 bits (0x8000), the same
-// test native applies as (title_id >> 47) & 1 (metadata_sniff.h).
-// Internal so the Pack pick's toMatchPart shares this one test
-// instead of re-copying the mask.
 internal fun isDsiWareTitleId(tid: String): Boolean {
     val high = tidHigh(tid).toIntOrNull(16) ?: return false
     return high and 0x0000_8000 != 0
@@ -127,20 +88,6 @@ private fun refused(
     partKind: TitleKind = TitleKind.Unknown,
 ): MatchOutcome = MatchOutcome.Refused(Refusal(kind, titleId, otherTitleId, partKind))
 
-// Decides one candidate bundle. Evaluation order is pinned (first
-// refusal wins): base sanity (when a base is present), the entry
-// cap, the update, then the DLCs in pick order. Versions never
-// refuse -- Azahar does not check them when serving an update or
-// DLC, and updates are cumulative -- so MatchPart carries no
-// version at all (the display version lives on PackPartInfo,
-// beside the tile).
-//
-// Parts may be picked in any order, so an update or DLC can be
-// present before the base game: the belonging checks then run
-// between whatever parts are present (the base when there is one,
-// else the update, else the first DLC is the reference the low
-// halves must agree with). Present parts that agree but no base
-// yet is Empty (still waiting for the base), never Ok.
 fun matchParts(
     base: MatchPart?,
     update: MatchPart?,
@@ -151,15 +98,8 @@ fun matchParts(
     }
     val reference = base ?: update ?: dlcs.first()
 
-    // Base sanity, when a base is present. The demo/system
-    // readings run before the generic not-a-game backstop so a
-    // demo (high 00040002) reads as a demo, not as a generic
-    // wrong kind.
     if (base != null) {
-        if (!isValidTitleId(base.titleId)) {
-            return refused(RefusalKind.BaseMissingId)
-        }
-        if (base.isTwl || isDsiWareTitleId(base.titleId)) {
+        if (base.isTwl) {
             return refused(RefusalKind.BaseIsDsiWare, base.titleId)
         }
         if (base.kind == TitleKind.Demo) {
@@ -171,29 +111,17 @@ fun matchParts(
         if (tidHigh(base.titleId) != "00040000") {
             return refused(RefusalKind.BaseNotGame, base.titleId, partKind = base.kind)
         }
-        // An encrypted bare NCCH base (.cxi/.app) cannot be packed:
-        // the decrypt pipeline behind the pack job takes CIA and
-        // NCSD inputs only and refuses a bare NCCH at both its
-        // sniff points, so accepting it here would fail the job
-        // after the user commits. Refuse up front, with that
-        // reason, instead. (A decrypted NCCH packs as-is below.)
         if (base.container == "ncch" && !base.alreadyDecrypted) {
             return refused(RefusalKind.BaseEncryptedNcch, base.titleId)
         }
     }
 
-    // The writer's cap: metadata + main + parts (see
-    // MAX_BUNDLE_ENTRIES). Checked before the parts so an over-long
-    // pick list refuses for its size, not its last member's kind.
     if (2 + (if (update != null) 1 else 0) + dlcs.size > MAX_BUNDLE_ENTRIES) {
         return refused(RefusalKind.TooManyEntries)
     }
 
     if (update != null) {
-        if (!isValidTitleId(update.titleId)) {
-            return refused(RefusalKind.PartMissingId)
-        }
-        if (update.isTwl || isDsiWareTitleId(update.titleId)) {
+        if (update.isTwl) {
             return refused(RefusalKind.PartIsDsiWare, update.titleId)
         }
         if (update.container != "cia") {
@@ -218,25 +146,11 @@ fun matchParts(
     base?.let { seenTitleIds += it.titleId.lowercase(Locale.ROOT) }
     update?.let { seenTitleIds += it.titleId.lowercase(Locale.ROOT) }
     for (dlc in dlcs) {
-        if (!isValidTitleId(dlc.titleId)) {
-            return refused(RefusalKind.PartMissingId)
-        }
-        if (dlc.isTwl || isDsiWareTitleId(dlc.titleId)) {
+        if (dlc.isTwl) {
             return refused(RefusalKind.PartIsDsiWare, dlc.titleId)
         }
         if (dlc.container != "cia") {
             return refused(RefusalKind.DlcNotCia, dlc.titleId)
-        }
-        // A second update for this game in a DLC slot: the one
-        // update slot is taken (or this file is simply in the wrong
-        // slot when it is not) -- either way it is not DLC, and
-        // when an update already rides along the user-facing reason
-        // is the duplicate, so it is told apart here.
-        if (tidHigh(dlc.titleId) == "0004000e" &&
-            update != null &&
-            tidLow32(dlc.titleId) == tidLow32(reference.titleId)
-        ) {
-            return refused(RefusalKind.SecondUpdate, dlc.titleId)
         }
         if (tidHigh(dlc.titleId) != "0004008c") {
             return refused(
@@ -251,21 +165,13 @@ fun matchParts(
                 reference.titleId,
             )
         }
-        // Azahar serves only the first CIA registered for a title
-        // ID, so a repeated ID (base, update or an earlier DLC)
-        // would silently shadow the later file: refuse it.
         if (!seenTitleIds.add(dlc.titleId.lowercase(Locale.ROOT))) {
             return refused(RefusalKind.DuplicateTitle, dlc.titleId)
         }
     }
 
-    // The parts present agree, but a bundle needs its base game:
-    // still the empty state until one lands in the base slot.
     if (base == null) return MatchOutcome.Empty
 
-    // A decrypted bare CXI packs as the main of a .bcxi; everything
-    // else produces (or already is) a CCI main in a .bcci (an
-    // encrypted CXI never reaches here: refused above).
     val ext = if (base.container == "ncch" && base.alreadyDecrypted) {
         "bcxi"
     } else {
@@ -274,17 +180,6 @@ fun matchParts(
     return MatchOutcome.Ok(ext)
 }
 
-// What the collect-mode verdict spot under the slots says: the
-// picked files belong together, they do not, or nothing yet (no
-// part picked, parts still loading, a base-only pick, or parts
-// that agree but no base has landed -- the bottom bar already
-// says that one). A pick still showing its error on a slot
-// suppresses the valid verdict: the screen must not claim the
-// files belong together while a refused file sits on screen
-// (the refused file itself is in no slot, so creating a bundle
-// from the valid tiles without it stays as it was). The detailed
-// refusal reason is not this spot's text (it goes to the log
-// once, at the UI layer); this is only the state of it.
 enum class BundleVerdict {
     Valid,
     Invalid,
@@ -298,23 +193,16 @@ fun bundleVerdict(
     anyPart: Boolean,
     anyLoading: Boolean,
 ): BundleVerdict {
-    if (!anyPart && !anyLoading) return BundleVerdict.None
+    if (anyLoading || !anyPart) return BundleVerdict.None
     return when {
         match is MatchOutcome.Refused -> BundleVerdict.Invalid
-        hasSlotError && anyPart -> BundleVerdict.Invalid
-        match is MatchOutcome.Ok && hasOptional && !hasSlotError ->
+        hasSlotError -> BundleVerdict.Invalid
+        match is MatchOutcome.Ok && hasOptional ->
             BundleVerdict.Valid
         else -> BundleVerdict.None
     }
 }
 
-// What the one choose button below the tiles can still accept,
-// named in Base / Update / DLC order: the missing kinds, with
-// DLC always addable (up to the entry cap the matcher refuses
-// past). The button's origin slot is the first missing kind
-// (the trailing DLC selector once base and update are in), so a
-// part that classifies to nothing lands where its refusal reads
-// for the kind the label asked for.
 enum class ChooseKind {
     Game,
     Update,
@@ -335,19 +223,7 @@ fun chooseOriginSlot(hasBase: Boolean, hasUpdate: Boolean): PartSlot = when {
     else -> PartSlot.Dlc
 }
 
-// The Wii U twin of the rules above (RESEARCH-WIIU.md section 3):
-// base 00050000, update 0005000E and DLC 0005000C over the same
-// low 32 bits (Cemu joins them by title ID across a .wua, only a
-// base title may carry update/DLC). One update slot and one DLC
-// slot: Cemu keeps the highest version per title ID and mounts
-// only the first AOC title, so a second pick for a filled slot
-// is never used. This matcher takes a single DLC title ID, so it
-// cannot see a second DLC pair: the second-DLC backstop for parts
-// already present lives in PackUiState.matchOutcome (PackScreen),
-// which refuses WiiUSecondDlc before calling here. Versions
-// never refuse.
 
-/** The slot a Wii U title ID belongs in, from its high word. */
 fun classifyWiiuPartSlot(titleId: String): PartSlot? = when (tidHigh(titleId)) {
     "00050000" -> PartSlot.Base
     "0005000e" -> PartSlot.Update
@@ -355,7 +231,6 @@ fun classifyWiiuPartSlot(titleId: String): PartSlot? = when (tidHigh(titleId)) {
     else -> null
 }
 
-/** Display kind for a Wii U title ID (the tile/refusal wording). */
 fun wiiuTitleKind(titleId: String): TitleKind = when (tidHigh(titleId)) {
     "00050000" -> TitleKind.Game
     "0005000e" -> TitleKind.Patch
@@ -417,33 +292,16 @@ fun matchWiiuParts(
             )
         }
     }
-    // Present parts agree, but a bundle needs its base title.
     if (baseTitleId == null) return MatchOutcome.Empty
     return MatchOutcome.Ok("wua")
 }
 
-// The platform the present parts imply, in base / update / DLC
-// order (the same reference order matchParts uses): each argument
-// is that slot's part-is-Wii-U flag, or null when the slot holds
-// no part. True = Wii U, false = 3DS, null = no part yet. Derived
-// at every landing and clear so a refused pick (which lands
-// nothing) can never flip it and clearing the last part clears
-// it -- a stored latch set mid-landing deadlocked the tab
-// against itself after a refused Wii U pick.
 fun derivedPlatformIsWiiu(
     baseIsWiiu: Boolean?,
     updateIsWiiu: Boolean?,
     dlcIsWiiu: Boolean?,
 ): Boolean? = baseIsWiiu ?: updateIsWiiu ?: dlcIsWiiu
 
-// Whether a .wua title's code/app.xml identity disagrees with its
-// root-folder identity (RESEARCH-WIIU.md section 3: "app.xml
-// title_id must equal the TMD/folder TID (else corrupt or
-// mislabelled)"). Cemu mounts by app.xml, so a title packed
-// under a root that names a different title/version would land
-// as that other title. Null app fields mean app.xml carried no
-// identity (or none was read): the root identity stands, as in
-// the native prepare. Title IDs compare case-insensitively.
 fun wiiuWuaIdentityMismatch(
     rootTitleId: String,
     appTitleId: String?,
@@ -458,18 +316,6 @@ fun wiiuWuaIdentityMismatch(
     return appVersion != null && appVersion != rootVersion
 }
 
-// Where one NUS title sits inside a picked archive, settled from
-// the scanned entry names alone (the archive stays format-blind:
-// zip, 7z and tar scans all feed this one rule). A title.tmd at
-// one prefix makes the archive a Wii U title archive -- its
-// {contentId}.app contents are NUS contents, never 3DS ROM
-// candidates, whatever their suffixes say. No title.tmd anywhere
-// is the 3DS route's business (None). Title folders spelled in
-// any case ("Update/Title.TMD") are one folder: grouping is by
-// the lowercased prefix, while Title keeps the spelling the
-// scan recorded for staging. Two title.tmd entries under one
-// prefix (a case-variant duplicate) refuse explicitly instead
-// of picking one arbitrarily.
 sealed interface WiiuArchiveTitle {
     data object None : WiiuArchiveTitle
     data class Title(val prefix: String) : WiiuArchiveTitle
@@ -490,14 +336,6 @@ fun wiiuArchiveTitle(entryNames: List<String>): WiiuArchiveTitle {
     return WiiuArchiveTitle.Title(tmds.single().substringBeforeLast('/', ""))
 }
 
-// The path of one archive entry relative to its title's prefix,
-// for staging the title folder: null when the entry is not under
-// that prefix (compared case-insensitively, in the one place, so
-// a mixed-case folder name can never falsely read as missing), or
-// when the relative path carries a "." or ".." segment -- such an
-// entry stages nowhere, in the pick's probe staging and the job's
-// whole staging alike (the one rule both share). The prefix's own
-// directory entry reads "".
 fun wiiuArchiveRelPath(entryName: String, prefix: String): String? {
     val rel = when {
         prefix.isEmpty() -> entryName
@@ -517,16 +355,6 @@ fun wiiuArchiveRelPath(entryName: String, prefix: String): String? {
     return rel
 }
 
-// The TMD contents by index (content index -> content ID), or
-// null when these bytes are no TMD for this read. Selection
-// only: it picks which .app files the pick stages for its probe,
-// never the title's identity -- wiiuProbeFolder settles that over
-// the staged title, so a wrong guess here can only stage the
-// probe incomplete, never mislabel the title. Bounds mirror the
-// native TMD parser (wiiuParseTmd: count at +0x1DE, 0x30-byte
-// entries from +0xB04, index at +0x04, content ID at +0x00) with
-// no cap of its own. A duplicate index keeps the first entry
-// (the native probe refuses the title as corrupt either way).
 fun wiiuTmdContentIds(tmd: ByteArray): Map<Int, Int>? {
     if (tmd.size < 0x204 + 64 * 36) return null
     fun be16(at: Int): Int =
@@ -548,19 +376,6 @@ fun wiiuTmdContentIds(tmd: ByteArray): Map<Int, Int>? {
     return byIndex
 }
 
-// Whether one staged-relative entry path is one of the files the
-// engine probe reads: the TMD, the ticket, and the contents in
-// `contentIds` (.app/.h3 each). The probe opens content 0 for the
-// FST and key proof, then extracts meta/meta.xml and
-// meta/iconTex.tga from the FST -- files that live in the first
-// file cluster (content index 1) in the layouts dumps carry, so
-// the pick stages contents 0 and 1; a title whose meta cluster
-// sits later probes corrupt on this staging and the pick retries
-// over the whole staged title (the engine's verdict on the
-// complete title, as for folder picks). Root files only: a
-// nested namesake never satisfies the probe. An empty set stages
-// the TMD and ticket alone (before the staged TMD settles which
-// contents index 0 and 1 are).
 fun wiiuArchiveProbeRel(rel: String, contentIds: Set<Int>): Boolean {
     if (rel.contains('/')) return false
     val lower = rel.lowercase(Locale.ROOT)
@@ -573,21 +388,9 @@ fun wiiuArchiveProbeRel(rel: String, contentIds: Set<Int>): Boolean {
     }
 }
 
-// Whether a disc/.wua pick fits its cache free space (null free =
-// the StatFs failed, so the staging itself settles it).
-// The one preflight both the pick's probe staging and the job's
-// whole staging apply before extracting a byte.
 fun wiiuStageFits(neededBytes: Long, freeBytes: Long?): Boolean =
     freeBytes == null || neededBytes.coerceAtLeast(0L) <= freeBytes
 
-// How a disc/.wua pick reads an input that may be pipe-backed
-// (non-seekable): a seekable input probes in place (Direct); a
-// pipe-backed one is staged whole to a cache copy the probe and
-// the job then read (Stage) -- preflighted at its known size
-// (an unknown size stages and lets the copy itself settle an
-// ENOSPC), and a known size past the cache's free space refuses
-// as the stage-no-space wording (NoSpace), never as corrupt or
-// "not a .wua": the input was never given a fair read.
 enum class WiiuPickStaging { Direct, Stage, NoSpace }
 
 fun wiiuPickStaging(
@@ -600,10 +403,6 @@ fun wiiuPickStaging(
     else -> WiiuPickStaging.NoSpace
 }
 
-// How a failed archived-title staging reports at the pick: no
-// space is its own refusal (the stage_no_space wording), every
-// other failure the corrupt-title refusal. The archive refusals
-// themselves stay the scan/extract taxonomy's.
 enum class WiiuArchiveStageFailure { NoSpace, Failed }
 
 fun wiiuArchiveStageFailure(reason: ArchiveRefusal): WiiuArchiveStageFailure =

@@ -340,20 +340,6 @@ class WiiuFlowTest {
     }
 
     @Test
-    fun wiiuSpaceGateHonoursLowSpaceContinue() {
-        val low = SpaceCheckResult.Low(available = 10L, needed = 100L)
-        // A low-space Continue already warned at the UI preflight:
-        // the service gate must not refuse the same job again.
-        assertEquals(null, wiiuSpaceRefusal(true, low))
-        assertEquals(low, wiiuSpaceRefusal(false, low))
-        // Ok and Unknown never refuse, Continue or not.
-        val ok = SpaceCheckResult.Ok(available = 100L, needed = 10L)
-        assertEquals(null, wiiuSpaceRefusal(false, ok))
-        assertEquals(null, wiiuSpaceRefusal(true, ok))
-        assertEquals(null, wiiuSpaceRefusal(false, SpaceCheckResult.Unknown))
-    }
-
-    @Test
     fun wiiuKeyIndependentSettlesSkipReprobe() {
         val installed = WiiuInfo(
             container = WiiuContainer.Folder, state = WiiuProbeState.Ready,

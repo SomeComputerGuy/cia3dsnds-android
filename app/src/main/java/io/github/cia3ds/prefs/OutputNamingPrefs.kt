@@ -37,61 +37,25 @@ fun applyTemplate(template: String, name: String, op: WiiuOp): String =
 
 private fun applyTemplate(template: String, name: String, token: String, extension: String): String {
     val raw = template.takeIf { it.isNotBlank() } ?: DEFAULT_OUTPUT_TEMPLATE
-    // Single pass over the template: substituted text is appended
-    // verbatim and never re-scanned, so a file actually named
-    // "{format}.cia" keeps its name ("{format}-decrypted.cia")
-    // instead of having the "{format}" inside its name substituted
-    // as if it were template.
-    val body = StringBuilder(raw.length + name.length + token.length)
-    var i = 0
-    while (i < raw.length) {
-        when {
-            raw.startsWith("{name}", i) -> {
-                body.append(name)
-                i += "{name}".length
-            }
-            raw.startsWith("{format}", i) -> {
-                body.append(token)
-                i += "{format}".length
-            }
-            else -> {
-                body.append(raw[i])
-                i += 1
-            }
-        }
-    }
-    var result = body.toString()
+    var body = raw
+        .replace("{name}", name)
+        .replace("{format}", token)
+        .filter { it.code >= 0x20 && it.code != 0x7F && it !in "/\\:*?\"<>|" }
     val trailingToken = ".$token"
     val trailingExtension = ".$extension"
     when {
-        result.endsWith(trailingToken, ignoreCase = true) ->
-            result = result.dropLast(trailingToken.length)
-        result.endsWith(trailingExtension, ignoreCase = true) ->
-            result = result.dropLast(trailingExtension.length)
+        body.endsWith(trailingToken, ignoreCase = true) ->
+            body = body.dropLast(trailingToken.length)
+        body.endsWith(trailingExtension, ignoreCase = true) ->
+            body = body.dropLast(trailingExtension.length)
     }
-    // The built stem is handed to SAF createFile verbatim below,
-    // so it is made a safe single file name first, here at the
-    // one place every output name (batch prep, single decrypt,
-    // the settings example) is built: path separators and control
-    // characters are stripped (a picked display name or a typed
-    // template carrying either would otherwise fail every output
-    // creation, or land under a provider-mangled name), a blank
-    // or "." / ".." stem falls back, and the stem is capped so
-    // stem + "." + extension fits the 255 UTF-8 bytes the entry
-    // sanitiser in util/FileNames caps at -- whole characters
-    // only, beside the appended extension.
     val extBytes = ".$extension".toByteArray(Charsets.UTF_8).size
-    val cleaned = result
-        .filter { it.code >= 0x20 && it.code != 0x7F && it != '/' && it != '\\' }
-        .let { stem ->
-            val usable = if (stem.isBlank() || stem == "." || stem == "..") {
-                "decrypted"
-            } else {
-                stem
-            }
-            usable.takeUtf8Bytes((255 - extBytes).coerceAtLeast(0))
-        }
-    return "$cleaned.$extension"
+    val usable = if (body.isBlank() || body == "." || body == "..") {
+        "decrypted"
+    } else {
+        body
+    }
+    return "${usable.takeUtf8Bytes((255 - extBytes).coerceAtLeast(0))}.$extension"
 }
 
 @Composable

@@ -2,17 +2,17 @@
 
 package io.github.cia3ds.ui
 
+import android.app.Application
 import io.github.cia3ds.jni.BundleEntry
 import io.github.cia3ds.jni.DecryptResult
-import io.github.cia3ds.jni.NdsOutputFormat
-import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
 import io.github.cia3ds.service.BatchLog
-import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.PackJobMode
+import io.github.cia3ds.service.PackJobRequest
 import io.github.cia3ds.service.PackState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -35,9 +35,6 @@ class PackUiLogicTest {
         isTwl = false,
         container = "cia",
     )
-
-    // -- azaharMainIndex: Azahar's GetFileList (first 50) +
-    // case-sensitive main-extension selection, mirrored exactly.
 
     @Test
     fun mainIndexFindsFirstMainExtension() {
@@ -71,15 +68,10 @@ class PackUiLogicTest {
     @Test
     fun mainIndexStopsAtFirst50() {
         val filler = (0 until 60).map { entry("dlc$it.cia") }
-        // A main at index 60 is past Azahar's GetFileList cap.
         assertEquals(-1, azaharMainIndex(filler + entry("game.cci")))
-        // A main at index 49 is the last one Azahar can see.
         val at49 = (0 until 49).map { entry("dlc$it.cia") } + entry("game.cci")
         assertEquals(49, azaharMainIndex(at49))
     }
-
-    // -- packEntrySubtitleParts: no title ID repeated when the
-    // entry name already carries it.
 
     @Test
     fun subtitleDropsTitleIdAlreadyInName() {
@@ -110,97 +102,65 @@ class PackUiLogicTest {
         )
     }
 
-    // -- mayCatchUpPackLog / mayCatchUpDecryptLog: a held
-    // terminal adopts only a log seen under Running (or that
-    // same instance again) -- for Decrypt, also this tab's own
-    // launched job's log by ownership -- never the other tab's
-    // job log.
-
     private fun log() = BatchLog(listOf("header"))
+
+    private fun packLog() = BatchLog(listOf("header"), isPackJob = true)
 
     @Test
     fun packLogCatchUpGating() {
-        val seen = log()
-        val foreign = log()
+        val seen = packLog()
+        val foreign = packLog()
+        val decryptLog = log()
         val running = PackState.Running(1, "", PackJobMode.Pack)
         val done = PackState.Done(
             DecryptResult.Success, PackJobMode.Pack, "out.bcci",
         )
-        assertTrue(mayCatchUpPackLog(running, foreign, seen))
-        assertTrue(mayCatchUpPackLog(done, seen, seen))
-        assertFalse(mayCatchUpPackLog(done, foreign, seen))
+        assertTrue(mayCatchUpPackLog(running, foreign, seen, false))
+        assertTrue(mayCatchUpPackLog(done, seen, seen, false))
+        assertFalse(mayCatchUpPackLog(done, foreign, seen, false))
         assertFalse(
-            mayCatchUpPackLog(PackState.Cancelled(PackJobMode.Pack), foreign, seen),
+            mayCatchUpPackLog(PackState.Cancelled(PackJobMode.Pack), foreign, seen, false),
         )
-        assertFalse(mayCatchUpPackLog(running, null, seen))
+        assertFalse(mayCatchUpPackLog(running, null, seen, false))
+        assertTrue(mayCatchUpPackLog(done, foreign, seen, true))
+        assertTrue(
+            mayCatchUpPackLog(PackState.Cancelled(PackJobMode.Pack), foreign, seen, true),
+        )
+        assertFalse(mayCatchUpPackLog(running, decryptLog, seen, false))
+        assertFalse(mayCatchUpPackLog(done, decryptLog, decryptLog, true))
     }
 
     @Test
-    fun decryptLogCatchUpGating() {
-        val seenSingle = log()
-        val seenBatch = log()
-        val foreign = log()
-        val running = BatchState.Running(
-            index = 0,
-            total = 1,
-            currentName = "in.cia",
-            requestedFormat = OutputFormat.Cia,
-            requestedNdsFormat = NdsOutputFormat.Nds,
-            isBatch = false,
+    fun continueLowSpaceSetsIgnoreLowSpaceOnTheRequest() {
+        val state = PackUiState(Application())
+        val packRequest = PackJobRequest(
+            mode = PackJobMode.Pack,
+            displayName = "out.bcci",
         )
-        val done = BatchState.Done(
-            results = emptyList(),
-            requestedFormat = OutputFormat.Cia,
-            requestedNdsFormat = NdsOutputFormat.Nds,
-            isBatch = false,
+        assertFalse(packRequest.ignoreLowSpace)
+        state.pendingLowSpace = PackPendingSpace(packRequest, 10L, 100L)
+        state.continueLowSpace()
+        assertNull(state.pendingLowSpace)
+        val packPending = state.pendingStart
+        assertTrue(packPending is PackPendingStart.Pack)
+        assertTrue(packPending!!.request.ignoreLowSpace)
+        assertEquals("out.bcci", packPending.request.displayName)
+
+        state.pendingStart = null
+        val unpackRequest = PackJobRequest(
+            mode = PackJobMode.Unpack,
+            displayName = "game.bcci",
         )
-        assertTrue(
-            mayCatchUpDecryptLog(running, false, foreign, seenBatch, seenSingle, false, false),
-        )
-        assertTrue(
-            mayCatchUpDecryptLog(done, false, seenSingle, seenBatch, seenSingle, false, false),
-        )
-        assertTrue(
-            mayCatchUpDecryptLog(done, true, seenBatch, seenBatch, seenSingle, false, false),
-        )
-        assertFalse(
-            mayCatchUpDecryptLog(done, false, foreign, seenBatch, seenSingle, false, false),
-        )
-        assertFalse(
-            mayCatchUpDecryptLog(done, true, foreign, seenBatch, seenSingle, false, false),
-        )
-        assertFalse(
-            mayCatchUpDecryptLog(running, false, null, seenBatch, seenSingle, false, false),
-        )
-        // Ownership admits a never-seen-Running log of the job kind
-        // this state launched (a conflated instant-fail), and only
-        // that kind.
-        assertTrue(
-            mayCatchUpDecryptLog(done, false, foreign, seenBatch, seenSingle, false, true),
-        )
-        assertTrue(
-            mayCatchUpDecryptLog(done, true, foreign, seenBatch, seenSingle, true, false),
-        )
-        assertFalse(
-            mayCatchUpDecryptLog(done, true, foreign, seenBatch, seenSingle, false, true),
-        )
-        assertFalse(
-            mayCatchUpDecryptLog(done, false, foreign, seenBatch, seenSingle, true, false),
-        )
-        // A pack job's log never qualifies, ownership or not.
-        val packLog = BatchLog(listOf("header"), isPackJob = true)
-        assertFalse(
-            mayCatchUpDecryptLog(done, false, packLog, seenBatch, seenSingle, false, true),
-        )
-        assertFalse(
-            mayCatchUpDecryptLog(running, false, packLog, seenBatch, seenSingle, false, false),
-        )
+        assertFalse(unpackRequest.ignoreLowSpace)
+        state.pendingLowSpace = PackPendingSpace(unpackRequest, 10L, 100L)
+        state.continueLowSpace()
+        assertNull(state.pendingLowSpace)
+        val unpackPending = state.pendingStart
+        assertTrue(unpackPending is PackPendingStart.Unpack)
+        assertTrue(unpackPending!!.request.ignoreLowSpace)
+        assertEquals("game.bcci", unpackPending.request.displayName)
     }
 
-    // -- packPillKind: the bottom bar's start label. A picked
-    // .wua bundle reads the Unpack branch exactly like a 3DS
-    // bundle (the wua titles' checked state gates canUnpack in
-    // PackActionBar, not this kind), including while listing.
 
     @Test
     fun packPillKindWuaBundleIsUnpack() {
@@ -268,8 +228,6 @@ class PackUiLogicTest {
                 hasOptionalPart = true,
             ),
         )
-        // A base still probing reads Pack, as before: the
-        // tile carries the loading bar.
         assertEquals(
             PackPillKind.Pack,
             packPillKind(
@@ -284,11 +242,6 @@ class PackUiLogicTest {
 
     @Test
     fun packWiiuStringsSayWhatExists() {
-        // The folder button launches OpenDocumentTree only, and
-        // the help bullet's archive is a NUS-folder archive (the
-        // detector recognises title.tmd): the shipped strings
-        // promise neither a folder-tree archive pick nor an
-        // installed-folder archive.
         val candidates = listOf(
             "src/main/res/values/strings.xml",
             "app/src/main/res/values/strings.xml",

@@ -11,11 +11,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// The lines every log starts with: which build is running and on
-// what device, settled once at process start (Cia3dsApp.onCreate).
-// When the log starts and how much RAM and App storage were free
-// then are volatile, so header() recomputes them on every call
-// instead of stamping the launch-time numbers into every job log.
 object SessionInfo {
     @Volatile private var appCtx: Context? = null
     @Volatile private var versionLine = ""
@@ -26,8 +21,6 @@ object SessionInfo {
     fun init(ctx: Context) {
         appCtx = ctx.applicationContext
         versionLine = "== CIA/NDS Decryptor ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) =="
-        // Many models already start with the maker ("AYN Thor"):
-        // don't print it twice.
         deviceLine = "Device: " + (
             if (Build.MODEL.startsWith(Build.MANUFACTURER, ignoreCase = true)) {
                 Build.MODEL

@@ -78,9 +78,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     val urlError by keyStoreState.urlError.collectAsState()
     val downloadSucceeded by keyStoreState.downloadSucceeded.collectAsState()
 
-    // Null until the first load lands: "0 keys stored" would be a
-    // claim the store has not made yet, flashed on every entry
-    // while keys.json parses.
     var keyCount by remember { mutableStateOf<Int?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var messageIsError by remember { mutableStateOf(false) }
@@ -108,9 +105,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
         token = ""
     }
 
-    // Buffered one-shot results: anything that landed while
-    // this screen was not composed waits in the view model's
-    // channel and is shown here on entry.
     LaunchedEffect(Unit) {
         keyStoreState.messages.collect { outcome ->
             showResult(outcome.text, outcome.isError)
@@ -129,10 +123,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
         keyCount = withContext(Dispatchers.IO) { store.keys().size }
     }
 
-    // Multi-select: the same picker takes a keys.txt, a backup
-    // package or loose json, and any number of loose tickets; the
-    // view model sorts each picked file by content and reports one
-    // combined result.
     val keyFileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
@@ -161,10 +151,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
-                // A flow row, not a plain row: at a narrow window
-                // (or a large font scale) the three chips do not
-                // fit the card's inner width on one line, and a
-                // dropped chip would be clipped off unreachable.
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -218,7 +204,11 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                val example = applyTemplate(template, "MyGame", OutputFormat.Cia)
+                val example = applyTemplate(
+                    template,
+                    "MyGame",
+                    OutputFormat.Cia,
+                )
                 Text(
                     stringResource(R.string.settings_output_naming_example, example),
                     style = MaterialTheme.typography.bodySmall,
@@ -271,9 +261,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    // An unreadable database is not an empty one:
-                    // while the store could not load, say so instead
-                    // of a count.
                     if (loadError) {
                         Text(
                             stringResource(R.string.wiiu_keys_unreadable),
@@ -387,9 +374,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     if (showUrl) {
         AlertDialog(
             onDismissRequest = {
-                // While downloading, dismissing cancels the
-                // download (the dialog stays, fields intact, so
-                // the user can retry); otherwise it just closes.
                 if (downloading) {
                     keyStoreState.cancelDownload()
                 } else {
@@ -399,18 +383,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
             },
             title = { Text(stringResource(R.string.wiiu_import_url)) },
             text = {
-                // The scroll viewport is capped to what the
-                // window leaves outside title and buttons, so in
-                // a short landscape window the dialog itself fits
-                // the screen: every auth option and field stays
-                // reachable by scrolling, and no field's border
-                // is clipped at the dialog's edge. Uncapped, the
-                // column measured its full height and the dialog
-                // surface ran off the top and bottom of the window.
-                // Landscape also compacts the stack (tighter gaps,
-                // 40dp radio rows): at 8dp/48dp the expanded Basic
-                // fields straddle the viewport edge even capped,
-                // while compacted the whole stack fits inside it.
                 val urlConfig = LocalConfiguration.current
                 val urlLandscape = urlConfig.screenWidthDp > urlConfig.screenHeightDp
                 val urlTextMaxHeight =
@@ -429,11 +401,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                         stringResource(R.string.wiiu_url_label),
                         fontWeight = FontWeight.SemiBold,
                     )
-                    // No visible label, placeholder or hint inside
-                    // this field: the app ships no example URLs.
-                    // It still needs a name for TalkBack, so the
-                    // heading's text goes on as a semantics
-                    // content description instead.
                     OutlinedTextField(
                         value = urlText,
                         onValueChange = {
@@ -555,14 +522,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                             UrlAuthChoice.Basic -> UrlAuth.Basic(username, password)
                             UrlAuthChoice.Bearer -> UrlAuth.Bearer(token)
                         }
-                        // One coroutine in the view model: download,
-                        // parse and store. The dialog stays open on
-                        // failure (the view model puts the typed
-                        // download error, mapped to a string, in
-                        // urlError — or the store-failure text — and
-                        // the typed fields are untouched); it closes
-                        // and clears only when the keys were stored,
-                        // via the downloadSucceeded effect above.
                         keyStoreState.downloadKeys(trimmed, auth)
                     },
                 ) {
@@ -570,8 +529,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                 }
             },
             dismissButton = {
-                // Cancel: while downloading it cancels the download
-                // (and keeps the dialog); otherwise it closes it.
                 TextButton(
                     onClick = {
                         if (downloading) {
@@ -594,9 +551,6 @@ private fun AuthChoiceRow(
     text: String,
     selected: Boolean,
     onSelect: () -> Unit,
-    // Landscape dialog compaction (see the URL dialog): 40dp
-    // rows so the expanded auth fields fit the capped scroll
-    // viewport whole. Portrait keeps the full 48dp rows.
     compact: Boolean = false,
 ) {
     Row(

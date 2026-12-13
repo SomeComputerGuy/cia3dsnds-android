@@ -4,7 +4,10 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <string.h>
 
+#define NCCH_MAGIC_OFFSET   0x100u
+#define NCCH_HEADER_SIZE    0x200u
 #define NCCH_FLAGS_OTHER_OFFSET 0x18Fu
 
 #define NCCH_OTHER_FIXED_AES_KEY    0x01u
@@ -20,6 +23,14 @@ int ncch_flags_mark_decrypted(const char *path) {
     FILE *f = fopen(path, "rb+");
     if (!f) {
         return errno ? errno : EIO;
+    }
+
+    unsigned char hdr[NCCH_HEADER_SIZE];
+    size_t got = fread(hdr, 1, sizeof(hdr), f);
+    if (got < NCCH_MAGIC_OFFSET + 4
+        || memcmp(hdr + NCCH_MAGIC_OFFSET, "NCCH", 4) != 0) {
+        fclose(f);
+        return 0;
     }
 
     if (fseek(f, NCCH_FLAGS_OTHER_OFFSET, SEEK_SET) != 0) {

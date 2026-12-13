@@ -16,10 +16,6 @@ class Cia3dsApp : Application() {
             previous?.uncaughtException(t, e)
         }
         SessionInfo.init(this)
-        // No log rotation here: LogStream rotates lazily once, on
-        // IO, at the first job start or log read (see
-        // LogStream.rotateOnceLocked) -- onCreate is the main
-        // thread, and rotation is filesystem work.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
             val channel = NotificationChannel(

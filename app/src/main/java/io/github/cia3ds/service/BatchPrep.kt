@@ -18,6 +18,7 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.util.ArchiveEntryInfo
+import io.github.cia3ds.util.ArchiveExtract
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.StagedArchiveSession
 import io.github.cia3ds.util.archiveRefusalText
@@ -25,19 +26,12 @@ import io.github.cia3ds.util.listSafChildren
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.archiveGroupedBaseName
 import io.github.cia3ds.util.settleArchiveEntryVerdictDetailed
+import io.github.cia3ds.util.takeUtf8Bytes
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
-// One supported file from a multi-pick: its uri and name, its size
-// for the space charges, the verdict the pick-time settle stamped
-// on it (Unknown until that settle lands, or when its sniff failed
-// -- batch prep retries those, as it does unsettled archive
-// entries), and the 3DS header profile its tile preview settled,
-// when the preview fetched one (NotTried until then: prep sniffs
-// the file itself rather than re-reading what a preview already
-// settled).
 data class MultiPickEntryInfo(
     val uri: Uri,
     val name: String,
@@ -46,32 +40,24 @@ data class MultiPickEntryInfo(
     val ciaProfile: CiaProfileAttempt = CiaProfileAttempt.NotTried,
 )
 
-// The output name for one item: the templated candidate, uniquified
-// (" (2)", " (3)", ...) until it is neither already assigned in this
-// batch (usedOutNames, lowercased) nor present in the output folder
-// (existingOutNames, lowercased, listed once per prep). The folder
-// check is what refuses an output that would be a picked input
-// sitting in that folder (a multi-picked source, with a template
-// like "{name}") or a previous run's good output: the name is
-// skipped, never deleted. The chosen name is recorded in
-// usedOutNames. Reserving a name creates nothing: the service
-// creates the file at the item's start, so no assigned name exists
-// in the folder while prep runs. Pure, so the clash rules are
-// unit-testable.
 internal fun resolveBatchOutputName(
     candidate: String,
     usedOutNames: MutableSet<String>,
     existingOutNames: Set<String>,
 ): String {
     var outName = candidate
-    if (outName.lowercase(Locale.ROOT) in usedOutNames ||
-        outName.lowercase(Locale.ROOT) in existingOutNames
-    ) {
+    val loweredCandidate = outName.lowercase(Locale.ROOT)
+    if (loweredCandidate in usedOutNames || loweredCandidate in existingOutNames) {
         val stem = outName.substringBeforeLast('.', outName)
         val ext = outName.substringAfterLast('.', "")
         var n = 2
         while (true) {
-            val next = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
+            val suffix = if (ext.isEmpty()) " ($n)" else " ($n).$ext"
+            val cappedStem = stem.takeUtf8Bytes(
+                (255 - suffix.toByteArray(Charsets.UTF_8).size)
+                    .coerceAtLeast(0),
+            )
+            val next = cappedStem + suffix
             val lowered = next.lowercase(Locale.ROOT)
             if (lowered !in usedOutNames && lowered !in existingOutNames) {
                 outName = next
@@ -84,23 +70,12 @@ internal fun resolveBatchOutputName(
     return outName
 }
 
-// One child of a folder listing: its display name, its document id
-// (for rebuilding a child document uri without a second query) and
-// whether it is a directory.
 internal data class ListedChild(
     val name: String,
     val documentId: String,
     val isDirectory: Boolean,
 )
 
-// The existing grouped folder for an archive in a listing of the output
-// folder, if one is there. The match ignores case, like every other
-// name comparison in this file (the listings are lowercased): the
-// providers this runs against (FAT/SD via ExternalStorageProvider)
-// treat "Games" and "games" as the same name, so a case-sensitive
-// miss would create a second, uniquified folder and split this
-// run's outputs from the grouped folder already there. Pure, so the
-// matching rule is unit-testable.
 internal fun findGroupedFolderChild(
     children: List<ListedChild>,
     archiveBaseName: String,
@@ -109,11 +84,6 @@ internal fun findGroupedFolderChild(
         it.isDirectory && it.name.equals(archiveBaseName, ignoreCase = true)
     }
 
-// The tree uri behind a tree (or tree-child document) uri, and the
-// document id a child-documents uri needs for it: a tree-child
-// document uri's own document id, else (a plain tree uri carries
-// only its root) the tree root's id. Null when the uri is not a
-// tree uri at all.
 private fun treePartsOf(ctx: Context, uri: Uri): Pair<Uri, String>? {
     if (!DocumentsContract.isTreeUri(uri)) return null
     val authority = uri.authority ?: return null
@@ -127,11 +97,6 @@ private fun treePartsOf(ctx: Context, uri: Uri): Pair<Uri, String>? {
     return DocumentsContract.buildTreeDocumentUri(authority, treeId) to documentId
 }
 
-// The children of targetDir in ONE DocumentsContract query on its
-// child-documents uri (util/listSafChildren -- never
-// DocumentFile.listFiles(), which queries per child). Null when
-// targetDir is not a tree document (or the query fails); callers
-// fall back to DocumentFile then.
 private fun listChildren(ctx: Context, targetDir: DocumentFile): List<ListedChild>? {
     val (treeUri, parentId) = treePartsOf(ctx, targetDir.uri) ?: return null
     val children = listSafChildren(ctx, treeUri, parentId)
@@ -142,34 +107,71 @@ private fun listChildren(ctx: Context, targetDir: DocumentFile): List<ListedChil
     return children.map { ListedChild(it.name, it.id, it.isDir) }
 }
 
-// The names already in the output folder (lowercased), listed once
-// per prep and reused for every item. A listing failure reads as an
-// empty folder; the service's createFile at the item's start (its
-// own uniquifying) is the backstop then.
-// Internal for the Pack unpack job, which uniquifies its entry
-// names against the same one-query listing.
 internal fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> =
-    listChildren(ctx, targetDir)?.mapNotNull { child ->
+    listChildren(ctx, targetDir)?.map { child ->
         child.name.lowercase(Locale.ROOT)
     }?.toSet() ?: targetDir.listFiles()
         .mapNotNull { it.name?.lowercase(Locale.ROOT) }
         .toSet()
 
-// The one output-naming step of batch prep, shared by the archive and
-// multi-pick builders: name from the settled verdict's family,
-// de-duplicated within the batch and against the folder's existing
-// names (lowercased) so a later item never reuses an earlier item's
-// reserved name and prep never takes a name already in the folder,
-// then reserve the name and hand it back. Nothing is created here:
-// a reserved name exists only in usedOutNames until the service
-// creates the file at the item's start, so prep stopping early
-// (cancel, process death) leaves no output behind at all. The
-// folder check refuses a name a picked input sitting in that
-// folder (a multi-picked source, with a template like "{name}")
-// or a previous run's good output already holds: the reserved
-// name skips it instead. The provider may still uniquify the
-// file the service eventually creates; the created file's uri is
-// the authoritative output then.
+private fun findExistingGroupedFolder(
+    ctx: Context,
+    outDir: DocumentFile,
+    archiveBaseName: String,
+): DocumentFile? {
+    val children = listChildren(ctx, outDir)
+    val existingDir = children
+        ?.let { findGroupedFolderChild(it, archiveBaseName) }
+        ?.let { child ->
+            val (treeUri, _) = treePartsOf(ctx, outDir.uri) ?: return@let null
+            val childUri =
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, child.documentId)
+            if (groupedFolderIsDeleting(childUri)) {
+                null
+            } else {
+                DocumentFile.fromTreeUri(ctx, childUri)
+            }
+        }
+    if (existingDir != null || children != null) return existingDir
+    val listed = try {
+        outDir.listFiles()
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        Log.w("cia3ds-batch", "grouped folder fallback listing failed", t)
+        null
+    } ?: return null
+    return try {
+        listed.firstOrNull {
+            it.isDirectory &&
+                it.name?.equals(archiveBaseName, ignoreCase = true) == true
+        }?.let { folder ->
+            val (treeUri, _) = treePartsOf(ctx, outDir.uri) ?: return@let null
+            val childUri = DocumentsContract.buildDocumentUriUsingTree(
+                treeUri, DocumentsContract.getDocumentId(folder.uri),
+            )
+            if (groupedFolderIsDeleting(childUri)) {
+                null
+            } else {
+                DocumentFile.fromTreeUri(ctx, childUri)
+            }
+        }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        Log.w("cia3ds-batch", "grouped folder fallback rebuild failed", t)
+        null
+    }
+}
+
+private fun groupedFolderKey(uri: Uri): String {
+    val documentId = try {
+        DocumentsContract.getDocumentId(uri)
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        null
+    } ?: return uri.toString()
+    return "${uri.authority}\u0000$documentId"
+}
+
 private fun reserveBatchOutputName(
     baseName: String,
     verdictIsNds: Boolean,
@@ -187,37 +189,6 @@ private fun reserveBatchOutputName(
     return resolveBatchOutputName(candidate, usedOutNames, existingOutNames)
 }
 
-// Batch prep for a picked archive or a multi-pick of direct files:
-// reserves the output name per entry in the chosen folder -- except
-// an entry the settled verdict (and, for a direct file, its sniffed
-// 3DS profile) already decides is an already-decrypted no-op, which
-// reserves no name and gets a null output -- named from the entry's
-// settled verdict, and hands the service one BatchItem per entry.
-// Prep creates no output file: the service creates each real item's
-// output at the item's start (as "<name>.part" where the provider
-// supports rename, renamed to the reserved name on success; the
-// reserved name itself otherwise), so a process death mid-batch
-// leaves at most the one in-progress output -- a ".part" that does
-// not look finished -- instead of one empty, finished-sounding
-// file per entry, and a re-run still reserves the same names
-// instead of landing real outputs as "(2)" copies. The service
-// later extracts each archive entry (extractArchiveEntryToTemp, the
-// same extraction the settling sniff uses) and dispatches on the
-// carried info when the verdict has one, sniffing its own temp
-// authoritatively only for a prefix-settled verdict. An entry
-// prep cannot hand over -- its type never settled -- rides along
-// with a null output and a prepFailure instead, and the service
-// records it failed without running: no entry drops out of the
-// batch unnamed.
-//
-// A grouped subdirectory created here is deleted again when prep
-// stops early (cancel at the loop's ensureActive, losing the
-// scope, or any failure), or when it ends up reserving nothing
-// (every entry unsettled or a decided no-op). Reserved items
-// carry its uri (BatchItem.createdDirUri) so the caller's
-// abandonment cleanup deletes it too when no job ever
-// dispatches them (deleteBatchOutputs).
-
 suspend fun buildBatchItemsForArchive(
     ctx: Context,
     archiveUri: Uri,
@@ -229,29 +200,12 @@ suspend fun buildBatchItemsForArchive(
     archiveGrouped: Boolean,
     template: String,
     session: StagedArchiveSession,
-    // Called (on the prep thread) with each entry this prep's
-    // retry settled from Unknown, and its settled verdict, so the
-    // caller can refresh the entry's display tile from the sniff
-    // prep just paid for. Display only: the items built here
-    // carry the settled verdict either way.
+    stagedArchiveBytes: Long = 0L,
     onEntrySettled: ((ArchiveEntryInfo, NdsVerdict) -> Unit)? = null,
 ): List<BatchItem> {
     val archiveBaseName = archiveGroupedBaseName(archiveName)
     var createdDir: DocumentFile? = null
-    // The pick's one staged session, handed in by the caller: it
-    // settles this prep's retries off the same stage its scan
-    // made, and rides on the created items into the service job,
-    // which closes it at job end (its caller hands it to the job
-    // at dispatch, dropping its own reference then). Prep never
-    // closes it.
-    // The one archive item shape: every archive item carries the
-    // job's one staged-copy charge (the stage this prep's settle
-    // may have made, or the pick scan made before it): the
-    // service charges it on the first archive item that actually
-    // reaches extraction and clears it once its session holds the
-    // stage -- a positional stamp on the first created item would
-    // lose the charge entirely when that item failed its
-    // pre-extract space check before extracting.
+    var appCreatedDir: DocumentFile? = null
     fun archiveItem(
         entry: ArchiveEntryInfo,
         verdict: NdsVerdict,
@@ -259,6 +213,7 @@ suspend fun buildBatchItemsForArchive(
         outputName: String? = null,
         outputDirUri: Uri? = null,
         createdDirUri: Uri? = null,
+        groupedFolderSeq: Long = 0L,
         prepFailure: DecryptResult.Failure? = null,
     ): BatchItem = BatchItem(
         source = BatchSource.ArchiveEntry(
@@ -269,126 +224,164 @@ suspend fun buildBatchItemsForArchive(
         outputName = outputName,
         outputDirUri = outputDirUri,
         createdDirUri = createdDirUri,
+        groupedFolderSeq = groupedFolderSeq,
         displayName = "$archiveName / ${entry.name.substringAfterLast('/')}",
         inputSizeBytes = entry.size,
         verdict = verdict,
         isCia = entry.name.isCiaName(),
         inputName = entry.name,
         prepFailure = prepFailure,
-        stagedArchiveBytes = session.stagedBytesFor(archiveUri),
+        stagedArchiveBytes = maxOf(
+            stagedArchiveBytes, session.stagedBytesFor(archiveUri),
+        ),
     )
+    var groupedSeq = 0L
+    var groupedIntentKey: String? = null
+    var groupedIntentSeq = 0L
+    suspend fun settleUnknownEntry(
+        entry: ArchiveEntryInfo,
+    ): Pair<NdsVerdict, ArchiveExtract.Refused?> =
+        if (entry.settleTried) {
+            entry.verdict to entry.settleRefused
+        } else {
+            val settled = settleArchiveEntryVerdictDetailed(
+                ctx, archiveUri, archiveName, entry, session,
+            )
+            settled.verdict to settled.refused
+        }
+    suspend fun groupedFolderFailureItems(): List<BatchItem> =
+        entries.map { entry ->
+            var verdict = entry.verdict
+            if (verdict == NdsVerdict.Unknown) {
+                verdict = settleUnknownEntry(entry).first
+                if (verdict != NdsVerdict.Unknown) {
+                    onEntrySettled?.invoke(entry, verdict)
+                }
+            }
+            if (alreadyDecryptedNoOp(
+                    verdict, entry.name, format, ndsFormat, null,
+                )
+            ) {
+                archiveItem(
+                    entry = entry,
+                    verdict = verdict,
+                    output = null,
+                )
+            } else {
+                archiveItem(
+                    entry = entry,
+                    verdict = verdict,
+                    output = null,
+                    prepFailure = DecryptResult.Failure(
+                        ctx.getString(
+                            R.string.archive_prep_grouped_folder_failed, archiveBaseName,
+                        ),
+                    ),
+                )
+            }
+        }
     try {
         val targetDir: DocumentFile = if (archiveGrouped) {
-            // Reuse an existing grouped folder found in the same
-            // one-query listing of outDir: findFile would list outDir
-            // again with a resolver query per child. The findFile
-            // fallback covers a folder listChildren cannot query.
-            val children = listChildren(ctx, outDir)
-            val existingDir = children
-                ?.let { findGroupedFolderChild(it, archiveBaseName) }
-                ?.let { child ->
-                    val (treeUri, _) = treePartsOf(ctx, outDir.uri) ?: return@let null
-                    val childUri =
-                        DocumentsContract.buildDocumentUriUsingTree(treeUri, child.documentId)
-                    // fromTreeUri, not fromSingleUri: a single-uri
-                    // document reports isDirectory but its createFile
-                    // throws UnsupportedOperationException, so the
-                    // reused folder could never take an output. The
-                    // tree document is the writable one.
-                    DocumentFile.fromTreeUri(ctx, childUri)
+            val intentKey = groupedFolderKey(outDir.uri) + "\u0000" +
+                archiveBaseName.lowercase(Locale.ROOT)
+            groupedIntentKey = intentKey
+            var resolved: DocumentFile? = null
+            while (resolved == null) {
+                currentCoroutineContext().ensureActive()
+                groupedIntentSeq = synchronized(groupedFolderLock) {
+                    val seq = ++nextGroupedFolderSeq
+                    groupedFolderIntents[intentKey] = seq
+                    seq
                 }
-                ?.takeIf { it.isDirectory }
-            val foundDir = existingDir
-                ?: if (children == null) {
-                    // The same case-insensitive match on the fallback
-                    // listing (findFile would miss "games" for
-                    // "Games" on a case-insensitive provider), rebuilt
-                    // as a tree document exactly as the primary path
-                    // above rebuilds its folder: a listFiles() child
-                    // is a single-uri document, which reports
-                    // isDirectory but whose createFile throws, so
-                    // grouped outputs into it would fail per item.
-                    outDir.listFiles().firstOrNull {
-                        it.isDirectory &&
-                            it.name?.equals(archiveBaseName, ignoreCase = true) == true
-                    }?.let { folder ->
-                        val (treeUri, _) = treePartsOf(ctx, outDir.uri) ?: return@let null
-                        val childUri = DocumentsContract.buildDocumentUriUsingTree(
-                            treeUri, DocumentsContract.getDocumentId(folder.uri),
+                var createdHere: DocumentFile? = null
+                val foundDir = findExistingGroupedFolder(ctx, outDir, archiveBaseName)
+                var dir = foundDir
+                    ?: try {
+                        outDir.createDirectory(archiveBaseName)
+                            ?.also { createdHere = it; createdDir = it }
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        Log.w(
+                            "cia3ds-batch",
+                            "grouped folder create failed for $archiveBaseName", t,
                         )
-                        DocumentFile.fromTreeUri(ctx, childUri)
-                    }?.takeIf { it.isDirectory }
+                        null
+                    }
+                if (dir == null) {
+                    synchronized(groupedFolderLock) {
+                        if (groupedFolderIntents[intentKey] == groupedIntentSeq) {
+                            groupedFolderIntents.remove(intentKey)
+                        }
+                    }
+                    return groupedFolderFailureItems()
+                }
+                currentCoroutineContext().ensureActive()
+                val stillLatest = synchronized(groupedFolderLock) {
+                    groupedFolderIntents[intentKey] == groupedIntentSeq
+                }
+                if (stillLatest) {
+                    val folderNonEmptyAtClaim = if (createdHere == null) {
+                        groupedFolderNonEmpty(ctx, dir)
+                    } else {
+                        null
+                    }
+                    val folderModifiedMs = groupedFolderLastModified(dir)
+                    val claimed = synchronized(groupedFolderLock) {
+                        val claim = claimGroupedFolderLocked(
+                            ctx, dir.uri, createdHere = createdHere != null,
+                            seq = groupedIntentSeq,
+                            folderModifiedMs = folderModifiedMs,
+                            folderNonEmpty = if (createdHere != null) {
+                                null
+                            } else {
+                                folderNonEmptyAtClaim
+                            },
+                            adopt = true,
+                        )
+                        if (groupedFolderIntents[intentKey] == groupedIntentSeq) {
+                            groupedFolderIntents.remove(intentKey)
+                        }
+                        claim
+                    }
+                    if (claimed != null) {
+                        val (seq, appCreated) = claimed
+                        groupedSeq = seq
+                        if (appCreated) appCreatedDir = dir
+                        resolved = dir
+                    }
                 } else {
-                    null
+                    createdHere?.let { created ->
+                        val createdModifiedMs = groupedFolderLastModified(created)
+                        synchronized(groupedFolderLock) {
+                            claimGroupedFolderLocked(
+                                ctx, created.uri, createdHere = true,
+                                seq = groupedIntentSeq,
+                                folderModifiedMs = createdModifiedMs,
+                            )
+                        }
+                        deleteCreatedGroupedFolder(ctx, created, groupedIntentSeq)
+                        createdDir = null
+                    }
                 }
-            foundDir
-                ?: outDir.createDirectory(archiveBaseName)?.also { createdDir = it }
-                // No grouped folder and none could be created:
-                // every entry is recorded as a prep failure (see
-                // the settle/create failures in the loop below)
-                // instead of the whole batch vanishing here.
-                ?: return entries.map { entry ->
-                    archiveItem(
-                        entry = entry,
-                        verdict = entry.verdict,
-                        output = null,
-                        prepFailure = DecryptResult.Failure(
-                            ctx.getString(
-                                R.string.archive_prep_grouped_folder_failed, archiveBaseName,
-                            ),
-                        ),
-                    )
-                }
+            }
+            resolved!!
         } else {
             outDir
         }
         val out = mutableListOf<BatchItem>()
-        // Names assigned in this batch (lowercased): a later entry must not
-        // reuse one. The folder's existing names are listed once here
-        // and reused for every entry, instead of a listing per item.
         val usedOutNames = mutableSetOf<String>()
         val existingOutNames = listedOutNames(ctx, targetDir)
+        val decryptedStem = ctx.getString(R.string.fallback_decrypted_stem)
         for (entry in entries) {
             currentCoroutineContext().ensureActive()
             val entryName = entry.name
             val entryFileName = entryName.substringAfterLast('/')
             val baseName = entryFileName.substringBeforeLast('.')
-            // Prep names the output from the settled verdict only. A
-            // settled entry is never extracted at prep (the service
-            // extracts it once -- and sniffs its own temp only when
-            // the verdict settled by prefix alone, so a batch of
-            // large ROMs pays one extraction, not two); an entry
-            // still Unknown after the scan-time settle is not
-            // extracted again either: the scan already paid that
-            // extraction and carried its outcome on the entry
-            // (settleTried/settleRefused), so prep records the
-            // failure from there. Only an entry no settle stamped
-            // is settled here first, by sniffing its extracted
-            // entry, so the reserved name's extension always matches
-            // the family the service will dispatch. An entry whose
-            // settling extraction refused (or whose sniff fails) gets no
-            // output under a guessed name: it rides along as a
-            // prep-failure item (output null, prepFailure set)
-            // the service records failed without running, so the
-            // entry is named and counted like any other failed
-            // item instead of vanishing from the batch. The
-            // failure carries the settling extraction's plain
-            // refusal text when it refused, so the recorded
-            // reason names the cause.
+                .takeIf { it.isNotBlank() } ?: decryptedStem
             var verdict = entry.verdict
             if (verdict == NdsVerdict.Unknown) {
-                // The scan's own outcome when it already tried this
-                // entry (settleTried): prep records its failure
-                // without extracting the entry a second time to
-                // rediscover the same Unknown. An entry no settle
-                // stamped is settled here instead.
-                val settledRefused = if (entry.settleTried) {
-                    entry.settleRefused
-                } else {
-                    val settled = settleArchiveEntryVerdictDetailed(ctx, archiveUri, archiveName, entry, session)
-                    verdict = settled.verdict
-                    settled.refused
-                }
+                val (settledVerdict, settledRefused) = settleUnknownEntry(entry)
+                verdict = settledVerdict
                 if (verdict == NdsVerdict.Unknown) {
                     Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, recording it as failed")
                     val failureText = settledRefused?.let { refused ->
@@ -408,16 +401,6 @@ suspend fun buildBatchItemsForArchive(
                 }
                 onEntrySettled?.invoke(entry, verdict)
             }
-            // An entry the settled verdict already decides is an
-            // already-decrypted no-op (same container, and for
-            // NDS no trim the input cannot take) gets no output
-            // file at all: the item rides along with a null
-            // output and the service records it skipped without
-            // extracting, charging space or running the engine.
-            // An entry the verdict cannot decide (a prefix-only
-            // NDS verdict carries no info, a 3DS entry carries no
-            // profile) still pays its one extraction in the
-            // service, whose sniff decides then.
             if (alreadyDecryptedNoOp(verdict, entry.name, format, ndsFormat, null)) {
                 out.add(archiveItem(entry = entry, verdict = verdict, output = null))
                 continue
@@ -438,36 +421,38 @@ suspend fun buildBatchItemsForArchive(
                     output = null,
                     outputName = reservedName,
                     outputDirUri = targetDir.uri,
-                    // The grouped folder when prep created it
-                    // (null when it reused one): the caller's
-                    // abandonment cleanup takes the still-empty
-                    // folder back with the undispatched items
-                    // (deleteBatchOutputs).
-                    createdDirUri = createdDir?.uri,
+                    createdDirUri = appCreatedDir?.uri,
+                    groupedFolderSeq = groupedSeq,
                 ),
             )
         }
-        // A grouped folder created here that reserved no name
-        // (every entry unsettled or a decided no-op) must not be
-        // left empty in the destination: nothing was written
-        // into it.
         if (out.none { it.outputName != null }) {
-            createdDir?.let { deleteCreatedGroupedFolder(ctx, it) }
+            appCreatedDir?.let { deleteCreatedGroupedFolder(ctx, it, groupedSeq) }
         }
         return out
     } catch (t: Throwable) {
-        createdDir?.let { deleteCreatedGroupedFolder(ctx, it) }
+        appCreatedDir?.let { deleteCreatedGroupedFolder(ctx, it, groupedSeq) }
+        groupedIntentKey?.let { key ->
+            synchronized(groupedFolderLock) {
+                if (groupedFolderIntents[key] == groupedIntentSeq) {
+                    groupedFolderIntents.remove(key)
+                }
+            }
+        }
+        createdDir?.takeIf { it !== appCreatedDir }?.let { dir ->
+            val createdModifiedMs = groupedFolderLastModified(dir)
+            synchronized(groupedFolderLock) {
+                claimGroupedFolderLocked(
+                    ctx, dir.uri, createdHere = true, seq = groupedIntentSeq,
+                    folderModifiedMs = createdModifiedMs,
+                )
+            }
+            deleteCreatedGroupedFolder(ctx, dir, groupedIntentSeq)
+        }
         throw t
     }
 }
 
-// Batch prep for a multi-pick: the direct-file twin of
-// buildBatchItemsForArchive. Outputs go straight into the picked
-// folder (there is no archive to group under), each file keeps its own
-// name as the display name, and an entry still Unknown after the
-// pick-time settle is retried here by sniffing the file itself --
-// recorded as a prep-failure item (no output created) when that
-// sniff fails, exactly as an unsettled archive entry is.
 suspend fun buildBatchItemsForDirect(
     ctx: Context,
     entries: List<MultiPickEntryInfo>,
@@ -476,8 +461,6 @@ suspend fun buildBatchItemsForDirect(
     ndsFormat: NdsOutputFormat,
     template: String,
 ): List<BatchItem> {
-    // The one direct item shape, the twin of the archive builder's
-    // archiveItem above.
     fun directItem(
         entry: MultiPickEntryInfo,
         verdict: NdsVerdict,
@@ -501,13 +484,12 @@ suspend fun buildBatchItemsForDirect(
     )
     val out = mutableListOf<BatchItem>()
     val usedOutNames = mutableSetOf<String>()
-    // Listed once for the whole prep: a picked source sitting in
-    // this folder is an existing name here, so its name is
-    // refused as an output (uniquified) instead of deleted.
     val existingOutNames = listedOutNames(ctx, outDir)
+    val decryptedStem = ctx.getString(R.string.fallback_decrypted_stem)
     for (entry in entries) {
         currentCoroutineContext().ensureActive()
         val baseName = entry.name.substringBeforeLast('.')
+            .takeIf { it.isNotBlank() } ?: decryptedStem
         var verdict = entry.verdict
         if (verdict == NdsVerdict.Unknown) {
             verdict = try {
@@ -517,10 +499,6 @@ suspend fun buildBatchItemsForDirect(
                     is NdsSniffResult.Failed -> NdsVerdict.Unknown
                 }
             } catch (t: Throwable) {
-                // ndsInfo already folds its own failures into Failed
-                // and lets CancellationException through; this catch
-                // is the engine load (Cia3ds.get) failing before the
-                // sniff could run.
                 if (t is CancellationException) throw t
                 NdsVerdict.Unknown
             }
@@ -540,17 +518,6 @@ suspend fun buildBatchItemsForDirect(
                 continue
             }
         }
-        // The direct twin of the archive prep decision: an
-        // already-decrypted no-op reserves no output name. An NDS
-        // verdict decides from its carried info; a 3DS verdict
-        // needs the header-only profile. A profile the tile
-        // preview already settled rides on the entry and is
-        // used as handed; otherwise it is sniffed here (preads
-        // only -- a pipe input settles null and keeps its
-        // reserved name). Either way the settled attempt --
-        // null included -- rides on the BatchItem, so the
-        // service decides from it and never sniffs this uri a
-        // second time.
         val profileAttempt = if (verdict == NdsVerdict.NotNds) {
             when (val carried = entry.ciaProfile) {
                 is CiaProfileAttempt.Settled -> carried
@@ -601,50 +568,162 @@ suspend fun buildBatchItemsForDirect(
     return out
 }
 
-// Deletes the grouped folder prep created for an archive that
-// reserved no output name, so it is not left empty in the
-// destination. A delete() that refuses (returns false without
-// throwing) leaks the empty folder just as a throwing one does:
-// check the result and log the failure instead of discarding it
-// silently, as deleteBatchOutputs below does for outputs.
-private fun deleteCreatedGroupedFolder(ctx: Context, dir: DocumentFile) {
+private val groupedFolderLock = Any()
+private val groupedFolderAdoption = mutableMapOf<String, GroupedFolderOrigin>()
+private val groupedFolderIntents = mutableMapOf<String, Long>()
+private var nextGroupedFolderSeq = 0L
+
+private data class GroupedFolderOrigin(
+    val latestSeq: Long,
+    val appCreated: Boolean,
+    val createdModifiedMs: Long = 0L,
+)
+
+private fun groupedFolderIsDeleting(uri: Uri): Boolean = false
+
+internal fun adoptedFolderKeepsAppCreated(
+    existingAppCreated: Boolean,
+    existingCreatedModifiedMs: Long,
+    folderModifiedMs: Long,
+    folderNonEmpty: Boolean?,
+): Boolean =
+    existingAppCreated &&
+        folderNonEmpty == false &&
+        existingCreatedModifiedMs != 0L &&
+        folderModifiedMs == existingCreatedModifiedMs
+
+private fun claimGroupedFolderLocked(
+    ctx: Context,
+    uri: Uri,
+    createdHere: Boolean,
+    seq: Long,
+    folderModifiedMs: Long = 0L,
+    folderNonEmpty: Boolean? = null,
+    adopt: Boolean = false,
+): Pair<Long, Boolean>? {
+    val key = groupedFolderKey(uri)
+    val existing = groupedFolderAdoption[key]
+    val effectiveSeq = if (adopt) {
+        ++nextGroupedFolderSeq
+    } else {
+        maxOf(existing?.latestSeq ?: 0L, seq)
+    }
+    val origin = if (createdHere) {
+        if (existing?.appCreated == true) {
+            GroupedFolderOrigin(effectiveSeq, true, existing.createdModifiedMs)
+        } else {
+            GroupedFolderOrigin(effectiveSeq, true, folderModifiedMs)
+        }
+    } else if (existing != null && adoptedFolderKeepsAppCreated(
+            existing.appCreated,
+            existing.createdModifiedMs,
+            folderModifiedMs,
+            folderNonEmpty,
+        )
+    ) {
+        GroupedFolderOrigin(effectiveSeq, true, existing.createdModifiedMs)
+    } else {
+        GroupedFolderOrigin(effectiveSeq, false)
+    }
+    groupedFolderAdoption[key] = origin
+    return effectiveSeq to origin.appCreated
+}
+
+private fun groupedFolderLastModified(dir: DocumentFile): Long =
+    try {
+        dir.lastModified()
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        0L
+    }
+
+private fun groupedFolderNonEmpty(ctx: Context, dir: DocumentFile): Boolean? {
+    val children = listChildren(ctx, dir)
+    if (children != null) return children.isNotEmpty()
+    return try {
+        dir.listFiles().isNotEmpty()
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        null
+    }
+}
+
+private enum class GroupedFolderDelete { Deleted, Adopted, NotEmpty, Failed }
+
+private fun groupedFolderDeleteBlockedLocked(key: String, seq: Long): Boolean {
+    if (seq <= 0) return false
+    val record = groupedFolderAdoption[key] ?: return true
+    return record.latestSeq != seq
+}
+
+private fun deleteGroupedFolderGuarded(
+    ctx: Context,
+    dirUri: Uri,
+    seq: Long,
+): Pair<GroupedFolderDelete, Throwable?> {
+    val key = groupedFolderKey(dirUri)
+    val blocked = synchronized(groupedFolderLock) {
+        groupedFolderDeleteBlockedLocked(key, seq)
+    }
+    if (blocked) return GroupedFolderDelete.Adopted to null
+    val dir = runCatching { DocumentFile.fromTreeUri(ctx, dirUri) }
+        .getOrNull()
+        ?: runCatching { DocumentFile.fromSingleUri(ctx, dirUri) }
+            .getOrNull()
+        ?: return GroupedFolderDelete.Failed to null
+    val empty = try {
+        val children = listChildren(ctx, dir)
+        if (children != null) children.isEmpty() else dir.listFiles().isEmpty()
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        null
+    }
+    if (empty != true) return GroupedFolderDelete.NotEmpty to null
+    val blockedAgain = synchronized(groupedFolderLock) {
+        groupedFolderDeleteBlockedLocked(key, seq)
+    }
+    if (blockedAgain) return GroupedFolderDelete.Adopted to null
     val result = runCatching { dir.delete() }
-    if (result.getOrNull() != true) {
-        val failure = result.exceptionOrNull()
+    return if (result.getOrNull() == true) {
+        synchronized(groupedFolderLock) {
+            if (seq == 0L || groupedFolderAdoption[key]?.latestSeq == seq) {
+                groupedFolderAdoption.remove(key)
+            }
+        }
+        GroupedFolderDelete.Deleted to null
+    } else {
+        GroupedFolderDelete.Failed to result.exceptionOrNull()
+    }
+}
+
+private fun deleteCreatedGroupedFolder(
+    ctx: Context,
+    dir: DocumentFile,
+    seq: Long,
+) {
+    val (outcome, failure) = deleteGroupedFolderGuarded(ctx, dir.uri, seq)
+    if (outcome == GroupedFolderDelete.Failed) {
+        val name = runCatching { dir.name }.getOrNull()
+            ?: dir.uri.toString()
         Log.e(
             "cia3ds-batch",
-            "could not delete empty grouped folder for ${dir.name}: " +
+            "could not delete empty grouped folder for $name: " +
                 (failure?.message ?: "delete refused"),
             failure,
         )
         LogStream.appendUiLine(
             ctx,
-            "ERR: could not delete empty grouped folder for ${dir.name}",
+            "ERR: could not delete empty grouped folder for $name",
         )
     }
 }
 
-// Deletes the pre-created outputs of items that will not be
-// dispatched (prep superseded by a newer input, or the foreground
-// service refusing to start), and the grouped folder prep
-// created for them (BatchItem.createdDirUri) when it is still
-// empty here -- an abandoned prep reserved names in it but no
-// job ever wrote into it, so leaving it strands an empty folder
-// in the user's output folder. A deferred batch item created
-// nothing yet -- prep reserves names only, and the service
-// creates each output at its item's start -- so for batch items
-// this takes no file back; a single-file item's picker-created
-// output is the file still taken back here. Runs on the caller;
-// DocumentFile deletes are binder calls, so callers dispatch it
-// on IO.
-fun deleteBatchOutputs(ctx: Context, items: List<BatchItem>) {
+fun deleteBatchOutputs(
+    ctx: Context,
+    items: List<BatchItem>,
+) {
     items.forEach { item ->
-        // A decided no-op item has no output to take back.
         item.output?.let { out ->
-            // A delete() that refuses (returns false without
-            // throwing) leaks the file just as a throwing one
-            // does: check the result and log the failure instead
-            // of discarding it silently.
             val result = runCatching {
                 DocumentFile.fromSingleUri(ctx, out)?.delete()
             }
@@ -663,21 +742,11 @@ fun deleteBatchOutputs(ctx: Context, items: List<BatchItem>) {
             }
         }
     }
-    // The grouped folders prep created for these items, once
-    // each: reserved items of one archive share the one folder
-    // they were named into. Checked and logged like the output
-    // deletes above (deleteCreatedGroupedFolder's twin): a
-    // refused delete leaks the empty folder just as a throwing
-    // one does. Only undispatched items reach this cleanup, so
-    // the folder holds nothing a job wrote.
-    items.mapNotNull { it.createdDirUri }.distinct().forEach { dirUri ->
-        val dir = runCatching { DocumentFile.fromTreeUri(ctx, dirUri) }
-            .getOrNull()
-            ?: runCatching { DocumentFile.fromSingleUri(ctx, dirUri) }
-                .getOrNull()
-        val result = runCatching { dir?.delete() }
-        if (result.getOrNull() != true) {
-            val failure = result.exceptionOrNull()
+    items.mapNotNull { item ->
+        item.createdDirUri?.let { it to item.groupedFolderSeq }
+    }.distinct().forEach { (dirUri, seq) ->
+        val (outcome, failure) = deleteGroupedFolderGuarded(ctx, dirUri, seq)
+        if (outcome == GroupedFolderDelete.Failed) {
             Log.e(
                 "cia3ds-batch",
                 "could not delete empty grouped folder $dirUri: " +
@@ -692,23 +761,8 @@ fun deleteBatchOutputs(ctx: Context, items: List<BatchItem>) {
     }
 }
 
-// Whether an item's output must be taken back: every result that
-// is not Success wrote nothing usable into it -- either an
-// unfinished ".part" (or, on a provider without rename, the
-// truncated final-name file created directly), or the partial
-// data an engine Failure ("rwt" open) left behind.
-// AlreadyDecrypted takes its output back the same way. Pure, so
-// the policy is unit-testable.
 internal fun shouldDeleteBatchOutput(result: DecryptResult): Boolean =
     result !is DecryptResult.Success
 
-// The items no completed result owns yet: everything from
-// completedCount on. On a cancel mid-batch that is the current item
-// (its engine may not have written, or wrote only partly) plus
-// every item never reached; an item whose result already landed --
-// including a Success recorded just before the cancel was seen --
-// is past the cut and keeps its output. The count is clamped, so a
-// stale count can widen the take-back to all items but never slice
-// out of bounds. Pure, so the cancel cleanup is unit-testable.
 internal fun <T> unfinishedItems(items: List<T>, completedCount: Int): List<T> =
-    items.drop(completedCount.coerceIn(0, items.size))
+    items.drop(completedCount)

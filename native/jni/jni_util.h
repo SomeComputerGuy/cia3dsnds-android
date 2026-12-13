@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: MIT AND GPL-3.0-only */
-/* Moved from upstream cia3ds-android's native/jni/cia3ds_jni.cpp (MIT); this fork's changes GPL-3.0. */
 
 #pragma once
 
@@ -7,7 +6,7 @@
 #include <android/log.h>
 
 #include <cerrno>
-#include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -19,25 +18,25 @@
 #include "io_util.h"
 #include "log.h"
 
-/* JNI plumbing shared by cia3ds_jni.cpp and nds_jni.cpp: the progress
- * and log callbacks, jstring conversion, and the staging-dir helpers.
- * Kept here so a fix to any of it lands once, in both entry points. */
-
-/* Replace every invalid UTF-8 sequence with '?' so NewStringUTF
- * accepts the result: tool output can carry arbitrary bytes (a
- * Latin-1 filename in an error message), and one bad sequence used
- * to make the whole line fail and vanish. Valid UTF-8 -- including
- * 4-byte sequences -- passes through unchanged; overlong forms,
- * surrogate code points and values past U+10FFFF count as invalid.
- * Each invalid byte becomes one '?'. */
-inline std::string utf8_sanitised(const std::string &text) {
+inline std::string utf8_sanitised(const std::string &text,
+                                  bool keep_newlines = false) {
     std::string out;
     out.reserve(text.size());
     size_t i = 0;
     while (i < text.size()) {
         unsigned char c = (unsigned char)text[i];
         if (c < 0x80) {
-            out.push_back((char)c);
+            if (c == '\r') {
+                out.append("\\r");
+            } else if (c == '\n' && keep_newlines) {
+                out.push_back('\n');
+            } else if (c == '\n') {
+                out.append("\\n");
+            } else if (c == '\0') {
+                out.push_back('?');
+            } else {
+                out.push_back((char)c);
+            }
             ++i;
             continue;
         }
@@ -63,7 +62,17 @@ inline std::string utf8_sanitised(const std::string &text) {
             ++i;
             continue;
         }
-        out.append(text, i, len);
+        if (cp >= 0x10000) {
+            uint32_t v = cp - 0x10000;
+            uint32_t halves[2] = {0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF)};
+            for (uint32_t half : halves) {
+                out.push_back((char)(0xE0 | (half >> 12)));
+                out.push_back((char)(0x80 | ((half >> 6) & 0x3F)));
+                out.push_back((char)(0x80 | (half & 0x3F)));
+            }
+        } else {
+            out.append(text, i, len);
+        }
         i += len;
     }
     return out;
@@ -89,8 +98,6 @@ struct ProgressReporter {
     }
 };
 
-/* The one callback-method lookup: GetObjectClass, then GetMethodID,
- * with the same clear-and-log on failure in every factory below. */
 inline jmethodID callback_method(JNIEnv *env, jobject cb, const char *name,
                                  const char *sig) {
     jclass cls = env->GetObjectClass(cb);
@@ -150,10 +157,6 @@ inline LogSink log_sink(JNIEnv *env, jobject callback) {
     return sink;
 }
 
-/* Per-call sniff cancel token distinct from g_cancel (cancel_flag.h):
- * the sniff's own token polls the caller job's cancellation, never
- * g_cancel, so a cancelled sniff cannot poison a job queued behind
- * it on g_process_mutex. */
 struct CancelPoller {
     JNIEnv *env;
     jobject callback;
@@ -177,7 +180,6 @@ inline CancelPoller cancel_poller(JNIEnv *env, jobject callback) {
 }
 
 inline bool make_dir_p(const std::string &path) {
-    if (path.empty()) return true;
     if (mkdir(path.c_str(), 0700) == 0) return true;
     if (errno == EEXIST) return true;
     __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni", "mkdir %s failed: %s",
@@ -188,8 +190,6 @@ inline bool make_dir_p(const std::string &path) {
 inline bool rmtree(const std::string &path) {
     struct stat st;
     if (lstat(path.c_str(), &st) != 0) return errno == ENOENT;
-    /* Never follow a symlink at the top: unlink it itself instead of
-     * deleting the target's contents. */
     if (!S_ISDIR(st.st_mode)) return unlink(path.c_str()) == 0;
     DIR *d = opendir(path.c_str());
     if (!d) return errno == ENOENT;
@@ -199,12 +199,7 @@ inline bool rmtree(const std::string &path) {
         std::string name = e->d_name;
         if (name == "." || name == "..") continue;
         std::string sub = path + "/" + name;
-        struct stat st;
-        if (lstat(sub.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-            ok = rmtree(sub) && ok;
-        } else {
-            if (unlink(sub.c_str()) != 0) ok = false;
-        }
+        ok = rmtree(sub) && ok;
     }
     closedir(d);
     if (rmdir(path.c_str()) != 0) ok = false;
@@ -221,39 +216,51 @@ inline bool jstring_to_string(JNIEnv *env, jstring value, std::string &out) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         return false;
     }
-    out = c;
+    const unsigned char *p = (const unsigned char *)c;
+    const size_t len = strlen(c);
+    out.clear();
+    out.reserve(len);
+    auto unit_at = [&](size_t i, uint32_t &unit) -> bool {
+        if (i + 2 >= len || (p[i] & 0xF0) != 0xE0
+            || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80) {
+            return false;
+        }
+        unit = ((p[i] & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6)
+            | (p[i + 2] & 0x3F);
+        return true;
+    };
+    for (size_t i = 0; i < len;) {
+        uint32_t hi = 0;
+        uint32_t lo = 0;
+        if (p[i] == 0xC0 && i + 1 < len && p[i + 1] == 0x80) {
+            out.push_back('\0');
+            i += 2;
+        } else if (unit_at(i, hi) && hi >= 0xD800 && hi <= 0xDBFF
+                   && unit_at(i + 3, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+            uint32_t cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+            out.push_back((char)(0xF0 | (cp >> 18)));
+            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+            i += 6;
+        } else {
+            out.push_back((char)p[i]);
+            ++i;
+        }
+    }
     env->ReleaseStringUTFChars(value, c);
     return true;
 }
 
-/* Every string crossing to Kotlin goes through here, so sanitise
- * once, here: a caller passing foreign bytes (a bundle entry name)
- * must not reach NewStringUTF raw and fail -- or carry lone
- * surrogates from CESU-8-shaped input -- while the callers that
- * already pass safe text (ascii_only, hex IDs) pass through
- * unchanged. */
-inline jstring new_string_or_empty(JNIEnv *env, const char *text) {
-    std::string clean = utf8_sanitised(text ? text : "");
+inline jstring new_string_or_empty(JNIEnv *env, const char *text,
+                                   bool keep_newlines = false) {
+    std::string clean = utf8_sanitised(text ? text : "", keep_newlines);
     jstring result = env->NewStringUTF(clean.c_str());
-    if (!result && env->ExceptionCheck()) {
-        env->ExceptionClear();
-        result = env->NewStringUTF("");
-    }
+    if (!result && env->ExceptionCheck()) env->ExceptionClear();
     return result;
 }
 
-/* Removes the staging dir on scope exit. */
 struct WorkGuard {
-    /* The destructor rmtree()s p, so a copy would delete the same
-     * tree twice (a helper taking or returning a guard by value
-     * would erase the caller's live work dir at helper exit) and a
-     * move would leave the source naming the same dir; every caller
-     * is a fixed-scope local, so both are deleted, like Argv's and
-     * StdoutCapture's. A default-constructed guard names nothing --
-     * the destructor skips an empty p -- so a caller that sets the
-     * dir up only conditionally (the preview's pwork, created only
-     * when the ctrtool icon run happens) declares it up front and
-     * assigns p once, like FdGuard's fd. */
     WorkGuard() = default;
     explicit WorkGuard(const std::string &path) : p(path) {}
     WorkGuard(const WorkGuard &) = delete;
@@ -265,36 +272,22 @@ struct WorkGuard {
     ~WorkGuard() { if (!p.empty()) rmtree(p); }
 };
 
-/* Prepares a staging work dir under tmp_dir for one job: clears any
- * stale work dir, then creates tmp_dir and work. A failed rmtree is
- * an error, not a silent reuse of the stale dir, and the result is
- * verified to be a directory. Declare the WorkGuard before calling
- * so a partial cleanup is still removed on failure. */
 inline bool prepare_work_dir(const std::string &tmp_dir, const std::string &work) {
     if (!rmtree(work)) return false;
-    if (!make_dir_p(tmp_dir) || !make_dir_p(work)) return false;
-    struct stat st;
-    return stat(work.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    return make_dir_p(tmp_dir) && make_dir_p(work);
 }
 
-/* Hands a tool a /proc/self/fd/<dup> path to inFd instead of a
- * staged copy, when inFd is a seekable regular file whose fd path
- * opens cleanly: the returned path works only while the dup (out
- * param) stays open -- park it in an FdGuard for the tool call.
- * Returns "" (out = -1) for pipes and anything non-seekable, where
- * the caller stages a copy instead. Opening the path is a fresh
- * open of the regular file at offset 0 (a new open file
- * description, sharing neither inFd's offset nor its advise
- * state), so a tool opening it reads from the start whatever
- * inFd's offset is -- and inFd's offset is left alone: the
- * seekability probe below only asks, it does not seek. */
+inline bool fd_is_seekable_regular(int inFd) {
+    if (inFd < 0) return false;
+    struct stat st;
+    if (fstat(inFd, &st) != 0) return false;
+    if (!S_ISREG(st.st_mode)) return false;
+    return lseek(inFd, 0, SEEK_CUR) != (off_t)-1;
+}
+
 inline std::string try_fd_path(int inFd, int &out_dup_fd) {
     out_dup_fd = -1;
-    if (inFd < 0) return "";
-    struct stat st;
-    if (fstat(inFd, &st) != 0) return "";
-    if (!S_ISREG(st.st_mode)) return "";
-    if (lseek(inFd, 0, SEEK_CUR) == (off_t)-1) return "";
+    if (!fd_is_seekable_regular(inFd)) return "";
     int dup_fd = dup(inFd);
     char buf[64];
     snprintf(buf, sizeof(buf), "/proc/self/fd/%d", dup_fd);
@@ -308,9 +301,6 @@ inline std::string try_fd_path(int inFd, int &out_dup_fd) {
     return buf;
 }
 
-/* Borrowed elements of a jbyteArray prefix, released with JNI_ABORT on
- * scope exit. ok() is false for a null or empty array and when the
- * elements cannot be borrowed; len is the array length when ok(). */
 struct ByteArrayGuard {
     JNIEnv *env = nullptr;
     jbyteArray arr = nullptr;
