@@ -93,11 +93,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         log: NativeLogCallback?,
     ): Int
 
-    // The bundle session writer's steps (native/jni/bundle_jni.cpp):
-    // one borrowed output fd held by the caller across the whole
-    // pack job, one call per step, so each part is decrypted (or
-    // streamed) straight into the bundle and its temp deleted
-    // before the next part starts.
     private external fun nativeBundleBegin(
         outFd: Int,
         metadata: ByteArray,
@@ -168,45 +163,19 @@ class Cia3ds private constructor(private val appCtx: Context) {
         runCatching { nativeCancel() }
     }
 
-    // Serializes native engine jobs and orders the native cancel
-    // flag's clear against the native call it precedes: runNative
-    // holds it across its clear and native call, so the brief
-    // lock-and-clear ndsInfo takes cannot land between that clear
-    // and the call and clear away a stop meant for the job. The
-    // native side serializes its entry points the same way
-    // (g_process_mutex); this mutex is the part the Kotlin layer
-    // can see.
     private val nativeJobMutex = Mutex()
 
-    // The output is either a document the runner opens "rwt" (the
-    // Decrypt tab) or a borrowed fd positioned by the caller (the
-    // pack job's bundle session: the engine's final copy streams
-    // sequentially from the fd's current offset, which the caller
-    // set to the entry's data offset; an AlreadyDecrypted result
-    // writes nothing there). One of the two must be given.
     private suspend fun decrypt(
         input: Uri,
         output: Uri? = null,
         outputPfd: ParcelFileDescriptor? = null,
         format: OutputFormat,
         originalName: String,
-        // The caller-known input size (see processNds), handed to
-        // native for its pipe-backed staging count check: non-positive
-        // means unknown and native verifies no count.
         inputSizeBytes: Long = -1L,
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
     ): DecryptResult {
-        // The job collecting this decrypt's flow: its cancellation
-        // is what the seed callback below polls between CDN
-        // attempts (see there).
         val callerJob = currentCoroutineContext().job
-        // The log generation live at this call's start, stamped on
-        // the seed callback's file lines below: a callback from a
-        // job unwinding after a newer job claimed the log (its
-        // start bumped the generation) drops its lines instead of
-        // splicing them into the new job's saved log.
-        val logGeneration = LogStream.currentJobGeneration()
         val nativeCall: (
             Int, Int, NativeProgressCallback, NativeLogCallback,
         ) -> Int = { inFd, outFd, pcb, lcb ->
@@ -214,18 +183,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
             val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
             val fetcher = SeedFetcher(appCtx)
             val scb = NativeSeedFetcherCallback { tid ->
-                // The CDN lookup can take tens of seconds; wire
-                // this call's own job into it so a cancel lands
-                // between its country attempts (native polls its
-                // cancel flag only after this callback returns).
-                // Cancellation folds to null at this JNI boundary:
-                // native then falls back as it would for no seed.
                 try {
                     runBlocking {
                         fetcher.fetch(
                             tid,
                             { line ->
-                                LogStream.append(line, logGeneration)
+                                LogStream.append(line)
                                 logEmit(line)
                             },
                             isCancelled = { callerJob.isCancelled },
@@ -295,9 +258,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         output: Uri,
         format: OutputFormat,
         originalName: String,
-        // The caller-known input size for native's pipe staging
-        // (see decrypt): the batch service passes its item's
-        // inputSizeBytes, -1 when no size is known.
         inputSizeBytes: Long = -1L,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         decrypt(
@@ -311,11 +271,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         )
     }
 
-    // The borrowed-output twin of decryptAsFlow (the pack job's
-    // direct-into-the-bundle mode): the output fd stays the
-    // caller's to position and close; the engine writes its
-    // result sequentially from the fd's current offset and writes
-    // nothing at all for an AlreadyDecrypted result.
     fun decryptToFdAsFlow(
         input: Uri,
         outputPfd: ParcelFileDescriptor,
@@ -334,37 +289,19 @@ class Cia3ds private constructor(private val appCtx: Context) {
         )
     }
 
-    // TWL test on a CIA's leading bytes: 1 = DSiWare (TWL) CIA,
-    // 0 = CIA but not TWL, -1 = too short / not a CIA.
     fun isTwlCia(prefix: ByteArray): Int = nativeIsTwlCia(prefix)
 
-    // Header-only ROM test on a file's leading bytes (the logo-CRC and
-    // unitcode checks the full sniff applies first): lets naming and
-    // space checks tell an NDS/DSi ROM from anything else without
-    // sniffing -- or, for an archive entry, extracting -- the whole file.
     fun isNdsRomPrefix(prefix: ByteArray): Boolean = nativeIsNdsRomPrefix(prefix)
 
-    // Display-only tile info from an archive entry's retained header
-    // and banner bytes (see nds_core.h nds_info_from_header_banner):
-    // the header/banner fields an archive tile shows, parsed from
-    // buffers alone. The secure/modcrypt/trim fields are forced
-    // unknown here -- no area pass ran on these bytes -- so this info
-    // is for the tile only and must never decide an op or a no-op
-    // (the full sniff of the extracted ROM, carried on the verdict,
-    // decides those). Null when the header is not a ROM header.
-    // A pure buffer parse; callers run it on their scan threads.
     fun ndsTileInfo(header: ByteArray, banner: ByteArray?): NdsInfo? {
-        val result = runCatching {
-            nativeNdsTileInfo(header, banner?.takeIf { it.isNotEmpty() })
-        }.getOrNull() ?: return null
+        val result = nativeNdsTileInfo(header, banner?.takeIf { it.isNotEmpty() })
+            ?: return null
         if (result.failed) return null
         val info = NdsInfo.fromNative(result.text) ?: return null
         val icon = result.icon?.takeIf { it.size == 32 * 32 }?.let { px ->
-            runCatching {
-                Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
-                    setPixels(px, 0, 32, 0, 0, 32, 32)
-                }
-            }.getOrNull()
+            Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+                setPixels(px, 0, 32, 0, 0, 32, 32)
+            }
         }
         return info.copy(
             secure = NdsAreaState.Unknown,
@@ -374,16 +311,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
         )
     }
 
-    // Display-only 3DS tile fields from an archive entry's retained
-    // prefix (see metadata_sniff.h sniff_tile_prefix): title id,
-    // version and kind for the tile subtitle, with no name/icon (the
-    // SMDH lives deep in the encrypted ExeFS; preview's ctrtool run
-    // reads it from a whole extracted entry, which a scan does not
-    // buy per entry). Null when the prefix settles nothing or is a
-    // TWL CIA (an NDS-family input: its tile comes from the NDS
-    // side). A pure buffer parse; callers run it on scan threads.
     fun ciaTileInfo(prefix: ByteArray): GamePreview? {
-        val r = runCatching { nativeCiaTileInfo(prefix) }.getOrNull() ?: return null
+        val r = nativeCiaTileInfo(prefix) ?: return null
         return GamePreview(
             name = r.name.takeIf { n -> n.isNotBlank() },
             titleId = r.titleId,
@@ -395,34 +324,13 @@ class Cia3ds private constructor(private val appCtx: Context) {
         )
     }
 
-    // Tri-state sniff: the native call settles NDS vs not-NDS, and
-    // anything that stopped the sniff from settling (unreadable
-    // input, a failed DSiWare extraction inside the
-    // native call) is Failed -- never folded into NotNds, which
-    // callers cache and dispatch on. Cancellation propagates.
     suspend fun ndsInfo(input: Uri): NdsSniffResult = withContext(Dispatchers.IO) {
         try {
             val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
                 ?: return@withContext NdsSniffResult.Failed("cannot open input")
             pfd.use { pfd ->
-                // The sniff's own token polls the caller job's
-                // cancellation, never g_cancel.
                 val callerJob = currentCoroutineContext().job
-                // Drop any stale job cancel flag before the
-                // native call, under nativeJobMutex and with the
-                // isCancelled check after it, exactly as runNative
-                // does for jobs: nativeNdsInfo's slow paths poll
-                // the flag but never clear it (a clear after
-                // g_process_mutex would steal a stop pressed for
-                // a job queued behind this sniff). Only the clear
-                // needs the mutex -- runNative holds it across its
-                // own clear and native call, so this clear can
-                // never land in between; a service stop landing
-                // after it sets g_cancel and aborts the sniff
-                // through the same polls, without clearing it
-                // away from the job. The sniff token needs no
-                // clearing: it starts clear with every call.
                 nativeJobMutex.lock()
                 try {
                     runCatching { nativeClearCancel() }
@@ -432,11 +340,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 } finally {
                     nativeJobMutex.unlock()
                 }
-                // Info and banner icon arrive from the one native call
-                // that sniffed the ROM (for a DSiWare CIA, from the one
-                // extraction it made). A native null is the settled
-                // not-NDS verdict; the failed flag is a sniff that
-                // could not settle either way.
                 val sniffCancel = NativeSniffCancelCallback { callerJob.isCancelled }
                 val result = nativeNdsInfo(
                     pfd.fd, tmpDir.absolutePath, sniffCancel,
@@ -450,14 +353,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 }
                 val info = NdsInfo.fromNative(result.text)
                     ?: return@use NdsSniffResult.Failed("native NDS sniff returned no info")
-                // A missing or failed banner icon never fails the
-                // sniff itself: the info above is the verdict.
                 val icon = result.icon?.takeIf { it.size == 32 * 32 }?.let { px ->
-                    runCatching {
-                        Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
-                            setPixels(px, 0, 32, 0, 0, 32, 32)
-                        }
-                    }.getOrNull()
+                    Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+                        setPixels(px, 0, 32, 0, 0, 32, 32)
+                    }
                 }
                 NdsSniffResult.Nds(if (icon != null) info.copy(icon = icon) else info)
             }
@@ -468,37 +367,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
         }
     }
 
-    // The 3DS counterpart of ndsInfo: the header-only profile the
-    // already-decrypted decision needs (kind, decrypted state and
-    // whether the container is an NCSD image), from pread-only
-    // header reads -- no staging copy, no ctrtool run and no seed
-    // fetch, unlike preview. Null when the sniff cannot settle
-    // (a pipe fd cannot be pread, the file is not a CIA/NCSD, or
-    // the native call failed): callers then fall through to the
-    // engine, whose own sniff settles the same question. A TWL
-    // CIA settles null here too -- it is an NDS-family input, and
-    // the NDS sniff decides for it. Cancellation propagates through
-    // the per-call token into the native walk -- a crafted
-    // all-clear CIA answers null at the first poll after the
-    // caller stops instead of pread-ing every content header --
-    // and as a plain coroutine check before and after the call:
-    // nativeCiaProfile never reads the job cancel flag (g_cancel),
-    // so there is no stale flag to clear and no nativeJobMutex to
-    // take for it -- and it takes no native process lock either: a
-    // pure pread sniff touching none of the shared job state (see
-    // cancel_flag.h). The token polls this call's job, never
-    // g_cancel, so a cancelled profile cannot poison a queued job.
     suspend fun ciaProfile(input: Uri): CiaProfile? = withContext(Dispatchers.IO) {
         try {
             currentCoroutineContext().ensureActive()
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
-                ?: run {
-                    Log.e("Cia3ds", "ciaProfile: cannot open input")
-                    return@withContext null
-                }
+                ?: return@withContext null
             pfd.use { pfd ->
-                // The profile's own token polls the caller job,
-                // never g_cancel (the ndsInfo/preview pattern).
                 val callerJob = currentCoroutineContext().job
                 val sniffCancel =
                     NativeSniffCancelCallback { callerJob.isCancelled }
@@ -515,31 +389,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
         } catch (t: CancellationException) {
             throw t
         } catch (t: Throwable) {
-            Log.e("Cia3ds", "ciaProfile failed", t)
             null
         }
     }
 
-    // inputSizeBytes is the size the caller already knows for this
-    // input (the BatchItem's inputSizeBytes: the pick-time provider
-    // query for a direct file, the archive entry's recorded size
-    // for an archive item), handed to nativeProcessNds for its
-    // pipe-backed staging: a pipe-backed (non-regular) fd carries
-    // no size fstat can read, so the staging leg has no progress
-    // denominator unless a known size supplies one -- and native
-    // also verifies the streamed byte count against it, failing the
-    // staging as a read error when the provider ends early or runs
-    // past the size it reported, instead of staging a truncated
-    // file under a success verdict. A size that drifted since the
-    // pick therefore fails the copy (re-pick the input) where it
-    // once silently truncated; a regular file (an extracted archive
-    // temp, say) never consults it at all, verifying against its
-    // fstat size instead. -1 (or any non-positive value) means
-    // unknown: native posts no staging percentage and verifies no
-    // count (the staging copy is still capped at the cache volume's
-    // measured free space). Re-querying the provider here, per item,
-    // would only repeat the pick's query -- and answer nothing at
-    // all for a file:// archive temp no provider serves.
     private suspend fun processNds(
         input: Uri,
         output: Uri,
@@ -588,45 +441,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
         output: Uri,
         ops: Int,
         originalName: String,
-        // The caller-known input size for native's pipe staging
-        // (see processNds): the batch service passes its item's
-        // inputSizeBytes, -1 when no size is known.
         inputSizeBytes: Long = -1L,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         processNds(input, output, ops, originalName, inputSizeBytes, progressEmit, logEmit)
     }
 
-    // Lists a ROM bundle's entries (Azahar's GetFileList rules,
-    // enforced natively, widened to every entry rather than
-    // Azahar's first 50 -- see BundleList.hasMoreThan50) with a
-    // container sniff enrichment per entry. Tar errors come back
-    // in BundleList.error (30 not a bundle, 31 corrupt, 32 out of
-    // bounds, 34 could not read, 36 too many entries to list),
-    // plus the Kotlin-originated
-    // BUNDLE_LIST_NOT_REGULAR_ERROR for a pipe-backed input --
-    // pack mode never stages a whole bundle just to list it, the
-    // same refusal the unpack job applies -- and null only when
-    // the input cannot be opened at all (the failure logged).
-    // A caller cancellation throws CancellationException, before
-    // and during the native walk alike: the walk polls this call's
-    // own token (below), never the global g_cancel, so a native
-    // error 13 is this caller's cancellation only when its own job
-    // is cancelled -- with a live caller job it is returned as the
-    // list error, never read as this caller's cancellation.
-    // This wrapper bypasses runNative like preview does: native
-    // serialises on g_process_mutex.
     suspend fun listBundle(input: Uri): BundleList? {
-        // The list's own token polls the caller job's
-        // cancellation, never g_cancel (the ndsInfo pattern): the
-        // walk blocks on g_process_mutex behind a running job,
-        // and polling the global flag would let that job's stop
-        // -- or a stale flag a cancelled job left set -- abort
-        // this uncancelled pick, while routing the caller's
-        // cancel through nativeCancel would set the global flag
-        // under a running job and kill it. No nativeClearCancel
-        // either: nothing here polls the flag, and a stop pressed
-        // for a job queued behind this list must stay set for
-        // that job.
         val callerJob = currentCoroutineContext().job
         val listed = withContext(Dispatchers.IO) {
             val pfd = try {
@@ -634,27 +454,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
-                Log.e("Cia3ds", "listBundle: cannot open input", t)
                 return@withContext null
-            } ?: run {
-                // A provider serving no fd at all (null, no
-                // throw) is the same cannot-open, logged the
-                // same way preview logs its null fd.
-                Log.e("Cia3ds", "listBundle: cannot open input")
-                return@withContext null
-            }
+            } ?: return@withContext null
             pfd.use { opened ->
-                // The held fd's own stat decides regular-ness
-                // (Os.fstat + S_ISREG, the inputNeedsStaging
-                // pattern): a /proc/self/fd path probe fails on
-                // an unlinked provider temp ("... (deleted)") or
-                // an untraversable directory even though the fd
-                // preads fine -- and this very list accepts the
-                // same file through the unpack door. The native
-                // fstat backstops it. A pipe-backed fd cannot be
-                // walked without staging a full copy first, which
-                // pack mode refuses outright (one rule, zero
-                // copies).
                 val stat = runCatching {
                     Os.fstat(opened.fileDescriptor)
                 }.getOrNull()
