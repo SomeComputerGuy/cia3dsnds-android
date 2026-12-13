@@ -81,109 +81,36 @@ class DecryptionService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // Scope for the completion backstops' cleanups, launched from
-    // invokeOnCompletion handlers: onDestroy cancels the job scope
-    // above, and a backstop launched there after destruction
-    // would never run at all (its body, finally included, is
-    // skipped), stranding the partial output and staged archive
-    // copies it exists to take back. This scope is never cancelled
-    // with the service: its coroutines are the short
-    // NonCancellable cleanups below, on the shared IO dispatcher.
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var batchJob: Job? = null
-    // The Pack job's twin field: one engine job at a time across
-    // both tabs, so startBatch and startPackJob each refuse while
-    // the other's field is set (and while the native call behind a
-    // finished collector is still finishing).
     @Volatile private var packJob: Job? = null
     @Volatile private var wakeLock: PowerManager.WakeLock? = null
-    // Why the current job is being cancelled, set by cancel()
-    // before the job is signalled: the completion paths publish
-    // it on BatchState.Cancelled so the UI can tell a user stop
-    // from the Android 15 foreground-time-limit stop instead of
-    // reporting both as "cancelled by user". Reset in startBatch
-    // only once a start is accepted (after the Busy guards), so a
-    // refused start cannot overwrite the reason of a job that is
-    // still stopping.
     @Volatile private var cancelReason: CancelReason = CancelReason.User
-    // True from cancel() until this job settles: published on
-    // BatchState.Running so the bottom bar shows "Stopping…" (and
-    // stops offering Stop) while the job waits for the native
-    // call it cancelled to actually return. Reset in startBatch
-    // on the same terms as cancelReason.
     @Volatile private var stopping = false
 
-    // Serializes cancel()'s stopping flip (and its copy of the
-    // published Running state) against the job bodies' progress
-    // publishes (publish in startBatch, publishPack in
-    // runPackJob), which read the volatile stopping above and
-    // then assign a fresh Running carrying it. Unserialized, a
-    // publish that read stopping=false just before cancel()
-    // flipped it could assign Running(stopping=false) after
-    // cancel()'s copy, resurrecting the stopped bar until the
-    // next emit: under this lock the flip and the publish order
-    // themselves, so whichever runs second sees the other's
-    // write.
     private val stoppingLock = Any()
 
     override fun onBind(intent: Intent?): IBinder = LocalBinder()
 
     override fun onCreate() {
         super.onCreate()
-        // Claim service ownership (see isServiceOwner): a
-        // recreated instance claims it here, before any job of
-        // its own, so a dying instance's late stops skip instead
-        // of stopping this instance's job.
         serviceOwner = this
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL) {
             cancel()
-            // A cancel tap this start carries with no job running
-            // (enqueued while the last job settled, processed here
-            // after its finally cleared the field) must not leave
-            // this start's service started forever: stop it for
-            // this startId, as the placeholder below does. With a
-            // job running, cancel() above stops that job and its
-            // own completion path stops the service.
             if (batchJob == null && packJob == null && !hasActiveJob()) {
                 stopSelf(startId)
             }
             return START_NOT_STICKY
         }
-        // startForegroundService imposes a ~5 s deadline: enter the
-        // foreground here, not in the binder call behind it, whose
-        // active-job guard could return without ever calling
-        // startForeground. The callers launch() and then call
-        // startBatch() in one main-thread block, so this callback
-        // always runs after that block -- by then either a job is
-        // running (batchJob set, already in the foreground itself:
-        // nothing to do here) or the start was refused or already
-        // settled (busy, StartFailed, or a job that finished before
-        // the looper got here: batchJob null, and nobody else will
-        // ever take the foreground this start owes). Starting a
-        // placeholder then would leave an orphan "running"
-        // notification whose Cancel does nothing, so with no job:
-        // enter the foreground to meet the deadline, then leave it
-        // and stop -- for this startId only, so a newer start's
-        // foreground is never stopped out from under it. A job
-        // on a previous instance still holds the process-wide
-        // token (hasActiveJob) while it unwinds: that start owes
-        // no placeholder either.
         if (batchJob == null && packJob == null && !hasActiveJob()) {
             try {
                 startForegroundCompat(1, 0, 0)
                 stopForegroundCompat()
                 stopSelf(startId)
             } catch (e: Exception) {
-                // Entering the foreground failed here; the binder
-                // call behind it surfaces that as a failed job.
-                // This start still owes the foreground it could
-                // not enter, and nobody else will enter it: stop
-                // for this startId only, mirroring the cleanup
-                // above, instead of leaving the service started
-                // with no job and no foreground.
                 android.util.Log.e(TAG, "startForeground on start failed", e)
                 stopSelf(startId)
             }
@@ -191,18 +118,6 @@ class DecryptionService : Service() {
         return START_NOT_STICKY
     }
 
-    // Android 15 caps dataSync foreground-service time (6 h per
-    // app per day at targetSdk 35); when the budget is spent the
-    // system calls this and expects the service to stop. Cancel
-    // the job so its completion path cleans up and leaves the
-    // foreground, then stop being a started service. The
-    // foreground itself stops here, at once, within the system's
-    // deadline: only the published Cancelled state waits -- the
-    // job's collect does not return until the native call it
-    // cancelled has returned, which may reasonably take longer
-    // than the deadline the foreground stop has to meet. The
-    // time-limit line itself is written by that cancel path (to
-    // both logs); this timeout writes none.
     override fun onTimeout(startId: Int, type: Int) {
         super.onTimeout(startId, type)
         android.util.Log.w(TAG, "dataSync time limit reached; cancelling job")
@@ -218,60 +133,18 @@ class DecryptionService : Service() {
     private val _state = MutableStateFlow<BatchState>(BatchState.Idle)
     val state: StateFlow<BatchState> = _state.asStateFlow()
 
-    // The current/last job's append-only log, outside the per-tick
-    // BatchState above: set once when a job creates its BatchLog
-    // and read incrementally (by cursor, on its conflated version
-    // flow) by the UI mirror. A progress publish therefore never
-    // copies the log, and a finished job's log stays readable
-    // until the next job replaces it.
     private val _batchLog = MutableStateFlow<BatchLog?>(null)
     val batchLog: StateFlow<BatchLog?> = _batchLog.asStateFlow()
 
-    // The Pack job's per-tick state, beside _state: a pack job is
-    // one job (never a batch), so its progress/result cross to the
-    // UI out of band exactly as a batch's do -- percent/status
-    // here, log lines in the shared _batchLog above.
     private val _packState = MutableStateFlow<PackState>(PackState.Idle)
     val packState: StateFlow<PackState> = _packState.asStateFlow()
 
-    // The one trace a Busy refusal leaves (startBatch and
-    // startPackJob alike): the still-stopping line to the settling
-    // job's panel log and, queued, to its log file -- a start
-    // refused under a settling job must not vanish silently, or
-    // nothing anywhere says why the tap did nothing.
     private fun stillStopping() {
         val line = getString(R.string.service_still_stopping)
-        // Panel side: once the settling job has finished its
-        // log, BatchLog routes this to the tail after the
-        // summary (finish ended the sections), matching the
-        // file side below.
         _batchLog.value?.append(line)
-        // Queued like every other caller-thread line: the start
-        // calls run on the main thread, and the file write must
-        // not run there (see LogStream.appendUiLine). The previous
-        // job's stop drains the queue before closing its writer,
-        // so the line still lands in that job's log.
         LogStream.appendUiLine(this, line)
     }
 
-    // Log ownership by job identity, process-wide (the companion
-    // fields below): onDestroy cancels this scope but cannot join
-    // a job unwinding its native call, and a recreated service
-    // instance starts fresh with null job fields, so a new job
-    // can claim the log while the old job is still unwinding.
-    // The old job's late LogStream.stop() would then close the
-    // new job's writer (its appends dropping silently), and a
-    // late start would truncate the new job's log. Each accepted
-    // job claims a token at start (claimJobLog, replacing any
-    // previous owner), and its start/stop calls go through the
-    // guarded helpers: a call whose token is no longer the owner
-    // is skipped. The check and the LogStream call run under
-    // jobLogLock together, so a claim cannot land between them.
-    // Appends go through appendJobLog, guarded the same way: a
-    // job unwinding after a recreated service claimed the log
-    // splices neither its settle summaries (appended just before
-    // its stopJobLog check) nor any other late line into the new
-    // job's saved log.
     private fun claimJobLog(): Any {
         val token = Any()
         synchronized(jobLogLock) { jobLogOwner = token }
@@ -294,13 +167,6 @@ class DecryptionService : Service() {
         }
     }
 
-    // The token-checked append every job-body LogStream.append
-    // goes through (the local appendJobLog aliases in startBatch
-    // and runPackJob bind their job's token): under jobLogLock
-    // with the ownership check, so an append from a job whose
-    // token a newer job replaced is dropped instead of splicing
-    // into the new job's log file. A null token (no job claimed
-    // a log) appends unchecked, as start/stop do.
     private fun appendJobLogToken(token: Any?, line: String) {
         synchronized(jobLogLock) {
             if (token == null || jobLogOwner === token) {
@@ -309,19 +175,6 @@ class DecryptionService : Service() {
         }
     }
 
-    // Claim the process-wide job exclusion (the companion's
-    // activeJobToken): batchJob/packJob above refuse a second
-    // job on this instance, but onDestroy cannot join a job
-    // unwinding its NonCancellable native call (see claimJobLog),
-    // and a recreated instance starts with null fields -- the
-    // token is what refuses its first start while the old job
-    // still settles (the native calls serialize on the engine
-    // mutex regardless; beside it they would share the global
-    // cancel flag, the temp sweeps and the log/state). Claimed
-    // at start once the instance guards pass, released by the
-    // owning job's completion handler where the instance field
-    // clears (a foreground failure releases it at once: no job
-    // ever ran). Null when another instance's job holds it.
     private fun claimActiveJob(): Any? =
         synchronized(activeJobLock) {
             if (activeJobToken != null) {
@@ -343,41 +196,12 @@ class DecryptionService : Service() {
             }
         }
         if (drained.isNotEmpty()) {
-            // The grant share counts are main-thread state
-            // (MainActivity): run the deferred releases there,
-            // not in this completion thread.
             Handler(Looper.getMainLooper()).post {
                 drained.forEach { runCatching { it() } }
             }
         }
     }
 
-    // One job model: every decrypt is a list of items here -- a
-    // batch is many archive entries, a single decrypt (file or
-    // single archive entry) is a one-item list -- so every job runs in this
-    // foreground service and keeps running in the background.
-    // The outcome of a startBatch call, handed back to the binder
-    // caller: Started means the service owns these items from
-    // here; Busy
-    // and StartFailed are refusals -- no job was started for these
-    // items, so the caller still owns any pre-created outputs
-    // (a single-file picker's file; a deferred batch item
-    // created nothing yet) and must take them back and tell the
-    // user. The service
-    // publishes the failed Done itself on StartFailed, but does not
-    // delete the outputs there: startBatch runs on the caller's
-    // (main) thread, each delete is a DocumentsProvider binder
-    // call, and the caller already takes them back on either
-    // refusal (on IO). Returning Unit here would drop the request
-    // silently: the caller could neither clean up nor say
-    // anything.
-    // isBatch is the dispatcher's own classification (a batch whose
-    // prep yielded one item is still a batch): it rides on every
-    // BatchState this job publishes, so the UI never has to guess
-    // single-vs-batch from item counts. ignoreLowSpace is the
-    // single job's low-space Continue: the user was already warned
-    // by the preflight and chose to start anyway, so the per-item
-    // space checks below must not refuse the same job again.
     fun startBatch(
         items: List<BatchItem>,
         format: OutputFormat,
@@ -385,12 +209,6 @@ class DecryptionService : Service() {
         isBatch: Boolean,
         ignoreLowSpace: Boolean = false,
     ): BatchStart {
-        // The single view's format/trim fallback notices, per
-        // item, shared by every settle summary below: a batch
-        // success saved as .cia instead of the requested rebuild
-        // format, or saved untrimmed, must not read as plain ok in
-        // the summary. Same conditions as FormatFallbackWarning
-        // in the UI.
         val fallbackLine: (BatchResult) -> List<String> = { r ->
             if (r.result !is DecryptResult.Success) {
                 emptyList()
@@ -407,30 +225,8 @@ class DecryptionService : Service() {
                 }
             }
         }
-        // This job's log token (claimJobLog): claimed below once
-        // the start is accepted, read by settleDone (defined next)
-        // and by the job body's own start/stop calls.
         var batchLogToken: Any? = null
-        // This job's token-checked log append (appendJobLogToken):
-        // every append in this function's settle tails and job
-        // body goes through it, so a recreated service's newer
-        // job owning the log drops this job's late lines.
         fun appendJobLog(line: String) = appendJobLogToken(batchLogToken, line)
-        // The one job-settle tail, used by the finished path, the
-        // unexpected-failure catch, the engine-load failure and
-        // the StartFailed refusal below: finish the BatchLog
-        // summary, append it to the log file when this job started
-        // one (the caller starts LogStream before settling -- at
-        // job start on the running paths, in the engine-load
-        // branch on that path), publish Done, leave the foreground
-        // and post the done notification. The StartFailed refusal
-        // is the one documented exception -- no job ran and the
-        // foreground was never entered, so it writes no log file
-        // and posts no notification (the caller shows the
-        // failure) -- passed explicitly as writeLogFile/notify
-        // false. stopSelf here is repeated idempotently by the
-        // job body's finally on the running paths, which still
-        // clears batchJob last, after it.
         fun settleDone(
             batchLog: BatchLog,
             results: List<BatchResult>,
@@ -456,48 +252,11 @@ class DecryptionService : Service() {
             if (notify) postDoneNotification(results)
             stopSelfIfOwner()
         }
-        // Refuse while a batch or pack job has not finished (the job's
-        // field is non-null from launch until its finally clears it: a
-        // cancelled job is no longer active but still owns the
-        // state, log and foreground cleanup, and its collect only
-        // returns once its native call has really returned). A
-        // second loop started then would share the log, the state
-        // flow and the work directory with the settling job. The
-        // refusal must not stop the foreground or the service:
-        // the job owns them and will. This is an internal safety
-        // net only: a stopping job stays Running(stopping=true)
-        // until its collect returns, so the UI offers no start
-        // that could trip it, and it carries no user-facing
-        // message -- the one log line stillStopping() writes is
-        // its only trace.
         if (batchJob != null || packJob != null) {
-            stillStopping()
             return BatchStart.Busy
         }
-        // The same refusal across a recreation (claimActiveJob):
-        // this instance's fields are null, but the dying
-        // instance's job may still hold the process-wide token
-        // while it unwinds.
-        val activeJob = claimActiveJob() ?: run {
-            stillStopping()
-            return BatchStart.Busy
-        }
-        // The wake lock taken so far in this start's prologue
-        // (assigned once acquired, below), released by failStart
-        // when the prologue fails before the completion handler
-        // owns it.
+        val activeJob = claimActiveJob() ?: return BatchStart.Busy
         var lock: PowerManager.WakeLock? = null
-        // Settles a start that failed before its job's completion
-        // handler was installed (past that point the handler owns
-        // the token and the settle): publishes the failed Done
-        // like the startForeground refusal below, and releases
-        // the wake lock taken so far and the process-wide token
-        // in a finally, so no prologue failure between the claim
-        // and the handler (a null PowerManager, a throwing
-        // settle, a refused launch) can leak the token and refuse
-        // every later start Busy until process death. A settle
-        // that itself throws is logged and still releases; a
-        // CancellationException rethrows after the release.
         fun failStart(t: Throwable): BatchStart {
             try {
                 if (t is CancellationException) throw t
@@ -527,52 +286,13 @@ class DecryptionService : Service() {
         try {
             startForegroundCompat(items.size, 0, 0)
         } catch (e: Throwable) {
-            // Could not enter the foreground (background-start
-            // limits, OEM kills, ...): surface it as a failed job
-            // the UI can show instead of crashing on startForeground.
-            // The cause stays in the log; the Android 15 daily
-            // budget has its own path in onTimeout.
             android.util.Log.e(TAG, "startForeground failed", e)
-            // No job will run for these items. Any pre-created
-            // outputs stay the caller's to take back on this
-            // refusal (see the startBatch doc): deleting them here
-            // would run provider binder deletes on the caller's
-            // main thread, and the caller does it on IO anyway.
-            val msg = getString(R.string.error_service_start_failed)
-            val failedResults = items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) }
-            val batchLog = BatchLog(SessionInfo.header())
-            try {
-                settleDone(batchLog, failedResults, writeLogFile = false, notify = false)
-            } catch (t: Throwable) {
-                // failStart releases the token (settling again)
-                // where a throwing settleDone would leak it: the
-                // release line below never runs.
-                return failStart(t)
-            }
-            releaseActiveJob(activeJob)
-            return BatchStart.StartFailed
+            return failStart(e)
         }
-        // This job starts (the Busy guard above refused nothing):
-        // clear the previous job's stopping mark and cancel reason
-        // here, not at entry, so a refused start cannot clear the
-        // mark -- or overwrite a foreground-time-limit reason --
-        // under the job that is still stopping.
-        // Items whose result has landed, counted outside the job
-        // body so the completion backstop below can tell (for a
-        // job cancelled before its body ever ran) how many leading
-        // outputs are already settled and take back only the rest.
         val completedCount = AtomicInteger(0)
         try {
             stopping = false
             cancelReason = CancelReason.User
-            // Claim the log for this job (see claimJobLog): from here
-            // a previous job's late stop can no longer close this
-            // job's writer, nor its late start truncate this log.
-            batchLogToken = claimJobLog()
-            // Hold the CPU for the job: a foreground service alone does
-            // not stop the device suspending with the screen off, which
-            // would freeze a long batch mid-item. Released when the job
-            // completes (or in onDestroy).
             val newLock = getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:batch")
             newLock.setReferenceCounted(false)
@@ -589,46 +309,18 @@ class DecryptionService : Service() {
             android.util.Log.e(TAG, "job start failed", t)
             return failStart(t)
         }
-        // Taken (the catch above returned otherwise): the
-        // completion handler below releases this job's own lock.
         val heldLock = lock!!
         val job = try {
             scope.launch(start = CoroutineStart.LAZY) {
             val thisJob = coroutineContext[Job]!!
-            // The job's staged archive session: the pick's own
-            // session when its archive items carry one (the stage
-            // its scan and prep already made; the pick dropped its
-            // reference when it handed the session to this job,
-            // so this job owns it and deletes the stage here at
-            // job end), null in a direct-files job, which stages
-            // nothing.
             val stagedSession = items.firstNotNullOfOrNull { item ->
                 (item.source as? BatchSource.ArchiveEntry)?.session
             }
-            // The job's pending staged-copy charge, held here: an
-            // archive item that passes its pre-extract check with
-            // the charge still pending consumes it (its extraction
-            // then stages, or finds the pick's stage already made);
-            // one that fails that check before extracting -- or an
-            // extract that fails before any stage exists -- leaves
-            // it pending for the next archive item, instead of a
-            // prep-time stamp on the first created item losing it.
             var pendingStagedBytes = 0L
             val engine = try {
                 Cia3ds.get(this@DecryptionService)
             } catch (t: Throwable) {
                 if (!thisJob.isActive) {
-                    // A Stop that landed during the load settles
-                    // as cancelled, not as this load failure:
-                    // throwing here leaves the still-Running
-                    // state to the completion backstop below
-                    // (this path runs before the try/finally, so
-                    // batchJob still holds this job and the
-                    // backstop recognises it), which publishes
-                    // Cancelled, takes back every pre-created
-                    // output and closes the staged session. The
-                    // pack engine-load catch settles the same
-                    // way (runPackJob).
                     throw CancellationException()
                 }
                 android.util.Log.e(TAG, "Cia3ds.get failed", t)
@@ -638,93 +330,28 @@ class DecryptionService : Service() {
                 val batchLog = BatchLog(header)
                 val errLine = "ERR: failed to load native engine: ${t.message}"
                 batchLog.append(errLine)
-                // Nothing ran for any item: take back every
-                // pre-created output (a deferred batch item
-                // created nothing yet, so there is none). The log
-                // writer opens first (the pack twin's order), so
-                // a take-back delete failure reaches the saved
-                // log instead of append silently no-opping on a
-                // writer that never started.
                 startJobLog(header, batchLogToken)
                 items.forEach { deleteOutput(it, logToken = batchLogToken) }
                 appendJobLog(errLine)
                 settleDone(batchLog, failedResults)
-                // The job ends here without running: its staged
-                // copy ends with it (the pick dropped its
-                // reference at hand-off, so nothing else closes
-                // it).
                 stagedSession?.close()
                 return@launch
             }
             val tmpRoot = cacheDir.resolve(ARCHIVE_TMP_DIR_NAME).apply { mkdirs() }
-            // Sweep temps orphaned by a process death mid-job,
-            // which nothing else deletes. Everything present is
-            // stale here: startBatch's guards mean no batch or
-            // native job is active, and pick-time entry temps are
-            // deleted by their own finally before the batch they
-            // feed can start. The one exception spared is this
-            // job's own staged copy when the pick handed its
-            // session in: the stage is live, not orphaned. (A new
-            // archive scan sweeps the same dir at pick time; this
-            // is the backstop for a job started from a pick whose
-            // process died after the scan.)
             sweepArchiveTmpDir(
                 this@DecryptionService,
                 stagedSession?.stagedFiles() ?: emptySet(),
             )
             val results = mutableListOf<BatchResult>()
-            // The live output uri of each deferred item whose
-            // file the service has created at its start (index ->
-            // uri: the ".part" name while the item runs, the
-            // reserved final name once renamed on success), and
-            // the reserved final name of each ".part" still
-            // awaiting that rename. A cancel/failure cleanup takes
-            // back the file that actually exists for an item
-            // before its result lands; an item never reached
-            // created nothing, so its entry is absent.
             val createdOutputUris = mutableMapOf<Int, Uri>()
             val partOutputNames = mutableMapOf<Int, String>()
             var failed = 0
-            // The session header is computed once for this job and
-            // shared by the BatchLog and the log file, so the two
-            // start with identical lines (see LogStream.start).
             val header = SessionInfo.header()
             val batchLog = BatchLog(header)
             _batchLog.value = batchLog
             startJobLog(header, batchLogToken)
             appendJobLog("== batch start: ${items.size} item(s) ==")
-            // The job's one staged archive copy (stagedSession,
-            // above): a pipe-backed archive is staged once for
-            // the pick and every extraction reads it, instead of
-            // a fresh whole-archive copy per item. Deleted in the
-            // finally below, on every exit including cancellation.
-            // The one volume resolution for this batch, taken
-            // lazily at the first item's first space check and
-            // reused by every item and phase: resolving the cache
-            // volume is a local StatFs and the destination volume
-            // an fd open on the first checked item's just-created
-            // output, every output
-            // of this batch lands in the same folder on the same
-            // volume. refreshed() at an item's first space check
-            // (checkSpace below) re-reads both volumes -- the
-            // previous item's output and temp deletion -- without
-            // re-resolving the destination volume to a path: it
-            // re-opens the current item's output uri and StatFs'es
-            // it through its fd. The current item's output, not
-            // the resolution-time one: a failed, skipped or
-            // cancelled item's output is taken back (deleted) and
-            // a successful ".part" output is renamed, either of
-            // which can invalidate the resolution-time uri, so
-            // re-opening it would fail at
-            // every later refresh and keep gating later items on
-            // the batch-start destination snapshot. An archive extract
-            // refreshes the cache side only (refreshedCache()
-            // below): extraction wrote only its temp there, so
-            // the destination snapshot cannot have moved.
             var spaceVolumes: SpaceVolumes? = null
-            // The item index these volumes were last refreshed for
-            // (or resolved at): checkSpace refreshes an item's
-            // volumes once, at its first check.
             var spaceVolumesRefreshedForItem = -1
             try {
                 items.forEachIndexed { index, item ->
@@ -732,17 +359,6 @@ class DecryptionService : Service() {
                     appendJobLog("")
                     appendJobLog("== ${index + 1}/${items.size} ${item.displayName} ==")
                     batchLog.beginItem(index, items.size, item.displayName)
-                    // The item's lines live only in batchLog's
-                    // section for this item: addLog appends there
-                    // (O(1), no publish, no second copy anywhere --
-                    // BatchResult carries no log copy). publish()
-                    // carries no log either: progress, metadata and
-                    // status only, never a copy of the results
-                    // list. The UI
-                    // mirror pulls new lines from batchLog by
-                    // cursor whenever its (conflated) version flow
-                    // moves, so a burst of engine lines is one
-                    // catch-up read, not one publish per line.
                     fun addLog(line: String) {
                         batchLog.append(line)
                     }
@@ -751,39 +367,23 @@ class DecryptionService : Service() {
                     var lastNotifiedPercent = 0
                     var currentMetadata = DecryptMetadata()
                     fun publish() {
-                        // A cancelled job must never resurrect Running:
-                        // cancel() leaves the state to this job's own
-                        // completion below, and late progress/log emits
-                        // from a native call that is finishing under the
-                        // NonCancellable shield land here first.
                         if (!thisJob.isActive) return
-                        // The stopping read and the assignment run
-                        // under stoppingLock, against cancel()'s
-                        // flip: a publish that read stopping=false
-                        // before the flip must not assign it back
-                        // over cancel()'s stopping=true copy (see
-                        // stoppingLock).
-                        synchronized(stoppingLock) {
-                            _state.value = BatchState.Running(
-                                index = index,
-                                total = items.size,
-                                currentName = item.displayName,
-                                currentPercent = currentPercent,
-                                currentMetadata = currentMetadata,
-                                statusMessage = currentStatus,
-                                requestedFormat = format,
-                                requestedNdsFormat = ndsFormat,
-                                isBatch = isBatch,
-                                stopping = stopping,
-                            )
-                        }
+                        _state.value = BatchState.Running(
+                            index = index,
+                            total = items.size,
+                            currentName = item.displayName,
+                            currentPercent = currentPercent,
+                            currentMetadata = currentMetadata,
+                            statusMessage = currentStatus,
+                            requestedFormat = format,
+                            requestedNdsFormat = ndsFormat,
+                            isBatch = isBatch,
+                            stopping = stopping,
+                        )
                     }
                     publish()
                     updateNotification(items.size, index, failed)
 
-                    // The one low-space failure construction, used by
-                    // the pre-extract, pre-sniff and post-sniff checks
-                    // alike: log lines recorded, Failure built.
                     fun lowSpaceFailure(needed: Long, available: Long): DecryptResult {
                         val err = spacePreflightLogLine("failed", item.inputSizeBytes, needed, available)
                         android.util.Log.e(TAG, err)
@@ -800,32 +400,6 @@ class DecryptionService : Service() {
                         )
                     }
 
-                    // The one charge for this item, at every phase
-                    // (pre-extract, pre-sniff, post-sniff): the
-                    // verdict that phase is judging -- the
-                    // prep-settled one before the sniff, the sniffed
-                    // one after it -- through spaceFlagsForVerdict.
-                    // zipTemp only at the pre-extract
-                    // charge: once the temp exists its bytes are
-                    // already out of the free total. The staged copy
-                    // a pipe-backed archive needed also rides that
-                    // pre-extract charge, as the job's pending
-                    // charge (pendingStagedBytes): charged on the
-                    // first archive item that actually reaches
-                    // extraction, cleared once the session holds the
-                    // stage, and carried over items that fail before
-                    // extracting. needsStaging (a pipe-backed direct
-                    // input the native side stages whole -- see
-                    // inputNeedsStaging) at the pre/post-sniff
-                    // charges, where the staged copy is not yet out
-                    // of the free total; an archive item's temp is a
-                    // regular file the native side reads by fd, so
-                    // it never needs staging. It arrives as a
-                    // provider invoked only when this charge's
-                    // flags would use it (a 3DS charge): the
-                    // multiplier ignores staging for NDS/TWL, so
-                    // the probe (a provider round-trip) never runs
-                    // for those, nor for any pre-extract charge.
                     suspend fun spaceCharge(
                         verdict: NdsVerdict,
                         needsStaging: suspend () -> Boolean = { false },
@@ -843,20 +417,6 @@ class DecryptionService : Service() {
                         )
                     }
 
-                    // The batch's one volume resolution (see the
-                    // batch-level spaceVolumes above), taken lazily
-                    // at the first space check from that item's
-                    // output: every output of this batch is in the
-                    // same folder on the same volume. Later items
-                    // refresh both volumes once, at their first
-                    // check, against this item's output (created at
-                    // its start and not yet deleted or renamed) --
-                    // the previous item's output shrank the destination and its temp
-                    // deletion freed cache again. Only an item with
-                    // an output refreshes: a prep-decided no-op or
-                    // prep failure never reaches a space check, so
-                    // the refresh never falls back to a previous
-                    // item's taken-back output.
                     suspend fun checkSpace(cacheNeededBytes: Long, destNeededBytes: Long): SpaceCheckResult {
                         var volumes = spaceVolumes
                         val outUri = createdOutputUris[index] ?: item.output
