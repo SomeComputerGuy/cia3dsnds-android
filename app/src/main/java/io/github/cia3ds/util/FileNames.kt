@@ -138,6 +138,20 @@ fun String.hasBareMultiVolumeSuffix(): Boolean {
     return BARE_MULTI_VOLUME_SUFFIX.findAll(leaf).any { it.range.last == leaf.length - 1 }
 }
 
+// The characters a name handed to a provider must not carry: the
+// FAT set a destination SD card refuses (`:*?"<>|` plus the path
+// separators -- legal in a picked ext4/cloud name, so they must
+// not ride there only to fail) and the C0/C1/DEL controls with
+// the line-separator and bidi overrides the panel escape masks.
+// The one set the output-name builder (prefs/OutputNamingPrefs)
+// strips and the filters below strip: a name reaching
+// createDirectory/createFile with any of these fails there or
+// lands under a provider-mangled name.
+internal fun Char.isUnsafeFileNameChar(): Boolean =
+    code < 0x20 || code in 0x7F..0x9F ||
+        this in "/\\:*?\"<>|" || code == 0x2028 || code == 0x2029 ||
+        code in 0x202A..0x202E || code in 0x2066..0x2069
+
 // The archive name with every archive suffix stripped, repeatedly:
 // the grouped-output folder name ("game.tar.gz" -> "game", and a
 // lone compressed ROM keeps its own suffix, "game.nds.gz" ->
@@ -147,9 +161,13 @@ fun String.hasBareMultiVolumeSuffix(): Boolean {
 // handed to createDirectory verbatim, so it is made a safe single
 // folder name here, at this one place every grouped folder is
 // named: stripping a suffix can expose a trailing space or dot
-// ("game .zip" -> "game", ".. .zip" -> ".."), control characters
-// are removed (removing one can expose a trailing space again, so
-// the trim runs after the filter too), and the result is capped
+// ("game .zip" -> "game", ".. .zip" -> ".."), unsafe characters
+// are removed (isUnsafeFileNameChar above: the FAT set and the
+// controls, so a picked "Game: USA.zip" groups under "Game USA"
+// instead of failing folder creation for the whole batch on a
+// FAT destination; removing one can expose a trailing space
+// again, so the trim runs after the filter too), and the result
+// is capped
 // at 255 UTF-8 bytes, whole characters only, as the entry-name
 // sanitiser below caps its leaves.
 fun archiveGroupedBaseName(archiveName: String): String {
@@ -160,7 +178,7 @@ fun archiveGroupedBaseName(archiveName: String): String {
         base = base.dropLast(suffix.length)
     }
     val cleaned = base
-        .filter { it.code >= 0x20 && it.code != 0x7F }
+        .filter { !it.isUnsafeFileNameChar() }
         .trim()
         .trimEnd('.')
         .trim()
@@ -268,8 +286,11 @@ private fun String.takeLastUtf8Bytes(maxBytes: Int): String {
 // The one entry-name sanitiser: an archive entry's path is never
 // used as a path, only its last segment is ever shown or named
 // from (split on both '/' and '\\', so a Windows-made entry path
-// and a traversal "../" alike collapse to the leaf). Control
-// characters are removed, "." / ".." / empty results fall back to
+// and a traversal "../" alike collapse to the leaf). Unsafe
+// characters are removed (isUnsafeFileNameChar above -- the same
+// set the grouped-folder name strips, so an entry name here
+// never carries characters a later output name built from it
+// would fail on), "." / ".." / empty results fall back to
 // fallbackBase (the archive's own base name), and the result is
 // capped at 255 UTF-8 bytes including the extension -- the stem
 // keeps its first bytes beside the extension (the excess comes off
@@ -283,10 +304,10 @@ private fun String.takeLastUtf8Bytes(maxBytes: Int): String {
 // re-encode per dropped character off the 255-byte cap loop.
 fun sanitizeArchiveEntryName(rawName: String, fallbackBase: String): String {
     val leaf = rawName.substringAfterLast('/').substringAfterLast('\\')
-        .filter { it.code >= 0x20 && it.code != 0x7F }
+        .filter { !it.isUnsafeFileNameChar() }
         .takeLastUtf8Bytes(4096)
     val name = (if (leaf.isBlank() || leaf == "." || leaf == "..") fallbackBase else leaf)
-        .filter { it.code >= 0x20 && it.code != 0x7F }
+        .filter { !it.isUnsafeFileNameChar() }
     if (name.utf8ByteLength() <= 255) return name
     val dot = name.lastIndexOf('.')
     val stem = if (dot > 0) name.substring(0, dot) else name
