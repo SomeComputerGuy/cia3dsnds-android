@@ -2918,7 +2918,7 @@ class DecryptionService : Service() {
                     if (part.needsDecrypt) {
                         if (!stageIfUnknownSize()) return
                         if (!recheckRemainingSpace(resolvedSize)) return
-                        val decryptSlice = resolvedSize.coerceAtLeast(0L)
+                        val decryptSlice = resolvedSize
                         val format = part.decryptFormat
                         if (format == null) {
                             settleFailure(
