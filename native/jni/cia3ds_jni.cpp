@@ -1733,7 +1733,7 @@ jobject cia_tile_info_impl(
 
 jobject cia_profile_impl(
     JNIEnv *env, jobject /*thiz*/, jint inFd,
-    jobject sniffCancelCallback) {
+    jobject) {
 
     SniffedMetadata sniffed;
     if (!sniff_metadata_from_fd(inFd, sniffed, false)
