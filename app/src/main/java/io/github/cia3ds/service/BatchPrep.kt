@@ -520,6 +520,44 @@ suspend fun buildBatchItemsForArchive(
             )
             settled.verdict to settled.refused
         }
+    // Every entry as a no-grouped-folder prep failure (the
+    // resolution's dir == null exit, and its gone-retry cap exit
+    // below): an entry the settled verdict already decides is an
+    // already-decrypted no-op rides along as the plain no-op item
+    // the main loop builds for it, the rest carry this folder's
+    // failure. Entries still Unknown settle first, exactly as the
+    // main loop settles them (see settleUnknownEntry).
+    suspend fun groupedFolderFailureItems(): List<BatchItem> =
+        entries.map { entry ->
+            var verdict = entry.verdict
+            if (verdict == NdsVerdict.Unknown) {
+                verdict = settleUnknownEntry(entry).first
+                if (verdict != NdsVerdict.Unknown) {
+                    onEntrySettled?.invoke(entry, verdict)
+                }
+            }
+            if (alreadyDecryptedNoOp(
+                    verdict, entry.name, format, ndsFormat, null,
+                )
+            ) {
+                archiveItem(
+                    entry = entry,
+                    verdict = verdict,
+                    output = null,
+                )
+            } else {
+                archiveItem(
+                    entry = entry,
+                    verdict = verdict,
+                    output = null,
+                    prepFailure = DecryptResult.Failure(
+                        ctx.getString(
+                            R.string.archive_prep_grouped_folder_failed, archiveBaseName,
+                        ),
+                    ),
+                )
+            }
+        }
     try {
         val targetDir: DocumentFile = if (archiveGrouped) {
             // The resolution+claim atomicity the lock used to
@@ -551,6 +589,7 @@ suspend fun buildBatchItemsForArchive(
             groupedIntentKey = intentKey
             var resolved: DocumentFile? = null
             var attempts = 0
+            var goneAttempts = 0
             while (resolved == null) {
                 attempts++
                 // A prep cancelled during the wait claims
@@ -600,36 +639,7 @@ suspend fun buildBatchItemsForArchive(
                             groupedFolderIntents.remove(intentKey)
                         }
                     }
-                    return entries.map { entry ->
-                        var verdict = entry.verdict
-                        if (verdict == NdsVerdict.Unknown) {
-                            verdict = settleUnknownEntry(entry).first
-                            if (verdict != NdsVerdict.Unknown) {
-                                onEntrySettled?.invoke(entry, verdict)
-                            }
-                        }
-                        if (alreadyDecryptedNoOp(
-                                verdict, entry.name, format, ndsFormat, null,
-                            )
-                        ) {
-                            archiveItem(
-                                entry = entry,
-                                verdict = verdict,
-                                output = null,
-                            )
-                        } else {
-                            archiveItem(
-                                entry = entry,
-                                verdict = verdict,
-                                output = null,
-                                prepFailure = DecryptResult.Failure(
-                                    ctx.getString(
-                                        R.string.archive_prep_grouped_folder_failed, archiveBaseName,
-                                    ),
-                                ),
-                            )
-                        }
-                    }
+                    return groupedFolderFailureItems()
                 }
                 currentCoroutineContext().ensureActive()
                 val stillLatest = synchronized(groupedFolderLock) {
@@ -705,9 +715,15 @@ suspend fun buildBatchItemsForArchive(
                         // reserved into and fail every item at
                         // output creation. A vanished folder drops
                         // this claim and retries the resolution
-                        // onto a fresh one; a failed query reads as
-                        // still there (the service's createFile is
-                        // the backstop, as at prep's listing).
+                        // onto a fresh one -- bounded like every
+                        // other leg: past the attempts budget the
+                        // prep falls through to the folder-failure
+                        // items instead of minting a folder
+                        // per pass on a provider whose exists()
+                        // persistently disagrees with its listing;
+                        // a failed query reads as still there (the
+                        // service's createFile is the backstop, as
+                        // at prep's listing).
                         val gone = try {
                             !dir.exists()
                         } catch (t: Throwable) {
@@ -715,6 +731,20 @@ suspend fun buildBatchItemsForArchive(
                             false
                         }
                         if (gone) {
+                            goneAttempts++
+                            // Take back a folder created here
+                            // before forgetting it (guarded by
+                            // this claim's sequence, so a folder a
+                            // newer prep adopted in the gap
+                            // stands): nulling createdDir without
+                            // deleting strands one minted folder
+                            // per gone pass. A found folder is
+                            // never taken back here -- it may be
+                            // the user's own, and this pass created
+                            // nothing to forget.
+                            createdHere?.let {
+                                deleteCreatedGroupedFolder(ctx, it, seq)
+                            }
                             synchronized(groupedFolderLock) {
                                 val key = groupedFolderKey(dir.uri)
                                 if (groupedFolderAdoption[key]?.latestSeq == seq) {
@@ -725,6 +755,30 @@ suspend fun buildBatchItemsForArchive(
                             appCreatedDir = null
                             if (createdHere != null) createdDir = null
                             resolved = null
+                            if (goneAttempts >= 3) {
+                                // Past the attempts budget (the
+                                // same three the supersession cap
+                                // forces a claim on): fall through
+                                // to the no-grouped-folder failure
+                                // items, like the dir == null exit
+                                // above, instead of resolving
+                                // forever. The claim above already
+                                // dropped this pass's intent when
+                                // it matched; clear it again in
+                                // case it is still this prep's.
+                                synchronized(groupedFolderLock) {
+                                    if (groupedFolderIntents[intentKey] == groupedIntentSeq) {
+                                        groupedFolderIntents.remove(intentKey)
+                                    }
+                                }
+                                return groupedFolderFailureItems()
+                            }
+                            // As on the refused leg below: a
+                            // short delay keeps this prep
+                            // cancellable and gives a lagging
+                            // provider a moment to settle instead
+                            // of minting per pass at full speed.
+                            delay(20)
                         }
                     } else {
                         // Refused (null): a guarded delete of this
