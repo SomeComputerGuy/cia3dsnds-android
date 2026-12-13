@@ -145,10 +145,7 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
                 } else {
                     var total: Long? = u16(tail, eocd + 10).toLong()
                     var cdSize = u32(tail, eocd + 12)
-                    val cdOffset = u32(tail, eocd + 16)
-                    if (total == 0xFFFFL || cdSize == 0xFFFFFFFFL ||
-                        cdOffset == 0xFFFFFFFFL
-                    ) {
+                    if (total == 0xFFFFL || cdSize == 0xFFFFFFFFL) {
                         val record = try {
                             raf.seek(start + eocd - 20)
                             val locator = ByteArray(20)
