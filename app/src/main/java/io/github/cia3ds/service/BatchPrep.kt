@@ -140,37 +140,8 @@ internal fun listedChildNameTaken(
     ctx: Context,
     targetDir: DocumentFile,
     displayName: String,
-): Boolean {
-    val parts = treePartsOf(ctx, targetDir.uri)
-    if (parts != null) {
-        val (treeUri, parentId) = parts
-        val childrenUri =
-            DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
-        val projection = arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-        val wanted = displayName.lowercase(Locale.ROOT)
-        try {
-            val result = ctx.contentResolver.query(
-                childrenUri, projection, null, null, null,
-            )?.use { cursor ->
-                val nameCol = cursor.getColumnIndexOrThrow(projection[0])
-                while (cursor.moveToNext()) {
-                    val name = cursor.getString(nameCol) ?: continue
-                    if (name.lowercase(Locale.ROOT) == wanted) {
-                        return@use true
-                    }
-                }
-                false
-            }
-            if (result != null) return result
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            Log.w("cia3ds-batch", "child name check query failed; falling back", t)
-        }
-    }
-    return targetDir.listFiles().any { child ->
-        child.name?.lowercase(Locale.ROOT) == displayName.lowercase(Locale.ROOT)
-    }
-}
+): Boolean =
+    listedOutNames(ctx, targetDir).contains(displayName.lowercase(Locale.ROOT))
 
 private fun findExistingGroupedFolder(
     ctx: Context,
@@ -416,13 +387,6 @@ suspend fun buildBatchItemsForArchive(
                         if (appCreated) appCreatedDir = dir
                         resolved = dir
                     } else {
-                        // nothing to take back). The attempts cap
-                        // does not force this claim: it governs
-                        // supersession trading the intent, and the
-                        // retry past the cap still claims its
-                        // created sibling outright. Polling on
-                        // delay keeps the lock free and this prep
-                        // cancellable while it waits.
                         delay(20)
                     }
                 } else {
