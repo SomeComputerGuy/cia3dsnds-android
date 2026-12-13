@@ -1443,9 +1443,19 @@ class DecryptionService : Service() {
                         // check below would pass over it -- so a
                         // name taken in the gap reads as a rename
                         // failure and takes the ".part" back with
-                        // the item. A listing failure reads as
-                        // not-taken, prep's own rule: the rename
-                        // refusal above is the backstop then.
+                        // the item. A folder or check that cannot
+                        // be had reads as taken here (the rename
+                        // is refused and the item fails over its
+                        // ".part"): renaming blind on a failed
+                        // recheck would let a replacing provider
+                        // destroy the pre-existing file this
+                        // check exists to protect, and the
+                        // actual-name check below cannot catch a
+                        // replacement. A CancellationException
+                        // rethrows (listedChildNameTaken's own
+                        // rule): the catch below takes the
+                        // ".part" back as the cancelled item's
+                        // output.
                         val nameTaken = items[index].outputDirUri?.let { dirUri ->
                             val dir = runCatching {
                                 DocumentFile.fromTreeUri(this@DecryptionService, dirUri)
@@ -1455,7 +1465,7 @@ class DecryptionService : Service() {
                                         this@DecryptionService, dirUri,
                                     )
                                 }.getOrNull()
-                            dir != null && runCatching {
+                            dir == null || try {
                                 // One-name check stopping at the
                                 // first match, not a whole-folder
                                 // re-list per renamed item: prep's
@@ -1465,8 +1475,16 @@ class DecryptionService : Service() {
                                 listedChildNameTaken(
                                     this@DecryptionService, dir, partName,
                                 )
-                            }.getOrDefault(false)
-                        } ?: false
+                            } catch (t: Throwable) {
+                                if (t is CancellationException) throw t
+                                android.util.Log.w(
+                                    TAG,
+                                    "rename recheck failed for $partName; failing the item",
+                                    t,
+                                )
+                                true
+                            }
+                        } ?: true
                         val renamed = if (nameTaken) null else partUri?.let { uri ->
                             runCatching {
                                 DocumentsContract.renameDocument(

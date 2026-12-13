@@ -204,7 +204,9 @@ internal fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> 
 // fallback (a folder the one-query listing cannot query) keeps
 // the old whole-listing answer for that case only. A listing
 // failure propagates like listChildren's fallback does -- the
-// rename caller reads a throw as not-taken, prep's own rule.
+// rename caller reads a throw as taken (it fails the item
+// without renaming), prep's own rule; a CancellationException
+// rethrows through both.
 internal fun listedChildNameTaken(
     ctx: Context,
     targetDir: DocumentFile,
