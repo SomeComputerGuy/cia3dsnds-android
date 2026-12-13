@@ -160,9 +160,11 @@ import io.github.cia3ds.util.settleArchiveEntryVerdictDetailed
 import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.spaceChargeBytes
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -218,6 +220,17 @@ data class MultiPickSkippedInfo(
 class DecryptUiState(application: Application) : AndroidViewModel(application) {
     private val appContext: Context
         get() = getApplication<Application>()
+    // The never-cancelled scope the take-back cleanups run on
+    // (deleteOutputAsync, deleteOutputsAsync, the staged-session
+    // close in resetForNewInput): each owes a picker-created
+    // output / a staged session back even when this ViewModel is
+    // cleared in the queued window, which cancels viewModelScope
+    // -- a cleanup launched there is born cancelled and its
+    // NonCancellable body never starts. Nothing cancels this
+    // scope; each cleanup runs to completion and the scope is
+    // dropped with the ViewModel (the Pack twin's rule in
+    // PackUiState).
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     var inputMode by mutableStateOf(InputMode.None)
     // The installed VIEW delivery's persistable-grant release
     // (IncomingFile.releaseGrant), kept while the input it
@@ -779,10 +792,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // and file deletes must never sit on this calling thread.
         // The session reference drops synchronously below, so the
         // next pick creates a fresh one while this close runs.
+        // On cleanupScope, not viewModelScope: a ViewModel cleared
+        // before the launch runs would strand the staged session
+        // (cleanupScope's born-cancelled rule above).
         val closingSession = archiveSession
         archiveSession = null
         if (closingSession != null) {
-            viewModelScope.launch {
+            cleanupScope.launch {
                 withContext(NonCancellable + Dispatchers.IO) {
                     runCatching { cancelledScanJob?.join() }
                     runCatching { cancelledPrepJob?.join() }
@@ -1130,19 +1146,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // the picker created behind. The outcome is logged rather
     // than discarded (the Pack twin's rule: a refused delete
     // strands the empty output the same way a thrown one does).
+    // Launched on cleanupScope, not viewModelScope: a ViewModel
+    // cleared before the launch runs strands the empty output
+    // the born-cancelled way (cleanupScope's rule above).
     private fun deleteOutputAsync(uri: Uri) {
-        viewModelScope.launch { deleteOutputNow(uri) }
+        cleanupScope.launch { deleteOutputNow(uri) }
     }
 
     // The checked delete deleteOutputAsync launches, suspending so
     // a caller already inside a coroutine can run it inline: the
     // single-output space check's finally must use this form, not
-    // the launched one -- the case that finally exists for is this
-    // ViewModel cleared during the IO check, which cancels
-    // viewModelScope, so a child launched into it is born cancelled
-    // and never runs (the NonCancellable inside cannot save a body
-    // that never starts). Inline under NonCancellable here, the
-    // delete runs in the unwinding check coroutine itself. Any
+    // the launched one -- inline, the delete completes before the
+    // unwinding check returns, under NonCancellable in the check
+    // coroutine itself, whatever cleared the ViewModel. Any
     // outcome other than a deleted document (a throw, a refusal,
     // or no document for the uri at all) is logged, never
     // discarded.
@@ -1162,14 +1178,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // The batch twin of deleteOutputAsync: prep-created outputs a
     // dispatch will never own (a superseded pending start, a
     // service refusal at dispatch) are taken back on IO, under
-    // NonCancellable for the same reason. The grouped folder is
+    // NonCancellable for the same reason, launched on
+    // cleanupScope for the same born-cancelled reason. The grouped folder is
     // NOT taken back here: this launch is unordered against the
     // next prep, which may have adopted that still-empty folder
     // and reserved live names into it -- deleting it by uri would
     // fail every live item. The generation-checked inline
     // cleanup in prepareBatch keeps the folder take-back.
     private fun deleteOutputsAsync(items: List<BatchItem>) {
-        viewModelScope.launch {
+        cleanupScope.launch {
             withContext(NonCancellable + Dispatchers.IO) {
                 deleteBatchOutputs(
                     appContext, items, deleteGroupedFolders = false,
@@ -1653,8 +1670,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // Superseded while the check ran: the picker
                     // already created this output and no job will
                     // write it -- take it back inline (see
-                    // deleteOutputNow: a launch into a just-cleared
-                    // ViewModel scope would never run).
+                    // deleteOutputNow: the delete completes here,
+                    // before this check returns).
                     deleteOutputNow(outUri)
                     tookBack = true
                     return@launch
@@ -1674,10 +1691,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             } finally {
                 if (!produced && !tookBack) {
                     // Inline, not deleteOutputAsync's launch: the
-                    // cleared-ViewModel case above cancels
-                    // viewModelScope, so a launched child would be
-                    // born cancelled and the empty output would
-                    // strand (see deleteOutputNow).
+                    // delete completes before this unwinding check
+                    // returns (see deleteOutputNow).
                     deleteOutputNow(outUri)
                 }
             }
@@ -2027,8 +2042,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             var previewJob: Job? = null
             previewJob = viewModelScope.launch {
                 try {
+                    // The get() construction rides the IO hop with
+                    // the preview, as the single-sniff path does:
+                    // on this Main-dispatched launch it would run
+                    // the cold-process System.loadLibrary there
+                    // (preview's own IO hop starts only once the
+                    // instance exists).
                     val result = multiPickPreviewSemaphore.withPermit {
-                        runCatchingCancellable { Cia3ds.get(appCtx).preview(entry.uri) }
+                        withContext(Dispatchers.IO) {
+                            runCatchingCancellable { Cia3ds.get(appCtx).preview(entry.uri) }
+                        }
                     }
                     result.exceptionOrNull()?.let {
                         Log.e(TAG, "multi-pick preview failed", it)
