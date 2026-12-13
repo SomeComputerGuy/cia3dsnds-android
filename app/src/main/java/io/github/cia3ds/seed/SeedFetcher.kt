@@ -131,7 +131,6 @@ class SeedFetcher(private val appCtx: Context) {
                         conn.disconnect()
                     }
                 } catch (t: Throwable) {
-                    if (t is CancellationException) throw t
                     if (isCancelled()) {
                         throw CancellationException("seed fetch cancelled")
                     }
