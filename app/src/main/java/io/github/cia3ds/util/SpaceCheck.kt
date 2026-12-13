@@ -66,7 +66,7 @@ fun spaceChargeBytes(
         needsStaging = needsStaging,
         zipTemp = zipTemp,
     )).toLong()
-    val destNeededBytes = minOf(inputSizeBytes, totalNeededBytes).coerceAtLeast(0L)
+    val destNeededBytes = minOf(inputSizeBytes, totalNeededBytes)
     return (totalNeededBytes - destNeededBytes + staged) to destNeededBytes
 }
 
