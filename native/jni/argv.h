@@ -7,19 +7,8 @@
 #include <string>
 #include <vector>
 
-/* Owning argv builder for the vendored ctrtool/makerom entry points:
- * holds the argument strings and hands out a null-terminated
- * char** over them, with size() as the argc (the terminator is not
- * counted). Shared by cia3ds_jni.cpp and twl_cia.cpp so both callers
- * build argv the same way. Kept out of jni_util.h on purpose: it is
- * JNI-free, and twl_cia.cpp (which takes a Log, not JNI types) needs
- * no JNI headers for it. */
 class Argv {
 public:
-    /* ptrs_ points into owned_'s strings, so a copy or move would leave
-     * it aiming at the source object's buffers (an SSO string's inline
-     * buffer moves with its owner); every caller builds one in place
-     * and never moves it, so both are deleted rather than rebuilt. */
     Argv(const Argv &) = delete;
     Argv &operator=(const Argv &) = delete;
     Argv(Argv &&) = delete;

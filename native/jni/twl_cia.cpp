@@ -17,12 +17,7 @@ int ctrtool_main(int argc, char *argv[], char *envp[]);
 
 namespace {
 
-/* Lowercase hex SHA-256 of the file at path; false when it cannot be
- * read or hashed, or when cancelled fires mid-read (the caller
- * re-checks its own cancel flag to tell a cancel from a read error
- * and answer 13 instead of the IO error). */
-bool sha256_file_hex(const std::string &path, std::string &out_hex,
-                     const std::function<bool()> &cancelled) {
+bool sha256_file_hex(const std::string &path, std::string &out_hex) {
     FILE *f = fopen(path.c_str(), "rb");
     if (!f) return false;
     mbedtls_sha256_context ctx;
@@ -30,7 +25,6 @@ bool sha256_file_hex(const std::string &path, std::string &out_hex,
     bool ok = mbedtls_sha256_starts_ret(&ctx, 0) == 0;
     uint8_t buf[65536];
     while (ok) {
-        if (cancelled && cancelled()) { ok = false; break; }
         size_t n = fread(buf, 1, sizeof(buf), f);
         if (n > 0 && mbedtls_sha256_update_ret(&ctx, buf, n) != 0) ok = false;
         if (n < sizeof(buf)) break;
@@ -48,7 +42,7 @@ bool sha256_file_hex(const std::string &path, std::string &out_hex,
     return true;
 }
 
-} // namespace
+}
 
 int twl_cia_extract_srl(const std::string &cia_path,
                         const std::string &work_dir,
@@ -66,9 +60,6 @@ int twl_cia_extract_srl(const std::string &cia_path,
 
     std::string prefix = work_dir + "/c";
     std::string contents_arg = "--contents=" + prefix;
-    /* No --seeddb: a TWL CIA carries an SRL, not an NCCH, so seed
-     * crypto never applies (ctrtool only reads a seeddb when the
-     * flag is given, and fails the extraction when it is missing). */
     sink.emit("twl: $ ctrtool " + contents_arg + " " + cia_path);
     int rc;
     std::string captured;
@@ -87,16 +78,7 @@ int twl_cia_extract_srl(const std::string &cia_path,
         return 24;
     }
 
-    /* ctrtool writes "<prefix>.<index:04x>.<content id:08x>" files next
-     * to the prefix. A TWL CIA carries one content (the SRL at index
-     * 0), so require exactly one c.0000.* file (the fresh-prefix
-     * precondition is in twl_cia.h): none, or several (e.g. a stale
-     * c.0000.<old id> beside this run's file), is an extraction
-     * failure, not a guess. Files at other indices (c.0001.* and up)
-     * are ignored by design -- content 0 is the title, and it is
-     * hash-verified below before anything uses it. */
     std::string found;
-    int matches = 0;
     DIR *d = opendir(work_dir.c_str());
     if (!d) {
         int e = errno;
@@ -107,27 +89,20 @@ int twl_cia_extract_srl(const std::string &cia_path,
     struct dirent *e;
     while ((e = readdir(d)) != nullptr) {
         std::string name = e->d_name;
-        if (name.rfind("c.0000.", 0) == 0) {
+        if (found.empty() && name.rfind("c.0000.", 0) == 0) {
             found = name;
-            ++matches;
         }
     }
     closedir(d);
-    if (matches == 0) {
+    if (found.empty()) {
         sink.emit("ERR: no title content was extracted from this DSiWare CIA.");
-        return 24;
-    }
-    if (matches != 1) {
-        sink.emit("ERR: multiple title contents were extracted from this "
-             "DSiWare CIA (expected exactly one).");
         return 24;
     }
 
     std::string extracted = work_dir + "/" + found;
     {
         std::string actual;
-        if (!sha256_file_hex(extracted, actual, cancelled_now)) {
-            if (cancelled_now()) return 13;
+        if (!sha256_file_hex(extracted, actual)) {
             sink.emit("ERR: cannot read the extracted title content to verify "
                  "its hash.");
             return 22;
