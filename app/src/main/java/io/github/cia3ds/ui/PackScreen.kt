@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -2269,7 +2270,7 @@ fun PackScreen(
             null -> {}
         }
         val bundle = withContext(Dispatchers.IO) {
-            runCatchingCancellable { isIncomingBundle(ctx, uri) }.getOrNull()
+            isIncomingBundle(ctx, uri)
         }
         // The probe suspended: a job (either tab's) may have
         // started meanwhile, or a start on either tab may be
@@ -2285,11 +2286,22 @@ fun PackScreen(
             return@LaunchedEffect
         }
         // An unsettled probe (null: the read failed, logged in
-        // the probe) settles nothing either way: leave the
-        // delivery pending without a verdict -- no stamp, no tab
-        // switch -- instead of forwarding a bundle to Decrypt as
-        // a settled non-bundle on a transient provider error.
+        // the probe) settles the delivery by dropping it, with
+        // the same toast a dead restored grant gets: leaving it
+        // pending without a verdict would strand it forever --
+        // this effect's keys never move again, so nothing would
+        // re-probe -- while forwarding it as a settled
+        // non-bundle would misroute a bundle to Decrypt as one
+        // on a transient provider error. Identity-checked, as
+        // in the Decrypt twin: a delivery cleared or superseded
+        // in the probe gap owns the slot's truth now and gets
+        // no toast for a drop that was not this copy's.
         if (bundle == null) {
+            if (dropIncomingIfCurrent(incomingUriState, incoming)) {
+                Toast.makeText(
+                    ctx, R.string.incoming_open_failed, Toast.LENGTH_LONG,
+                ).show()
+            }
             return@LaunchedEffect
         }
         if (!bundle) {

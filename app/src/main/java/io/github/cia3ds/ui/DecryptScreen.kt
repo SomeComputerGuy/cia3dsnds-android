@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.IBinder
 import android.provider.DocumentsContract
 import android.util.Log
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -501,6 +502,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // Bumped on every new input; async work snapshots it at click and
     // drops its result when the input has since changed.
     var inputGeneration by mutableStateOf(0)
+    // Bumped on every user input change (every resetForNewInput --
+    // a pick installing, a clear -- plus acceptAdditionalUris'
+    // gather entry, whose append never resets): MainActivity's
+    // restored-delivery probe snapshots it (and the Pack twin's
+    // selectionGeneration) before its IO runs and drops its
+    // survivors when it moved, so a delivery restored across a
+    // recreation cannot overwrite a pick, an append or a clear
+    // made while the probe ran -- none of which writes the
+    // pending-delivery slot the publish checks. A plain counter,
+    // not compose state: only the activity reads it, and every
+    // writer runs on the main thread like PackSlotState.generation.
+    var inputChangeGeneration = 0
     var preparingBatch by mutableStateOf(false)
     // The one input-lock rule: while a job (or batch prep) runs, a
     // space preflight is unconsumed, or a pick gather is still
@@ -884,6 +897,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // share must survive the reset with the input it still
     // serves; every other reset ends that input and releases it.
     fun resetForNewInput(keepIncomingGrant: Boolean = false) {
+        inputChangeGeneration++
         if (!keepIncomingGrant) {
             incomingGrantRelease?.invoke()
             incomingGrantRelease = null
@@ -1544,6 +1558,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (inputLocked || multiPickScanning ||
             (inputMode == InputMode.SingleFile && previewLoading)
         ) return
+        inputChangeGeneration++
         additionalAccepting = true
         val acceptGeneration = inputGeneration
         additionalAcceptJob = viewModelScope.launch {
@@ -4097,7 +4112,7 @@ fun DecryptScreen(
             null -> {}
         }
         val bundle = withContext(Dispatchers.IO) {
-            runCatchingCancellable { isIncomingBundle(ctx, uri) }.getOrNull()
+            isIncomingBundle(ctx, uri)
         }
         // The probe suspended: a pick or job started meanwhile
         // owns the input now, and consuming this delivery would
@@ -4107,12 +4122,22 @@ fun DecryptScreen(
         if (state.inputLocked) {
             return@LaunchedEffect
         }
-        // An unsettled probe (null: the read failed, logged in the
-        // probe) settles nothing either way: leave the delivery
-        // pending without a verdict for the gate above, instead
-        // of consuming a bundle as this tab's settled non-bundle
-        // on a transient provider error.
+        // An unsettled probe (null: the read failed, logged in
+        // the probe) settles the delivery by dropping it, with
+        // the same toast a dead restored grant gets: leaving it
+        // pending without a verdict would strand it forever --
+        // this effect's keys never move again, so nothing would
+        // re-probe -- while consuming it as a settled non-bundle
+        // would misroute a bundle on a transient provider error.
+        // Identity-checked: a delivery cleared or superseded in
+        // the probe gap owns the slot's truth now and gets no
+        // toast for a drop that was not this copy's.
         if (bundle == null) {
+            if (dropIncomingIfCurrent(incomingUriState, incoming)) {
+                Toast.makeText(
+                    ctx, R.string.incoming_open_failed, Toast.LENGTH_LONG,
+                ).show()
+            }
             return@LaunchedEffect
         }
         if (bundle) {
@@ -5291,15 +5316,27 @@ private suspend fun sniffDirectNds(ctx: Context, uri: Uri): NdsSniffResult =
 // settled by its first 512-byte tar header alone (a ROM/container
 // file's first block does not parse as one), so the probe never
 // lists or sniffs-enriches the whole archive the Pack pick then
-// lists exactly once. A failed probe settles nothing (null,
-// logged in the probe): the caller leaves the delivery pending
-// without a verdict instead of consuming it as this tab's
-// settled non-bundle on a transient provider error.
+// lists exactly once. A failed name query falls back to the
+// uri's last segment for the name check (the resolvePickIo
+// shape), so only a failed content read settles nothing (null,
+// logged here or in isBundlePrefix): the caller drops the
+// delivery with the incoming_open_failed toast instead of
+// forwarding it as a settled non-bundle on a transient provider
+// error, or leaving it pending where no effect key would ever
+// re-probe it.
 internal suspend fun isIncomingBundle(ctx: Context, uri: Uri): Boolean? {
-    val name = DocumentFile.fromSingleUri(ctx, uri)?.name ?: uri.lastPathSegment
+    val name = runCatchingCancellable {
+        DocumentFile.fromSingleUri(ctx, uri)?.name
+    }.getOrNull() ?: uri.lastPathSegment
     if (name != null && name.isBundleName()) return true
-    return runCatchingCancellable { Cia3ds.get(ctx).isBundlePrefix(uri) }
-        .getOrNull()
+    return try {
+        Cia3ds.get(ctx).isBundlePrefix(uri)
+    } catch (t: CancellationException) {
+        throw t
+    } catch (t: Throwable) {
+        Log.e(TAG, "incoming bundle probe failed", t)
+        null
+    }
 }
 
 sealed interface PendingSpaceWarning {
