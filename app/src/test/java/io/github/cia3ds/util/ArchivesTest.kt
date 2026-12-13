@@ -667,9 +667,10 @@ class ArchivesTest {
     @Test
     fun entrySizeCapRefusesTooLargeEntriesInBothScans() {
         val bytes = plainZipBytes(dataSize = 300)
+        val bigBytes = plainZipBytes(dataSize = 400)
         try {
             runBlocking {
-                scanZipEntries(ByteArrayInputStream(bytes), maxEntryBytes = 299L)
+                scanZipEntries(ByteArrayInputStream(bigBytes), maxEntryBytes = 399L)
             }
             fail("streaming scan past the entry cap must refuse")
         } catch (e: ZipScanRefusal) {
@@ -682,9 +683,9 @@ class ArchivesTest {
             assertEquals(ArchiveRefusal.EntryTooLarge, e.refusal)
         }
         assertEquals(
-            300L,
+            400L,
             runBlocking {
-                scanZipEntries(ByteArrayInputStream(bytes), maxEntryBytes = 300L)
+                scanZipEntries(ByteArrayInputStream(bigBytes), maxEntryBytes = 400L)
             }.single().size,
         )
         assertEquals(300L, scanSeekable(bytes, maxEntryBytes = 300L).single().size)
