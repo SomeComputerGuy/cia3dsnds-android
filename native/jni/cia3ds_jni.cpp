@@ -1172,14 +1172,6 @@ jint decrypt_cia_impl(
         std::string ef_path = region_dir + "/exefs.bin";
         std::string rf_path = region_dir + "/romfs.bin";
 
-        /* Decrypt regions from the partition file itself, for CIA
-         * inputs exactly as for NCSD (carved p.path above, no -n):
-         * the --contents pass already titlekey-decrypted this
-         * content into p.path, and ctrtool's bare-NCCH branch takes
-         * the same --seeddb=/--seed= keybag (main.cpp sets it on the
-         * NcchProcess branch too). Going back through the container
-         * with -n <slot> would re-derive the titlekey and re-run the
-         * content AES pass over the whole partition. */
         sink.emitf("$ ctrtool --exheader=%s --exefs=%s --romfs=%s --seeddb=%s %s",
                    eh_path.c_str(), ef_path.c_str(), rf_path.c_str(),
                    seeddb_path.c_str(), p.path.c_str());
