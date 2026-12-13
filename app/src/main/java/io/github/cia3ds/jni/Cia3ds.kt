@@ -659,15 +659,15 @@ class Cia3ds private constructor(private val appCtx: Context) {
                             throw CancellationException()
                         r.error != 0 -> BundleList(emptyList(), r.error)
                         else -> {
-                            val names = r.names ?: emptyArray()
-                            val sizes = r.sizes ?: LongArray(0)
-                            val offsets = r.offsets ?: LongArray(0)
-                            val titleIds = r.titleIds ?: emptyArray()
-                            val kinds = r.kinds ?: emptyArray()
-                            val versions = r.versions ?: emptyArray()
-                            val containers = r.containers ?: emptyArray()
-                            val decrypted = r.decrypted ?: BooleanArray(0)
-                            val isTwls = r.isTwls ?: BooleanArray(0)
+                            val names = r.names!!
+                            val sizes = r.sizes!!
+                            val offsets = r.offsets!!
+                            val titleIds = r.titleIds!!
+                            val kinds = r.kinds!!
+                            val versions = r.versions!!
+                            val containers = r.containers!!
+                            val decrypted = r.decrypted!!
+                            val isTwls = r.isTwls!!
                             BundleList(
                                 names.indices.map { i ->
                                     BundleEntry(
@@ -858,12 +858,18 @@ class Cia3ds private constructor(private val appCtx: Context) {
         nativeCall: (IntArray, Int, NativeProgressCallback, NativeLogCallback) -> Int,
         mapResult: (Int) -> DecryptResult,
     ): DecryptResult {
+        val logGeneration = LogStream.currentJobGeneration()
         nativeJobMutex.lock()
         try {
             val callerJob = currentCoroutineContext().job
             val cancelJob = Job(callerJob)
+            val handlerDone = CompletableDeferred<Unit>()
             val cancelHandle = cancelJob.invokeOnCompletion {
-                runCatching { nativeCancel() }
+                try {
+                    runCatching { nativeCancel() }
+                } finally {
+                    handlerDone.complete(Unit)
+                }
             }
             try {
                 return withContext(NonCancellable + Dispatchers.IO) {
@@ -883,7 +889,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         try {
                             val pcb = NativeProgressCallback { pct, msg -> progressEmit(pct, msg) }
                             val lcb = NativeLogCallback { line ->
-                                LogStream.append(line)
+                                LogStream.append(line, logGeneration)
                                 logEmit(line)
                             }
                             nativeClearCancel()
@@ -923,6 +929,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 }
             } finally {
                 cancelJob.cancel()
+                withContext(NonCancellable) { handlerDone.await() }
                 cancelHandle.dispose()
             }
         } finally {
