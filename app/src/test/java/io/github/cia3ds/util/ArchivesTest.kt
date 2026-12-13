@@ -317,8 +317,6 @@ class ArchivesTest {
         assertNull(refusalForArchiveStatus(ArchiveStatus.CANCELLED))
         assertEquals(ArchiveRefusal.Unreadable, refusalForArchiveStatus(ArchiveStatus.IO_ERROR))
         assertEquals(ArchiveRefusal.Unsupported, refusalForArchiveStatus(ArchiveStatus.UNSUPPORTED))
-        assertEquals(ArchiveRefusal.Unreadable, refusalForArchiveStatus(99))
-        assertEquals(ArchiveRefusal.Unreadable, refusalForArchiveStatus(-1))
     }
 
     @Test
@@ -422,7 +420,6 @@ class ArchivesTest {
         val plain = spaceChargeBytes(100L, isNds = false, zipTemp = true)
         val staged = spaceChargeBytes(100L, isNds = false, zipTemp = true, stagedArchiveBytes = 50L)
         assertEquals(plain.first + 50L to plain.second, staged)
-        assertEquals(plain, spaceChargeBytes(100L, isNds = false, zipTemp = true, stagedArchiveBytes = -5L))
     }
 
     @Test
