@@ -3037,7 +3037,6 @@ class DecryptionService : Service() {
                                         )
                                         return
                                     }
-                                    if (!stageIfUnknownSize()) return
                                     if (!appendEntry(
                                             resolvedPartSource(),
                                             part.entryName,
@@ -3112,7 +3111,6 @@ class DecryptionService : Service() {
                                     totalWeight -= decryptSlice
                                     lastPercent = -1
                                     if (deleteTempChecked(tmp)) untrackTemp(tmp)
-                                    if (!stageIfUnknownSize()) return
                                     if (!appendEntry(
                                             resolvedPartSource(),
                                             part.entryName,
