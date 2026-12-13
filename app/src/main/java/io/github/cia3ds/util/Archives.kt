@@ -2011,7 +2011,12 @@ internal suspend fun stageArchiveToCache(
         // stages a short copy: installing it as the whole archive
         // would scan a truncated file as complete (the cap above
         // bounds a lying-large provider; this bounds a dying one).
-        if (reportedSize > 0 && copied != reportedSize) {
+        // A copy ending past the reported size, still under the
+        // cap, is by construction the provider's complete stream
+        // (the file grew or finished downloading between the size
+        // measure and this copy): only the short direction reads
+        // as a truncated stage.
+        if (reportedSize > 0 && copied < reportedSize) {
             session?.dropTempFile(stage)
             Log.w(
                 TAG,
