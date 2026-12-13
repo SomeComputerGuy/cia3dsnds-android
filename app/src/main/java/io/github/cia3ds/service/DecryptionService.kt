@@ -1898,9 +1898,21 @@ class DecryptionService : Service() {
         // document, because a provider may refuse deleting a
         // document that is still open (leaving a partial bundle
         // under its finished name after a failed/cancelled job).
+        // The close is checked, like deleteTempChecked: a
+        // refused close swallowed here would strand that partial
+        // bundle with no log line naming why its delete failed.
         fun closeBundleOut() {
-            runCatching { bundleOutPfd?.close() }
+            val pfd = bundleOutPfd
             bundleOutPfd = null
+            if (pfd != null) {
+                val failure = runCatching { pfd.close() }.exceptionOrNull()
+                if (failure != null) {
+                    val err = "could not close bundle output file"
+                    android.util.Log.e(TAG, err, failure)
+                    addLog("ERR: $err")
+                    appendJobLog("ERR: $err")
+                }
+            }
         }
         // Unpack bookkeeping: every entry file created, the ones
         // finished (kept on failure/cancel), and the one currently
@@ -3171,7 +3183,16 @@ class DecryptionService : Service() {
                 }
                 settleSuccess(request.displayName)
             } finally {
-                runCatching { bundlePfd.close() }
+                // Checked close, like closeBundleOut above: a
+                // refused close discarded here would vanish with
+                // no log line naming it.
+                val failure = runCatching { bundlePfd.close() }.exceptionOrNull()
+                if (failure != null) {
+                    val err = "could not close bundle input file"
+                    android.util.Log.e(TAG, err, failure)
+                    addLog("ERR: $err")
+                    appendJobLog("ERR: $err")
+                }
             }
         } catch (e: CancellationException) {
             // Pack: the partial bundle document goes. Unpack: only
@@ -3278,7 +3299,8 @@ class DecryptionService : Service() {
     // carries the finished name, truncated if the process dies
     // mid-item, where a rename-supporting provider's never does.
     // Returns the created uri and whether it is the ".part" one,
-    // or null when no file could be created.
+    // or null when no file could be created (or the provider
+    // uniquified the direct name, taken back below).
     private fun createDeferredItemOutput(item: BatchItem): Pair<Uri, Boolean>? {
         val dirUri = item.outputDirUri ?: return null
         val finalName = item.outputName ?: return null
@@ -3298,6 +3320,26 @@ class DecryptionService : Service() {
         // check exists to close.
         if (!deleteDocument(part.uri)) return null
         val direct = dir.createFile("application/octet-stream", finalName) ?: return null
+        // The provider may have uniquified the reserved name in
+        // the gap since prep (another app or the user took it):
+        // writing the item there and reporting Success under the
+        // reserved name would hand the user the pre-existing file
+        // instead, so fail the item over a non-null different
+        // actual name, as the rename path does for a uniquified
+        // rename. A null name here only means the name query
+        // returned nothing (or threw), which must not fail a file
+        // the provider just created under the requested name. The
+        // wrongly-named empty file is taken back first, through
+        // the checked delete, so it does not strand beside the
+        // item's failure.
+        val actualName = runCatching { direct.name }.getOrNull()
+        if (actualName != null && actualName != finalName) {
+            val err = getString(R.string.error_renamed_name, actualName, finalName)
+            android.util.Log.e(TAG, err)
+            LogStream.appendUiLine(this, "ERR: $err")
+            deleteDocument(direct.uri)
+            return null
+        }
         return direct.uri to false
     }
 
