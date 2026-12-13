@@ -1124,6 +1124,8 @@ class DecryptionService : Service() {
                                     output = outputUri,
                                     format = format,
                                     originalName = item.displayName,
+                                    inputSizeBytes = item.inputSizeBytes
+                                        .takeIf { it > 0 } ?: -1L,
                                 )
                             }
                             var result: DecryptResult? = null
@@ -2737,6 +2739,8 @@ class DecryptionService : Service() {
                                     outputPfd = outPfd,
                                     format = format,
                                     originalName = part.displayName,
+                                    inputSizeBytes = resolvedSize
+                                        .takeIf { it > 0 } ?: -1L,
                                 ),
                             ) { pct, _ ->
                                 publishPack(
@@ -2888,6 +2892,8 @@ class DecryptionService : Service() {
                                     output = Uri.fromFile(tmp),
                                     format = format,
                                     originalName = part.displayName,
+                                    inputSizeBytes = resolvedSize
+                                        .takeIf { it > 0 } ?: -1L,
                                 ),
                             ) { pct, _ ->
                                 publishPack(

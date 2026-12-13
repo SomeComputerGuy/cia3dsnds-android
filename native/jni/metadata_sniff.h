@@ -99,6 +99,15 @@ struct SniffedMetadata {
     // format-1 prototype), in bytes; 0 when unavailable, as for CIA
     // above.
     uint64_t content_size = 0;
+    /* The byte extent the container's own headers claim, from the
+     * container base: a CIA's content_off plus its included
+     * contents' declared sizes, an NCSD's farthest partition end,
+     * a bare NCCH's content_size. 0 when unavailable (a Simple CIA,
+     * or a walk that settled early). The decrypt pipeline compares
+     * it against the staged/input size before trusting the
+     * already-decrypted verdict the headers alone settled: a pipe
+     * that ended after the headers stages short of its own claims. */
+    uint64_t claimed_size = 0;
 };
 
 bool sniff_metadata_from_fd(int fd, SniffedMetadata &out,
