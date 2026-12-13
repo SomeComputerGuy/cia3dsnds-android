@@ -46,8 +46,6 @@ static inline uint32_t rd_u32_le(const uint8_t *p) {
 
 #ifdef __cplusplus
 struct FdGuard {
-    FdGuard() = default;
-
     int fd = -1;
     ~FdGuard() { if (fd >= 0) close(fd); }
 };
