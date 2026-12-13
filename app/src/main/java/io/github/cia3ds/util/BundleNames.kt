@@ -55,8 +55,8 @@ fun sanitiseUnpackFileName(entryName: String): String {
     val stem = if (dot > 0) name.substring(0, dot) else name
     val ext = if (dot > 0) name.substring(dot) else ""
     val extBytes = ext.toByteArray(Charsets.UTF_8).size
-    if (extBytes >= 255) return name.takeUtf8Bytes(255).ifBlank { "file" }
-    return (stem.takeUtf8Bytes(255 - extBytes) + ext).ifBlank { "file" }
+    if (extBytes >= 255) return name.takeUtf8Bytes(255)
+    return stem.takeUtf8Bytes(255 - extBytes) + ext
 }
 
 fun buildBundleMetadata(

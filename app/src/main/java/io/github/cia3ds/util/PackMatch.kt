@@ -188,7 +188,7 @@ fun bundleVerdict(
     return when {
         match is MatchOutcome.Refused -> BundleVerdict.Invalid
         hasSlotError -> BundleVerdict.Invalid
-        match is MatchOutcome.Ok && hasOptional && !hasSlotError ->
+        match is MatchOutcome.Ok && hasOptional ->
             BundleVerdict.Valid
         else -> BundleVerdict.None
     }
