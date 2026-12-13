@@ -111,9 +111,14 @@ class SeedFetcher(private val appCtx: Context) {
                         // (written by the all-404 path below, and
                         // by older builds the same way); an expired
                         // entry is dropped and the fetch runs again.
+                        // A future mtime (the wall clock set back,
+                        // or a restored backup from a device whose
+                        // clock ran ahead) makes the age negative:
+                        // read as expired like any stale entry, not
+                        // fresh until wall time passes mtime + TTL.
                         val ageMs =
                             System.currentTimeMillis() - cached.lastModified()
-                        if (ageMs < NEGATIVE_CACHE_TTL_MS) {
+                        if (ageMs >= 0 && ageMs < NEGATIVE_CACHE_TTL_MS) {
                             log("seed: cache says no CDN seed for $tid")
                             return@withContext null
                         }
