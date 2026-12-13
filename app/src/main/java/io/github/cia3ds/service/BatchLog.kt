@@ -3,14 +3,13 @@
 package io.github.cia3ds.service
 
 import io.github.cia3ds.jni.DecryptResult
-import io.github.cia3ds.util.panelLine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 class BatchLog(
     header: List<String>,
-    private val maxLinesPerItem: Int = DEFAULT_MAX_LINES_PER_ITEM,
+    private val maxLinesPerItem: Int = 50_000,
     val isPackJob: Boolean = false,
 ) {
 
@@ -32,7 +31,7 @@ class BatchLog(
         val found: Boolean,
     )
 
-    private val lines = header.map { panelLine(it) }.toMutableList()
+    private val lines = header.toMutableList()
     private val sections = mutableListOf<Section>()
     private var sectionsEnded = false
 
@@ -69,13 +68,10 @@ class BatchLog(
     @Synchronized
     fun beginItem(index: Int, total: Int, name: String) {
         sections.lastOrNull()?.let { closeSection(it) }
-        val escapedName = panelLine(name)
-        if (sections.isEmpty()) {
-            lines += "== ${index + 1}/$total $escapedName =="
-        } else {
+        if (sections.isNotEmpty()) {
             lines += ""
-            lines += "== ${index + 1}/$total $escapedName =="
         }
+        lines += "== ${index + 1}/$total $name =="
         sections += Section(lines.size)
         _version.value++
     }
@@ -89,12 +85,11 @@ class BatchLog(
 
     @Synchronized
     fun append(line: String) {
-        val escaped = panelLine(line)
         val section = if (sectionsEnded) null else sections.lastOrNull()
         if (section == null) {
-            lines += escaped
+            lines += line
         } else if (section.stored < maxLinesPerItem) {
-            lines += escaped
+            lines += line
             section.stored++
         } else {
             section.dropped++
@@ -126,13 +121,8 @@ class BatchLog(
                 is DecryptResult.Failure -> summary += "${r.name}: ${result.message}"
             }
         }
-        val escapedSummary = summary.map { panelLine(it) }
-        lines.addAll(escapedSummary)
+        lines.addAll(summary)
         _version.value++
-        return escapedSummary
-    }
-
-    companion object {
-        const val DEFAULT_MAX_LINES_PER_ITEM = 50_000
+        return summary
     }
 }
