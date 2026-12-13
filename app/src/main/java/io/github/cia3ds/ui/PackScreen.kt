@@ -2523,30 +2523,13 @@ private fun PackControlsCard(
 private fun PackSlotError(slot: PackSlotState) {
     slot.error?.let { msg ->
         Text(
-            text = panelLine(msg),
+            text = msg,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error,
         )
     }
 }
 
-// The collect-mode verdict, pinned below the slot stack at the
-// bottom of the controls card (PackControlsCard's footer): one
-// centred line, Bundle Valid in the theme's green when the
-// picked files belong together, Bundle Invalid in the theme's
-// error colour when they do not (a matcher refusal or a pick
-// still showing its error on a slot), and nothing at all in
-// between -- no part picked, a base-only pick, or parts that
-// agree but no base has landed yet (the bottom bar already
-// says that one). The detailed refusal reason is not this
-// spot's text: it goes to the log once per continuous refusal,
-// when it happens (the pick-time reasons at their assignment
-// in resolvePicks / installPart, the matcher refusal here the
-// moment the verdict first reads Invalid with it), never as a
-// loose line here. The empty state (no part in any slot,
-// nothing loading) keeps its own error + help rendering, and
-// bundle mode renders its base-slot error in the entry list,
-// so neither shows here.
 @Composable
 private fun PackCollectVerdict(state: PackUiState) {
     val anyPart = state.baseSlot.part != null ||
@@ -2562,30 +2545,6 @@ private fun PackCollectVerdict(state: PackUiState) {
         state.dlcSlots.any { it.error != null }
     val verdict =
         bundleVerdict(match, hasOptional, hasSlotError, anyPart, anyLoading)
-    // The refusal's one-line reason, logged the moment this
-    // refusal first reads Invalid. The effect stays registered
-    // ahead of the early returns below so a refusal ending while
-    // this composition lives (the slots cleared) ends the logged
-    // episode in the surviving state; a bundle picked ends it
-    // in installBundle instead, because bundle mode never
-    // composes this footer, so the effect cannot observe that
-    // transition. logRefusalOnce then suppresses the re-log a
-    // tab switch or a rotation would cause when this
-    // composition is recreated with the same refusal standing.
-    // Recompositions and unrelated state ticks do not repeat it
-    // either: the effect keys are the wording, the verdict and
-    // the loading gate.
-    //
-    // The wording is gated on the verdict itself, not the raw
-    // matcher refusal: while any pick still loads the verdict
-    // reads None, and a refusal a later file in the same batch
-    // supersedes (a demo base landed first, the real base next)
-    // must never log -- it never read Invalid. While loading
-    // the effect skips logRefusalOnce entirely instead of
-    // calling it with null, which would end a standing refusal's
-    // episode and re-log it unchanged after the batch; the
-    // loading key re-runs the effect when the batch settles, so
-    // a refusal still standing then logs (once) as before.
     val refusalText =
         if (state.bundle != null || verdict != BundleVerdict.Invalid) {
             null
@@ -2627,16 +2586,6 @@ private fun PackControlsContent(
     var showAcceptedFormatsHelp by remember { mutableStateOf(false) }
     val bundle = state.bundle
     if (bundle != null) {
-        // Lazy rows: a foreign bundle can hold thousands of
-        // entries (Q9 lists them all), so only the visible rows
-        // compose. Header rows are ordinary items and the card's
-        // scroll is this list's (PackControlsCard, scrollable =
-        // false in bundle mode). A re-pick landing here writes
-        // loading/error on the base slot while the old bundle
-        // stays up: the bundle tile itself carries the loading
-        // bar (no second tile), and the old entries stay hidden
-        // until the new list is ready, so a stale list never
-        // reads as the loading bundle's contents.
         val loadingBundle = state.baseSlot.loading
         val mainIndex = azaharMainIndex(bundle.entries)
         LazyColumn(
@@ -2662,9 +2611,6 @@ private fun PackControlsContent(
                     ).filterNotNull().joinToString("  ·  "),
                     icon = null,
                     scanning = loadingBundle,
-                    // No icon for a bundle: don't reserve the
-                    // empty 48dp slot (the name would wrap
-                    // indented beside a blank gap).
                     reserveIconSlot = false,
                     clear = ClearAction(
                         onClick = { state.clearBundle() },
@@ -2716,11 +2662,6 @@ private fun PackControlsContent(
         return
     }
 
-    // Nothing picked anywhere yet: the one chooser and the help,
-    // as before. It accepts a base game, an update, a DLC or a
-    // bundle (installPart sorts the part), so any part can be
-    // picked first; from the first landing on, the three slot
-    // sections below render in Base game / Update / DLC order.
     val basePart = state.baseSlot.part
     val anyPart = basePart != null || state.updateSlot.part != null ||
         state.dlcSlots.any { it.part != null }
@@ -2758,24 +2699,12 @@ private fun PackControlsContent(
                     stringResource(R.string.pack_accepted_formats_bundle),
                 ),
                 onDismiss = { showAcceptedFormatsHelp = false },
-                // The accepted-formats lines are bullets: hanging
-                // indent, as on the Decrypt tab's pop-up.
                 hangingIndent = true,
             )
         }
         return
     }
 
-    // Collect: base tile, update, DLCs, always in that order,
-    // whatever order the parts were picked in, with the one
-    // choose button below the tiles naming what can still be
-    // added (chooseKinds: the missing kinds, DLC always). Its
-    // origin slot is the first missing kind (the trailing DLC
-    // selector once base and update are in), and every pick
-    // sorts into its own slot from there (installPart). The
-    // match verdict renders in the controls card's footer
-    // (PackCollectVerdict), pinned at the bottom of the block
-    // below the button.
     Text(
         stringResource(R.string.pack_base_label),
         style = MaterialTheme.typography.labelLarge,
@@ -2795,9 +2724,6 @@ private fun PackControlsContent(
             onClear = { state.clearSlot(state.baseSlot) },
         )
     }
-    // A slot error suppresses the collect verdict (hasSlotError),
-    // so it renders where it suppresses it -- collect mode has no
-    // other place a slot error is shown.
     PackSlotError(state.baseSlot)
     Text(
         stringResource(R.string.pack_update_label),
@@ -2870,19 +2796,12 @@ private fun PackControlsContent(
     }
 }
 
-// The picked part's tile: the shared PreviewCard with the title
-// rules GamePreviewCard uses (never the TID repeated under
-// itself), the encrypted badge, and the already-decrypted badge.
 @Composable
 private fun PackPartTile(
     part: PackPartInfo,
     clearEnabled: Boolean,
     onClear: () -> Unit,
 ) {
-    // No remember: the call sites pass a fresh clear lambda on
-    // every recomposition, so a remembered ClearAction keyed on
-    // it could never hit (and would freeze clearEnabled).
-    val clear = ClearAction(onClick = onClear, enabled = clearEnabled)
     val title = part.gameName
         ?: part.titleId.takeIf { it.isNotBlank() }?.let { upperTitleId(it) }
         ?: part.displayName
@@ -2901,17 +2820,10 @@ private fun PackPartTile(
         } else {
             stringResource(R.string.pack_encrypted_badge)
         },
-        clear = clear,
+        clear = ClearAction(onClick = onClear, enabled = clearEnabled),
     )
 }
 
-// Azahar's main-ROM selection, mirrored exactly for display:
-// GetFileList stops at its first 50 listed entries
-// (tar_file.cpp MAX_FILES) and NCCHContainer::Load picks the
-// first of those whose name -- case-sensitively -- ends in a
-// main-ROM extension, then stops trying (ncch_container.cpp).
-// Our lister lists the same entries widened past 50, so the
-// first 50 here are Azahar's list in the same order.
 internal fun azaharMainIndex(entries: List<BundleEntry>): Int {
     val extensions = listOf(".3ds", ".app", ".cci", ".cxi", ".zcci", ".zcxi")
     return entries.take(50).indexOfFirst { entry ->
@@ -2919,11 +2831,6 @@ internal fun azaharMainIndex(entries: List<BundleEntry>): Int {
     }
 }
 
-// One entry row's subtitle parts: kind, version, title ID and
-// size. The title ID is dropped when the entry name already
-// carries it (the writer names entries "<TID> - <game>.<ext>"):
-// repeating it pushed the row's other text -- badge included --
-// off the edge.
 internal fun packEntrySubtitleParts(entry: BundleEntry): List<String> = buildList {
     if (entry.kind != TitleKind.Unknown) add(entry.kind.display)
     entry.version.takeIf { it.isNotBlank() && it != "0" }
@@ -2953,18 +2860,11 @@ private fun PackEntryRow(
             enabled = enabled,
         )
         Column(modifier = Modifier.weight(1f)) {
-            // The stem wraps to two lines in its weighted share
-            // while the extension stays pinned beside it, so the
-            // name's distinguishing tail (the part after the game
-            // name) stays readable and the extension is always
-            // visible however long the game name runs. panelLine
-            // masks a crafted bundle name's bidi/C1 controls,
-            // which would otherwise reorder the row visually.
             Row(verticalAlignment = Alignment.Top) {
                 val dot = entry.name.lastIndexOf('.')
                 val hasExt = dot > 0 && dot > entry.name.lastIndexOf('/')
                 Text(
-                    text = panelLine(if (hasExt) entry.name.substring(0, dot) else entry.name),
+                    text = if (hasExt) entry.name.substring(0, dot) else entry.name,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 2,
@@ -2973,7 +2873,7 @@ private fun PackEntryRow(
                 )
                 if (hasExt) {
                     Text(
-                        text = panelLine(entry.name.substring(dot)),
+                        text = entry.name.substring(dot),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -2990,9 +2890,6 @@ private fun PackEntryRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            // The main-game badge gets its own short line, so it
-            // is always fully visible instead of truncating at
-            // the tail of the subtitle.
             if (isMain) {
                 Text(
                     text = stringResource(R.string.pack_main_badge),
@@ -3006,9 +2903,6 @@ private fun PackEntryRow(
     }
 }
 
-// The match verdict line for a refusal: the DESIGN §4.5 wording,
-// title IDs uppercased, kind names from the refused part's
-// sniffed TitleKind carried in the Refusal.
 @Composable
 private fun refusalMessage(refusal: Refusal): String {
     val tid = upperTitleId(refusal.titleId)
@@ -3059,13 +2953,6 @@ private fun refusalMessage(refusal: Refusal): String {
     }
 }
 
-// The pack job's log panel, reading only the mirrored pack log
-// lines: a leaf, so log ticks recompose it without touching the
-// controls beside it. Outcome lines for anything no service log
-// line covers are appended to this log itself (see
-// appendPackLogLine), never shown over it -- there is no status
-// line above the panel, so its top edge sits in the same place
-// in every state (running, done, cancelled, failed).
 @Composable
 private fun PackLogPanel(state: PackUiState, modifier: Modifier = Modifier) {
     LogPanel(
@@ -3076,10 +2963,6 @@ private fun PackLogPanel(state: PackUiState, modifier: Modifier = Modifier) {
     )
 }
 
-// The Pack bottom bar: the running pill, the finished job's
-// terminal pill (until the next slot change), else the start
-// button for the current mode -- PackActionBar modelled on
-// JobActionBar, with Pack never starting from a refused match.
 @Composable
 private fun PackActionBar(
     state: PackUiState,
@@ -3095,11 +2978,6 @@ private fun PackActionBar(
     val canPack = !inputSwitchDisabled && serviceBound && !anyLoading &&
         !state.checkingSpace &&
         match is MatchOutcome.Ok && state.baseSlot.part != null
-    // Unpack gates on loading like Pack: while a replacement
-    // bundle lists, its Unpack must not start a job the landing
-    // bundle would then mirror over (the bundle tile carries the
-    // loading bar and the bar below says so; the old entries are
-    // hidden until the new list is ready).
     val canUnpack = !inputSwitchDisabled && serviceBound && !anyLoading &&
         !state.checkingSpace &&
         bundle != null && bundle.selectedCount > 0
@@ -3113,12 +2991,10 @@ private fun PackActionBar(
         state.packRunning -> ProgressPillState(
             fill = state.packPercent / 100f,
             fillColor = scheme.primary,
-            // panelLine: the status embeds a bundle part's name,
-            // as on the Decrypt tab's running pill.
             label = stringResource(
                 R.string.progress_percent_status,
                 state.packPercent,
-                panelLine(state.packStatus),
+                state.packStatus,
             ),
             trailingHint = stringResource(R.string.tap_to_stop),
             onClick = { state.showStopDialog = true },
@@ -3140,36 +3016,27 @@ private fun PackActionBar(
                         stringResource(R.string.pack_done)
                     },
                 )
-                is DecryptResult.Cancelled -> ProgressPillState(
-                    fill = 1f,
-                    fillColor = if (
+                is DecryptResult.Cancelled -> {
+                    val timeLimit =
                         state.packCancelReason == CancelReason.ForegroundTimeLimit
-                    ) {
-                        scheme.error
-                    } else {
-                        scheme.onSurfaceVariant
-                    },
-                    // A foreground-time-limit cancel reads as the
-                    // limit, never a plain user cancel (the Decrypt
-                    // twin's rule); a cancelled unpack keeps its
-                    // finished files (Q7): the pill says so with the
-                    // count the mirror took from the log's kept lines.
-                    label = if (
-                        state.packCancelReason == CancelReason.ForegroundTimeLimit
-                    ) {
-                        stringResource(R.string.error_fg_limit)
-                    } else if (state.lastPackMode == PackJobMode.Unpack &&
-                        state.lastUnpackedCount > 0
-                    ) {
-                        pluralStringResource(
-                            R.plurals.pack_unpack_cancelled_kept,
-                            state.lastUnpackedCount,
-                            state.lastUnpackedCount,
-                        )
-                    } else {
-                        stringResource(R.string.progress_cancelled)
-                    },
-                )
+                    ProgressPillState(
+                        fill = 1f,
+                        fillColor = if (timeLimit) scheme.error else scheme.onSurfaceVariant,
+                        label = if (timeLimit) {
+                            stringResource(R.string.error_fg_limit)
+                        } else if (state.lastPackMode == PackJobMode.Unpack &&
+                            state.lastUnpackedCount > 0
+                        ) {
+                            pluralStringResource(
+                                R.plurals.pack_unpack_cancelled_kept,
+                                state.lastUnpackedCount,
+                                state.lastUnpackedCount,
+                            )
+                        } else {
+                            stringResource(R.string.progress_cancelled)
+                        },
+                    )
+                }
                 is DecryptResult.AlreadyDecrypted -> ProgressPillState(
                     fill = 1f,
                     fillColor = scheme.tertiary,
@@ -3182,8 +3049,6 @@ private fun PackActionBar(
                 )
             }
         }
-        // A bundle still listing: the tile carries the bar, the
-        // bottom bar carries the wording (no extra row anywhere).
         bundle != null && state.baseSlot.loading -> ProgressPillState(
             fill = 0f,
             fillColor = scheme.primary,
@@ -3198,8 +3063,6 @@ private fun PackActionBar(
             isButton = true,
             onClick = if (canUnpack) onUnpack else null,
         )
-        // Parts picked but no base game yet: the verdict spot
-        // stays empty, this bar says what is missing.
         state.baseSlot.part == null && !state.baseSlot.loading &&
             (state.updateSlot.part != null ||
                 state.dlcSlots.any { it.part != null }) ->
@@ -3228,23 +3091,6 @@ private fun PackActionBar(
     ProgressPill(pill)
 }
 
-// Mirror a pack job into PackUiState (the ServiceMirror twin):
-// collect packState + the shared BatchLog by cursor, adopt a
-// Running job always, and mirror a held Done/Cancelled only for
-// a job this state launched or adopted while running -- a
-// finished job must not resurrect onto a fresh pick. The log
-// catch-up is gated tighter still (mayCatchUpPackLog): only a
-// pack job's own log (isPackJob -- the service's one BatchLog
-// is replaced per job, so a Decrypt job's log must never enter
-// this panel, Running window included: a Running state can
-// publish before the lazy pack job creates its tagged log,
-// leaving the previous Decrypt log in the slot), seen under
-// this tab's Running state, that very instance again for the
-// final Done catch-up, or the log of a job this state launched
-// (its Running pass may have been conflated away, or this tab
-// was away while it finished). Also mirrors the Decrypt job's
-// running flag, disabling this tab's inputs while a decrypt
-// runs.
 internal fun mayCatchUpPackLog(
     ps: PackState?,
     jobLog: BatchLog?,
@@ -3257,7 +3103,6 @@ internal fun mayCatchUpPackLog(
 }
 @Composable
 private fun PackMirror(service: DecryptionService?, state: PackUiState) {
-    val ctx = LocalContext.current
     val ps = service?.packState?.collectAsState()?.value
     val bs = service?.state?.collectAsState()?.value
     val jobLog = service?.batchLog?.collectAsState()?.value
@@ -3266,10 +3111,6 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
         state.decryptRunning = bs is BatchState.Running
     }
     LaunchedEffect(ps, jobLog, logVersion) {
-        // Settled = this pass replayed a bound service's pack
-        // state (ps non-null): the incoming-delivery effect
-        // waits for it before consuming against this state (see
-        // PackScreen), exactly as the Decrypt mirror settles.
         state.serviceMirrorSettled = ps != null
         if (mayCatchUpPackLog(ps, jobLog, state.mirroredPackLog, state.packLaunched)) {
             state.catchUpPackLog(jobLog!!)
@@ -3292,10 +3133,6 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
                 state.lastPackResult = ps.result
                 state.lastPackMode = ps.mode
                 state.lastUnpackedCount = ps.unpackedCount
-                // No status wording is mirrored here: the service
-                // already logged the outcome's summary lines into
-                // the BatchLog caught up above, and the bottom
-                // bar pill reads its own label from the result.
                 state.packStatus = ""
             }
             is PackState.Cancelled -> {
@@ -3305,11 +3142,6 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
                 state.packCancelReason = ps.reason
                 state.lastPackResult = DecryptResult.Cancelled
                 state.lastPackMode = ps.mode
-                // Q7: a cancelled unpack keeps its finished
-                // files; the count rides the terminal state
-                // (Done's unpackedCount twin), so the pill says
-                // they were kept, not only "Cancelled". The log
-                // already carries the cancelled line itself.
                 val keptCount = if (ps.mode == PackJobMode.Unpack) {
                     ps.unpackedCount
                 } else {
@@ -3321,14 +3153,6 @@ private fun PackMirror(service: DecryptionService?, state: PackUiState) {
             PackState.Idle -> {
                 state.packRunning = false
                 state.packStopping = false
-                // A fresh bind's Idle (a finished job's service was
-                // destroyed while this tab was away): this instance
-                // holds no terminal state of ours to mirror, so the
-                // ownership flag ends with it, exactly as the Decrypt
-                // mirror's singleJob does on BatchState.Idle. The
-                // mirrored result stays for display until the next
-                // pick resets it, and a job launched or adopted from
-                // here sets packLaunched again.
                 state.packLaunched = false
             }
             null -> {
