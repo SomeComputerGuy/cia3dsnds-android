@@ -555,17 +555,19 @@ internal suspend fun wiiuZipEntryOffsets(
     if (staged != null) {
         zipStoredDataOffsets(staged)?.takeIf { it.size == entryCount }
     } else {
-        val pfd = ctx.contentResolver.openFileDescriptor(uri, "r")
-            ?: return@withContext null
+        var pfd: ParcelFileDescriptor? = null
         try {
-            zipStoredDataOffsets(File("/proc/self/fd/${pfd.fd}"))
+            val opened = ctx.contentResolver.openFileDescriptor(uri, "r")
+                ?: return@withContext null
+            pfd = opened
+            zipStoredDataOffsets(File("/proc/self/fd/${opened.fd}"))
                 ?.takeIf { it.size == entryCount }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
             null
         } finally {
-            runCatching { pfd.close() }
+            pfd?.let { runCatching { it.close() } }
         }
     }
 }
