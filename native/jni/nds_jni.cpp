@@ -1,21 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 
-/* JNI surface for NDS/DSi ROMs. The actual transforms live in
- * patch/nds_core.cpp; this file is
- * the staging/progress/log plumbing around them, mirroring
- * cia3ds_jni.cpp. Return codes (0 ok, 13 cancelled,
- * 20 not an NDS/DSi ROM, 21 op not applicable, 22 IO error,
- * 23 secure-area verification failed or truncated ROM, 24 DSiWare
- * CIA extraction or TMD hash verification failed). A DSiWare (TWL) CIA input is
- * extracted to its SRL first (twl_cia.cpp) and then handled exactly
- * like that cart dump. */
 #include <jni.h>
-#include <android/log.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <cstdarg>
 #include <cstdlib>
@@ -25,7 +14,6 @@
 #include <poll.h>
 #include <string>
 #include <sys/stat.h>
-#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -38,180 +26,63 @@
 
 namespace {
 
-/* Jobs are serialized on g_process_mutex (cancel_flag.h), shared
- * with the 3DS entry point; see there for what it guards. */
-
-/* Only a regular file can be pread/sniffed in place. Anything else
- * (a pipe-backed SAF fd from a cloud/streaming provider, a socket)
- * is read sequentially instead: nativeProcessNds stages it to a
- * regular file first, and nativeNdsInfo reads a bounded prefix and
- * stages the whole input only when that prefix could be an NDS
- * ROM or a DSiWare CIA (below). copy_file.h reads such fds
- * sequentially, so staging works exactly like the copy the 3DS
- * path already does before sniffing. */
 bool fd_is_regular(int fd) {
     struct stat st;
     return fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-/* The one input classification, shared by every entry point: a
- * metadata sniff settles the DSiWare (TWL) case, the ROM sniff the
- * rest. Truncated is a ROM with a valid header whose sniff stopped
- * at that header (info.truncated): the info tails still report it,
- * process refuses it as truncated (23). Cancelled is a sniff the
- * detect pass aborted (13): the info tails report a failed sniff,
- * process returns the cancel. A failed sniff without the flag is an
- * IO error -- the core stops early after filling the info fields
- * too, so family alone cannot tell the two apart. The two helpers
- * below map a kind to its info outcome / process return code
- * exactly once -- every edge calls them instead of switching on
- * the kind itself. */
-enum class InputKind { Rom, Twl, NotRom, IoError, Truncated, Cancelled };
-
 struct SniffedInput {
-    InputKind kind = InputKind::IoError;
+    bool is_twl = false;
+    int rc = 22;
     SniffedMetadata meta;
     NdsInfo info;
-    /* Errno of the failed sniff read behind an IoError kind (0 when
-     * none is available, e.g. a short read at EOF), carried out of
-     * the sniff so reject_input_kind logs the real cause. */
-    int io_errno = 0;
 };
 
-InputKind classify_sniff(bool is_twl, int sniff_rc, const NdsInfo &info) {
-    if (is_twl) return InputKind::Twl;
-    if (sniff_rc == 13) return InputKind::Cancelled;
-    if (sniff_rc == 20) return InputKind::NotRom;
-    if (sniff_rc != 0) {
-        return info.truncated ? InputKind::Truncated : InputKind::IoError;
+int reject_sniff(const Log &sink, int rc, const NdsInfo &info, bool is_twl,
+                 bool from_twl_srl) {
+    if (is_twl || rc == 0) return 0;
+    if (rc == 13) {
+        sink.emit("Cancelled by user.");
+        return 13;
     }
-    return InputKind::Rom;
-}
-
-/* The one kind -> info-outcome mapping. NotRom is null (the settled
- * not-a-ROM verdict the caller may fall through to the 3DS engine
- * with) -- except from an extracted TWL SRL, where the metadata
- * sniff already settled this as a DSiWare CIA, so a non-ROM SRL is
- * a failed sniff instead. Truncated still reports what was found;
- * IoError (and Twl, which info edges branch on first) is failed. */
-enum class InfoOutcome { NotRom, Report, Failed };
-
-InfoOutcome info_outcome_for_kind(InputKind kind, bool from_twl_srl) {
-    if (kind == InputKind::Rom || kind == InputKind::Truncated) {
-        return InfoOutcome::Report;
+    if (rc == 20) {
+        sink.emit(from_twl_srl
+                      ? "ERR: the title inside this CIA is not a DS/DSi ROM"
+                      : "ERR: not an NDS/DSi ROM");
+        return 20;
     }
-    if (kind == InputKind::NotRom && !from_twl_srl) {
-        return InfoOutcome::NotRom;
+    if (rc == 22 && info.truncated) {
+        sink.emit(from_twl_srl
+                      ? "ERR: the title inside this CIA is a truncated ROM "
+                        "(shorter than its header)"
+                      : "ERR: input is a truncated ROM (shorter than its header)");
+        return 23;
     }
-    return InfoOutcome::Failed;
-}
-
-/* The one kind -> process-rc mapping for nativeProcessNds: 0 when
- * the job may proceed (Rom, or Twl before extraction), 13 for
- * Cancelled, 20 for NotRom, 22 for IoError and 23 for Truncated
- * everywhere -- including the post-extraction SRL re-sniff, where an
- * unreadable extracted file is an IO error, not a not-a-ROM verdict
- * (the header's rc table above; Kotlin shows different messages for
- * 20, 22 and 23). Truncated is rejected here at every edge: the core
- * sniff already stopped at the header (its truncated flag), and
- * 23 names that case instead of the core's 22. An IoError logs the
- * sniff read's errno when one is available (io_errno), and says
- * plainly that the read failed when it is not. Logs the reason and
- * returns the rc to return, or 0 with nothing logged. */
-int reject_input_kind(const Log &sink, InputKind kind, bool from_twl_srl,
-                      int io_errno) {
-    switch (kind) {
-        case InputKind::Rom:
-        case InputKind::Twl:
-            return 0;
-        case InputKind::Cancelled:
-            sink.emit("Cancelled by user.");
-            return 13;
-        case InputKind::NotRom:
-            sink.emit(from_twl_srl
-                          ? "ERR: the title inside this CIA is not a DS/DSi ROM"
-                          : "ERR: not an NDS/DSi ROM");
-            return 20;
-        case InputKind::IoError: {
-            std::string msg = from_twl_srl
-                                  ? "ERR: the title inside this CIA could not be read"
-                                  : "ERR: cannot read the input";
-            if (io_errno != 0) {
-                msg += ": " + std::string(strerror(io_errno)) + " (errno " +
-                       std::to_string(io_errno) + ")";
-            }
-            msg += ".";
-            sink.emit(msg);
-            return 22;
-        }
-        case InputKind::Truncated:
-            sink.emit(from_twl_srl
-                          ? "ERR: the title inside this CIA is a truncated ROM "
-                            "(shorter than its header)"
-                          : "ERR: input is a truncated ROM (shorter than its header)");
-            return 23;
+    std::string msg = from_twl_srl
+                          ? "ERR: the title inside this CIA could not be read"
+                          : "ERR: cannot read the input";
+    if (info.io_errno != 0) {
+        msg += ": " + std::string(strerror(info.io_errno)) + " (errno " +
+               std::to_string(info.io_errno) + ")";
     }
+    msg += ".";
+    sink.emit(msg);
     return 22;
 }
 
-/* wants is the sniff mask (nds_core.h): both bits for the info
- * previews (they report the modcrypt state and the banner), and
- * the modcrypt bit alone for the process entries when the job
- * asked for that op (they hand their info to the core, which
- * reuses that detect; nobody there reads the banner). cancelled /
- * progress go straight to the sniff's detect pass (defaults: no
- * poll, no report, for callers with nothing behind the sniff). */
 SniffedInput sniff_input_fd(int fd, int wants,
                             const std::function<bool()> &cancelled = nullptr,
                             const std::function<void(int)> &progress =
                                 nullptr) {
     SniffedInput in;
-    /* The layout probe settles TWL (and fills content0's hash for a
-     * TWL CIA) without sniff_cia's record/NCCH walk: this side never
-     * reads already_decrypted, and preview runs the full sniff for
-     * the callers that do. */
-    bool is_twl = sniff_cia_twl_fd(fd, in.meta,
+    in.is_twl = sniff_cia_twl_fd(fd, in.meta,
                                    cancelled ? &cancelled : nullptr) &&
                   in.meta.valid && in.meta.is_twl_cia;
-    int sniff_rc = is_twl ? 0 : nds_sniff_fd(fd, in.info, wants, cancelled,
+    in.rc = in.is_twl ? 0 : nds_sniff_fd(fd, in.info, wants, cancelled,
                                              progress);
-    in.kind = classify_sniff(is_twl, sniff_rc, in.info);
-    in.io_errno = in.info.io_errno;
     return in;
 }
 
-/* Sniffs an already-extracted SRL on an open fd: the file is known
- * to be the title inside a TWL CIA, so no CIA metadata probe runs on
- * it (classify_sniff with is_twl false) and it can never classify as
- * Twl. Both the info tail and the process re-sniff go through here
- * on the one fd they hold open. */
-SniffedInput sniff_extracted_srl_fd(
-    int fd, int wants,
-    const std::function<bool()> &cancelled = nullptr,
-    const std::function<void(int)> &progress = nullptr) {
-    SniffedInput in;
-    int sniff_rc = nds_sniff_fd(fd, in.info, wants, cancelled, progress);
-    in.kind = classify_sniff(false, sniff_rc, in.info);
-    in.io_errno = in.info.io_errno;
-    return in;
-}
-
-/* Stages fd to dest (which must be writable), reporting the copy's
- * raw 0..100 percentage to progress when the total is known and
- * polling cancelled between chunks. The total is the fd's regular
- * size when it has one (which is also the count the copy verifies
- * against); for a non-regular fd total_hint (the size Kotlin's
- * provider reported, 0 when unknown) is both the progress
- * denominator and the expected count, so a provider that ends its
- * stream early -- or runs past the size it reported -- fails the
- * staging as a read error instead of staging a truncated (or
- * over-long) file that downstream size checks, taken from the
- * staged file itself, would happily certify. With neither, the copy
- * reports no percentage at all -- progress is simply never called,
- * which is the honest outcome for a stream of unknown length -- and
- * only the staging cap in copy_file.h bounds it. Returns 0 on
- * success, 13 when cancelled and 22 on IO error (already logged
- * through sink). */
 int stage_fd_to_path(int fd, const std::string &dest, const Log &sink,
                      const std::function<void(int)> &progress,
                      const std::function<bool()> &cancelled,
@@ -230,54 +101,26 @@ int stage_fd_to_path(int fd, const std::string &dest, const Log &sink,
     return 0;
 }
 
-/* Reads up to cap bytes from fd sequentially into prefix (stopping
- * early at EOF, which eof then reports), polling cancelled between
- * chunks and between short poll slices while a read waits for
- * bytes. Returns 0 on success (prefix may be short at EOF), 13
- * when cancelled and 22 on IO error. Used to settle a pipe-backed
- * fd's first bytes without staging the whole input: the sniff runs
- * on every single-file pick, including plain 3DS files, and a
- * multi-gigabyte .cci from a pipe provider must not be downloaded
- * into the cache just to be told it is not an NDS ROM.
- *
- * The wait for each chunk is cancel-aware, as archive_core.cpp's
- * read_streaming does: a plain blocking read on a stalled pipe
- * provider (no bytes, no EOF) would never return to the cancel
- * poll, so a cancelled pick sniff would park past Stop until the
- * provider moved. poll() in 100 ms slices wakes to poll cancelled
- * between slices; with no cancel poller the wait is a plain
- * blocking poll. */
 int read_fd_prefix(int fd, size_t cap, const std::function<bool()> &cancelled,
-                   std::vector<uint8_t> &prefix, bool &eof) {
+                   std::vector<uint8_t> &prefix) {
     prefix.clear();
-    eof = false;
     uint8_t buf[8192];
     while (prefix.size() < cap) {
         if (cancelled && cancelled()) return 13;
         size_t want = std::min(sizeof(buf), cap - prefix.size());
-        /* Wait until the fd is readable (or at EOF / in error), in
-         * cancel slices, then read: a ready poll guarantees the
-         * read below does not block on a stalled provider. */
-        {
-            struct pollfd pfd;
-            pfd.fd = fd;
-            pfd.events = POLLIN;
-            for (;;) {
-                pfd.revents = 0;
-                int ready;
-                do {
-                    ready = poll(&pfd, 1, cancelled ? 100 : -1);
-                } while (ready < 0 && errno == EINTR);
-                if (ready < 0) return 22;
-                if (ready > 0 && (pfd.revents & POLLNVAL) != 0) return 22;
-                if (ready > 0 &&
-                    (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-                    break;
-                }
-                /* A timeout slice: the cancel check, then wait
-                 * again. */
-                if (cancelled && cancelled()) return 13;
-            }
+
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        for (;;) {
+            pfd.revents = 0;
+            int ready;
+            do {
+                ready = poll(&pfd, 1, cancelled ? 100 : -1);
+            } while (ready < 0 && errno == EINTR);
+            if (ready < 0) return 22;
+            if (ready > 0) break;
+            if (cancelled && cancelled()) return 13;
         }
         ssize_t n;
         do {
@@ -285,7 +128,6 @@ int read_fd_prefix(int fd, size_t cap, const std::function<bool()> &cancelled,
         } while (n < 0 && errno == EINTR);
         if (n < 0) return 22;
         if (n == 0) {
-            eof = true;
             break;
         }
         prefix.insert(prefix.end(), buf, buf + n);
@@ -293,46 +135,6 @@ int read_fd_prefix(int fd, size_t cap, const std::function<bool()> &cancelled,
     return 0;
 }
 
-/* The bounded-prefix test for a pipe-backed fd: the ROM header test
- * (0x160 bytes) or the CIA TWL prefix test settles every ordinary
- * input, so only a settled ROM or DSiWare CIA is staged whole
- * below. A CIA-shaped prefix (header_size 0x2020 little-endian at
- * offset 0) the TWL test could not settle within the prefix --
- * an oversized cert chain pushes the TMD past it -- is staged too,
- * letting the full sniff of the staged file settle it rather than
- * returning a confident not-NDS for a real DSiWare CIA. A prefix
- * the TWL test settled invalid (-2: the signature type in hand is
- * outside the known table, or the header size is wrong) is not
- * staged: no later bytes can change that verdict, so staging it
- * whole would only download a multi-gigabyte pipe input to relearn
- * not-NDS. */
-bool prefix_might_be_nds(const std::vector<uint8_t> &prefix, bool eof) {
-    if (nds_looks_like_rom_header(prefix.data(), prefix.size())) return true;
-    int twl = sniff_cia_twl_prefix(prefix.data(), prefix.size());
-    if (twl == 1) return true;
-    /* Settled: a CIA, but not TWL, or bytes that already rule a CIA
-     * out. Staging either whole could only confirm not-NDS after a
-     * full download. */
-    if (twl == 0 || twl == -2) return false;
-    return !eof && prefix.size() >= 4 && prefix[0] == 0x20 &&
-           prefix[1] == 0x20 && prefix[2] == 0 && prefix[3] == 0;
-}
-
-/* Extracts the SRL of a DSiWare (TWL) CIA under work (which must
- * exist), verifying it against the TMD hash in meta; on success
- * srl_path holds work/content.srl. When cia_path is empty, fd is
- * handed to ctrtool through its /proc/self/fd path when it is a
- * regular file (try_fd_path, jni_util.h), and staged to
- * work/input.cia only when that probe fails on a regular fd:
- * pipe-backed callers pass their already-staged CIA as cia_path,
- * so the fallback never fires for them. When cia_path is not
- * empty it is the already-staged CIA and fd is ignored. progress
- * receives the raw 0..100 staging-copy percentage only: ctrtool
- * extraction has no progress source, so it reports nothing and the
- * caller's bar holds at its end-of-staging mark for that leg.
- * Mapping the raw percentage into the caller's range is the
- * caller's job, done in exactly one place per entry point. Return
- * codes match twl_cia_extract_srl (0, 13, 22, 24). */
 int extract_twl_srl(int fd, const std::string &cia_path,
                     const std::string &work,
                     const SniffedMetadata &meta, const Log &sink,
@@ -357,13 +159,6 @@ int extract_twl_srl(int fd, const std::string &cia_path,
                                srl_path);
 }
 
-/* Builds the Kotlin-side NdsInfoResult (text, icon, failed)
- * nativeNdsInfo returns, so info and banner icon come back from the
- * one call that sniffed the ROM -- for a DSiWare CIA, from the one
- * extraction that call already made. A null return is the settled
- * not-NDS verdict; a result with failed set is a sniff that could
- * not settle either way (IO, a failed DSiWare extraction), which
- * the Kotlin side must not cache or dispatch on as not-NDS. */
 jobject make_nds_info_result(JNIEnv *env, const std::string &text,
                              const uint32_t *pixels, bool has_icon,
                              bool failed) {
@@ -375,10 +170,7 @@ jobject make_nds_info_result(JNIEnv *env, const std::string &text,
         env->DeleteLocalRef(cls);
         return nullptr;
     }
-    /* text is nds_format_info's multi-line key=value block: its LFs
-     * are the structural separators the Kotlin parser splits on, so
-     * they pass through (keep_newlines); every other control in a
-     * value is still neutralised by the sanitiser. */
+
     jstring jtext = new_string_or_empty(env, text.c_str(), true);
     jfieldID ft = env->GetFieldID(cls, "text", "Ljava/lang/String;");
     if (ft && jtext) env->SetObjectField(result, ft, jtext);
@@ -406,102 +198,40 @@ jobject make_failed_nds_info_result(JNIEnv *env) {
     return make_nds_info_result(env, "", nullptr, false, true);
 }
 
-/* lock_process_mutex_polling (cancel_flag.h) is the cancel-polled
- * way to take g_process_mutex for the slow paths below. */
-
-/* The plain-ROM info tail, shared by the lock-free regular-fd path
- * and the staged pipe path in nativeNdsInfo. NotRom is the settled
- * not-a-ROM verdict and gets null; a truncated ROM still reports
- * what was found; IoError reports failed instead of a confident
- * not-NDS. Twl never reaches here (callers branch on it first). */
 jobject make_info_result_from_fd(JNIEnv *env, const SniffedInput &in) {
-    switch (info_outcome_for_kind(in.kind, false)) {
-        case InfoOutcome::NotRom:
-            return nullptr;
-        case InfoOutcome::Failed:
-            return make_failed_nds_info_result(env);
-        case InfoOutcome::Report:
-            break;
+    if (in.rc == 20) return nullptr;
+    if (in.rc != 0 && !(in.rc == 22 && in.info.truncated)) {
+        return make_failed_nds_info_result(env);
     }
-    /* The sniff already decoded the banner icon from its one banner
-     * read, so no second read of the fd happens here. */
     return make_nds_info_result(env, nds_format_info(in.info), in.info.banner_icon,
                                 in.info.has_banner_icon, false);
 }
 
-/* The TWL info tail, shared by both nativeNdsInfo TWL branches: the
- * metadata sniff already settled this as a TWL CIA, so an SRL that
- * does not sniff as a ROM is a failed sniff, not a not-NDS verdict
- * for the 3DS engine to pick up. The SRL is opened once for the
- * sniff (classify_sniff with is_twl false: the file is a known SRL,
- * so no CIA metadata probe runs on it), and the sniff decodes the
- * banner icon from its one banner read, so no second icon call or
- * cache is needed. */
 jobject make_info_result_from_twl_srl(JNIEnv *env,
                                       const std::string &srl_path,
                                       const std::function<bool()> &cancelled) {
     FdGuard srl_fd;
     srl_fd.fd = open(srl_path.c_str(), O_RDONLY);
     if (srl_fd.fd < 0) return make_failed_nds_info_result(env);
-    SniffedInput in = sniff_extracted_srl_fd(
-        srl_fd.fd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER, cancelled);
-    if (info_outcome_for_kind(in.kind, true) != InfoOutcome::Report) {
+    NdsInfo info;
+    int rc = nds_sniff_fd(srl_fd.fd, info,
+                          NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER,
+                          cancelled);
+    if (rc != 0 && !(rc == 22 && info.truncated)) {
         return make_failed_nds_info_result(env);
     }
-    std::string text = nds_format_info(in.info) + "\ncontainer=twl-cia";
-    return make_nds_info_result(env, text, in.info.banner_icon,
-                                in.info.has_banner_icon, false);
+    std::string text = nds_format_info(info) + "\ncontainer=twl-cia";
+    return make_nds_info_result(env, text, info.banner_icon,
+                                info.has_banner_icon, false);
 }
 
-} // namespace
+}
 
-/* The five entry bodies, factored out of their JNI entries so each
- * entry runs under catch(...): an exception escaping across JNI (a
- * bad_alloc from a staging copy's buffer or a sniff's string/vector
- * growth) aborts the process, so the thin entries settle any escape
- * as the entry's ordinary failure result instead -- the
- * cia3ds_jni.cpp/bundle_jni.cpp shape. nativeNdsInfo's failure shape
- * is a failed NdsInfoResult, never nullptr: null is the settled
- * not-NDS verdict its callers cache and dispatch on. */
-
-static jobject nds_info_impl(
-    JNIEnv *env, jobject /*thiz*/, jint inFd, jstring jTmpDir,
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
+    JNIEnv *env, jobject, jint inFd, jstring jTmpDir,
     jobject jSniffCancel) {
-    /* A DSiWare (TWL) CIA reports the info of the SRL inside it, like
-     * a cart dump of the same title would: extract the title
-     * (ctrtool --contents) and sniff the SRL. The tmp param is
-     * only touched on the slow (extraction/staging) paths.
-     * The staging/extraction legs of both slow paths run under
-     * g_process_mutex (they share g_cancel, ctrtool's stdout
-     * redirection and the fixed staging dir with the job entry
-     * points) and poll cancelled -- g_cancel, the job flag
-     * a service Stop sets, OR this call's own sniff token
-     * (jSniffCancel: the sniff's own token polls the caller job's
-     * cancellation, never g_cancel) -- through the staging copy and the
-     * extraction checks, and while taking the lock itself (in short
-     * try_lock slices, so a token fired while queued behind a running
-     * job settles the sniff instead of starting its slow leg), so
-     * cancelling the pick/sniff coroutine
-     * (picking another file, dismissing a scan, Stop during batch
-     * prep) aborts a sniff already inside native. The sniff token is
-     * per-call: setting the job flag from the
-     * sniff wrapper would poison a job queued on the lock behind
-     * this sniff. Neither flag is cleared here: clearing after
-     * taking the lock would steal a stop pressed for a job queued
-     * on the lock behind this sniff. Kotlin drops any stale g_cancel
-     * before calling in, under nativeJobMutex (see ndsInfo), the
-     * one cancel rule every entry point follows; the sniff token
-     * starts clear with every call. The pure pread sniff of a
-     * regular non-TWL fd touches none of that state and stays
-     * lock-free; it polls the same combined flag during its
-     * modcrypt detect pass, the one long pass it runs. The pipe
-     * path's bounded prefix read below is lock-free for the same
-     * reason (this call's fd and token only) and polls cancelled
-     * between chunks and between short poll slices while a read
-     * waits for bytes, so a pick sniff settles its prefix -- and a cancel
-     * lands -- without ever queueing on the mutex; only a
-     * staging-worthy prefix takes the lock, for the staging and
-     * extraction legs. */
+
     CancelPoller sniff_cancel = cancel_poller(env, jSniffCancel);
     auto cancelled = [&]() -> bool {
         return g_cancel.load(std::memory_order_relaxed) ||
@@ -511,7 +241,7 @@ static jobject nds_info_impl(
         SniffedInput in = sniff_input_fd(
             (int)inFd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER,
             cancelled);
-        if (in.kind == InputKind::Twl) {
+        if (in.is_twl) {
             std::unique_lock<std::mutex> lock;
             if (!lock_process_mutex_polling(cancelled, lock)) {
                 return make_failed_nds_info_result(env);
@@ -536,30 +266,13 @@ static jobject nds_info_impl(
         return make_info_result_from_fd(env, in);
     }
 
-    /* A pipe-backed (non-regular) fd cannot be pread-sniffed. Read
-     * a bounded 64 KiB prefix first and run the two prefix tests on
-     * it: neither matching is the settled not-NDS verdict, returned
-     * without staging anything -- this sniff runs on every pick,
-     * plain 3DS files included, and staging a whole multi-gigabyte
-     * .cci from a pipe provider into the cache just to reject it
-     * (holding the mutex throughout) is the failure this avoids.
-     * Only a matching prefix (a ROM, a DSiWare CIA, or a CIA the
-     * prefix could not settle) is staged whole -- prefix, then the
-     * rest of the fd -- and run through the same tails above on
-     * the staged file. The prefix read runs lock-free, before the
-     * mutex is taken: it touches only this call's fd and cancel
-     * token (like the regular-fd sniff above), so a pick sniff
-     * settles its prefix without queueing behind a running job.
-     * The mutex is taken only once the prefix settles as
-     * staging-worthy (in cancel-polled slices, so a token fired
-     * while queued settles the sniff there), for the shared
-     * work-dir staging/extraction below. */
     std::vector<uint8_t> prefix;
-    bool at_eof = false;
-    int prc = read_fd_prefix((int)inFd, 64 * 1024, cancelled, prefix,
-                             at_eof);
+    int prc = read_fd_prefix((int)inFd, 64 * 1024, cancelled, prefix);
     if (prc != 0) return make_failed_nds_info_result(env);
-    if (!prefix_might_be_nds(prefix, at_eof)) return nullptr;
+    if (!nds_looks_like_rom_header(prefix.data(), prefix.size()) &&
+        sniff_cia_twl_prefix(prefix.data(), prefix.size()) != 1) {
+        return nullptr;
+    }
     {
         std::unique_lock<std::mutex> lock;
         if (!lock_process_mutex_polling(cancelled, lock)) {
@@ -589,7 +302,7 @@ static jobject nds_info_impl(
         SniffedInput in = sniff_input_fd(
             staged_fd.fd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER,
             cancelled);
-        if (in.kind == InputKind::Twl) {
+        if (in.is_twl) {
             if (cancelled()) return make_failed_nds_info_result(env);
             std::string srl_path;
             int rc = extract_twl_srl(staged_fd.fd, staged_path,
@@ -603,29 +316,10 @@ static jobject nds_info_impl(
     }
 }
 
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
-    JNIEnv *env, jobject thiz, jint inFd, jstring jTmpDir,
-    jobject jSniffCancel) {
-    try {
-        return nds_info_impl(env, thiz, inFd, jTmpDir, jSniffCancel);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeNdsInfo: exception escaped");
-        return make_failed_nds_info_result(env);
-    }
-}
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeIsTwlCia(
+    JNIEnv *env, jobject, jbyteArray jPrefix) {
 
-static jint is_twl_cia_impl(
-    JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
-    /* TWL test on a CIA prefix (see sniff_cia_twl_prefix): lets the UI
-     * tell a DSiWare entry from a plain 3DS one without extracting the
-     * whole entry first. The settled-invalid -2 folds into -1 here:
-     * the Kotlin contract's -1 is "too short / not a CIA", and a
-     * prefix whose readable bytes already rule a CIA out is not a
-     * CIA. Only the pipe-prefix test in this file needs -2 kept
-     * distinct from a merely-too-short -1. */
     ByteArrayGuard prefix(env, jPrefix);
     if (!prefix.ok()) return -1;
     int twl = sniff_cia_twl_prefix((const uint8_t *)prefix.bytes,
@@ -633,59 +327,23 @@ static jint is_twl_cia_impl(
     return twl == -2 ? -1 : twl;
 }
 
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeIsTwlCia(
-    JNIEnv *env, jobject thiz, jbyteArray jPrefix) {
-    try {
-        return is_twl_cia_impl(env, thiz, jPrefix);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeIsTwlCia: exception escaped");
-        return -1;
-    }
-}
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeIsNdsRomPrefix(
+    JNIEnv *env, jobject, jbyteArray jPrefix) {
 
-static jboolean is_nds_rom_prefix_impl(
-    JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
-    /* Header-only ROM test on a file prefix (nds_looks_like_rom_header):
-     * lets the UI pick a save-as name template without sniffing the
-     * whole file -- or, for a zip entry, extracting it first. */
     ByteArrayGuard prefix(env, jPrefix);
     if (!prefix.ok()) return JNI_FALSE;
     return nds_looks_like_rom_header((const uint8_t *)prefix.bytes,
                                      (size_t)prefix.len) ? JNI_TRUE : JNI_FALSE;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeIsNdsRomPrefix(
-    JNIEnv *env, jobject thiz, jbyteArray jPrefix) {
-    try {
-        return is_nds_rom_prefix_impl(env, thiz, jPrefix);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeIsNdsRomPrefix: exception escaped");
-        return JNI_FALSE;
-    }
-}
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeNdsTileInfo(
+    JNIEnv *env, jobject, jbyteArray jHeader, jbyteArray jBanner) {
 
-static jobject nds_tile_info_impl(
-    JNIEnv *env, jobject /*thiz*/, jbyteArray jHeader, jbyteArray jBanner) {
-    /* Display-only tile info from an archive entry's retained header
-     * and banner bytes (nds_info_from_header_banner): the same
-     * NdsInfoResult nativeNdsInfo returns, but from buffers alone --
-     * no fd, no extraction, no process lock (a pure parse touching
-     * none of the shared job state, like nativeIsNdsRomPrefix). The
-     * area fields in the text are the core's unchecked defaults;
-     * Kotlin reads this info for the tile only, never for a process
-     * decision. Null when the header is not a ROM header (or the
-     * banner is null/short: the header fields still report, with no
-     * banner title or icon). */
     ByteArrayGuard header(env, jHeader);
     if (!header.ok()) return nullptr;
-    /* The banner bytes are copied out of their guard (which cannot
-     * be reseated) before the header parse below. */
+
     std::vector<uint8_t> banner_copy;
     if (jBanner != nullptr) {
         ByteArrayGuard banner_guard(env, jBanner);
@@ -706,21 +364,9 @@ static jobject nds_tile_info_impl(
                                 info.has_banner_icon, false);
 }
 
-extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeNdsTileInfo(
-    JNIEnv *env, jobject thiz, jbyteArray jHeader, jbyteArray jBanner) {
-    try {
-        return nds_tile_info_impl(env, thiz, jHeader, jBanner);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeNdsTileInfo: exception escaped");
-        return make_failed_nds_info_result(env);
-    }
-}
-
-static jint process_nds_impl(
-    JNIEnv *env, jobject /*thiz*/,
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
+    JNIEnv *env, jobject,
     jint inFd, jint outFd,
     jstring jTmpDir, jstring jOriginalName, jint ops, jlong inputSizeHint,
     jobject progressCallback, jobject logCallback) {
@@ -740,37 +386,16 @@ static jint process_nds_impl(
     sink.emitf("== cia3ds: process NDS %s (ops=%d) ==",
                orig_name.c_str(), (int)ops);
 
-    /* The one cancel rule, same as nativeDecryptCia: Kotlin clears
-     * the flag in runNative, under nativeJobMutex before this call
-     * (nativeClearCancel), so a stop pressed while this job waited
-     * for g_process_mutex survives into the polls below. This entry
-     * point never clears it itself after taking the lock. */
     auto cancelled = []() -> bool {
         return g_cancel.load(std::memory_order_relaxed);
     };
 
-    /* The one 5..40 leg shared by the staging copies and the DSiWare
-     * extraction staging: helpers report a raw 0..100 percentage and
-     * this lambda factory is the only place that maps it into the
-     * leg's range (the label differs per leg). A helper with no known
-     * total (a pipe staging whose size Kotlin could not learn)
-     * never calls it, so the leg's bar holds at its opening post
-     * until the next leg -- no movement is invented for bytes whose
-     * count is unknown. */
     auto leg_progress = [&](const char *label) {
         return [&, label](int pct) {
             progress.post(5 + pct * 35 / 100, label);
         };
     };
 
-    /* The one detect pass that survives into the core (the staged
-     * re-sniff, the pipe path's staged sniff, or the extracted-SRL
-     * sniff -- exactly one runs per job) reports into the opening
-     * of the Processing leg (40..45; the core starts at 45 and polls
-     * the job cancel through it, so Stop lands during the pass
-     * instead of after it). The detect fires per 8 KiB HMAC chunk,
-     * so the mapped value is posted only when it changes, not once
-     * per chunk into a six-value range. */
     int sniff_last = -1;
     auto sniff_progress = [&](int pct) {
         int mapped = 40 + pct * 5 / 100;
@@ -781,15 +406,7 @@ static jint process_nds_impl(
     };
 
     progress.post(2, "Reading metadata");
-    /* A DSiWare (TWL) CIA is handled like the cart dump of the title
-     * inside it: the SRL is extracted first (below), then the usual
-     * NDS transforms run on it. Detection is the TMD title id's
-     * TWL flag, before any ctrtool NCCH step. A regular fd is
-     * sniffed in place. A pipe-backed (non-regular) fd cannot be
-     * pread, so it is staged to a regular file first (below, once
-     * the work dir exists) and sniffed there -- the same
-     * stage-then-sniff the 3DS path does -- instead of failing as
-     * a short file. */
+
     bool regular = fd_is_regular((int)inFd);
     SniffedMetadata meta;
     bool is_twl = false;
@@ -799,24 +416,15 @@ static jint process_nds_impl(
                    m.title_id.c_str(),
                    m.title_version.empty() ? "0" : m.title_version.c_str());
     };
-    /* The sniffs whose info is handed to the core (the staged
-     * re-sniff, the pipe path's staged sniff, the extracted-SRL
-     * sniff) run the modcrypt detect only when this job asked for
-     * the op, so a job without the op pays no AES+SHA1 pass there
-     * (and no banner read anywhere in this entry; the log line
-     * further down then reports the state's not-checked text for
-     * it). The opening regular-fd sniff below is the exception: it
-     * settles only kind/meta for the rejection and the TWL branch,
-     * and its info is always replaced before the core runs, so it
-     * never wants the detect. */
+
     bool want_modcrypt = ((int)ops & NDS_OP_MODCRYPT_DECRYPT) != 0;
     int sniff_wants = want_modcrypt ? NDS_SNIFF_WANT_MODCRYPT : 0;
     if (regular) {
         SniffedInput in = sniff_input_fd((int)inFd, 0, cancelled);
         meta = in.meta;
         info = in.info;
-        is_twl = in.kind == InputKind::Twl;
-        if (int rc = reject_input_kind(sink, in.kind, false, in.io_errno); rc != 0) {
+        is_twl = in.is_twl;
+        if (int rc = reject_sniff(sink, in.rc, in.info, in.is_twl, false); rc != 0) {
             return rc;
         }
         if (is_twl) emit_twl_meta(meta);
@@ -829,23 +437,6 @@ static jint process_nds_impl(
         return 22;
     }
 
-    /* Pipe-backed input: stage it now, then sniff the staged file
-     * and carry on from there (staged_input below). inputSizeHint is
-     * the size Kotlin's provider reported for this input (-1 when
-     * it reported none; a non-positive hint is unknown): fstat gives
-     * no total for a pipe, so the hint is the staging leg's progress
-     * denominator when present, and with no hint the leg reports no
-     * percentage during the copy (see leg_progress). stage_fd_to_path
-     * also verifies the streamed count against the hint when one is
-     * known: a provider that ends early past every header-declared
-     * area would otherwise stage a short file the staged sniff
-     * certifies at its own (short) size, and the truncated output
-     * would ship as success. A hint that drifted from the bytes the
-     * provider now serves therefore fails the staging as a read
-     * error (re-pick the input) rather than truncating silently --
-     * the same trade the regular-fd path already makes against its
-     * fstat size. With no hint the count stays unverified and only
-     * the staging cap bounds the copy. */
     std::string staged_input;
     if (!regular) {
         staged_input = work + "/input.bin";
@@ -871,8 +462,8 @@ static jint process_nds_impl(
                                          sniff_progress);
         meta = in.meta;
         info = in.info;
-        is_twl = in.kind == InputKind::Twl;
-        if (int rc = reject_input_kind(sink, in.kind, false, in.io_errno); rc != 0) {
+        is_twl = in.is_twl;
+        if (int rc = reject_sniff(sink, in.rc, in.info, in.is_twl, false); rc != 0) {
             return rc;
         }
         if (is_twl) emit_twl_meta(meta);
@@ -880,13 +471,7 @@ static jint process_nds_impl(
 
     std::string staged;
     if (is_twl) {
-        /* Pipe-backed input was already staged above (progress up to
-         * 40): extraction starts at that ceiling instead of jumping
-         * back to 5. A regular fd reaches ctrtool through its fd
-         * path with no staging copy, so extraction starts at 5. The
-         * staged-copy fallback inside extract_twl_srl reports
-         * through the same 5..40 leg. ctrtool extraction itself
-         * reports no progress, so the bar holds during it. */
+
         progress.post(staged_input.empty() ? 5 : 40,
                       "Extracting DSiWare title");
         int erc = extract_twl_srl((int)inFd, staged_input,
@@ -900,15 +485,7 @@ static jint process_nds_impl(
         if (erc != 0) {
             return erc;
         }
-        /* Re-sniff the extracted SRL on the one open fd, exactly as
-         * the info tail does: a known SRL gets no CIA/NCSD probe, so
-         * it can never classify as Twl and slip past the reject with
-         * an empty info. A failed open of the just-extracted file
-         * is an internal staging failure, not a sniff of the user's
-         * input, so it gets its own line (the staged-input twin
-         * below and the pipe path above do the same) instead of
-         * blaming the title inside the CIA through reject's
-         * IoError arm. */
+
         FdGuard srl_fd;
         srl_fd.fd = open(staged.c_str(), O_RDONLY);
         if (srl_fd.fd < 0) {
@@ -917,10 +494,9 @@ static jint process_nds_impl(
                  std::string(strerror(e)) + " (errno " + std::to_string(e) + ").");
             return 22;
         }
-        SniffedInput in = sniff_extracted_srl_fd(srl_fd.fd, sniff_wants,
-                                                 cancelled, sniff_progress);
-        info = in.info;
-        if (int rc = reject_input_kind(sink, in.kind, true, in.io_errno); rc != 0) {
+        int srl_rc = nds_sniff_fd(srl_fd.fd, info, sniff_wants, cancelled,
+                                  sniff_progress);
+        if (int rc = reject_sniff(sink, srl_rc, info, false, true); rc != 0) {
             return rc;
         }
         sink.emitf("META: title_id=%s", meta.title_id.c_str());
@@ -930,15 +506,7 @@ static jint process_nds_impl(
     } else if (!staged_input.empty()) {
         staged = staged_input;
     } else {
-        /* Every op set stages, ops 0 included: the output is copied
-         * from the staged snapshot the re-sniff below judged, never
-         * streamed straight from the provider fd, where a same-size
-         * rewrite during the copy could splice old and new bodies
-         * under a header verdict neither half was checked against
-         * (the post-copy re-sniff that used to guard the direct copy
-         * compared header fields only). The core at ops 0 mutates
-         * nothing and runs the same completeness and staged-size
-         * checks, so the pass-through stays byte-faithful. */
+
         staged = work + "/input.nds";
         progress.post(5, "Staging input");
         int src = stage_fd_to_path((int)inFd, staged, sink,
@@ -948,21 +516,7 @@ static jint process_nds_impl(
             return 13;
         }
         if (src != 0) return 22;
-        /* Re-sniff the staged copy and carry on from it, exactly as
-         * the pipe path above does: the in-place sniff at the job's
-         * open and this staging copy are two reads of the provider
-         * fd, and a same-size rewrite between them would otherwise
-         * desync the secure/modcrypt/trim state handed to the core
-         * (plain areas XORed, encrypted ones left under a cleared
-         * header flag) while the job still reported success. A
-         * staged copy now settling as TWL changed kind under the
-         * job -- extraction was already ruled out for this input --
-         * so it fails as an IO error rather than running the ROM
-         * transforms on a CIA. A failed open of the just-staged
-         * copy is an internal staging failure (the input was
-         * already read successfully twice), so it gets the pipe
-         * path's dedicated line and rc 22 directly instead of
-         * blaming the input through reject's IoError arm. */
+
         FdGuard staged_fd;
         staged_fd.fd = open(staged.c_str(), O_RDONLY);
         if (staged_fd.fd < 0) {
@@ -973,12 +527,12 @@ static jint process_nds_impl(
         }
         SniffedInput in = sniff_input_fd(staged_fd.fd, sniff_wants, cancelled,
                                          sniff_progress);
-        if (in.kind == InputKind::Twl) {
+        if (in.is_twl) {
             sink.emit("ERR: the staged copy does not match the "
                       "sniffed input");
             return 22;
         }
-        if (int rc = reject_input_kind(sink, in.kind, false, in.io_errno);
+        if (int rc = reject_sniff(sink, in.rc, in.info, in.is_twl, false);
             rc != 0) {
             return rc;
         }
@@ -1021,10 +575,7 @@ static jint process_nds_impl(
     save_opts.flush = true;
     save_opts.progress = saving_progress;
     save_opts.cancelled = cancelled;
-    /* Every path copies the processed staged file: the output holds
-     * exactly the bytes the staged re-sniff judged and the core
-     * processed, verified against the staged size by the copy
-     * helper, never a second streaming read of the provider fd. */
+
     bool saved = copy_path_to_fd(staged, (int)outFd, save_out, save_opts);
     if (!saved) {
         if (save_out.cancelled) {
@@ -1037,22 +588,4 @@ static jint process_nds_impl(
 
     progress.post(100, "Done");
     return 0;
-}
-
-extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
-    JNIEnv *env, jobject thiz,
-    jint inFd, jint outFd,
-    jstring jTmpDir, jstring jOriginalName, jint ops, jlong inputSizeHint,
-    jobject progressCallback, jobject logCallback) {
-    try {
-        return process_nds_impl(env, thiz, inFd, outFd, jTmpDir,
-                                jOriginalName, ops, inputSizeHint,
-                                progressCallback, logCallback);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                            "nativeProcessNds: exception escaped");
-        return 22;
-    }
 }
