@@ -3049,14 +3049,22 @@ class DecryptionService : Service() {
                     return
                 }
                 run {
-                    // Saturating sum of the coerced entry sizes:
-                    // a crafted bundle's u64 sizes past
-                    // Long.MAX_VALUE (negative as signed) wrap a
-                    // plain sumOf small or negative and sail
-                    // through the space check; saturated, they
-                    // read as an enormous charge and refuse.
+                    // A crafted bundle's u64 size past
+                    // Long.MAX_VALUE reads negative as a signed
+                    // Long (the native list casts its uint64 sizes
+                    // to jlong): refuse it outright here, rather
+                    // than charging it -- a coercion to 0 would
+                    // price the entry free and the unpack below
+                    // would settle Success over an empty file.
+                    if (request.unpackEntries.any { it.size < 0L }) {
+                        val msg = getString(R.string.pack_refuse_bundle_corrupt)
+                        addLog("ERR: $msg")
+                        appendJobLog("ERR: $msg")
+                        settleFailure(DecryptResult.Failure(msg))
+                        return
+                    }
                     val selectedBytes = request.unpackEntries.fold(0L) { acc, entry ->
-                        saturatingAdd(acc, entry.size.coerceAtLeast(0L))
+                        saturatingAdd(acc, entry.size)
                     }
                     val (cacheBytes, destBytes) = unpackSpaceCharges(
                         selectedBytes = selectedBytes,
@@ -3092,7 +3100,7 @@ class DecryptionService : Service() {
                 val usedNames = mutableSetOf<String>()
                 val totalWeight = request.unpackEntries
                     .fold(0L) { acc, entry ->
-                        saturatingAdd(acc, entry.size.coerceAtLeast(0L))
+                        saturatingAdd(acc, entry.size)
                     }.coerceAtLeast(1L)
                 var weightsDone = 0L
                 fun unpackPercent(sliceDone: Long): Int {
@@ -3104,6 +3112,19 @@ class DecryptionService : Service() {
 
                 for (entry in request.unpackEntries) {
                     currentCoroutineContext().ensureActive()
+                    // The preflight refused negative sizes; this
+                    // is its per-entry backstop, and the offset's
+                    // own check: a negative size or offset here is
+                    // a forged u64 field past Long.MAX_VALUE, never
+                    // a length to coerce to 0 and unpack as empty
+                    // (or read from the bundle's start).
+                    if (entry.size < 0L || entry.offset < 0L) {
+                        val msg = getString(R.string.pack_refuse_bundle_corrupt)
+                        addLog("ERR: $msg")
+                        appendJobLog("ERR: $msg")
+                        settleFailure(DecryptResult.Failure(msg))
+                        return
+                    }
                     val fileName = resolveBatchOutputName(
                         sanitiseUnpackFileName(entry.entryName),
                         usedNames,
@@ -3134,17 +3155,15 @@ class DecryptionService : Service() {
                         unpackPercent(0),
                         getString(R.string.pack_unpacking_entry, actualName),
                     )
-                    val entrySize = entry.size.coerceAtLeast(0L)
+                    val entrySize = entry.size
                     val (result, _) = collectFlow(
-                        // The coerced offset/size the charges
-                        // priced (entrySize above), never the
-                        // bundle's raw u64 fields: a forged size
-                        // past Long.MAX_VALUE reaches native as
-                        // the huge charge it was refused or
-                        // priced at, not as a negative length.
+                        // The validated non-negative offset/size:
+                        // a forged u64 field past Long.MAX_VALUE
+                        // was refused above, never coerced to 0
+                        // and passed to native as a wrong length.
                         engine.unpackEntryAsFlow(
                             bundlePfd,
-                            entry.offset.coerceAtLeast(0L),
+                            entry.offset,
                             entrySize,
                             outFile.uri,
                         ),
