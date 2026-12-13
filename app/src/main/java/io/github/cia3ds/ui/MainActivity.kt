@@ -84,7 +84,24 @@ import kotlinx.coroutines.withContext
 // while unprobed), so the tab it forwards to does not open the
 // file again for the same 512-byte answer -- and a probed bundle
 // goes straight to the Pack pick's one list, never a preview.
-data class IncomingFile(val uri: Uri, val isBundle: Boolean? = null)
+// grantHeld stamps this delivery's own persistable-take outcome
+// (see takePersistableIfOffered): only a delivery that took a
+// grant holds a share to release, so a refused take (the common
+// case -- most VIEW senders offer none) releases nothing and
+// never spends another delivery's share. releaseGrant is that
+// share's once-only release, carried on the delivery (copies
+// keep it): consuming the delivery transfers the share to the
+// pick it installs, whose owner runs it when the input is
+// reset or replaced -- never at consume time, which would
+// release before the consumer has opened the uri at all (for a
+// restored delivery the persisted grant is the only access the
+// opens after it have).
+data class IncomingFile(
+    val uri: Uri,
+    val isBundle: Boolean? = null,
+    val grantHeld: Boolean = false,
+    val releaseGrant: () -> Unit = {},
+)
 
 val LocalIncomingUri = compositionLocalOf<MutableState<IncomingFile?>> {
     error("LocalIncomingUri not provided")
@@ -94,15 +111,17 @@ val LocalOutputTemplate = compositionLocalOf<MutableState<String>> {
     error("LocalOutputTemplate not provided")
 }
 
-// Saved-state keys for a VIEW delivery still awaiting its tab
-// (see onSaveInstanceState): the uri, and the bundle verdict a
-// tab's probe settled (absent while unprobed). The queued keys
-// twin them for the one delivery queued behind the pending one
-// (see QueuedIncomingState below).
-private const val KEY_PENDING_INCOMING_URI = "pendingIncomingUri"
-private const val KEY_PENDING_INCOMING_IS_BUNDLE = "pendingIncomingIsBundle"
-private const val KEY_QUEUED_INCOMING_URI = "queuedIncomingUri"
-private const val KEY_QUEUED_INCOMING_IS_BUNDLE = "queuedIncomingIsBundle"
+// Saved-state keys for the live VIEW deliveries still awaiting
+// their tabs (see onSaveInstanceState): every live delivery's
+// uri, in save order (slot, queued, then held-restored), and
+// its bundle verdict beside it (null while unprobed, stored as
+// -1). One list, not named slots per delivery: which slot a
+// delivery occupies is transient (a recreation inside the probe
+// window holds slot, queued and held deliveries all at once),
+// and naming slots let the save prefer one over another and
+// silently drop the rest.
+private const val KEY_INCOMING_URIS = "incomingUris"
+private const val KEY_INCOMING_IS_BUNDLE = "incomingIsBundle"
 
 private const val TAG = "cia3ds-main"
 
@@ -126,10 +145,11 @@ private class QueuedIncomingState(
     initial: IncomingFile?,
     // Called (on the main thread, like every write here) with a
     // delivery leaving the slot without being promoted into it:
-    // consumed by its tab, or replaced by a different-uri
-    // delivery. The activity counts persistable grants per uri
-    // against its live deliveries and releases a uri's grant
-    // when the last one leaves (see releasePersistableDelivery).
+    // replaced unseen by a different-uri delivery written over
+    // it. Consuming the slot (writing null) is not a drop: the
+    // consumer takes the delivery's releaseGrant with it (see
+    // IncomingFile), so the slot never releases a grant the
+    // consumer is about to open the uri under.
     private val onDeliveryDropped: (IncomingFile) -> Unit = {},
 ) :
     MutableState<IncomingFile?> {
@@ -149,14 +169,16 @@ private class QueuedIncomingState(
             } else {
                 newValue
             }
-            // The consumed/replaced delivery leaves for good (a
-            // promoted queued delivery stays counted in its own
-            // take; a same-uri copy -- the bundle verdict a tab
-            // stamps on the pending delivery before switching
-            // tabs -- is the same delivery, not a drop).
-            if (newValue == null) {
-                old?.let(onDeliveryDropped)
-            } else if (old != null && old.uri != newValue.uri) {
+            // A delivery this write drops unseen (replaced by a
+            // different-uri delivery) releases its share here.
+            // Consuming (null) drops nothing: the share moves to
+            // the installed pick through the consumed delivery's
+            // releaseGrant, which the consumer keeps until the
+            // input is reset or replaced (see IncomingFile). A
+            // same-uri copy -- the bundle verdict a tab stamps on
+            // the pending delivery before switching tabs -- is the
+            // same delivery, not a drop.
+            if (newValue != null && old != null && old.uri != newValue.uri) {
                 onDeliveryDropped(old)
             }
         }
@@ -176,20 +198,23 @@ class MainActivity : ComponentActivity() {
     // slot so no tab can consume an unchecked grant, and saved by
     // onSaveInstanceState until the probe publishes them, so a
     // recreation inside the probe window hands them to the next
-    // instance's probe instead of dropping them.
-    private var heldRestored: IncomingFile? = null
-    private var heldRestoredQueued: IncomingFile? = null
+    // instance's probe instead of dropping them. Every live
+    // delivery the save carries (slot, queued, held) restores
+    // into this one list, in save order.
+    private var heldRestoredDeliveries: List<IncomingFile> = emptyList()
     // Live VIEW deliveries per uri whose persistable grant this
     // instance took (see takePersistableIfOffered): the count is
-    // the deliveries of that uri still pending, queued or held
-    // here, and the grant is released when the last one leaves
-    // (consume, drop, revalidation failure -- see
-    // releasePersistableDelivery). Instance state on purpose: a
+    // the deliveries of that uri still holding a share -- pending,
+    // queued, held here, or transferred to an installed pick
+    // whose owner has not yet run the delivery's releaseGrant --
+    // and the grant is released when the last share runs (see
+    // releasePersistableShare), on a drop the share's own
+    // releaseGrant runs it. Instance state on purpose: a
     // recreation's restored delivery re-takes in the new instance
-    // (count 1 there, released on its consume), so one long-lived
-    // process-wide count would double-count every rotation. Main
-    // thread only, like QueuedIncomingState's writes: every take
-    // and release site runs there.
+    // (count 1 there, released on its input's reset), so one
+    // long-lived process-wide count would double-count every
+    // rotation. Main thread only, like QueuedIncomingState's
+    // writes: every take and release site runs there.
     private val heldPersistableGrants = mutableMapOf<Uri, Int>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -205,22 +230,10 @@ class MainActivity : ComponentActivity() {
         // a consumed one would reload the file it first opened over
         // whatever the user has since picked. Later opens arrive
         // through onNewIntent.
-        val restored = savedInstanceState?.let { state ->
-            restoredPending(
-                state,
-                KEY_PENDING_INCOMING_URI,
-                KEY_PENDING_INCOMING_IS_BUNDLE,
-            )
-        }
-        val restoredQueued = savedInstanceState?.let { state ->
-            restoredPending(
-                state,
-                KEY_QUEUED_INCOMING_URI,
-                KEY_QUEUED_INCOMING_IS_BUNDLE,
-            )
-        }
-        val initial = restored?.uri
-            ?: if (savedInstanceState == null) extractUri(intent) else null
+        val restoredDeliveries = savedInstanceState?.let { state ->
+            restoredDeliveries(state)
+        }.orEmpty()
+        val initial = if (savedInstanceState == null) extractUri(intent) else null
         // Created here, before setContent, and reused by the
         // composition below: assigning it inside the composition
         // left onNewIntent with nowhere to put a VIEW uri that
@@ -233,36 +246,38 @@ class MainActivity : ComponentActivity() {
         // probe runs async and the consuming effects do not wait
         // for it), which is the deep generic failure the probe
         // exists to replace with a drop-and-say-so here.
-        val hasRestored = restored != null || restoredQueued != null
+        val hasRestored = restoredDeliveries.isNotEmpty()
         val incoming = QueuedIncomingState(
-            if (hasRestored) null else initial?.let { IncomingFile(it) },
+            if (hasRestored) null else initial?.let { stampedDelivery(it) },
             onDeliveryDropped = { delivery ->
-                releasePersistableDelivery(delivery)
+                delivery.releaseGrant()
             },
         )
-        if (hasRestored) {
-            heldRestored = restored
-            heldRestoredQueued = restoredQueued
-        }
         incomingUriState = incoming
         queuedIncomingState = incoming
         // A fresh VIEW delivery takes a persistable grant where
-        // the sender offered one, so a delivery still awaiting
-        // its tab survives process death and reboot (the saved
-        // uri string alone does not: intent grants clear at
-        // reboot). Restored deliveries re-take where the grant
-        // is still alive and offered, then revalidate below.
-        // With a restored delivery pending the fresh-delivery
-        // take is skipped: initial then just echoes the restored
-        // uri, and counting the same delivery twice would leave
-        // the count one short of released forever.
-        if (!hasRestored) {
-            initial?.let { takePersistableIfOffered(it) }
-        }
-        restored?.uri?.let { takePersistableIfOffered(it) }
-        restoredQueued?.uri?.let { takePersistableIfOffered(it) }
+        // the sender offered one (stampedDelivery), so a delivery
+        // still awaiting its tab survives process death and
+        // reboot (the saved uri string alone does not: intent
+        // grants clear at reboot). Restored deliveries re-take
+        // where the grant is still alive and offered -- the
+        // re-take stamps each restored delivery's grantHeld for
+        // this instance -- then revalidate below. With a restored
+        // delivery pending the fresh-delivery take is skipped:
+        // initial then just echoes a restored uri, and counting
+        // the same delivery twice would leave the count one short
+        // of released forever.
         if (hasRestored) {
-            revalidateRestoredDeliveries(restored, restoredQueued)
+            heldRestoredDeliveries = restoredDeliveries.map { delivery ->
+                val taken = takePersistableIfOffered(delivery.uri)
+                IncomingFile(
+                    delivery.uri,
+                    delivery.isBundle,
+                    grantHeld = taken,
+                    releaseGrant = grantReleaseCallback(delivery.uri, taken),
+                )
+            }
+            revalidateRestoredDeliveries(heldRestoredDeliveries)
         }
         setContent {
             Cia3dsApp(incoming)
@@ -271,49 +286,53 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        // Persist a delivery no tab has consumed yet, so the
-        // recreation restore in onCreate can hand it back instead
-        // of dropping the open. A consumed delivery reads null
-        // here and saves nothing -- the fresh-create rule above
-        // then keeps the re-delivered intent from replaying it.
-        // A delivery the probe still holds saves from the held
-        // fields the same way, so a recreation inside the probe
-        // window re-probes it in the next instance instead of
-        // dropping it.
-        val pendingToSave = incomingUriState?.value ?: heldRestored
-        pendingToSave?.let { pending ->
-            outState.putString(KEY_PENDING_INCOMING_URI, pending.uri.toString())
-            pending.isBundle?.let { isBundle ->
-                outState.putBoolean(KEY_PENDING_INCOMING_IS_BUNDLE, isBundle)
-            }
-        }
-        // The delivery queued behind the pending one saves the
-        // same way, so a recreation while both await their tabs
-        // hands both back (the queued one behind the pending).
-        val queuedToSave = queuedIncomingState?.queued ?: heldRestoredQueued
-        queuedToSave?.let { queued ->
-            outState.putString(KEY_QUEUED_INCOMING_URI, queued.uri.toString())
-            queued.isBundle?.let { isBundle ->
-                outState.putBoolean(KEY_QUEUED_INCOMING_IS_BUNDLE, isBundle)
-            }
+        // Persist every delivery no tab has consumed yet, so the
+        // recreation restore in onCreate can hand them all back
+        // instead of dropping any: the slot's, the queued one's
+        // and every held-restored one, in that order. Saving
+        // named slots instead would let a live slot delivery
+        // shadow a held one inside the probe window and drop it
+        // unseen (its counted grant neither released nor
+        // re-taken). A consumed delivery reads in none of these:
+        // its share moved to the installed pick, which no save
+        // carries -- the fresh-create rule above then keeps the
+        // re-delivered intent from replaying it.
+        val live = listOfNotNull(
+            incomingUriState?.value,
+            queuedIncomingState?.queued,
+        ) + heldRestoredDeliveries
+        if (live.isNotEmpty()) {
+            outState.putStringArray(
+                KEY_INCOMING_URIS,
+                live.map { it.uri.toString() }.toTypedArray(),
+            )
+            outState.putIntArray(
+                KEY_INCOMING_IS_BUNDLE,
+                live.map {
+                    when (it.isBundle) {
+                        true -> 1
+                        false -> 0
+                        null -> -1
+                    }
+                }.toIntArray(),
+            )
         }
     }
 
-    private fun restoredPending(
-        state: Bundle,
-        uriKey: String,
-        bundleKey: String,
-    ): IncomingFile? =
-        state.getString(uriKey)?.let { pendingUri ->
+    private fun restoredDeliveries(state: Bundle): List<IncomingFile> {
+        val uris = state.getStringArray(KEY_INCOMING_URIS) ?: return emptyList()
+        val bundles = state.getIntArray(KEY_INCOMING_IS_BUNDLE)
+        return uris.mapIndexed { index, uri ->
             IncomingFile(
-                Uri.parse(pendingUri),
-                if (state.containsKey(bundleKey)) {
-                    state.getBoolean(bundleKey)
-                } else {
-                    null
+                Uri.parse(uri),
+                when (bundles?.getOrNull(index)) {
+                    1 -> true
+                    0 -> false
+                    else -> null
                 },
             )
         }
+    }
 
     // Take a persistable read grant on a VIEW uri where the
     // sender offered one (FLAG_GRANT_PERSISTABLE_URI_PERMISSION):
@@ -323,12 +342,16 @@ class MainActivity : ComponentActivity() {
     // the grant survives reboot, which the saved-state restore
     // above depends on -- and the delivery is counted against
     // the uri (heldPersistableGrants), so the grant is released
-    // when its last live delivery leaves instead of filling the
+    // when its last holding share runs instead of filling the
     // per-app persisted-grant quota over months of VIEW opens
     // until later takes fail and restored deliveries stop
-    // surviving reboot. A refused take counts nothing: there is
-    // no grant to release for that delivery.
-    private fun takePersistableIfOffered(uri: Uri) {
+    // surviving reboot. Returns the take's outcome, stamped on
+    // the delivery (IncomingFile.grantHeld): a refused take
+    // counts nothing and releases nothing, because there is no
+    // grant to release for that delivery -- and counting it
+    // would let its departure spend another delivery's share of
+    // the same uri.
+    private fun takePersistableIfOffered(uri: Uri): Boolean {
         val taken = runCatching {
             contentResolver.takePersistableUriPermission(
                 uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
@@ -337,18 +360,44 @@ class MainActivity : ComponentActivity() {
         if (taken) {
             heldPersistableGrants[uri] = (heldPersistableGrants[uri] ?: 0) + 1
         }
+        return taken
     }
 
-    // Releases one departing delivery's share of its uri's
+    // A fresh delivery for uri, stamped with its take's outcome
+    // and carrying that share's once-only release (see
+    // IncomingFile.releaseGrant).
+    private fun stampedDelivery(uri: Uri): IncomingFile {
+        val taken = takePersistableIfOffered(uri)
+        return IncomingFile(
+            uri,
+            grantHeld = taken,
+            releaseGrant = grantReleaseCallback(uri, taken),
+        )
+    }
+
+    // The once-only release of one delivery's share: the first
+    // run spends the share (see releasePersistableShare); every
+    // later run -- a consumer re-running it at an input reset
+    // after a drop already ran it -- does nothing.
+    private fun grantReleaseCallback(uri: Uri, grantHeld: Boolean): () -> Unit {
+        val released = AtomicBoolean(false)
+        return {
+            if (released.compareAndSet(false, true)) {
+                releasePersistableShare(uri, grantHeld)
+            }
+        }
+    }
+
+    // Releases one holding delivery's share of its uri's
     // persistable grant: the grant itself is released only when
-    // the last live delivery of that uri leaves (the same file
-    // opened twice while one delivery waited counts twice, and
-    // the second is still pending). A delivery whose take was
-    // refused counted nothing and releases nothing; a release
-    // the system refuses (the grant already gone with a revoked
-    // provider) is swallowed like the take's refusal.
-    private fun releasePersistableDelivery(delivery: IncomingFile) {
-        val uri = delivery.uri
+    // the last holding delivery of that uri releases (the same
+    // file opened twice while one delivery waited counts twice,
+    // and the second is still pending). A delivery whose take
+    // was refused releases nothing (grantHeld false, above); a
+    // release the system refuses (the grant already gone with a
+    // revoked provider) is swallowed like the take's refusal.
+    private fun releasePersistableShare(uri: Uri, grantHeld: Boolean) {
+        if (!grantHeld) return
         val count = heldPersistableGrants[uri] ?: return
         if (count > 1) {
             heldPersistableGrants[uri] = count - 1
@@ -359,6 +408,29 @@ class MainActivity : ComponentActivity() {
             contentResolver.releasePersistableUriPermission(
                 uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
             )
+        }
+    }
+
+    // Finishing is the grant-count's fourth exit: without it a
+    // delivery still pending when the user backs out of the root
+    // screen (a job or input lock holding the tabs) leaks its
+    // counted grant to the quota, since its save-state bundle is
+    // discarded with the finishing instance. Counts are
+    // irrelevant at teardown: one system release per held uri.
+    // A mere recreation (rotation, process death) must not
+    // release: the restored delivery re-takes in the next
+    // instance.
+    override fun onDestroy() {
+        super.onDestroy()
+        if (isFinishing) {
+            for (uri in heldPersistableGrants.keys.toList()) {
+                runCatching {
+                    contentResolver.releasePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+            heldPersistableGrants.clear()
         }
     }
 
@@ -376,10 +448,9 @@ class MainActivity : ComponentActivity() {
     // ahead of them and keeps it; survivors queue into whatever
     // slot is still free behind it.
     private fun revalidateRestoredDeliveries(
-        restored: IncomingFile?,
-        restoredQueued: IncomingFile?,
+        restored: List<IncomingFile>,
     ) {
-        val candidates = listOfNotNull(restored?.uri, restoredQueued?.uri).distinct()
+        val candidates = restored.map { it.uri }.distinct()
         if (candidates.isEmpty()) return
         lifecycleScope.launch {
             val dead = withContext(Dispatchers.IO) {
@@ -399,22 +470,21 @@ class MainActivity : ComponentActivity() {
             // first, then the queued one) into the slots still
             // free; a survivor that finds both slots taken is
             // dropped behind the newer opens.
-            heldRestored = null
-            heldRestoredQueued = null
+            heldRestoredDeliveries = emptyList()
             queuedIncomingState?.let { state ->
-                for (survivor in listOfNotNull(restored, restoredQueued)) {
+                for (survivor in restored) {
                     // A dead grant leaves for good, and a survivor
                     // that finds both slots taken is dropped behind
                     // the newer opens: either way its share of the
                     // uri's persistable grant is released here.
                     if (survivor.uri in dead) {
-                        releasePersistableDelivery(survivor)
+                        survivor.releaseGrant()
                         continue
                     }
                     when {
                         state.value == null -> state.value = survivor
                         state.queued == null -> state.queued = survivor
-                        else -> releasePersistableDelivery(survivor)
+                        else -> survivor.releaseGrant()
                     }
                 }
             }
@@ -432,7 +502,8 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         extractUri(intent)?.let { uri ->
-            takePersistableIfOffered(uri)
+            val state = queuedIncomingState ?: return@let
+            val delivery = stampedDelivery(uri)
             // A delivery still awaiting its tab keeps the slot:
             // the tabs clear the state only when they consume it,
             // and that clear hands a queued delivery into the
@@ -440,8 +511,6 @@ class MainActivity : ComponentActivity() {
             // behind it instead of replacing it unseen or being
             // dropped. With nothing pending it takes the slot
             // directly.
-            val state = queuedIncomingState ?: return@let
-            val delivery = IncomingFile(uri)
             if (state.value == null) {
                 state.value = delivery
             } else {
@@ -450,7 +519,7 @@ class MainActivity : ComponentActivity() {
                 // (the per-uri count keeps the grant while the
                 // same uri still lives in the slot or the new
                 // queued delivery).
-                state.queued?.let { releasePersistableDelivery(it) }
+                state.queued?.releaseGrant()
                 state.queued = delivery
             }
         }

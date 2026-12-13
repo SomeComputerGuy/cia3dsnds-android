@@ -286,6 +286,14 @@ suspend fun buildBatchItemsForArchive(
 ): List<BatchItem> {
     val archiveBaseName = archiveGroupedBaseName(archiveName)
     var createdDir: DocumentFile? = null
+    // The grouped folder when the app created it (by this prep
+    // or an earlier, cancelled one -- the registry origin the
+    // claim below records): items reserve into it carry its uri
+    // as createdDirUri under this prep's sequence, and this
+    // prep's own take-backs (reserved nothing, threw) delete it
+    // guarded by that sequence. Null for a folder the user
+    // already had: never taken back.
+    var appCreatedDir: DocumentFile? = null
     // The pick's one staged session, handed in by the caller: it
     // settles this prep's retries off the same stage its scan
     // made, and rides on the created items into the service job,
@@ -437,7 +445,11 @@ suspend fun buildBatchItemsForArchive(
                         }
                     }
                 }
-                groupedSeq = claimGroupedFolderLocked(resolvedDir.uri)
+                val (seq, appCreated) = claimGroupedFolderLocked(
+                    resolvedDir.uri, createdHere = createdDir != null,
+                )
+                groupedSeq = seq
+                if (appCreated) appCreatedDir = resolvedDir
                 resolvedDir
             }
         } else {
@@ -539,26 +551,31 @@ suspend fun buildBatchItemsForArchive(
                     output = null,
                     outputName = reservedName,
                     outputDirUri = targetDir.uri,
-                    // The grouped folder when prep created it
-                    // (null when it reused one): the caller's
-                    // abandonment cleanup takes the still-empty
-                    // folder back with the undispatched items
-                    // (deleteBatchOutputs).
-                    createdDirUri = createdDir?.uri,
+                    // The grouped folder when the app created it
+                    // (by this prep or an adopted earlier one --
+                    // appCreatedDir, from the registry origin):
+                    // the caller's abandonment cleanup takes the
+                    // still-empty folder back with the
+                    // undispatched items (deleteBatchOutputs),
+                    // under this prep's adoption sequence.
+                    createdDirUri = appCreatedDir?.uri,
                     groupedFolderSeq = groupedSeq,
                 ),
             )
         }
-        // A grouped folder created here that reserved no name
-        // (every entry unsettled or a decided no-op) must not be
-        // left empty in the destination: nothing was written
-        // into it.
+        // A grouped folder the app created (by this prep or an
+        // adopted earlier one) that reserved no name here (every
+        // entry unsettled or a decided no-op) must not be left
+        // empty in the destination: nothing was written into it.
+        // The guarded delete keys on this prep's sequence, so an
+        // adopted folder's take-back lands only while this prep
+        // is still its latest adopter.
         if (out.none { it.outputName != null }) {
-            createdDir?.let { deleteCreatedGroupedFolder(ctx, it, groupedSeq) }
+            appCreatedDir?.let { deleteCreatedGroupedFolder(ctx, it, groupedSeq) }
         }
         return out
     } catch (t: Throwable) {
-        createdDir?.let { deleteCreatedGroupedFolder(ctx, it, groupedSeq) }
+        appCreatedDir?.let { deleteCreatedGroupedFolder(ctx, it, groupedSeq) }
         throw t
     }
 }
@@ -703,15 +720,23 @@ suspend fun buildBatchItemsForDirect(
     return out
 }
 
-// Grouped-folder adoption registry: the latest prep sequence to
-// have adopted each grouped folder uri (created it, or reused it
-// as the target for its reserved names). A cancelled prep's
-// take-back runs unordered against the next prep (reset clears
-// the preparing flag without joining the unwinding prep), and
-// adoption reserves names only -- no file exists to prove the
-// folder is live -- so emptiness alone cannot tell the delete
-// apart from the prep that adopted the still-empty folder: the
-// registry can. Every claim and every guarded delete takes
+// Grouped-folder adoption registry: what the latest prep knows
+// about each grouped folder uri -- the latest prep sequence to
+// have adopted it (created it, or reused it as the target for its
+// reserved names) and whether the app created the folder at all
+// (and which prep created it). A cancelled prep's take-back runs
+// unordered against the next prep (reset clears the preparing
+// flag without joining the unwinding prep), and adoption
+// reserves names only -- no file exists to prove the folder is
+// live -- so emptiness alone cannot tell the delete apart from
+// the prep that adopted the still-empty folder: the registry
+// can. The origin half is what take-back needs when the creator
+// prep is long gone: an adopter's items carry the folder's uri
+// as created (appCreated) under the adopter's own sequence, so
+// abandoning the adopter's items, or the adopter reserving
+// nothing, still takes the app-created empty folder back --
+// while a folder the user already had keeps origin false and is
+// never taken back. Every claim and every guarded delete takes
 // groupedFolderLock, and a prep claims inside the same locked
 // resolution that finds or creates the folder, so a claim and a
 // check-and-delete never interleave: the delete either lands
@@ -721,14 +746,39 @@ suspend fun buildBatchItemsForDirect(
 // non-grouped prep) records no adoption and deletes unguarded as
 // before.
 private val groupedFolderLock = Any()
-private val groupedFolderAdoption = mutableMapOf<Uri, Long>()
+private val groupedFolderAdoption = mutableMapOf<Uri, GroupedFolderOrigin>()
 private var nextGroupedFolderSeq = 0L
 
-// Caller holds groupedFolderLock.
-private fun claimGroupedFolderLocked(uri: Uri): Long {
+// One grouped folder's registry record: the latest adopter's
+// sequence, and the folder's origin (app-created, by the prep
+// sequence that created it; creatorSeq 0 when the folder
+// pre-existed this process).
+private data class GroupedFolderOrigin(
+    val latestSeq: Long,
+    val appCreated: Boolean,
+    val creatorSeq: Long,
+)
+
+// Caller holds groupedFolderLock. createdHere stamps the origin
+// onto the record at claim time: a folder this claim created has
+// this prep as its creator, while an adopted folder keeps the
+// origin an earlier claim recorded (appCreated, with its
+// creator) or reads never-created-by-the-app when no claim ever
+// recorded one (the folder pre-existed). Returns the new
+// sequence and the folder's app-created origin.
+private fun claimGroupedFolderLocked(
+    uri: Uri,
+    createdHere: Boolean,
+): Pair<Long, Boolean> {
     val seq = ++nextGroupedFolderSeq
-    groupedFolderAdoption[uri] = seq
-    return seq
+    val origin = if (createdHere) {
+        GroupedFolderOrigin(seq, true, seq)
+    } else {
+        groupedFolderAdoption[uri]?.copy(latestSeq = seq)
+            ?: GroupedFolderOrigin(seq, false, 0L)
+    }
+    groupedFolderAdoption[uri] = origin
+    return seq to origin.appCreated
 }
 
 private enum class GroupedFolderDelete { Deleted, Adopted, NotEmpty, Failed }
@@ -745,7 +795,7 @@ private fun deleteGroupedFolderGuarded(
     dirUri: Uri,
     seq: Long,
 ): Pair<GroupedFolderDelete, Throwable?> = synchronized(groupedFolderLock) {
-    if (seq > 0 && groupedFolderAdoption[dirUri] != seq) {
+    if (seq > 0 && groupedFolderAdoption[dirUri]?.latestSeq != seq) {
         return@synchronized GroupedFolderDelete.Adopted to null
     }
     val dir = runCatching { DocumentFile.fromTreeUri(ctx, dirUri) }
@@ -858,10 +908,12 @@ fun deleteBatchOutputs(
             }
         }
     }
-    // The grouped folders prep created for these items, once
-    // each (folder uri with its prep's adoption sequence):
-    // reserved items of one archive share the one folder they
-    // were named into. Checked and logged like the output
+    // The app-created grouped folders these items were reserved
+    // into, once each (folder uri with its items' prep's adoption
+    // sequence -- an adopter's items carry an earlier prep's
+    // folder under the adopter's sequence, from the registry
+    // origin): reserved items of one archive share the one folder
+    // they were named into. Checked and logged like the output
     // deletes above (deleteCreatedGroupedFolder's twin): a
     // refused delete leaks the empty folder just as a throwing
     // one does. Only undispatched items reach this cleanup, so

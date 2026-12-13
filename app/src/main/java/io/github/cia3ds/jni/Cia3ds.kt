@@ -8,6 +8,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import io.github.cia3ds.BuildConfig
+import io.github.cia3ds.R
 import io.github.cia3ds.seed.SeedFetcher
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.inputExtensionOf
@@ -194,6 +195,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
         // is what the seed callback below polls between CDN
         // attempts (see there).
         val callerJob = currentCoroutineContext().job
+        // The log generation live at this call's start, stamped on
+        // the seed callback's file lines below: a callback from a
+        // job unwinding after a newer job claimed the log (its
+        // start bumped the generation) drops its lines instead of
+        // splicing them into the new job's saved log.
+        val logGeneration = LogStream.currentJobGeneration()
         val nativeCall: (
             Int, Int, NativeProgressCallback, NativeLogCallback,
         ) -> Int = { inFd, outFd, pcb, lcb ->
@@ -212,7 +219,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         fetcher.fetch(
                             tid,
                             { line ->
-                                LogStream.append(line)
+                                LogStream.append(line, logGeneration)
                                 logEmit(line)
                             },
                             isCancelled = { callerJob.isCancelled },
@@ -923,7 +930,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit,
         // Opens the input fds, inside the NonCancellable IO block;
-        // null is the same "Cannot open input" literal every
+        // null is the same cannot-open-input failure every
         // caller has always reported. An opener that fails partway
         // closes what it already opened itself.
         openInputs: () -> List<ParcelFileDescriptor>?,
@@ -942,6 +949,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
         nativeCall: (IntArray, Int, NativeProgressCallback, NativeLogCallback) -> Int,
         mapResult: (Int) -> DecryptResult,
     ): DecryptResult {
+        // The log generation live at this call's start, stamped on
+        // the native log callback's file lines below: a callback
+        // from a job unwinding after a newer job claimed the log
+        // (its start bumped the generation) drops its lines
+        // instead of splicing them into the new job's saved log.
+        val logGeneration = LogStream.currentJobGeneration()
         // Wait for any finishing native job before entering native.
         // Waiting is cancellable (a cancel here never reaches
         // native); the isCancelled checks below still cover a
@@ -970,25 +983,25 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     // file, ejected volume) rather than returning
                     // null, so an output open that throws must
                     // still close the input fds -- and reads as
-                    // "Cannot open output", not a raw exception
-                    // escaping the job. Opened fds close in reverse
+                    // the cannot-open-output failure, not a raw
+                    // exception escaping the job. Opened fds close in reverse
                     // order (output first, then inputs) in the
                     // finally, after the shielded native call has
                     // returned.
                     val owned = openInputs()
-                        ?: return@withContext DecryptResult.Failure("Cannot open input")
+                        ?: return@withContext DecryptResult.Failure(appCtx.getString(R.string.error_open_input))
                     var outPfd: ParcelFileDescriptor? = borrowedOutput
                     try {
                         if (outPfd == null) {
                             outPfd = runCatching {
                                 cr.openFileDescriptor(output!!, "rwt")
                             }.getOrNull()
-                                ?: return@withContext DecryptResult.Failure("Cannot open output")
+                                ?: return@withContext DecryptResult.Failure(appCtx.getString(R.string.error_open_output))
                         }
                         try {
                             val pcb = NativeProgressCallback { pct, msg -> progressEmit(pct, msg) }
                             val lcb = NativeLogCallback { line ->
-                                LogStream.append(line)
+                                LogStream.append(line, logGeneration)
                                 logEmit(line)
                             }
                             // Drop any stale flag left by a finished
@@ -1007,7 +1020,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                             mapResult(rc)
                         } catch (t: Throwable) {
                             Log.e("Cia3ds", errorLabel, t)
-                            DecryptResult.Failure(t.message ?: "Unknown native error")
+                            DecryptResult.Failure(t.message ?: appCtx.getString(R.string.error_unknown_native))
                         }
                     } finally {
                         // Output first, then inputs in reverse --

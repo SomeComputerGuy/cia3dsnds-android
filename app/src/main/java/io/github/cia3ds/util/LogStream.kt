@@ -334,8 +334,26 @@ object LogStream {
         return true
     }
 
+    // The current job generation (see jobGeneration): a direct
+    // append caller that cannot carry the service's job token --
+    // the native log and seed callbacks in Cia3ds, firing from
+    // inside a job's native call -- stamps its lines with the
+    // generation live when its call started, so a line from a
+    // job unwinding after a newer job's start bumped the
+    // generation is dropped instead of splicing into the new
+    // job's saved log.
+    fun currentJobGeneration(): Int = jobGeneration.get()
+
     @Synchronized
-    fun append(line: String) {
+    fun append(line: String, generation: Int = -1) {
+        if (generation >= 0 && generation != jobGeneration.get()) {
+            Log.e(
+                TAG,
+                "ERR: dropping log line from a previous job after " +
+                    "the log boundary: ${panelLine(line)}",
+            )
+            return
+        }
         val w = writer ?: return
         // PrintWriter swallows IO errors: checkError() is the
         // only signal that a line (ENOSPC, a dead writer) never

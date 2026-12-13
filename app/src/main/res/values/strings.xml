@@ -150,6 +150,11 @@
     <string name="error_rename_output">Could not rename the completed output to %1$s.</string>
     <string name="error_renamed_name">Renamed output is %1$s, not %2$s.</string>
     <string name="error_engine_no_result">Engine finished without a result.</string>
+    <string name="error_engine_load_failed">could not load the native engine</string>
+    <string name="error_unexpected">unexpected error</string>
+    <string name="error_open_input">Could not open the input file.</string>
+    <string name="error_open_output">Could not open the output file.</string>
+    <string name="error_unknown_native">Unknown native error</string>
     <string name="error_nds_sniff_failed">NDS sniff failed: %1$s.</string>
     <string name="already_decrypted">Already decrypted</string>
     <string name="already_decrypted_converted">Already decrypted; converted to .%1$s.</string>

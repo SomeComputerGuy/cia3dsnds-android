@@ -252,9 +252,11 @@ class DecryptionService : Service() {
     // guarded helpers: a call whose token is no longer the owner
     // is skipped. The check and the LogStream call run under
     // jobLogLock together, so a claim cannot land between them.
-    // (Appends are unguarded: they carry no job identity, and the
-    // cancelled job's own closing lines are the only splices
-    // left -- the new job's lines are no longer lost.)
+    // Appends go through appendJobLog, guarded the same way: a
+    // job unwinding after a recreated service claimed the log
+    // splices neither its settle summaries (appended just before
+    // its stopJobLog check) nor any other late line into the new
+    // job's saved log.
     private fun claimJobLog(): Any {
         val token = Any()
         synchronized(jobLogLock) { jobLogOwner = token }
@@ -273,6 +275,21 @@ class DecryptionService : Service() {
         synchronized(jobLogLock) {
             if (token == null || jobLogOwner === token) {
                 LogStream.stop()
+            }
+        }
+    }
+
+    // The token-checked append every job-body LogStream.append
+    // goes through (the local appendJobLog aliases in startBatch
+    // and runPackJob bind their job's token): under jobLogLock
+    // with the ownership check, so an append from a job whose
+    // token a newer job replaced is dropped instead of splicing
+    // into the new job's log file. A null token (no job claimed
+    // a log) appends unchecked, as start/stop do.
+    private fun appendJobLogToken(token: Any?, line: String) {
+        synchronized(jobLogLock) {
+            if (token == null || jobLogOwner === token) {
+                LogStream.append(line)
             }
         }
     }
@@ -336,6 +353,11 @@ class DecryptionService : Service() {
         // the start is accepted, read by settleDone (defined next)
         // and by the job body's own start/stop calls.
         var batchLogToken: Any? = null
+        // This job's token-checked log append (appendJobLogToken):
+        // every append in this function's settle tails and job
+        // body goes through it, so a recreated service's newer
+        // job owning the log drops this job's late lines.
+        fun appendJobLog(line: String) = appendJobLogToken(batchLogToken, line)
         // The one job-settle tail, used by the finished path, the
         // unexpected-failure catch, the engine-load failure and
         // the StartFailed refusal below: finish the BatchLog
@@ -367,7 +389,7 @@ class DecryptionService : Service() {
                 ::cancelledWord,
             )
             if (writeLogFile) {
-                summary.forEach { LogStream.append(it) }
+                summary.forEach { appendJobLog(it) }
                 stopJobLog(batchLogToken)
             }
             _batchLog.value = batchLog
@@ -484,7 +506,7 @@ class DecryptionService : Service() {
                     throw CancellationException()
                 }
                 android.util.Log.e(TAG, "Cia3ds.get failed", t)
-                val failure = DecryptResult.Failure(t.message ?: "load failed")
+                val failure = DecryptResult.Failure(t.message ?: getString(R.string.error_engine_load_failed))
                 val failedResults = items.map { BatchResult(it.displayName, failure) }
                 val header = SessionInfo.header()
                 val batchLog = BatchLog(header)
@@ -495,7 +517,7 @@ class DecryptionService : Service() {
                 // created nothing yet, so there is none).
                 items.forEach { deleteOutput(it) }
                 startJobLog(header, batchLogToken)
-                LogStream.append(errLine)
+                appendJobLog(errLine)
                 settleDone(batchLog, failedResults)
                 // The job ends here without running: its staged
                 // copy ends with it (the pick dropped its
@@ -540,7 +562,7 @@ class DecryptionService : Service() {
             val batchLog = BatchLog(header)
             _batchLog.value = batchLog
             startJobLog(header, batchLogToken)
-            LogStream.append("== batch start: ${items.size} item(s) ==")
+            appendJobLog("== batch start: ${items.size} item(s) ==")
             // The job's one staged archive copy (stagedSession,
             // above): a pipe-backed archive is staged once for
             // the pick and every extraction reads it, instead of
@@ -577,8 +599,8 @@ class DecryptionService : Service() {
             try {
                 items.forEachIndexed { index, item ->
                     ensureActive()
-                    LogStream.append("")
-                    LogStream.append("== ${index + 1}/${items.size} ${item.displayName} ==")
+                    appendJobLog("")
+                    appendJobLog("== ${index + 1}/${items.size} ${item.displayName} ==")
                     batchLog.beginItem(index, items.size, item.displayName)
                     // The item's lines live only in batchLog's
                     // section for this item: addLog appends there
@@ -636,7 +658,7 @@ class DecryptionService : Service() {
                         val err = spacePreflightLogLine("failed", item.inputSizeBytes, needed, available)
                         android.util.Log.e(TAG, err)
                         addLog("ERR: $err")
-                        LogStream.append("ERR: $err")
+                        appendJobLog("ERR: $err")
                         publish()
                         return DecryptResult.Failure(
                             getString(
@@ -745,7 +767,7 @@ class DecryptionService : Service() {
                         fun alreadyDecryptedSkip(): DecryptResult {
                             val line = getString(R.string.error_already_decrypted)
                             addLog(line)
-                            LogStream.append(line)
+                            appendJobLog(line)
                             publish()
                             return DecryptResult.AlreadyDecrypted
                         }
@@ -760,7 +782,7 @@ class DecryptionService : Service() {
                         item.prepFailure?.let { failure ->
                             val line = "ERR: ${failure.message}"
                             addLog(line)
-                            LogStream.append(line)
+                            appendJobLog(line)
                             publish()
                             return failure
                         }
@@ -842,7 +864,7 @@ class DecryptionService : Service() {
                                 )
                                 android.util.Log.e(TAG, err)
                                 addLog("ERR: $err")
-                                LogStream.append("ERR: $err")
+                                appendJobLog("ERR: $err")
                                 publish()
                                 return DecryptResult.Failure(err)
                             }
@@ -897,7 +919,7 @@ class DecryptionService : Service() {
                                 }
                                 currentStatus = getString(R.string.status_extracting_archive)
                                 addLog("extracting ${src.entryName} from archive…")
-                                LogStream.append("extracting ${src.entryName} from archive…")
+                                appendJobLog("extracting ${src.entryName} from archive…")
                                 publish()
                                 val extracted = extractArchiveEntryToTemp(
                                     this@DecryptionService, src.archiveUri, src.archiveName,
@@ -938,7 +960,7 @@ class DecryptionService : Service() {
                                     val err = "archive extract refused for ${src.entryName}: $msg"
                                     android.util.Log.e(TAG, err)
                                     addLog("ERR: $err")
-                                    LogStream.append("ERR: $err")
+                                    appendJobLog("ERR: $err")
                                     publish()
                                     return DecryptResult.Failure(msg)
                                 }
@@ -1159,7 +1181,7 @@ class DecryptionService : Service() {
                                 }
                                 val line = getString(R.string.already_decrypted_converted, ext)
                                 addLog(line)
-                                LogStream.append(line)
+                                appendJobLog(line)
                                 publish()
                             }
                             return result ?: DecryptResult.Failure(
@@ -1195,14 +1217,14 @@ class DecryptionService : Service() {
                                 R.string.error_nds_sniff_failed, sniffResult.reason,
                             )
                             addLog("ERR: $err")
-                            LogStream.append("ERR: $err")
+                            appendJobLog("ERR: $err")
                             publish()
                             DecryptResult.Failure(err)
                         } else if (ignoreLowSpace) {
                             val msg = "space preflight skipped: user continued past the low-space warning"
                             android.util.Log.w(TAG, msg)
                             addLog(msg)
-                            LogStream.append(msg)
+                            appendJobLog(msg)
                             runEngineCancellable()
                         } else when (val space =
                             // Reuse the pre-sniff verdict when the
@@ -1221,14 +1243,14 @@ class DecryptionService : Service() {
                                 val msg = spacePreflightLogLine("ok", item.inputSizeBytes, space.needed, space.available)
                                 android.util.Log.i(TAG, msg)
                                 addLog(msg)
-                                LogStream.append(msg)
+                                appendJobLog(msg)
                                 runEngineCancellable()
                             }
                             SpaceCheckResult.Unknown -> {
                                 val msg = "space preflight unknown: inputBytes=${item.inputSizeBytes}"
                                 android.util.Log.w(TAG, msg)
                                 addLog(msg)
-                                LogStream.append(msg)
+                                appendJobLog(msg)
                                 runEngineCancellable()
                             }
                         }
@@ -1248,7 +1270,7 @@ class DecryptionService : Service() {
                                 val err = "could not delete temp file ${f.name}"
                                 android.util.Log.e(TAG, err)
                                 addLog("ERR: $err")
-                                LogStream.append("ERR: $err")
+                                appendJobLog("ERR: $err")
                             }
                         }
                     }
@@ -1307,7 +1329,7 @@ class DecryptionService : Service() {
                                 )
                                 android.util.Log.e(TAG, err)
                                 addLog("ERR: $err")
-                                LogStream.append("ERR: $err")
+                                appendJobLog("ERR: $err")
                                 publish()
                                 r = DecryptResult.Failure(err)
                             }
@@ -1317,7 +1339,7 @@ class DecryptionService : Service() {
                             )
                             android.util.Log.e(TAG, err)
                             addLog("ERR: $err")
-                            LogStream.append("ERR: $err")
+                            appendJobLog("ERR: $err")
                             publish()
                             r = DecryptResult.Failure(err)
                         }
@@ -1338,7 +1360,7 @@ class DecryptionService : Service() {
                     if (r is DecryptResult.Failure) failed += 1
                     results += BatchResult(item.displayName, r, currentMetadata)
                     completedCount.incrementAndGet()
-                    LogStream.append("== batch item ${index + 1} result: $r ==")
+                    appendJobLog("== batch item ${index + 1} result: $r ==")
                     // A Cancelled result settles on the cancel path
                     // below, never on the finished path: cancel()
                     // sets the native cancel flag before it cancels
@@ -1390,10 +1412,10 @@ class DecryptionService : Service() {
                 if (cancelReason == CancelReason.ForegroundTimeLimit) {
                     val limitLine = getString(R.string.error_fg_limit)
                     batchLog.append(limitLine)
-                    LogStream.append(limitLine)
+                    appendJobLog(limitLine)
                 }
                 batchLog.append("== batch cancelled ==")
-                LogStream.append("== batch cancelled ==")
+                appendJobLog("== batch cancelled ==")
                 stopJobLog(batchLogToken)
                 _state.value = BatchState.Cancelled(
                     items.size, isBatch, cancelReason, results.toList(),
@@ -1412,7 +1434,7 @@ class DecryptionService : Service() {
                 // from this SupervisorJob launch (no exception
                 // handler) kills the process.
                 android.util.Log.e(TAG, "batch stopped unexpectedly", t)
-                val failure = DecryptResult.Failure(t.message ?: "unexpected error")
+                val failure = DecryptResult.Failure(t.message ?: getString(R.string.error_unexpected))
                 val cutOff = unfinishedItems(items, results.size)
                 cutOff.forEachIndexed { off, it ->
                     deleteOutput(it, createdOutputUris[results.size + off])
@@ -1440,10 +1462,10 @@ class DecryptionService : Service() {
                     if (cancelReason == CancelReason.ForegroundTimeLimit) {
                         val limitLine = getString(R.string.error_fg_limit)
                         batchLog.append(limitLine)
-                        LogStream.append(limitLine)
+                        appendJobLog(limitLine)
                     }
                     batchLog.append("== batch cancelled ==")
-                    LogStream.append("== batch cancelled ==")
+                    appendJobLog("== batch cancelled ==")
                     stopJobLog(batchLogToken)
                     _state.value = BatchState.Cancelled(
                         items.size, isBatch, cancelReason, results.toList(),
@@ -1458,9 +1480,9 @@ class DecryptionService : Service() {
                     // the log file gets them in.
                     batchLog.closeSections()
                     val errLine =
-                        "ERR: batch stopped unexpectedly: ${t.message ?: "unexpected error"}"
+                        "ERR: batch stopped unexpectedly: ${t.message ?: getString(R.string.error_unexpected)}"
                     batchLog.append(errLine)
-                    LogStream.append(errLine)
+                    appendJobLog(errLine)
                     settleDone(batchLog, finalResults)
                 }
             } finally {
@@ -1717,6 +1739,11 @@ class DecryptionService : Service() {
         thisJob: Job,
         logToken: Any,
     ) {
+        // This job's token-checked log append (appendJobLogToken):
+        // every append in this job body goes through it, so a
+        // recreated service's newer job owning the log drops this
+        // job's late lines.
+        fun appendJobLog(line: String) = appendJobLogToken(logToken, line)
         // The parts' staged archive sessions (each archive-entry
         // part's pick session, handed to this job with the request
         // like a decrypt job's): this job owns them from here and
@@ -1740,7 +1767,7 @@ class DecryptionService : Service() {
                 throw CancellationException()
             }
             android.util.Log.e(TAG, "Cia3ds.get failed", t)
-            val failure = DecryptResult.Failure(t.message ?: "load failed")
+            val failure = DecryptResult.Failure(t.message ?: getString(R.string.error_engine_load_failed))
             val header = SessionInfo.header()
             val batchLog = BatchLog(header, isPackJob = true)
             batchLog.append("ERR: failed to load native engine: ${t.message}")
@@ -1751,8 +1778,8 @@ class DecryptionService : Service() {
                 cancelledWord = ::cancelledWord,
             )
             startJobLog(header, logToken)
-            LogStream.append("ERR: failed to load native engine: ${t.message}")
-            summary.forEach { LogStream.append(it) }
+            appendJobLog("ERR: failed to load native engine: ${t.message}")
+            summary.forEach { appendJobLog(it) }
             stopJobLog(logToken)
             if (request.mode == PackJobMode.Pack) {
                 request.output?.let { deleteDocument(it) }
@@ -1806,7 +1833,7 @@ class DecryptionService : Service() {
         } else {
             "== unpack start: ${request.displayName} =="
         }
-        LogStream.append(startLine)
+        appendJobLog(startLine)
         batchLog.beginItem(0, 1, request.displayName)
 
         fun addLog(line: String) {
@@ -1857,7 +1884,7 @@ class DecryptionService : Service() {
                 val err = "could not delete temp file ${file.name}"
                 android.util.Log.e(TAG, err)
                 addLog("ERR: $err")
-                LogStream.append("ERR: $err")
+                appendJobLog("ERR: $err")
             }
             return deleted
         }
@@ -1884,7 +1911,7 @@ class DecryptionService : Service() {
         fun logKeptFiles() {
             for (name in completedUnpackNames) {
                 addLog("kept: $name")
-                LogStream.append("kept: $name")
+                appendJobLog("kept: $name")
             }
         }
 
@@ -1940,7 +1967,7 @@ class DecryptionService : Service() {
             if (cancelReason == CancelReason.ForegroundTimeLimit) {
                 val limitLine = getString(R.string.error_fg_limit)
                 batchLog.append(limitLine)
-                LogStream.append(limitLine)
+                appendJobLog(limitLine)
             }
             val line = if (request.mode == PackJobMode.Pack) {
                 "== bundle cancelled =="
@@ -1948,7 +1975,7 @@ class DecryptionService : Service() {
                 "== unpack cancelled =="
             }
             batchLog.append(line)
-            LogStream.append(line)
+            appendJobLog(line)
             // Sweep the job temps while the log writer is still
             // open, so a refused temp delete reaches the saved
             // log file in panel order like every other line; the
@@ -2008,7 +2035,7 @@ class DecryptionService : Service() {
                 alreadyDecryptedWord = ::alreadyDecryptedWord,
                 cancelledWord = ::cancelledWord,
             )
-            summary.forEach { LogStream.append(it) }
+            summary.forEach { appendJobLog(it) }
             // Sweep the job temps before stopping the log writer,
             // as publishCancelled does: a refused delete is
             // reported through LogStream.append, which is a no-op
@@ -2042,7 +2069,7 @@ class DecryptionService : Service() {
                 alreadyDecryptedWord = ::alreadyDecryptedWord,
                 cancelledWord = ::cancelledWord,
             )
-            summary.forEach { LogStream.append(it) }
+            summary.forEach { appendJobLog(it) }
             // The settleFailure twin above: sweep the job temps
             // before stopping the log writer, so a refused temp
             // delete reaches the saved log, not only the panel.
@@ -2096,7 +2123,7 @@ class DecryptionService : Service() {
                             "neededBytes=${check.needed} availableBytes=${check.available}"
                         android.util.Log.e(TAG, err)
                         addLog("ERR: $err")
-                        LogStream.append("ERR: $err")
+                        appendJobLog("ERR: $err")
                         settleFailure(
                             DecryptResult.Failure(
                                 getString(
@@ -2215,7 +2242,7 @@ class DecryptionService : Service() {
                             "neededBytes=${check.needed} availableBytes=${check.available}"
                         android.util.Log.e(TAG, err)
                         addLog("ERR: $err")
-                        LogStream.append("ERR: $err")
+                        appendJobLog("ERR: $err")
                         settleFailure(
                             DecryptResult.Failure(
                                 getString(
@@ -2328,7 +2355,7 @@ class DecryptionService : Service() {
                     "bundle: output is not seekable; decrypting parts one at a time to cache temps"
                 }
                 addLog(modeLine)
-                LogStream.append(modeLine)
+                appendJobLog(modeLine)
 
                 // Append one produced entry to the open bundle:
                 // true on success, false once settled, cancel
@@ -2408,7 +2435,7 @@ class DecryptionService : Service() {
                         is BatchSource.Direct -> resolvedUri = src.uri
                         is BatchSource.ArchiveEntry -> {
                             addLog("extracting ${src.entryName} from archive\u2026")
-                            LogStream.append("extracting ${src.entryName} from archive\u2026")
+                            appendJobLog("extracting ${src.entryName} from archive\u2026")
                             val extracted = extractArchiveEntryToTemp(
                                 this@DecryptionService, src.archiveUri,
                                 src.archiveName, src.entryIndex,
@@ -3005,7 +3032,7 @@ class DecryptionService : Service() {
                 if (!regular) {
                     val msg = getString(R.string.pack_error_bundle_not_regular)
                     addLog("ERR: $msg")
-                    LogStream.append("ERR: $msg")
+                    appendJobLog("ERR: $msg")
                     settleFailure(DecryptResult.Failure(msg))
                     return
                 }
@@ -3029,7 +3056,7 @@ class DecryptionService : Service() {
                             "neededBytes=${check.needed} availableBytes=${check.available}"
                         android.util.Log.e(TAG, err)
                         addLog("ERR: $err")
-                        LogStream.append("ERR: $err")
+                        appendJobLog("ERR: $err")
                         settleFailure(
                             DecryptResult.Failure(
                                 getString(
@@ -3090,7 +3117,7 @@ class DecryptionService : Service() {
                     actualName.lowercase(Locale.ROOT).let { usedNames.add(it) }
                     currentUnpackUri = outFile.uri
                     addLog("unpacking $actualName")
-                    LogStream.append("unpacking $actualName")
+                    appendJobLog("unpacking $actualName")
                     publishPack(
                         unpackPercent(0),
                         getString(R.string.pack_unpacking_entry, actualName),
@@ -3155,9 +3182,9 @@ class DecryptionService : Service() {
             throw e
         } catch (t: Throwable) {
             android.util.Log.e(TAG, "bundle job stopped unexpectedly", t)
-            val failure = DecryptResult.Failure(t.message ?: "unexpected error")
+            val failure = DecryptResult.Failure(t.message ?: getString(R.string.error_unexpected))
             if (!settled) {
-                val errLine = "ERR: bundle job stopped unexpectedly: ${t.message ?: "unexpected error"}"
+                val errLine = "ERR: bundle job stopped unexpectedly: ${t.message ?: getString(R.string.error_unexpected)}"
                 // End the item section first, as on the decrypt
                 // job's error path: the error line is a job-level
                 // line and must land in the uncapped tail (before
@@ -3165,7 +3192,7 @@ class DecryptionService : Service() {
                 // counted dropped inside a section at its cap.
                 batchLog.closeSections()
                 batchLog.append(errLine)
-                LogStream.append(errLine)
+                appendJobLog(errLine)
                 settleFailure(failure)
             }
         } finally {

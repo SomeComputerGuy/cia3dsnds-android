@@ -218,6 +218,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     private val appContext: Context
         get() = getApplication<Application>()
     var inputMode by mutableStateOf(InputMode.None)
+    // The installed VIEW delivery's persistable-grant release
+    // (IncomingFile.releaseGrant), kept while the input it
+    // installed lives here: the grant is the only access a
+    // restored delivery's later opens (sniff retry, job reads)
+    // have, so it runs when the input ends (resetForNewInput,
+    // below) -- never at consume time. Null for picker inputs
+    // (the picker's session grant covers them; see
+    // acceptPickedUris).
+    private var incomingGrantRelease: (() -> Unit)? = null
+    // The uri that release belongs to: a reset that reinstalls
+    // the same file (a multi-pick removed down to its survivor)
+    // keeps the share only when the survivor is that file.
+    private var incomingGrantUri: Uri? = null
     var singleFileUri by mutableStateOf<Uri?>(null)
     var singleFileName by mutableStateOf<String?>(null)
     // The single file's size, queried at pick time in the same IO
@@ -727,7 +740,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         resetLog()
     }
 
-    fun resetForNewInput() {
+    // keepIncomingGrant: the reset's caller reinstalls the same
+    // VIEW-installed file as the new input (a multi-pick removed
+    // down to its VIEW file), so the installed delivery's grant
+    // share must survive the reset with the input it still
+    // serves; every other reset ends that input and releases it.
+    fun resetForNewInput(keepIncomingGrant: Boolean = false) {
+        if (!keepIncomingGrant) {
+            incomingGrantRelease?.invoke()
+            incomingGrantRelease = null
+            incomingGrantUri = null
+        }
         inputGeneration++
         singleSniffJob?.cancel()
         singleSniffJob = null
@@ -1197,6 +1220,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // (see the Supported branch). Picker deliveries (the
         // default) preview at once, as before.
         fromViewDelivery: Boolean = false,
+        // The consumed VIEW delivery's persistable-grant release
+        // (IncomingFile.releaseGrant): stored on this state when
+        // the delivery installs, released when that input ends
+        // (resetForNewInput); a delivery that installs nothing
+        // (rejected, superseded) releases it here instead. Null
+        // for picker deliveries, which take no persistable grant.
+        grantRelease: (() -> Unit)? = null,
     ) {
         if (uris.isEmpty()) return
         // Supersede a prior in-flight single-file accept
@@ -1213,6 +1243,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         acceptJob = null
         val acceptGeneration = inputGeneration
         if (uris.size > 1) {
+            // A VIEW delivery is one uri; a multi list here never
+            // carries a grantRelease. Release one defensively:
+            // nothing installs under it on this path.
+            grantRelease?.invoke()
             resetForNewInput()
             inputMode = InputMode.MultiPick
             startMultiPickScan(uris)
@@ -1220,6 +1254,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
         val uri = uris.single()
         acceptJob = viewModelScope.launch {
+            // Set where an install branch stores grantRelease on
+            // this state (incomingGrantRelease); the finally
+            // releases it on every path that stored nothing --
+            // a stale delivery, a rejection -- so a consumed
+            // delivery's share never strands.
+            var grantTransferred = false
+            try {
             val (name, size) = withContext(Dispatchers.IO) {
                 // One provider query for name+size (see
                 // queryPickedNameAndSize): DocumentFile.name and
@@ -1233,6 +1274,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     inputMode = InputMode.Archive
                     pickedArchiveUri = uri
                     pickedArchiveName = name
+                    // The installed delivery's grant share lives
+                    // with this input (released at its reset).
+                    incomingGrantRelease = grantRelease
+                    incomingGrantUri = uri
+                    grantTransferred = true
                     startArchiveScan(uri, name)
                 }
                 PickFileKind.Supported -> {
@@ -1241,6 +1287,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     singleFileUri = uri
                     singleFileName = name
                     singleFileSize = size
+                    incomingGrantRelease = grantRelease
+                    incomingGrantUri = uri
+                    grantTransferred = true
                     // Until the sniff below settles, the verdict is
                     // Unknown; mark it detecting now so the unsettled
                     // state never flashes as a failure for a
@@ -1270,11 +1319,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         inputMode = InputMode.Archive
                         pickedArchiveUri = uri
                         pickedArchiveName = name
+                        incomingGrantRelease = grantRelease
+                        incomingGrantUri = uri
+                        grantTransferred = true
                         startArchiveScan(uri, name)
                     } else {
                         singleFileError = appContext.getString(unsupportedErrorRes)
                     }
                 }
+            }
+            } finally {
+                if (!grantTransferred) grantRelease?.invoke()
             }
         }
     }
@@ -2055,7 +2110,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 val carriedVerdict = entry.verdict
                 val previewFetched = multiPickPreviews.containsKey(entry.uri)
                 val cachedPreview = multiPickPreviews[entry.uri]
-                resetForNewInput()
+                // The survivor may be the VIEW-installed file
+                // itself (grown to a multi-pick by Add files):
+                // its delivery's grant share stays with it
+                // through this reset only then (see
+                // resetForNewInput); a different survivor ends
+                // the VIEW input and releases it.
+                resetForNewInput(
+                    keepIncomingGrant = entry.uri == incomingGrantUri,
+                )
                 inputMode = InputMode.SingleFile
                 singleFileUri = entry.uri
                 singleFileName = entry.name
@@ -3676,6 +3739,10 @@ fun DecryptScreen(
                 state.acceptPickedUris(
                     listOf(uri), R.string.single_pick_rejected_other,
                     fromViewDelivery = true,
+                    // The delivery's grant share moves to the
+                    // pick it installs (released at that
+                    // input's reset), never at this consume.
+                    grantRelease = incoming.releaseGrant,
                 )
                 return@LaunchedEffect
             }
@@ -3703,6 +3770,10 @@ fun DecryptScreen(
         state.acceptPickedUris(
                     listOf(uri), R.string.single_pick_rejected_other,
                     fromViewDelivery = true,
+                    // The delivery's grant share moves to the
+                    // pick it installs (released at that
+                    // input's reset), never at this consume.
+                    grantRelease = incoming.releaseGrant,
                 )
     }
 }

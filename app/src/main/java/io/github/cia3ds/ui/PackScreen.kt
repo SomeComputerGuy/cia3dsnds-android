@@ -278,6 +278,21 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // Non-null in unpack mode (a bundle pick replaces collect).
     var bundle by mutableStateOf<BundlePickState?>(null)
 
+    // The installed VIEW bundle delivery's persistable-grant
+    // release (IncomingFile.releaseGrant), kept while the bundle
+    // it installed lives here: the grant is the only access a
+    // restored delivery's later opens have, so it runs when the
+    // bundle ends (cleared, or superseded by a landed part) --
+    // never at consume time. Null for picker bundles (the
+    // picker's session grant covers them).
+    private var incomingGrantRelease: (() -> Unit)? = null
+
+    private fun releaseIncomingGrant() {
+        val release = incomingGrantRelease
+        incomingGrantRelease = null
+        release?.invoke()
+    }
+
     // The selection generation: bumped on every change to what
     // a start would pack or unpack (a part landing in any slot,
     // a slot or bundle clearing, a bundle entry unticked). The
@@ -614,6 +629,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearAllSlots() {
+        releaseIncomingGrant()
         bumpSelectionGeneration()
         slotJobs.values.forEach { it.cancel() }
         slotJobs.clear()
@@ -657,6 +673,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearBundle() {
+        releaseIncomingGrant()
         bumpSelectionGeneration()
         slotJobs.values.forEach { it.cancel() }
         slotJobs.clear()
@@ -706,8 +723,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // (IncomingFile.isBundle): the pick then routes straight to
     // the one list instead of re-probing, previewing and sniffing
     // the same file first.
-    fun resolvePick(uri: Uri, slotId: Int, knownBundle: Boolean = false) {
-        resolvePicks(listOf(uri), slotId, knownBundle)
+    fun resolvePick(
+        uri: Uri,
+        slotId: Int,
+        knownBundle: Boolean = false,
+        grantRelease: (() -> Unit)? = null,
+    ) {
+        resolvePicks(listOf(uri), slotId, knownBundle, grantRelease)
     }
 
     // Resolves a picker's files one at a time, in pick order,
@@ -715,7 +737,16 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // a multi-pick of update + DLC + base lands all three,
     // whatever order they were chosen in. Sequential, under the
     // one origin slot's job, so the landings cannot race.
-    fun resolvePicks(uris: List<Uri>, slotId: Int, knownBundle: Boolean = false) {
+    fun resolvePicks(
+        uris: List<Uri>,
+        slotId: Int,
+        knownBundle: Boolean = false,
+        // The consuming VIEW delivery's grant share: stored with
+        // the bundle it installs (installBundle), released by
+        // the finally below on every path that installed
+        // nothing (refused, superseded, cancelled).
+        grantRelease: (() -> Unit)? = null,
+    ) {
         val slot = slotById(slotId) ?: return
         var pickGeneration = slot.generation
         slot.error = null
@@ -727,6 +758,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // finished job must not resurrect it over this one.
         packLaunched = false
         slotJobs[slotId]?.cancel()
+        // Set where the Bundle outcome stores grantRelease with
+        // the installed bundle (installBundle).
+        var grantTransferred = false
         slotJobs[slotId] = viewModelScope.launch {
             // The finally always clears this slot's loading flag
             // for its own job (the Decrypt archive-scan rule): a
@@ -788,8 +822,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         }
                         is PickOutcome.Part ->
                             installPart(slot, outcome.info, coroutineContext[Job])
-                        is PickOutcome.Bundle ->
-                            installBundle(outcome.bundle, coroutineContext[Job])
+                        is PickOutcome.Bundle -> {
+                            installBundle(
+                                outcome.bundle, coroutineContext[Job], grantRelease,
+                            )
+                            grantTransferred = true
+                        }
                     }
                     // Adopt this job's own landing bumps (a fresh
                     // base or bundle superseding): the next file in
@@ -799,6 +837,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     pickGeneration = slot.generation
                 }
             } finally {
+                if (!grantTransferred) grantRelease?.invoke()
                 if (slotJobs[slotId] === coroutineContext[Job]) {
                     slot.loading = false
                 }
@@ -816,6 +855,10 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         info: PackPartInfo,
         exceptJob: Job? = null,
     ) {
+        // A part landing over the installed VIEW bundle ends
+        // that bundle's input: its delivery's grant share runs
+        // here, with the supersede.
+        releaseIncomingGrant()
         // A landed pick supersedes any pending start/warning built
         // from the previous selection (resetForNewInput's rule):
         // starting the stale snapshot over this selection is the
@@ -955,7 +998,18 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     // the cancelled job at the next file and silently drop the
     // rest of the batch. Its slot entry survives for the same
     // reason (resolvePicks' loading finally keys on it).
-    private fun installBundle(picked: BundlePickState, exceptJob: Job? = null) {
+    private fun installBundle(
+        picked: BundlePickState,
+        exceptJob: Job? = null,
+        // The installing delivery's grant share (a VIEW bundle
+        // pick): stored with the bundle it installed, released
+        // when the bundle ends (clearBundle, clearAllSlots, a
+        // part landing over it). Null for picker bundles.
+        grantRelease: (() -> Unit)? = null,
+    ) {
+        // The bundle this install supersedes ends here, with
+        // its share (its own release already ran or runs now).
+        releaseIncomingGrant()
         dropPendingStart()
         dropPendingLowSpace()
         bumpSelectionGeneration()
@@ -972,6 +1026,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         dlcSlots.clear()
         platform = PackPlatform.ThreeDs
         bundle = picked
+        incomingGrantRelease = grantRelease
         clearTerminalMirror()
         packLaunched = false
     }
@@ -1929,7 +1984,10 @@ fun PackScreen(
         when (incoming.isBundle) {
             true -> {
                 incomingUriState.value = null
-                state.resolvePick(uri, state.baseSlot.id, knownBundle = true)
+                state.resolvePick(
+                    uri, state.baseSlot.id, knownBundle = true,
+                    grantRelease = incoming.releaseGrant,
+                )
                 return@LaunchedEffect
             }
             false -> {
@@ -1960,7 +2018,10 @@ fun PackScreen(
             return@LaunchedEffect
         }
         incomingUriState.value = null
-        state.resolvePick(uri, state.baseSlot.id, knownBundle = true)
+        state.resolvePick(
+            uri, state.baseSlot.id, knownBundle = true,
+            grantRelease = incoming.releaseGrant,
+        )
     }
 
     fun launchPackOutput() {
