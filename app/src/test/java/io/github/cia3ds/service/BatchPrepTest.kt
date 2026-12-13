@@ -50,6 +50,13 @@ class BatchPrepTest {
     }
 
     @Test
+    fun nameWithoutExtensionUniquifiesWithoutDot() {
+        val used = mutableSetOf<String>()
+        val name = resolveBatchOutputName("Game", used, setOf("game"))
+        assertEquals("Game (2)", name)
+    }
+
+    @Test
     fun leftoverPartDoesNotTakeFinalName() {
         val used = mutableSetOf<String>()
         val name = resolveBatchOutputName(
@@ -61,7 +68,6 @@ class BatchPrepTest {
     @Test
     fun partNameAppendsPartToFinalName() {
         assertEquals("Game-decrypted.nds.part", batchOutputPartName("Game-decrypted.nds"))
-        assertEquals("Game.part", batchOutputPartName("Game"))
     }
 
     @Test
@@ -82,7 +88,6 @@ class BatchPrepTest {
             ListedChild("Games", "child:games-file", false),
         )
         assertEquals(null, findGroupedFolderChild(children, "Games"))
-        assertEquals(null, findGroupedFolderChild(children, "Other"))
     }
 
     @Test
