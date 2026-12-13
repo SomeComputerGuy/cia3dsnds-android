@@ -201,19 +201,25 @@ class SpaceVolumes internal constructor(
     // from its path; null (Unknown) when that read fails -- a
     // failed refresh must not silently reuse the stale snapshot
     // an earlier item's consumption has already moved past. With
-    // no snapshot or no path no refresh was attempted, and the
-    // snapshot stands as it was.
-    private fun refreshedCacheVolume(): SpaceVolume? =
-        if (cacheVolume == null || cachePath == null) {
-            cacheVolume
+    // no path no refresh can be attempted and the snapshot stands
+    // as it was; with a path but no snapshot (a transient StatFs
+    // failure at resolve left the side null) the re-read mints the
+    // volume, so one failed resolve does not leave the cache side
+    // Unknown for the whole batch.
+    private fun refreshedCacheVolume(): SpaceVolume? {
+        val path = cachePath ?: return cacheVolume
+        val availableBytes = runCatching { StatFs(path).availableBytes }
+            .onFailure {
+                Log.w(TAG, "refreshed() cache StatFs failed", it)
+            }
+            .getOrNull() ?: return null
+        val snapshot = cacheVolume
+        return if (snapshot != null) {
+            snapshot.copy(availableBytes = availableBytes)
         } else {
-            runCatching { StatFs(cachePath).availableBytes }
-                .onFailure {
-                    Log.w(TAG, "refreshed() cache StatFs failed", it)
-                }
-                .getOrNull()
-                ?.let { cacheVolume.copy(availableBytes = it) }
+            SpaceVolume(availableBytes, fsidOf(path))
         }
+    }
 
     // A copy of these volumes with free space re-read: cache from
     // its path, destination by re-opening destinationUri read-only
