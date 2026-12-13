@@ -552,14 +552,19 @@ internal suspend fun wiiuZipEntryOffsets(
 ): Map<String, ZipStoredEntry>? = withContext(Dispatchers.IO) {
     val staged = session.stagedFileFor(uri)
     if (staged != null) {
-        zipStoredDataOffsets(staged)
+        zipStoredDataOffsets(staged)?.takeIf {
+            zipStoredEntriesCrcMatch(staged, it)
+        }
     } else {
         var pfd: ParcelFileDescriptor? = null
         try {
             val opened = ctx.contentResolver.openFileDescriptor(uri, "r")
                 ?: return@withContext null
             pfd = opened
-            zipStoredDataOffsets(File("/proc/self/fd/${opened.fd}"))
+            val file = File("/proc/self/fd/${opened.fd}")
+            zipStoredDataOffsets(file)?.takeIf {
+                zipStoredEntriesCrcMatch(file, it)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {

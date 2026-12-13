@@ -24,6 +24,7 @@ import java.io.OutputStream
 import java.io.PushbackInputStream
 import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
@@ -188,7 +189,7 @@ internal fun zipCentralDirectoryEntryCount(file: File): Long? {
     }
 }
 
-internal data class ZipStoredEntry(val offset: Long?, val size: Long)
+internal data class ZipStoredEntry(val offset: Long?, val size: Long, val crc: Long)
 
 internal fun zipStoredDataOffsets(zip: File): Map<String, ZipStoredEntry>? {
     fun u16(b: ByteArray, at: Int): Int =
@@ -364,7 +365,7 @@ internal fun zipStoredDataOffsets(zip: File): Map<String, ZipStoredEntry>? {
                     } else {
                         null
                     }
-                    out[name] = ZipStoredEntry(storedOffset, entrySize)
+                    out[name] = ZipStoredEntry(storedOffset, entrySize, u32(central, 16))
                 }
                 raf.seek(nextCentral)
                 i++
@@ -373,6 +374,37 @@ internal fun zipStoredDataOffsets(zip: File): Map<String, ZipStoredEntry>? {
         }
     } catch (_: Throwable) {
         null
+    }
+}
+
+internal fun zipStoredEntriesCrcMatch(
+    zip: File,
+    entries: Map<String, ZipStoredEntry>,
+): Boolean {
+    return try {
+        RandomAccessFile(zip, "r").use { raf ->
+            val buffer = ByteArray(64 * 1024)
+            entries.values.all { entry ->
+                val offset = entry.offset ?: return@all true
+                if (offset < 0 || entry.size < 0) return@all false
+                raf.seek(offset)
+                val crc = CRC32()
+                var remaining = entry.size
+                while (remaining > 0) {
+                    val read = raf.read(
+                        buffer, 0, minOf(buffer.size.toLong(), remaining).toInt(),
+                    )
+                    if (read <= 0) return@all false
+                    crc.update(buffer, 0, read)
+                    remaining -= read
+                }
+                crc.value == entry.crc
+            }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        false
     }
 }
 
