@@ -1691,14 +1691,19 @@ class DecryptionService : Service() {
                                 // This backstop is reached only by
                                 // a job cancelled before its body
                                 // ran, so its writer never started:
-                                // open it (and stop it after) so a
-                                // refused take-back delete reaches
-                                // the saved log instead of append
-                                // silently no-opping.
-                                startJobLog(SessionInfo.header(), batchLogToken)
+                                // open none here. Starting one just
+                                // to delete would truncate
+                                // current.log (the once-per-process
+                                // rotation is long spent), destroying
+                                // the previous job's saved log for a
+                                // job that provably did nothing. A
+                                // null token routes a refused
+                                // take-back delete through
+                                // appendUiLine into that still-current
+                                // previous log instead (deleteOutput's
+                                // no-writer spelling).
                                 unfinishedItems(items, completedCount.get())
-                                    .forEach { deleteOutput(it, logToken = batchLogToken) }
-                                stopJobLog(batchLogToken)
+                                    .forEach { deleteOutput(it, logToken = null) }
                             }
                         } finally {
                             // The staged archive copy ends here too:
@@ -1826,16 +1831,18 @@ class DecryptionService : Service() {
                         try {
                             withContext(NonCancellable + Dispatchers.IO) {
                                 if (request.mode == PackJobMode.Pack) {
-                                    // Opened (and stopped after)
-                                    // for the same reason as the
-                                    // batch backstop's: a job
-                                    // cancelled before its body
-                                    // never started its writer, so
-                                    // a refused delete would
-                                    // otherwise reach logcat only.
-                                    startJobLog(SessionInfo.header(), packLogToken)
-                                    request.output?.let { deleteDocument(it, packLogToken) }
-                                    stopJobLog(packLogToken)
+                                    // No writer opened here, for the
+                                    // batch backstop's reason: this
+                                    // job was cancelled before its
+                                    // body ran, so starting its log
+                                    // just to delete would truncate
+                                    // the previous job's saved log. A
+                                    // null token routes a refused
+                                    // delete through appendUiLine
+                                    // into that log instead
+                                    // (deleteDocument's no-writer
+                                    // spelling).
+                                    request.output?.let { deleteDocument(it, null) }
                                 }
                             }
                         } finally {
