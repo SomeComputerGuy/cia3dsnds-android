@@ -101,13 +101,22 @@ struct Poller {
     bool poll() { return cb.keepGoing(total); }
 };
 
-/* One read() from a non-seekable source, waiting cancel-aware: a
- * plain blocking read() on a pipe whose provider stalls (no
+/* One short read() from a non-seekable source, waiting cancel-aware:
+ * a plain blocking read() on a pipe whose provider stalls (no
  * bytes, no EOF) would never return to the poller, so Stop would
  * hang the job with the mutex held. poll() in short slices wakes
  * to poll keepGoing between slices; with no poller the wait is a
- * plain blocking poll. Returns the read count, -1 on error
- * (errno preserved), or -2 when cancelled. */
+ * plain blocking poll. Each call returns at most one short chunk:
+ * poll() answers ready at once on a regular file or an appfuse
+ * proxy fd, so a single read of the whole request would park
+ * inside that one read past Stop with the poll slice never
+ * re-run -- capping the chunk and re-polling (keepGoing checked
+ * every iteration, ready or not, as copy_file.h's wait_ready
+ * does) puts a cancel check between every chunk instead. An
+ * EAGAIN after a ready answer (a non-blocking or spurious-ready
+ * FUSE fd) loops back to the poll wait rather than failing the
+ * read. Returns the read count, -1 on error (errno preserved),
+ * or -2 when cancelled. */
 ssize_t read_streaming(int fd, char *buf, size_t request,
                        Poller *poller) {
     struct pollfd pfd;
@@ -124,19 +133,18 @@ ssize_t read_streaming(int fd, char *buf, size_t request,
             errno = EBADF;
             return -1;
         }
+        if (poller != nullptr && !poller->poll()) return -2;
         if (ready > 0 &&
             (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-            break;
+            ssize_t n = read(fd, buf,
+                             std::min<size_t>(request, 64 * 1024));
+            if (n < 0 && (errno == EINTR || errno == EAGAIN ||
+                          errno == EWOULDBLOCK)) {
+                continue;
+            }
+            return n;
         }
-        /* A timeout slice: the caller's cancel check, then wait
-         * again. */
-        if (poller != nullptr && !poller->poll()) return -2;
     }
-    ssize_t n;
-    do {
-        n = read(fd, buf, request);
-    } while (n < 0 && errno == EINTR);
-    return n;
 }
 
 /* fd byte source for libarchive: peeked pushback first, then read(2)
@@ -564,21 +572,91 @@ std::string leaf_tail_255(const std::string &name) {
     return tail;
 }
 
+/* Whether one decoded code point is in the caller's unsafe set
+ * (Char.isUnsafeFileNameChar, util/FileNames.kt): the C0/C1/DEL
+ * controls, the FAT set and separators, and the line-separator /
+ * bidi ranges. */
+bool unsafe_code_point(uint32_t cp) {
+    return cp < 0x20 || (cp >= 0x7F && cp <= 0x9F) ||
+           cp == '/' || cp == '\\' || cp == ':' || cp == '*' ||
+           cp == '?' || cp == '"' || cp == '<' || cp == '>' ||
+           cp == '|' || cp == 0x2028 || cp == 0x2029 ||
+           (cp >= 0x202A && cp <= 0x202E) ||
+           (cp >= 0x2066 && cp <= 0x2069);
+}
+
+/* The leaf with every unsafe character removed (see the caller's
+ * sanitiser filter, util/FileNames.kt sanitizeArchiveEntryName):
+ * valid UTF-8 sequences decode to their code point and drop when
+ * unsafe; an invalid byte is kept verbatim (the caller decodes
+ * with replacement, on this name and the extracted one alike, so
+ * both sides agree). */
+std::string strip_unsafe(const std::string &leaf) {
+    std::string out;
+    out.reserve(leaf.size());
+    size_t i = 0;
+    while (i < leaf.size()) {
+        unsigned char lead = (unsigned char)leaf[i];
+        size_t len = lead < 0x80 ? 1
+                     : (lead & 0xE0) == 0xC0 ? 2
+                     : (lead & 0xF0) == 0xE0 ? 3
+                     : (lead & 0xF8) == 0xF0 ? 4 : 1;
+        uint32_t cp = lead;
+        bool valid = true;
+        if (len > 1) {
+            if (i + len > leaf.size()) {
+                valid = false;
+            } else {
+                cp = lead & (len == 2 ? 0x1F : len == 3 ? 0x0F : 0x07);
+                for (size_t k = 1; k < len; ++k) {
+                    unsigned char cont =
+                        (unsigned char)leaf[i + k];
+                    if ((cont & 0xC0) != 0x80) {
+                        valid = false;
+                        break;
+                    }
+                    cp = (cp << 6) | (cont & 0x3F);
+                }
+                /* Overlong forms, surrogates and values past
+                 * U+10FFFF are not valid UTF-8 here (the caller
+                 * replaces them), so their bytes stay verbatim. */
+                uint32_t smallest = len == 2 ? 0x80
+                                    : len == 3 ? 0x800 : 0x10000;
+                if (valid && (cp < smallest || cp > 0x10FFFF ||
+                              (cp >= 0xD800 && cp <= 0xDFFF))) {
+                    valid = false;
+                }
+            }
+        }
+        if (valid && unsafe_code_point(cp)) {
+            i += len;
+            continue;
+        }
+        out.append(leaf, i, valid ? len : 1);
+        i += valid ? len : 1;
+    }
+    return out;
+}
+
 /* The leaf capped at 255 bytes in the caller's sanitiser form
- * (util/FileNames.kt sanitizeArchiveEntryName): the stem's first
- * bytes beside the extension, the excess off the stem's end, and
- * an extension filling the cap takes the whole leaf's first 255
- * bytes -- never the leaf's last 255 bytes above. The
- * retained-name budget keeps this form past its limit so the
- * scanned name and the extracted name (the full name through the
- * same sanitiser) cap identically and the caller's
- * expected-name check agrees. A cut never splits a UTF-8
- * character: a trailing sequence the cut broke is dropped. */
+ * (util/FileNames.kt sanitizeArchiveEntryName): unsafe characters
+ * stripped first, then the stem's first bytes beside the
+ * extension, the excess off the stem's end, and an extension
+ * filling the cap takes the whole leaf's first 255 bytes -- never
+ * the leaf's last 255 bytes above. The retained-name budget keeps
+ * this form past its limit so the scanned name and the extracted
+ * name (the full name through the same sanitiser) cap identically
+ * and the caller's expected-name check agrees: stripping before
+ * capping, on this side as in the sanitiser, is what makes the
+ * two agree (capping raw bytes first would count stripped
+ * characters toward the cap and shorten this name past them). A
+ * cut never splits a UTF-8 character: a trailing sequence the cut
+ * broke is dropped. */
 std::string leaf_capped_255(const std::string &name) {
     size_t slash = name.find_last_of("/\\");
-    std::string leaf = slash == std::string::npos
-                           ? name
-                           : name.substr(slash + 1);
+    std::string leaf = strip_unsafe(slash == std::string::npos
+                                        ? name
+                                        : name.substr(slash + 1));
     if (leaf.size() <= 255) return leaf;
     auto unsplit = [](std::string part) {
         size_t i = part.size();
@@ -820,27 +898,30 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
              * read through here and charged to the same
              * aggregate budget, chunk by chunk: entries with no
              * payload (the ordinary link/directory shapes) read
-             * 0 at once and charge nothing. */
-            if (archive_entry_size_is_set(entry) != 0) {
-                int64_t droppedDeclared =
-                    (int64_t)archive_entry_size(entry);
-                if (droppedDeclared > 0 &&
-                    remainder_must_be_inflated(opened, out.format)) {
-                    for (;;) {
-                        la_ssize_t n = archive_read_data(
-                            opened.a, chunk.data(), chunk.size());
-                        if (n < 0) { finish_into(opened, out); return out; }
-                        if (n == 0) break;
-                        if (!poller.poll()) {
-                            out.status = ArchiveStatus::CANCELLED; return out;
-                        }
-                        if ((uint64_t)n >
-                            limits.maxTotalBytes - totalCounted) {
-                            out.status = ArchiveStatus::ENTRY_TOO_LARGE;
-                            return out;
-                        }
-                        totalCounted += (uint64_t)n;
+             * 0 at once and charge nothing. A sizeless entry
+             * reads through the same way -- its payload inflates
+             * on the advance exactly as a sized one's does, so
+             * only the read-through itself can charge it. */
+            bool droppedSizeless =
+                archive_entry_size_is_set(entry) == 0;
+            int64_t droppedDeclared = droppedSizeless
+                ? -1 : (int64_t)archive_entry_size(entry);
+            if ((droppedSizeless || droppedDeclared > 0) &&
+                remainder_must_be_inflated(opened, out.format)) {
+                for (;;) {
+                    la_ssize_t n = archive_read_data(
+                        opened.a, chunk.data(), chunk.size());
+                    if (n < 0) { finish_into(opened, out); return out; }
+                    if (n == 0) break;
+                    if (!poller.poll()) {
+                        out.status = ArchiveStatus::CANCELLED; return out;
                     }
+                    if ((uint64_t)n >
+                        limits.maxTotalBytes - totalCounted) {
+                        out.status = ArchiveStatus::ENTRY_TOO_LARGE;
+                        return out;
+                    }
+                    totalCounted += (uint64_t)n;
                 }
             }
             continue;
@@ -1087,20 +1168,48 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
      * charges on -- a solid or stacked-filter archive with the
      * target late otherwise inflates every skipped remainder in
      * full with no total at all. A maxTotalBytes of 0 (a caller
-     * that sets no aggregate) charges nothing, as before. */
+     * that sets no aggregate) charges nothing, as before. A
+     * sizeless skipped entry has no declared remainder to charge:
+     * it is read through here chunk by chunk on the same
+     * predicate, charging what it actually inflates, exactly as
+     * the scan's dropped-entry path does. Returns 1 when the
+     * skip may proceed, 0 past the aggregate (the caller refuses
+     * EntryTooLarge), -1 when the read-through failed (out is
+     * settled -- cancelled or the read's own error). */
     uint64_t skippedTotal = 0;
-    auto charge_skipped = [&](struct archive_entry *entry) -> bool {
-        if (entry == nullptr || archive_entry_size_is_set(entry) == 0) {
-            return true;
+    std::vector<char> skipChunk(64 * 1024);
+    auto charge_skipped = [&](struct archive_entry *entry) -> int {
+        if (entry == nullptr) return 1;
+        if (!remainder_must_be_inflated(opened, format)) return 1;
+        if (archive_entry_size_is_set(entry) == 0) {
+            if (limits.maxTotalBytes == 0) return 1;
+            for (;;) {
+                la_ssize_t n = archive_read_data(
+                    opened.a, skipChunk.data(), skipChunk.size());
+                if (n < 0) {
+                    finish_into(opened, out);
+                    return -1;
+                }
+                if (n == 0) break;
+                if (!poller.poll()) {
+                    out.status = ArchiveStatus::CANCELLED;
+                    return -1;
+                }
+                if ((uint64_t)n >
+                    limits.maxTotalBytes - skippedTotal) {
+                    return 0;
+                }
+                skippedTotal += (uint64_t)n;
+            }
+            return 1;
         }
         int64_t skipDeclared = (int64_t)archive_entry_size(entry);
-        if (skipDeclared <= 0 || limits.maxTotalBytes == 0) return true;
-        if (!remainder_must_be_inflated(opened, format)) return true;
+        if (skipDeclared <= 0 || limits.maxTotalBytes == 0) return 1;
         if ((uint64_t)skipDeclared > limits.maxTotalBytes - skippedTotal) {
-            return false;
+            return 0;
         }
         skippedTotal += (uint64_t)skipDeclared;
-        return true;
+        return 1;
     };
     for (;;) {
         struct archive_entry *entry = nullptr;
@@ -1124,7 +1233,9 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         if (!check_bid(opened, format, out)) return out;
         if (entry == nullptr) continue;
         if (!entry_is_counted(entry)) {
-            if (!charge_skipped(entry)) {
+            int charged = charge_skipped(entry);
+            if (charged < 0) return out;
+            if (charged == 0) {
                 out.status = ArchiveStatus::ENTRY_TOO_LARGE;
                 return out;
             }
@@ -1135,7 +1246,9 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
             return out;
         }
         if (index++ != entryIndex) {
-            if (!charge_skipped(entry)) {
+            int charged = charge_skipped(entry);
+            if (charged < 0) return out;
+            if (charged == 0) {
                 out.status = ArchiveStatus::ENTRY_TOO_LARGE;
                 return out;
             }
