@@ -209,6 +209,33 @@ class BatchPrepTest {
         )
     }
 
+    // --- grouped-folder adoptability: the resolution listing
+    // matches the exact base name only, so a uniquified sibling
+    // must not carry (or be blocked by) that name's live intent ---
+
+    @Test
+    fun exactGroupedFolderNameIsAdoptable() {
+        assertTrue(groupedFolderAdoptableByIntent("Games", "Games"))
+        // The finder's match ignores case, so the stamp does too.
+        assertTrue(groupedFolderAdoptableByIntent("games", "Games"))
+        assertTrue(groupedFolderAdoptableByIntent("GAMES", "Games"))
+    }
+
+    @Test
+    fun uniquifiedSiblingIsNotAdoptable() {
+        assertFalse(groupedFolderAdoptableByIntent("Games (1)", "Games"))
+        assertFalse(groupedFolderAdoptableByIntent("Games (2)", "Games"))
+        assertFalse(groupedFolderAdoptableByIntent("Other", "Games"))
+        assertFalse(groupedFolderAdoptableByIntent("Games ", "Games"))
+    }
+
+    @Test
+    fun unreportedFolderNameReadsAdoptable() {
+        // The provider reported no name: blocking the take-back is
+        // the safe side (see groupedFolderAdoptableByIntent).
+        assertTrue(groupedFolderAdoptableByIntent(null, "Games"))
+    }
+
     // --- cleanup decisions: which outputs are taken back, and
     // which items a cancel still owns ---
 

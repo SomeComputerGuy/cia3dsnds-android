@@ -1359,7 +1359,9 @@ internal fun groupedFolderAdoptableByIntent(
 // The caller stamps intentKey only when the folder is one that
 // intent could adopt (groupedFolderAdoptableByIntent -- a
 // uniquified sibling's registration carries null, so its guarded
-// take-back is never blocked by that live intent.
+// take-back is never blocked by that live intent); a carried-over
+// record takes the caller's stamp as-is, so a null stamp clears a
+// previous claim's key instead of resurrecting it.
 private fun claimGroupedFolderLocked(
     ctx: Context,
     uri: Uri,
@@ -1382,7 +1384,7 @@ private fun claimGroupedFolderLocked(
         if (existing?.appCreated == true) {
             existing.copy(
                 latestSeq = effectiveSeq,
-                intentKey = intentKey ?: existing.intentKey,
+                intentKey = intentKey,
             )
         } else {
             GroupedFolderOrigin(
@@ -1401,7 +1403,7 @@ private fun claimGroupedFolderLocked(
         ) {
             existing.copy(
                 latestSeq = effectiveSeq,
-                intentKey = intentKey ?: existing.intentKey,
+                intentKey = intentKey,
             )
         } else {
             GroupedFolderOrigin(effectiveSeq, false, 0L, intentKey = intentKey)
