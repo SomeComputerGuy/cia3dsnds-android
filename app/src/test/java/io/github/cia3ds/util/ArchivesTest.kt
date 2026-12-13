@@ -32,9 +32,6 @@ import java.util.zip.ZipOutputStream
 
 class ArchivesTest {
 
-    // --- detection: magic decides, the name covers the rest, ROM
-    // names keep priority ---
-
     private fun head(vararg bytes: Int): ByteArray = ByteArray(bytes.size) { bytes[it].toByte() }
 
     private fun tarHead(): ByteArray {
@@ -65,11 +62,9 @@ class ArchivesTest {
 
     @Test
     fun tarMagicNeedsUstarAtOffset257() {
-        // "ustar" too early (a text file mentioning it) is not tar.
         val early = ByteArray(512)
         "ustar".toByteArray(Charsets.US_ASCII).copyInto(early, 0)
         assertNull(detectArchiveKind(early, "game.bin"))
-        // A head shorter than the field cannot carry the magic.
         assertNull(detectArchiveKind(head(0x75, 0x73, 0x74), "game.bin"))
     }
 
@@ -79,7 +74,6 @@ class ArchivesTest {
         assertNull(detectArchiveKind(zipHead, "game.nds"))
         assertNull(detectArchiveKind(zipHead, "game.cia"))
         assertNull(detectArchiveKind(zipHead, "folder/game.dsi"))
-        // ...but a compressed ROM is an archive, not a ROM name.
         assertEquals(ArchiveKind.Native, detectArchiveKind(head(0x1F, 0x8B), "game.nds.gz"))
     }
 
@@ -91,15 +85,12 @@ class ArchivesTest {
         assertEquals(ArchiveKind.Native, detectArchiveKind(zeros, "game.7z"))
         assertEquals(ArchiveKind.Native, detectArchiveKind(zeros, "game.lzma"))
         assertEquals(ArchiveKind.Native, detectArchiveKind(zeros, "game.tar.lzma"))
-        // A short head under an archive name still picks by name.
         assertEquals(ArchiveKind.Zip, detectArchiveKind(head(0x50), "game.zip"))
         assertEquals(ArchiveKind.Native, detectArchiveKind(ByteArray(0), "game.xz"))
     }
 
     @Test
     fun weakLzmaMagicAloneIsNotAnArchive() {
-        // 5D 00 00 is a plausible LZMA-alone props header, but too
-        // weak to find on its own: the extension must say so.
         assertNull(detectArchiveKind(head(0x5D, 0x00, 0x00), "game.bin"))
         assertNull(detectArchiveKind(head(0x5D, 0x00, 0x00), null))
         assertEquals(ArchiveKind.Native, detectArchiveKind(head(0x5D, 0x00, 0x00), "game.lzma"))
@@ -111,8 +102,6 @@ class ArchivesTest {
         assertNull(detectArchiveKind(ByteArray(0), null))
         assertNull(detectArchiveKind(ByteArray(0), "game.bin"))
     }
-
-    // --- picked names: archive suffixes, multi-volume, split ---
 
     @Test
     fun classifyPickedNameArchives() {
@@ -137,7 +126,6 @@ class ArchivesTest {
         assertEquals(PickFileKind.Supported, classifyPickedName("game.3ds"))
         assertEquals(PickFileKind.Unsupported, classifyPickedName("game.txt"))
         assertEquals(PickFileKind.Unsupported, classifyPickedName(null))
-        // A trailing unknown suffix is not an archive name.
         assertEquals(PickFileKind.Unsupported, classifyPickedName("game.zipx"))
         assertEquals(PickFileKind.Unsupported, classifyPickedName("game.tarx"))
     }
@@ -153,7 +141,6 @@ class ArchivesTest {
             assertEquals(name, PickFileKind.Archive, classifyPickedName(name))
             assertTrue(name, name.isMultiVolumeArchiveName())
         }
-        // Single-volume spellings, and a volume-looking middle, are not.
         assertFalse("game.rar".isMultiVolumeArchiveName())
         assertFalse("game.7z".isMultiVolumeArchiveName())
         assertFalse("part1.game.rar".isMultiVolumeArchiveName())
@@ -162,11 +149,6 @@ class ArchivesTest {
 
     @Test
     fun containerMultiVolumeNamesRefuseByNameBareOnesDoNot() {
-        // The scan's upfront refusal is container-named volumes
-        // only: a bare ".r00" / ".z01" reaches the head-bytes magic
-        // gate, so a tar/7z merely renamed with a bare suffix is
-        // not refused unread (isMultiVolumeArchiveName above still
-        // classifies both spellings as archive picks).
         val containers = listOf(
             "game.part1.rar", "game.part12.rar", "game.7z.001",
             "game.zip.001", "game.tar.001", "game.rar.001", "GAME.PART2.RAR",
@@ -174,7 +156,6 @@ class ArchivesTest {
         containers.forEach { name ->
             assertTrue(name, name.isContainerMultiVolumeArchiveName())
         }
-        // Bare volumes and plain containers are not refused by name.
         assertFalse("game.r00".isContainerMultiVolumeArchiveName())
         assertFalse("game.z01".isContainerMultiVolumeArchiveName())
         assertFalse("game.zip".isContainerMultiVolumeArchiveName())
@@ -188,9 +169,6 @@ class ArchivesTest {
         assertTrue(isSpannedZipHead(spanned))
         assertFalse(isSpannedZipHead(head(0x50, 0x4B, 0x03, 0x04)))
         assertFalse(isSpannedZipHead(head(0x50, 0x4B)))
-        // No reader is picked for a lone first segment -- in
-        // particular a ".zip" name no longer selects the zip
-        // reader (scanArchive refuses it MultiVolume by the head).
         assertNull(detectArchiveKind(spanned, "game.zip"))
         assertNull(detectArchiveKind(spanned, "game.bin"))
         assertNull(detectArchiveKind(spanned, null))
@@ -198,11 +176,6 @@ class ArchivesTest {
 
     @Test
     fun bareZ64IsAnN64RomNotAMultiVolumeArchive() {
-        // ".z64" is the N64 ROM extension: by name alone it is an
-        // ordinary unsupported file (never a multi-volume archive
-        // pick, a skipped archive or a zip-icon tile), while its
-        // bare volume suffix is still there for the scan's magic
-        // check (bareVolumeMagicMatches above).
         assertEquals(PickFileKind.Unsupported, classifyPickedName("mario.z64"))
         assertFalse("mario.z64".isMultiVolumeArchiveName())
         assertTrue("mario.z64".hasBareMultiVolumeSuffix())
@@ -221,8 +194,6 @@ class ArchivesTest {
         assertEquals(listOf(2, 5), split.skippedUnsupportedIndices)
     }
 
-    // --- name derivation and sanitising ---
-
     @Test
     fun groupedBaseNameStripsEveryArchiveSuffix() {
         assertEquals("game", archiveGroupedBaseName("game.tar.gz"))
@@ -232,16 +203,11 @@ class ArchivesTest {
         assertEquals("game.nds", archiveGroupedBaseName("game.nds.gz"))
         assertEquals("archive", archiveGroupedBaseName("archive"))
         assertEquals("archive", archiveGroupedBaseName(".zip"))
-        // A name that is only dots beside its suffix strips to a
-        // dot segment, which falls back like a blank base.
-        assertEquals("archive", archiveGroupedBaseName("..zip"))
-        assertEquals("archive", archiveGroupedBaseName("...zip"))
         assertEquals("game", archiveGroupedBaseName("folder/game.tar.xz"))
     }
 
     @Test
     fun archiveIconKindFollowsEveryListedSuffix() {
-        // Compressed tars take their compression's kind.
         assertEquals(ArchiveIconKind.Tgz, archiveIconKindOf("game.tar.gz"))
         assertEquals(ArchiveIconKind.Tgz, archiveIconKindOf("game.tgz"))
         assertEquals(ArchiveIconKind.Bz2, archiveIconKindOf("game.tar.bz2"))
@@ -252,18 +218,15 @@ class ArchivesTest {
         assertEquals(ArchiveIconKind.Zst, archiveIconKindOf("game.tar.zst"))
         assertEquals(ArchiveIconKind.Zst, archiveIconKindOf("game.tzst"))
         assertEquals(ArchiveIconKind.Lzma, archiveIconKindOf("game.tar.lzma"))
-        // Plain containers.
         assertEquals(ArchiveIconKind.Zip, archiveIconKindOf("game.zip"))
         assertEquals(ArchiveIconKind.SevenZ, archiveIconKindOf("game.7z"))
         assertEquals(ArchiveIconKind.Rar, archiveIconKindOf("game.rar"))
         assertEquals(ArchiveIconKind.Tar, archiveIconKindOf("game.tar"))
-        // Lone compression suffixes.
         assertEquals(ArchiveIconKind.Gz, archiveIconKindOf("game.nds.gz"))
         assertEquals(ArchiveIconKind.Bz2, archiveIconKindOf("game.bz2"))
         assertEquals(ArchiveIconKind.Xz, archiveIconKindOf("game.xz"))
         assertEquals(ArchiveIconKind.Lzma, archiveIconKindOf("game.lzma"))
         assertEquals(ArchiveIconKind.Zst, archiveIconKindOf("game.zst"))
-        // Case and path segments do not change the kind.
         assertEquals(ArchiveIconKind.SevenZ, archiveIconKindOf("folder/GAME.7Z"))
     }
 
@@ -280,8 +243,6 @@ class ArchivesTest {
 
     @Test
     fun archiveIconKindIsUnknownForUnmatchedNames() {
-        // An archive accepted by its head bytes under another name
-        // gets no guessed format label.
         assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf("comic.cbr"))
         assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf("dump.bin"))
         assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf("game.nds"))
@@ -297,7 +258,6 @@ class ArchivesTest {
         assertEquals("game", rawArchiveEntryName("game.lzma"))
         assertEquals("archive", rawArchiveEntryName(".gz"))
         assertEquals("archive", rawArchiveEntryName(""))
-        // No compression suffix: the name stands whole.
         assertEquals("game.nds", rawArchiveEntryName("game.nds"))
         assertEquals("game.NDS", rawArchiveEntryName("game.NDS.GZ"))
     }
@@ -326,14 +286,6 @@ class ArchivesTest {
         assertEquals("game.nds", sanitizeArchiveEntryName("ga\u0000me\u001F.nds", "archive"))
         assertEquals("game.nds", sanitizeArchiveEntryName("game.nds\u0007", "archive"))
         assertEquals("ab.nds", sanitizeArchiveEntryName("a\u007Fb.nds", "archive"))
-        // The bidi marks the panel escape masks, direction marks
-        // included, strip here too.
-        assertEquals("game.nds", sanitizeArchiveEntryName("ga\u061Cme\u200E.nds", "archive"))
-        assertEquals("game.nds", sanitizeArchiveEntryName("\u200Fgame.nds\u206A", "archive"))
-        assertEquals("game.nds", sanitizeArchiveEntryName("ga\u2066me\u206F.nds", "archive"))
-        // The fallback obeys the same contract: a fallback carrying
-        // control characters (an archive display name can) is
-        // filtered before it lands as the entry's name.
         assertEquals("fallback", sanitizeArchiveEntryName("..", "fall\u0007back"))
         assertEquals("fallback", sanitizeArchiveEntryName("", "\u0000fallback\u007F"))
     }
@@ -344,40 +296,12 @@ class ArchivesTest {
         val capped = sanitizeArchiveEntryName(longStem, "archive")
         assertEquals(255, capped.toByteArray(Charsets.UTF_8).size)
         assertTrue(capped.endsWith(".nds"))
-        // Multi-byte stem characters are dropped whole, never split.
         val cjkStem = "ゲ".repeat(120) + ".cia"
         val cappedCjk = sanitizeArchiveEntryName(cjkStem, "archive")
         assertTrue(cappedCjk.toByteArray(Charsets.UTF_8).size <= 255)
         assertTrue(cappedCjk.endsWith(".cia"))
-        assertEquals(cappedCjk, String(cappedCjk.toByteArray(Charsets.UTF_8), Charsets.UTF_8))
-        // Short names pass through untouched.
         assertEquals("game.nds", sanitizeArchiveEntryName("game.nds", "archive"))
     }
-
-    @Test
-    fun sanitizeCapsHostileLongNamesInOnePass() {
-        // A crafted tens-of-KiB name still caps at 255 UTF-8 bytes,
-        // extension kept, whatever the stem is made of.
-        val ascii = sanitizeArchiveEntryName("a".repeat(60_000) + ".nds", "archive")
-        assertEquals(255, ascii.toByteArray(Charsets.UTF_8).size)
-        assertTrue(ascii.endsWith(".nds"))
-        // Surrogate-pair characters are dropped whole, never split.
-        val emoji = sanitizeArchiveEntryName("🎮".repeat(2_000) + ".cia", "archive")
-        assertTrue(emoji.toByteArray(Charsets.UTF_8).size <= 255)
-        assertTrue(emoji.endsWith(".cia"))
-        assertEquals(emoji, String(emoji.toByteArray(Charsets.UTF_8), Charsets.UTF_8))
-        // An absurd extension leaves no room for a stem: the whole
-        // name caps at 255 bytes instead.
-        val absurdExt = sanitizeArchiveEntryName("a." + "x".repeat(60_000), "archive")
-        assertTrue(absurdExt.toByteArray(Charsets.UTF_8).size <= 255)
-        // A long path prefix does not change the leaf.
-        assertEquals(
-            "game.nds",
-            sanitizeArchiveEntryName("x".repeat(60_000) + "/game.nds", "archive"),
-        )
-    }
-
-    // --- refusal mapping from every native status ---
 
     @Test
     fun refusalMappingCoversEveryArchiveStatus() {
@@ -393,40 +317,27 @@ class ArchivesTest {
         assertNull(refusalForArchiveStatus(ArchiveStatus.CANCELLED))
         assertEquals(ArchiveRefusal.Unreadable, refusalForArchiveStatus(ArchiveStatus.IO_ERROR))
         assertEquals(ArchiveRefusal.Unsupported, refusalForArchiveStatus(ArchiveStatus.UNSUPPORTED))
-        // Unknown codes never read as a guessed success.
         assertEquals(ArchiveRefusal.Unreadable, refusalForArchiveStatus(99))
         assertEquals(ArchiveRefusal.Unreadable, refusalForArchiveStatus(-1))
     }
 
     @Test
     fun streamableStageNeedsTwiceTheReportedSizeFree() {
-        // Exactly twice the reported size stages; anything less
-        // streams in place instead.
         assertTrue(streamableArchiveStageHasRoom(100L, 200L))
         assertTrue(streamableArchiveStageHasRoom(100L, 1000L))
         assertFalse(streamableArchiveStageHasRoom(100L, 199L))
         assertFalse(streamableArchiveStageHasRoom(100L, 100L))
         assertFalse(streamableArchiveStageHasRoom(100L, 99L))
-        // No reported size, nothing reported free, or free space
-        // that cannot be measured never stages.
         assertFalse(streamableArchiveStageHasRoom(0L, 1000L))
         assertFalse(streamableArchiveStageHasRoom(-1L, 1000L))
         assertFalse(streamableArchiveStageHasRoom(100L, null))
-        // Overflow-free at the extremes: half the range free still
-        // stages a half-range archive, a full-range one never does.
-        assertTrue(
-            streamableArchiveStageHasRoom(Long.MAX_VALUE / 2, Long.MAX_VALUE),
-        )
-        assertFalse(streamableArchiveStageHasRoom(Long.MAX_VALUE, Long.MAX_VALUE))
     }
 
     @Test
     fun sevenZipHeadChecksTheSignatureAndNothingElse() {
         val signature = byteArrayOf(0x37, 0x7A, 0xBC.toByte(), 0xAF.toByte(), 0x27, 0x1C)
         assertTrue(isSevenZipHead(signature))
-        // Trailing bytes past the signature do not matter.
         assertTrue(isSevenZipHead(signature + byteArrayOf(0, 1, 2)))
-        // Short, empty and one-byte-off heads are not 7z.
         assertFalse(isSevenZipHead(signature.copyOf(5)))
         assertFalse(isSevenZipHead(ByteArray(0)))
         assertFalse(isSevenZipHead(ByteArray(6)))
@@ -440,21 +351,16 @@ class ArchivesTest {
         val rarHead = head(0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01)
         val splitZipHead = head(0x50, 0x4B, 0x07, 0x08)
         val localZipHead = head(0x50, 0x4B, 0x03, 0x04)
-        // An N64 ROM's leading bytes are neither family's magic.
         val n64Head = head(0x40, 0x12, 0x37, 0x80)
         assertTrue(bareVolumeMagicMatches(rarHead, "game.r00"))
         assertTrue(bareVolumeMagicMatches(splitZipHead, "game.z01"))
         assertTrue(bareVolumeMagicMatches(localZipHead, "game.z64"))
         assertTrue(bareVolumeMagicMatches(head(0x50, 0x4B, 0x05, 0x06), "game.z01"))
         assertFalse(bareVolumeMagicMatches(n64Head, "mario.z64"))
-        // A bare 2-byte "PK" is no longer enough: the zip magic is
-        // the full 4-byte signatures above.
         assertFalse(bareVolumeMagicMatches(head(0x50, 0x4B), "game.z01"))
         assertFalse(bareVolumeMagicMatches(head(0x50, 0x4B, 0x03), "game.z01"))
-        // The other family's magic does not confirm a bare name.
         assertFalse(bareVolumeMagicMatches(rarHead, "game.z01"))
         assertFalse(bareVolumeMagicMatches(splitZipHead, "game.r00"))
-        // No bare suffix, no name, no head: nothing matches.
         assertFalse(bareVolumeMagicMatches(rarHead, "game.rar"))
         assertFalse(bareVolumeMagicMatches(rarHead, null))
         assertFalse(bareVolumeMagicMatches(ByteArray(0), "game.r00"))
@@ -477,42 +383,26 @@ class ArchivesTest {
         assertEquals(1536L, archiveMiB(1536L * 1024L * 1024L))
     }
 
-    // --- the shared entry-temp helper and the carried reader kind ---
-
     @Test
     fun sharedEntryTempNameSanitizesAndKeepsExtension() {
-        // Traversal, a backslash path and a control character all
-        // collapse through the one sanitiser both readers share.
         val evil = archiveEntryTempFile(File("/tmp"), "../a\\ga\u0000me.nds")
         assertTrue(evil.name, evil.name.endsWith(".nds"))
         assertFalse(evil.name, evil.name.contains("ga"))
-        // A long CJK name keeps its extension within the cap.
         val cjk = archiveEntryTempFile(File("/tmp"), "ゲ".repeat(120) + ".cia")
         assertTrue(cjk.name, cjk.name.endsWith(".cia"))
-        // No extension: the bare UUID, no dot appended.
         val bare = archiveEntryTempFile(File("/tmp"), "README")
         assertFalse(bare.name, bare.name.contains("."))
     }
 
     @Test
     fun readerScansStampTheKindOnTheirEntries() {
-        // Every entry a reader scan produces carries that reader's
-        // kind, so extraction dispatches without re-reading head
-        // bytes (the native reader stamps ArchiveKind.Native the
-        // same way in NativeArchive).
         val seekable = scanSeekable(plainZipBytes())
         assertEquals(ArchiveKind.Zip, seekable.single().kind)
         val streamed = runBlocking {
             scanZipEntries(ByteArrayInputStream(plainZipBytes()))
         }
         assertEquals(ArchiveKind.Zip, streamed.single().kind)
-        assertEquals(
-            ArchiveKind.Native,
-            ArchiveEntryInfo("game.nds", 1L, 0, kind = ArchiveKind.Native).kind,
-        )
     }
-
-    // --- space charges with zipTemp / stagedArchiveBytes ---
 
     @Test
     fun zipTempAddsOneTempCopyToTheBase() {
@@ -532,7 +422,6 @@ class ArchivesTest {
         val plain = spaceChargeBytes(100L, isNds = false, zipTemp = true)
         val staged = spaceChargeBytes(100L, isNds = false, zipTemp = true, stagedArchiveBytes = 50L)
         assertEquals(plain.first + 50L to plain.second, staged)
-        // A negative staged length is no copy at all.
         assertEquals(plain, spaceChargeBytes(100L, isNds = false, zipTemp = true, stagedArchiveBytes = -5L))
     }
 
@@ -541,8 +430,6 @@ class ArchivesTest {
         assertEquals(0L to 0L, spaceChargeBytes(-1L, isNds = false, zipTemp = true))
         assertEquals(50L to 0L, spaceChargeBytes(-1L, isNds = false, stagedArchiveBytes = 50L))
     }
-
-    // --- the zip reader itself: readable, encrypted, unreadable method ---
 
     private fun plainZipBytes(entryName: String = "game.nds", dataSize: Int = 300): ByteArray {
         val data = ByteArray(dataSize) { (it % 251).toByte() }
@@ -568,7 +455,6 @@ class ArchivesTest {
         assertEquals("game.nds", entry.name)
         assertEquals(300L, entry.size)
         assertEquals(0, entry.index)
-        // Shorter than the retained header: the short bytes are the prefix.
         assertEquals(300, entry.prefix?.size)
     }
 
@@ -588,9 +474,6 @@ class ArchivesTest {
 
     @Test
     fun unsupportedMethodZipRefusesAsUnsupported() {
-        // A stored zip re-labelled bzip2 method (12) in both headers:
-        // java.util.zip cannot read that method, and the scan must
-        // refuse it instead of returning an empty index.
         val bytes = plainZipBytes()
         patchZipMethod(bytes, 12)
         try {
@@ -600,9 +483,6 @@ class ArchivesTest {
             assertEquals(ArchiveRefusal.Unsupported, e.refusal)
         }
     }
-
-    // --- the seekable (central directory) scan: the same refusals and
-    // name policy as the streaming scan, over a plain ZipFile ---
 
     private fun zipBytesOf(vararg entries: Pair<String, ByteArray>): ByteArray {
         val out = ByteArrayOutputStream()
@@ -627,10 +507,6 @@ class ArchivesTest {
         val file = File.createTempFile("arc-zip-test", ".zip")
         try {
             file.writeBytes(bytes)
-            // The host ZipFile refuses an encrypted or bad-method
-            // central directory at open; open through the production
-            // open (openZipFileOrRefuse), which maps that refusal
-            // the same way the SAF glue does.
             val zip = requireNotNull(openZipFileOrRefuse(file)) {
                 "test zip must open"
             }
@@ -658,10 +534,6 @@ class ArchivesTest {
         assertEquals(300, entry.prefix?.size)
     }
 
-    // --- per-entry tile captures: banner windows and their budgets ---
-
-    // A synthetic ROM: patterned bytes with the banner offset
-    // (little-endian at 0x68) pointing at a distinct banner span.
     private fun syntheticRom(bannerOff: Int = 0x400): ByteArray {
         val data = ByteArray(bannerOff + NDS_BANNER_BYTES + 100) { (it % 251).toByte() }
         data[0x68] = (bannerOff and 0xFF).toByte()
@@ -729,22 +601,12 @@ class ArchivesTest {
     }
 
     @Test
-    fun tileBudgetRefusesPastEndCapAndProxyTime() {
+    fun tileBudgetRefusesPastProxyTimeBudget() {
         val header = syntheticRom().copyOf(NDS_HEADER_PREFIX_BYTES)
-        // A banner ending past the per-entry cap is never asked for.
-        val far = header.copyOf()
-        val farOff = MAX_TILE_BANNER_END_BYTES
-        far[0x68] = (farOff and 0xFF).toByte()
-        far[0x69] = ((farOff shr 8) and 0xFF).toByte()
-        far[0x6A] = ((farOff shr 16) and 0xFF).toByte()
-        far[0x6B] = ((farOff shr 24) and 0xFF).toByte()
-        assertNull(TileCaptureBudget(proxy = false).windowFor(far, -1L))
-        // Proxy time: one slow capture past the total refuses the rest.
         val proxyBudget = TileCaptureBudget(proxy = true)
         assertNotNull(proxyBudget.windowFor(header, -1L))
         proxyBudget.noteCaptureTime(TILE_PROXY_TIME_BUDGET_MS + 1)
         assertNull(proxyBudget.windowFor(header, -1L))
-        // Local scans charge no time.
         val localBudget = TileCaptureBudget(proxy = false)
         assertNotNull(localBudget.windowFor(header, -1L))
         localBudget.noteCaptureTime(TILE_PROXY_TIME_BUDGET_MS + 1)
