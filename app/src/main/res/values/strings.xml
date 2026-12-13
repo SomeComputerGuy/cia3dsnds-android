@@ -178,6 +178,9 @@
     </plurals>
     <string name="archive_skipped_log">Skipped in %1$s: %2$s</string>
     <string name="archive_tile_not_checked">From %1$s · not checked yet</string>
+    <string name="fallback_input_name">input</string>
+    <string name="fallback_archive_name">archive</string>
+    <string name="fallback_decrypted_stem">decrypted</string>
     <plurals name="archive_skipped_more">
         <item quantity="one">+%1$d more</item>
         <item quantity="other">+%1$d more</item>
