@@ -292,12 +292,25 @@ class SpaceVolumes internal constructor(
             return SpaceCheckResult.Unknown
         }
 
+        // A charged side whose fsid could not be read cannot be told
+        // same-volume from distinct-volume (fsidOf is a separate
+        // statvfs call that can fail while StatFs succeeds): charging
+        // the summed need against the smaller pool below would refuse
+        // a job distinct volumes each have room for, so a charged
+        // null-fsid side reads Unknown like a charged null volume
+        // above. An uncharged side needs no measurement either way.
+        if ((cache != null && cache.fsid == null && cacheNeededBytes > 0L) ||
+            (dest != null && dest.fsid == null && destNeededBytes > 0L)
+        ) {
+            return SpaceCheckResult.Unknown
+        }
+
         // The two sides on different volumes (both fsids known and
         // unequal) are gated against their own pools: the staging
         // peak against cache, the output against the destination.
         // A Low reports the failing side's own available/needed.
-        // Anything else -- same volume, or an fsid that could not
-        // be read on either side -- charges the summed total
+        // Anything else -- same volume, or an uncharged side whose
+        // fsid could not be read -- charges the summed total
         // against the smaller reported pool, as the single-pool
         // gate always has.
         if (cache != null && dest != null &&

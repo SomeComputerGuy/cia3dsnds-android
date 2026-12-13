@@ -55,8 +55,9 @@ internal fun panelLine(line: String): String {
 
 private fun isPanelControl(c: Char): Boolean =
     c.code < 0x20 || c.code == 0x7F || c.code in 0x80..0x9F ||
+        c.code == 0x061C || c.code == 0x200E || c.code == 0x200F ||
         c.code == 0x2028 || c.code == 0x2029 ||
-        c.code in 0x202A..0x202E || c.code in 0x2066..0x2069
+        c.code in 0x202A..0x202E || c.code in 0x2066..0x206F
 
 object LogStream {
     @Volatile private var writer: PrintWriter? = null
@@ -246,60 +247,75 @@ object LogStream {
     // jobGeneration).
     fun start(ctx: Context, header: List<String>) {
         beginBoundary()
-        drainUiLines()
-        synchronized(this) {
-            // Rotate the previous process's log aside before the
-            // truncate below (a no-op once any readableFile or
-            // earlier start already rotated this process): the
-            // drained UI lines above either landed in the writer
-            // being replaced or, with no writer open, appended
-            // through readableFile -- which rotates itself.
-            rotateOnceLocked(ctx)
-            runCatching { writer?.flush(); writer?.close() }
-            val f = file(ctx)
-            // Rotation still outstanding (it failed, or was
-            // skipped under a live writer) and current.log still
-            // holds the unrotated previous log: truncating it
-            // here would destroy the very log the retry means to
-            // save aside. Append this job under it instead; the
-            // retry on a later start rotates the whole file
-            // aside intact.
-            val keepUnrotated = !rotated && f.exists() && f.length() > 0L
-            runCatching { f.parentFile?.mkdirs() }
-            val opened = runCatching { PrintWriter(FileWriter(f, keepUnrotated), false) }
-            writer = opened.getOrNull()
-            writerFile = if (writer != null) f else null
-            writerFailed = false
-            writeErrorNoted = false
-            val openFailure = opened.exceptionOrNull()
-            if (openFailure != null) {
-                Log.e(
-                    TAG,
-                    "ERR: could not open log file ${f.path}; " +
-                        "this job's log lines will not be saved to a file",
-                    openFailure,
-                )
-            }
-            if (writer != null) {
-                // The byte budget counts what the kept-unrotated
-                // file already holds, or starts at the truncation.
-                loggedBytes = if (keepUnrotated) {
-                    runCatching { f.length() }.getOrDefault(0L)
-                } else {
-                    0L
+        try {
+            drainUiLines()
+            synchronized(this) {
+                // Rotate the previous process's log aside before the
+                // truncate below (a no-op once any readableFile or
+                // earlier start already rotated this process): the
+                // drained UI lines above either landed in the writer
+                // being replaced or, with no writer open, appended
+                // through readableFile -- which rotates itself.
+                rotateOnceLocked(ctx)
+                runCatching { writer?.flush(); writer?.close() }
+                val f = file(ctx)
+                // Rotation still outstanding (it failed, or was
+                // skipped under a live writer) and current.log still
+                // holds the unrotated previous log: truncating it
+                // here would destroy the very log the retry means to
+                // save aside. Append this job under it instead; the
+                // retry on a later start rotates the whole file
+                // aside intact.
+                val keepUnrotated = !rotated && f.exists() && f.length() > 0L
+                runCatching { f.parentFile?.mkdirs() }
+                val opened = runCatching { PrintWriter(FileWriter(f, keepUnrotated), false) }
+                writer = opened.getOrNull()
+                writerFile = if (writer != null) f else null
+                writerFailed = false
+                writeErrorNoted = false
+                val openFailure = opened.exceptionOrNull()
+                if (openFailure != null) {
+                    Log.e(
+                        TAG,
+                        "ERR: could not open log file ${f.path}; " +
+                            "this job's log lines will not be saved to a file",
+                        openFailure,
+                    )
                 }
-                droppedLogLines = 0L
-                dropNoted = false
-                header.forEach { line -> this.append(line) }
-            } else {
-                // No writer: append() would no-op and pretend the
-                // header landed in the log file. Put the header in
-                // logcat instead, so it is kept somewhere and the
-                // loss to the file is explicit (see the Log.e above).
-                header.forEach { line -> Log.e(TAG, panelLine(line)) }
+                if (writer != null) {
+                    // The byte budget counts what the kept-unrotated
+                    // file already holds, or starts at the truncation.
+                    loggedBytes = if (keepUnrotated) {
+                        runCatching { f.length() }.getOrDefault(0L)
+                    } else {
+                        0L
+                    }
+                    droppedLogLines = 0L
+                    dropNoted = false
+                    header.forEach { line -> this.append(line) }
+                } else {
+                    // No writer: append() would no-op and pretend the
+                    // header landed in the log file. Put the header in
+                    // logcat instead, so it is kept somewhere and the
+                    // loss to the file is explicit (see the Log.e above).
+                    header.forEach { line -> Log.e(TAG, panelLine(line)) }
+                }
+                boundaryPending = false
+                flushBufferedBoundaryLinesLocked()
             }
-            boundaryPending = false
-            flushBufferedBoundaryLinesLocked()
+        } finally {
+            // A throw inside the boundary (rotateOnceLocked/file(ctx)
+            // on a null cacheDir, say) must not leave boundaryPending
+            // set: every later UI line would buffer into
+            // bufferedBoundaryLines unboundedly and never reach the
+            // saved log. Clear it and flush what buffered here, so
+            // the lines land in whichever log the boundary left live.
+            synchronized(this) {
+                if (boundaryPending) {
+                    boundaryPending = false
+                    flushBufferedBoundaryLinesLocked()
+                }
+            }
         }
     }
 
@@ -625,22 +641,33 @@ object LogStream {
     // instead of racing it (see jobGeneration).
     fun stop() {
         beginBoundary()
-        drainUiLines()
-        synchronized(this) {
-            runCatching { writer?.flush(); writer?.close() }
-            writer = null
-            writerFile = null
-            writerFailed = false
-            writeErrorNoted = false
-            if (droppedLogLines > 0L) {
-                Log.e(
-                    TAG,
-                    "ERR: $droppedLogLines log lines were dropped past " +
-                        "the saved-log size cap ($MAX_LOG_FILE_BYTES bytes)",
-                )
+        try {
+            drainUiLines()
+            synchronized(this) {
+                runCatching { writer?.flush(); writer?.close() }
+                writer = null
+                writerFile = null
+                writerFailed = false
+                writeErrorNoted = false
+                if (droppedLogLines > 0L) {
+                    Log.e(
+                        TAG,
+                        "ERR: $droppedLogLines log lines were dropped past " +
+                            "the saved-log size cap ($MAX_LOG_FILE_BYTES bytes)",
+                    )
+                }
+                boundaryPending = false
+                flushBufferedBoundaryLinesLocked()
             }
-            boundaryPending = false
-            flushBufferedBoundaryLinesLocked()
+        } finally {
+            // As in start: a throw inside the boundary must not leave
+            // boundaryPending set (see there).
+            synchronized(this) {
+                if (boundaryPending) {
+                    boundaryPending = false
+                    flushBufferedBoundaryLinesLocked()
+                }
+            }
         }
     }
 }
