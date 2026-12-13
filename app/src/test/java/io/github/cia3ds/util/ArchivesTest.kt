@@ -963,6 +963,7 @@ class ArchivesTest {
                 val result = runBlocking {
                     extractSeekableZipEntry(
                         zip, entryIndex, entrySize, out, maxBytes,
+                        entries = nonDirectoryZipEntries(zip),
                     )
                 }
                 return result to out.toByteArray()
