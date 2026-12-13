@@ -1,7 +1,5 @@
 /* NcchFlags.other_flag is at file offset 0x18F (NcchCommonHeader base 0x100 + struct offset 0x88 + byte 7).
- * Bit 2 (0x04) = NoEncryption must be set; bits 0 (FixedAesKey) and 5 (SeededAesKeyY) must be clear.
- * Only a file whose NCCH magic sits at 0x100 is an NCCH; anything else
- * (a CIA's manual/data content, say) passes through unmarked. */
+ * Bit 2 (0x04) = NoEncryption must be set; bits 0 (FixedAesKey) and 5 (SeededAesKeyY) must be clear. */
 #include "ncch_flags.h"
 
 #include <errno.h>
@@ -27,27 +25,12 @@ int ncch_flags_mark_decrypted(const char *path) {
         return errno ? errno : EIO;
     }
 
-    /* Gate on the NCCH header itself: without the magic at 0x100 this
-     * is not an NCCH partition (manual/data contents carry no header),
-     * so marking it would flip a data byte the rebuild then keeps.
-     * Pass through unmarked instead. A file that carries the magic
-     * but ends inside the 0x200-byte header is a truncated NCCH --
-     * its own error, not a pass-through. */
     unsigned char hdr[NCCH_HEADER_SIZE];
     size_t got = fread(hdr, 1, sizeof(hdr), f);
-    if (got < sizeof(hdr) && ferror(f)) {
-        int err = errno ? errno : EIO;
-        fclose(f);
-        return err;
-    }
     if (got < NCCH_MAGIC_OFFSET + 4
         || memcmp(hdr + NCCH_MAGIC_OFFSET, "NCCH", 4) != 0) {
         fclose(f);
         return 0;
-    }
-    if (got < sizeof(hdr)) {
-        fclose(f);
-        return EIO;
     }
 
     if (fseek(f, NCCH_FLAGS_OTHER_OFFSET, SEEK_SET) != 0) {
