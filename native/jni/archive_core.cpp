@@ -709,26 +709,6 @@ std::string leaf_trimmed_end(const std::string &leaf) {
     return leaf.substr(0, end);
 }
 
-/* The leaf capped at 255 bytes in the caller's sanitiser form
- * (util/FileNames.kt sanitizeArchiveEntryName): the unsafe set
- * stripped first (leaf_stripped_unsafe above), trailing dots and
- * spaces trimmed next (leaf_trimmed_end above), then the stem's first
- * bytes beside the extension, the excess off the stem's end, and
- * an extension filling the cap takes the whole leaf's first 255
- * bytes -- never the leaf's last 255 bytes above. The
- * retained-name budget keeps this form past its limit so the
- * scanned name and the extracted name (the full name through the
- * same sanitiser) cap identically and the caller's
- * expected-name check agrees: stripping before capping, on this
- * side as in the sanitiser, is what makes the two agree (capping
- * raw bytes first would count stripped characters toward the cap
- * and shorten this name past them). A cut never splits a UTF-8
- * character: a trailing sequence the cut broke is dropped. A
- * trailing copy of the extension the stem cut exposes is
- * stripped again after the cut (in a loop, as the sanitiser
- * does), so the appended extension never doubles. Both capped
- * returns trim trailing dots and spaces again, as the sanitiser
- * does: a cut can land inside an interior dot/space run. */
 bool entry_is_encrypted(struct archive_entry *entry) {
     return archive_entry_is_encrypted(entry) ||
            archive_entry_is_data_encrypted(entry) ||
