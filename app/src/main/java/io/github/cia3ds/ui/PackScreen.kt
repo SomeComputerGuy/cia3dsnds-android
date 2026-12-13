@@ -68,6 +68,7 @@ import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.GamePreview
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.OutputFormat
+import io.github.cia3ds.jni.PreviewSniffResult
 import io.github.cia3ds.jni.TitleKind
 import io.github.cia3ds.service.BatchLog
 import io.github.cia3ds.service.BatchSource
@@ -1091,7 +1092,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         // the container sniff and carries container/ncchVersion/
         // contentSize back with the name/icon, so the pick never
         // sniffs the same file twice.
-        val preview = runCatchingCancellable { engine.preview(uri) }.getOrNull()
+        val preview = previewOrNull(runCatchingCancellable { engine.preview(uri) }.getOrNull())
         if (preview == null) {
             val nds = runCatchingCancellable { engine.ndsInfo(uri) }.getOrNull()
             if (nds is NdsSniffResult.Nds) return refused(R.string.pack_refuse_nds)
@@ -1146,9 +1147,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     return refused(R.string.pack_refuse_unsupported)
                 }
                 val stagedUri = Uri.fromFile(staged)
-                val stagedPreview = runCatchingCancellable {
+                val stagedPreview = previewOrNull(runCatchingCancellable {
                     engine.preview(stagedUri)
-                }.getOrNull()
+                }.getOrNull())
                 if (stagedPreview != null) {
                     return PickOutcome.Part(
                         packInfoFrom(
@@ -1243,6 +1244,19 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             cancelJob?.cancel()
         }
         return copied
+    }
+
+    // The settled preview of a pack pick sniff, or null when it
+    // settled not-a-3DS. A Failed sniff logs its reason and also
+    // reads null here -- the pick then falls through to the NDS
+    // sniff and the unsupported refusal below, exactly as a settled
+    // null did; the distinction is kept out of the settled caches
+    // (DecryptScreen) where a failure cached as settled would stick.
+    private fun previewOrNull(sniff: PreviewSniffResult?): GamePreview? {
+        if (sniff is PreviewSniffResult.Failed) {
+            Log.e(TAG, "pack preview failed: ${sniff.reason}")
+        }
+        return (sniff as? PreviewSniffResult.Preview)?.preview
     }
 
     private fun packInfoFrom(
@@ -1364,9 +1378,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 }
             }
             try {
-                val headPreview = runCatchingCancellable {
+                val headPreview = previewOrNull(runCatchingCancellable {
                     engine.preview(Uri.fromFile(headTmp))
-                }.getOrNull()
+                }.getOrNull())
                 if (headPreview != null) {
                     // A truncated head cannot vouch that every later
                     // content/partition is decrypted, so it never
@@ -1433,7 +1447,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 }
                 try {
                     val tmpUri = Uri.fromFile(tmp)
-                    val preview = runCatchingCancellable { engine.preview(tmpUri) }.getOrNull()
+                    val preview = previewOrNull(runCatchingCancellable { engine.preview(tmpUri) }.getOrNull())
                     if (preview == null) {
                         val nds = runCatchingCancellable { engine.ndsInfo(tmpUri) }.getOrNull()
                         if (nds is NdsSniffResult.Nds) return refused(R.string.pack_refuse_nds)

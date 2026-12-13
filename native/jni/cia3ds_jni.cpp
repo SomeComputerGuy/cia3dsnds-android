@@ -1780,6 +1780,19 @@ jobject cia_profile_impl(
     if (!result) return nullptr;
 
     fill_sniff_fields(env, cls, result, sniffed, kind);
+    /* The sniffed container ("cia"/"ncsd" -- this entry refuses
+     * every other container above), carried whole like
+     * PreviewResult's: the Kotlin no-op decision reads it, so a
+     * bare-NCCH profile can never settle as a same-container skip
+     * on isNcsd alone. */
+    {
+        jfieldID f = env->GetFieldID(cls, "container", "Ljava/lang/String;");
+        if (f) {
+            jstring js = env->NewStringUTF(utf8_sanitised(sniffed.container).c_str());
+            env->SetObjectField(result, f, js);
+            env->DeleteLocalRef(js);
+        }
+    }
     return result;
 }
 
