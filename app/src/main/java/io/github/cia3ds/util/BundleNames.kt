@@ -110,7 +110,21 @@ fun suggestedBundleFileName(displayStem: String, extension: String): String {
     val cleanStem = stem.ifBlank { "bundle" }
     val suffix = ".$ext"
     val stemBudget = 255 - suffix.toByteArray(Charsets.UTF_8).size
-    return truncateUtf8(cleanStem, stemBudget.coerceAtLeast(0)) + suffix
+    var cappedStem = truncateUtf8(cleanStem, stemBudget.coerceAtLeast(0))
+    // Past the cap the same capped-return treatment as
+    // sanitizeArchiveEntryName: the cut can land after an embedded
+    // copy of the suffix or inside a dot/space run, so strip the
+    // embedded suffix again and re-trim, or the appended suffix
+    // doubles it or lands after a trailing dot/space.
+    if (cleanStem.toByteArray(Charsets.UTF_8).size > stemBudget &&
+        suffix.isNotEmpty()
+    ) {
+        while (cappedStem.endsWith(suffix, ignoreCase = true)) {
+            cappedStem = cappedStem.dropLast(suffix.length)
+        }
+        cappedStem = cappedStem.trimEnd { it == '.' || it.isWhitespace() }
+    }
+    return cappedStem + suffix
 }
 
 // The file name an unpacked entry is written under in the chosen
@@ -136,8 +150,24 @@ fun sanitiseUnpackFileName(entryName: String): String {
     val stem = if (dot > 0) name.substring(0, dot) else name
     val ext = if (dot > 0) name.substring(dot) else ""
     val extBytes = ext.toByteArray(Charsets.UTF_8).size
-    if (extBytes >= 255) return truncateUtf8(name, 255).ifBlank { "file" }
-    return (truncateUtf8(stem, (255 - extBytes).coerceAtLeast(0)) + ext)
+    // Both capped returns trim trailing dots/spaces again: a cut
+    // can land inside an interior dot/space run, where the trim
+    // above (the name's own end) never reached.
+    if (extBytes >= 255) {
+        return truncateUtf8(name, 255)
+            .trimEnd { it == '.' || it == ' ' }
+            .ifBlank { "file" }
+    }
+    // The stem truncation can land right after an embedded copy
+    // of the extension (247 a's + ".cia" + 50 b's + ".cia" caps
+    // the stem at exactly the embedded ".cia"): strip again
+    // after the cut or the appended ext doubles it.
+    var cappedStem = truncateUtf8(stem, (255 - extBytes).coerceAtLeast(0))
+    while (ext.isNotEmpty() && cappedStem.endsWith(ext, ignoreCase = true)) {
+        cappedStem = cappedStem.dropLast(ext.length)
+    }
+    return (cappedStem + ext)
+        .trimEnd { it == '.' || it == ' ' }
         .ifBlank { "file" }
 }
 
