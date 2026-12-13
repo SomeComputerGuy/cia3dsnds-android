@@ -210,7 +210,13 @@ internal fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> 
 // throw here (CancellationException rethrown, as listChildren
 // does) reads as no folder found and the caller falls through to
 // creating one, whose own guarded failure lands on the
-// grouped-folder-failure items. No re-ask of isDirectory on a
+// grouped-folder-failure items. A folder whose guarded delete
+// is in flight (marked deleting -- see groupedFolderDeleting)
+// reads as no folder found on both paths: the caller falls
+// through to creating one, which the provider uniquifies beside
+// the dying folder, instead of adopting a folder about to be
+// unlinked (a claim rechecks the mark under the lock as well,
+// for a delete marked after this listing). No re-ask of isDirectory on a
 // rebuilt document: the listing already proved this child a
 // directory (its MIME column, in findGroupedFolderChild), and a
 // fresh query that transiently returns nothing would discard the
@@ -229,7 +235,11 @@ private fun findExistingGroupedFolder(
             val (treeUri, _) = treePartsOf(ctx, outDir.uri) ?: return@let null
             val childUri =
                 DocumentsContract.buildDocumentUriUsingTree(treeUri, child.documentId)
-            DocumentFile.fromTreeUri(ctx, childUri)
+            if (groupedFolderIsDeleting(childUri)) {
+                null
+            } else {
+                DocumentFile.fromTreeUri(ctx, childUri)
+            }
         }
     if (existingDir != null || children != null) return existingDir
     // listChildren could not query: the same match on the
@@ -250,7 +260,11 @@ private fun findExistingGroupedFolder(
             val childUri = DocumentsContract.buildDocumentUriUsingTree(
                 treeUri, DocumentsContract.getDocumentId(folder.uri),
             )
-            DocumentFile.fromTreeUri(ctx, childUri)
+            if (groupedFolderIsDeleting(childUri)) {
+                null
+            } else {
+                DocumentFile.fromTreeUri(ctx, childUri)
+            }
         }
     } catch (t: Throwable) {
         if (t is CancellationException) throw t
@@ -473,8 +487,11 @@ suspend fun buildBatchItemsForArchive(
             // own just-created duplicate (guarded, so a folder a
             // newer prep adopted in the gap stands) and retries
             // onto the winner's folder, while the winner claims
-            // under the lock the delete takes, so claim and
-            // check-and-delete still never interleave.
+            // under the lock the delete takes its deleting mark
+            // under, so claim and check-and-delete still never
+            // interleave (and a claim arriving while that delete
+            // is in flight is refused the folder outright -- see
+            // the claim below).
             val intentKey = groupedFolderKey(outDir.uri) + "\u0000" +
                 archiveBaseName.lowercase(Locale.ROOT)
             groupedIntentKey = intentKey
@@ -566,11 +583,17 @@ suspend fun buildBatchItemsForArchive(
                 }
                 if (stillLatest || attempts >= 3) {
                     // Claim under the lock the guarded delete
-                    // takes: either this claim lands first and
-                    // the delete skips the adopted folder, or
-                    // the delete lands first and this resolution
-                    // then finds no folder and retries onto its
-                    // own. The third attempt claims regardless:
+                    // takes its deleting mark under: either this
+                    // claim lands first and the delete skips the
+                    // adopted folder, or the delete marks first
+                    // and this claim is refused the folder (a
+                    // null claim -- the retry below then re-lists,
+                    // finds no adoptable folder and creates its
+                    // own uniquified sibling beside the dying
+                    // one); the delete landing outright before
+                    // this resolution likewise leaves it finding
+                    // no folder and creating its own. The third
+                    // attempt claims regardless:
                     // supersession three times over means
                     // contending preps keep trading the intent,
                     // and a split into a uniquified sibling beats
@@ -587,8 +610,8 @@ suspend fun buildBatchItemsForArchive(
                         null
                     }
                     val folderModifiedMs = groupedFolderLastModified(dir)
-                    val (seq, appCreated) = synchronized(groupedFolderLock) {
-                        val claimed = claimGroupedFolderLocked(
+                    val claimed = synchronized(groupedFolderLock) {
+                        val claim = claimGroupedFolderLocked(
                             ctx, dir.uri, createdHere = createdHere != null,
                             seq = groupedIntentSeq,
                             folderModifiedMs = folderModifiedMs,
@@ -601,8 +624,20 @@ suspend fun buildBatchItemsForArchive(
                         if (groupedFolderIntents[intentKey] == groupedIntentSeq) {
                             groupedFolderIntents.remove(intentKey)
                         }
-                        claimed
+                        claim
                     }
+                    // Refused (null): a guarded delete marked this
+                    // found folder deleting after the listing above
+                    // found it. Retry the resolution: the re-listing
+                    // skips the marked folder and createDirectory
+                    // uniquifies this prep onto its own sibling
+                    // (this attempt found the folder, so it created
+                    // nothing to take back). The attempts cap does
+                    // not force this claim: it governs supersession
+                    // trading the intent, and the retry past the cap
+                    // still claims its created sibling outright.
+                    if (claimed == null) continue
+                    val (seq, appCreated) = claimed
                     groupedSeq = seq
                     if (appCreated) appCreatedDir = dir
                     resolved = dir
@@ -938,14 +973,19 @@ suspend fun buildBatchItemsForDirect(
 // external-storage provider, so a folder the user deleted and
 // recreated empty at the same path would otherwise inherit
 // appCreated and lose that folder to a later take-back. Every claim and every guarded delete takes
-// groupedFolderLock for its registry check (the delete's provider
-// listing runs outside the lock, its delete inside, after a
-// recheck -- see deleteGroupedFolderGuarded), and a prep claims
+// groupedFolderLock for its registry check (the delete's listing
+// and its delete both run outside the lock, the delete after a
+// recheck that marks the folder deleting -- see
+// deleteGroupedFolderGuarded), and a prep claims
 // only after rechecking its recorded intent under the same lock,
 // so a claim and a check-and-delete never interleave: the delete
 // either lands before the claim (the resolution then finds no
 // folder and creates its own) or after it (the delete sees a
-// newer adopter and skips). A sequence of 0 (an item built
+// newer adopter and skips), and a delete already in flight when
+// the claim arrives refuses the adoption outright (the folder
+// is marked deleting, so the claim cannot take it and the
+// resolution retries onto a uniquified sibling). A sequence
+// of 0 (an item built
 // outside prep, or a non-grouped prep) records no adoption and
 // deletes unguarded as before. The registry is keyed by
 // groupedFolderKey (provider authority + document id), so the
@@ -953,6 +993,29 @@ suspend fun buildBatchItemsForDirect(
 // document a later prep reuses are the one folder here.
 private val groupedFolderLock = Any()
 private val groupedFolderAdoption = mutableMapOf<String, GroupedFolderOrigin>()
+// Grouped folders whose guarded delete is in flight, keyed like
+// the adoption registry: marked under groupedFolderLock at the
+// delete's recheck (see deleteGroupedFolderGuarded), unmarked
+// when the delete lands or refuses. A claim never adopts a
+// marked folder (claimGroupedFolderLocked refuses it, and the
+// resolution listing skips it, so the would-be adopter resolves
+// onto a uniquified sibling instead): that is what lets the
+// delete itself run outside the lock -- a provider hanging on
+// deleteDocument then wedges only its own take-back, not every
+// prep's claim and cleanup behind the monitor -- without the
+// delete ever landing under a newer adopter.
+private val groupedFolderDeleting = mutableSetOf<String>()
+
+// Whether the folder at uri holds a guarded delete in flight
+// (see groupedFolderDeleting): the resolution listing reads
+// this to skip a dying folder outright, so a creating prep
+// falls through to its own uniquified sibling instead of
+// adopting a folder about to be unlinked.
+private fun groupedFolderIsDeleting(uri: Uri): Boolean =
+    synchronized(groupedFolderLock) {
+        groupedFolderKey(uri) in groupedFolderDeleting
+    }
+
 // Live resolution intents, keyed by output folder + grouped name
 // (groupedFolderKey of the output dir, the archive base name
 // lowercased): the latest resolving prep's sequence per folder
@@ -1013,7 +1076,14 @@ internal fun adoptedFolderKeepsAppCreated(
 // same path, or one holding contents, drops the stale origin
 // instead of inheriting it); with no earlier claim recorded it
 // reads never-created-by-the-app (the folder pre-existed).
-// Returns the sequence and the folder's app-created origin.
+// Returns the sequence and the folder's app-created origin, or
+// null when the folder is found here (not created here) and a
+// guarded delete is already deleting it (marked under this same
+// lock -- see groupedFolderDeleting): adopting it would let
+// that delete land under this prep, so the claim records
+// nothing and the caller retries its resolution onto a
+// uniquified sibling. A folder this claim created is a fresh
+// document and never carries the mark.
 private fun claimGroupedFolderLocked(
     ctx: Context,
     uri: Uri,
@@ -1021,8 +1091,9 @@ private fun claimGroupedFolderLocked(
     seq: Long,
     folderModifiedMs: Long = 0L,
     folderNonEmpty: Boolean? = null,
-): Pair<Long, Boolean> {
+): Pair<Long, Boolean>? {
     val key = groupedFolderKey(uri)
+    if (!createdHere && key in groupedFolderDeleting) return null
     val origin = if (createdHere) {
         GroupedFolderOrigin(
             seq, true, seq, createdModifiedMs = folderModifiedMs,
@@ -1084,11 +1155,20 @@ private enum class GroupedFolderDelete { Deleted, Adopted, NotEmpty, Failed }
 // or the user's own files are never taken back -- and otherwise
 // deleted, its adoption entry dropped with it so a later prep's
 // fresh folder never inherits a stale claim. The lock is held
-// only for the adoption check and for the delete itself (after
-// a recheck): the emptiness listing runs outside it, so a hung
-// provider listing cannot wedge every prep and cleanup behind
-// the monitor, and the recheck closes the adoption race the
-// unlocked listing opened. A CancellationException from the
+// only for the adoption checks and to mark/unmark the folder
+// deleting: the emptiness listing and the delete itself (after
+// the recheck) run outside it, so a hung provider listing or a
+// hung deleteDocument cannot wedge every prep and cleanup
+// behind the monitor. The recheck and the deleting mark are one
+// locked step against a claim (which refuses a marked folder --
+// see groupedFolderDeleting), so the adoption race the unlocked
+// listing opened stays closed without holding the lock across
+// the delete: a newer prep adopting in the gap either claims
+// first (this recheck sees it and skips) or finds the folder
+// marked (its claim refuses and its resolution retries onto a
+// uniquified sibling), and a concurrent take-back of the same
+// folder sees the mark and leaves the delete to this call. A
+// CancellationException from the
 // listing rethrows instead of reading as NotEmpty (the file's
 // other catches do the same): a cancelled caller must not have
 // its folder take-back silently dropped.
@@ -1115,17 +1195,31 @@ private fun deleteGroupedFolderGuarded(
         null
     }
     if (empty != true) return GroupedFolderDelete.NotEmpty to null
-    return synchronized(groupedFolderLock) {
+    // Recheck and mark deleting in one locked step (see the
+    // comment above): from here a claim cannot adopt this folder
+    // and a concurrent take-back leaves the delete to this call,
+    // so the delete below runs outside the lock.
+    val skip = synchronized(groupedFolderLock) {
         if (seq > 0 && groupedFolderAdoption[key]?.latestSeq != seq) {
-            GroupedFolderDelete.Adopted to null
+            GroupedFolderDelete.Adopted
+        } else if (key in groupedFolderDeleting) {
+            GroupedFolderDelete.Adopted
         } else {
-            val result = runCatching { dir.delete() }
-            if (result.getOrNull() == true) {
+            groupedFolderDeleting.add(key)
+            null
+        }
+    }
+    if (skip != null) return skip to null
+    val result = runCatching { dir.delete() }
+    return synchronized(groupedFolderLock) {
+        groupedFolderDeleting.remove(key)
+        if (result.getOrNull() == true) {
+            if (seq == 0L || groupedFolderAdoption[key]?.latestSeq == seq) {
                 groupedFolderAdoption.remove(key)
-                GroupedFolderDelete.Deleted to null
-            } else {
-                GroupedFolderDelete.Failed to result.exceptionOrNull()
             }
+            GroupedFolderDelete.Deleted to null
+        } else {
+            GroupedFolderDelete.Failed to result.exceptionOrNull()
         }
     }
 }
@@ -1181,9 +1275,12 @@ private fun deleteCreatedGroupedFolder(
 // the live prep instead of deleting it under them. That guard
 // is what makes this safe for every caller, the async supersede
 // cleanup included: the next prep's adoption claim, taken under
-// the same lock, either lands first (this delete skips) or
-// after (its resolution finds no folder here and creates its
-// own). A deferred batch item
+// the same lock, either lands first (this delete skips), or
+// finds the folder already marked deleting by this delete
+// (the claim is refused and its resolution retries onto a
+// uniquified sibling), or lands after the delete outright
+// (its resolution finds no folder here and creates its own).
+// A deferred batch item
 // created nothing yet -- prep reserves names only, and the
 // service creates each output at its item's start -- so for
 // batch items this takes no file back; a single-file item's
