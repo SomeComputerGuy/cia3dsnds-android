@@ -674,7 +674,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         } else {
             singleFileSize
         }
-        return wiiuChargedDestBytes(estimate, fallbackSize)
+        val charged = wiiuChargedDestBytes(estimate, fallbackSize)
+        return if (charged == 0L && fallbackSize < 0L) -1L else charged
     }
 
     fun wiiuOutputBaseName(): String {
@@ -1427,10 +1428,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     produced = true
                     return@launch
                 }
-                if (check is SpaceCheckResult.Low) {
-                    Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
+                if (check is SpaceCheckResult.Low || (wiiuDestBytes ?: 0L) < 0L) {
+                    val low = check as? SpaceCheckResult.Low
+                    Log.e(
+                        TAG,
+                        lowSpaceLogLine(
+                            inputBytes,
+                            low?.needed ?: wiiuDestBytes ?: 0L,
+                            low?.available ?: 0L,
+                        ),
+                    )
                     pendingLowSpace = PendingSpaceWarning.Single(
-                        outUri, inputBytes, check.available, check.needed,
+                        outUri, inputBytes, low?.available ?: 0L,
+                        low?.needed ?: wiiuDestBytes ?: 0L,
                         capturedFormat, capturedNdsFormat,
                         wiiuOp = capturedWiiuOp,
                         wiiuOutputBytes = wiiuDestBytes ?: 0L,
@@ -2954,11 +2964,15 @@ fun DecryptScreen(
             title = { Text(stringResource(R.string.space_low_title)) },
             text = {
                 Text(
-                    stringResource(
-                        R.string.space_low_message,
-                        formatBytes(warn.available),
-                        formatBytes(warn.needed),
-                    )
+                    if (warn.needed < 0L) {
+                        stringResource(R.string.space_unknown_size_message)
+                    } else {
+                        stringResource(
+                            R.string.space_low_message,
+                            formatBytes(warn.available),
+                            formatBytes(warn.needed),
+                        )
+                    }
                 )
             },
             confirmButton = {

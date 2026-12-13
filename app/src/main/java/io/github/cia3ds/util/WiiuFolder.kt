@@ -125,12 +125,17 @@ private fun buildWiiuFolderTitleFromListing(
             val title = WiiuFolderTitle.plain(access, dirs = access.dirs())
             var size = 0L
             var files = 0
+            var sizeUnknown = false
             for (i in 0 until access.fileCount()) {
                 files++
                 val fileSize = access.fileSize(i)
-                if (fileSize > 0) size += fileSize
+                if (fileSize > 0) {
+                    size += fileSize
+                } else if (fileSize < 0) {
+                    sizeUnknown = true
+                }
             }
-            WiiuFolderPrep.Title(title, kind, size, files)
+            WiiuFolderPrep.Title(title, kind, if (sizeUnknown) -1L else size, files)
         }
     }
 }

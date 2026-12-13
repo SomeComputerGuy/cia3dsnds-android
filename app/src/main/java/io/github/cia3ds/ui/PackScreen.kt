@@ -2195,15 +2195,18 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         check: SpaceCheckResult,
         request: PackJobRequest,
         pending: PackPendingStart,
+        unknownCharge: Boolean = false,
     ) {
-        if (check is SpaceCheckResult.Low) {
+        if (check is SpaceCheckResult.Low || unknownCharge) {
+            val low = check as? SpaceCheckResult.Low
             Log.e(
                 TAG,
-                "space preflight failed: neededBytes=${check.needed} " +
-                    "availableBytes=${check.available}",
+                "space preflight failed: neededBytes=${low?.needed ?: -1L} " +
+                    "availableBytes=${low?.available ?: 0L}",
             )
             pendingLowSpace = PackPendingSpace(
-                request, check.available, check.needed,
+                request, low?.available ?: 0L,
+                if (unknownCharge) -1L else low?.needed ?: -1L,
             )
         } else {
             pendingStart = pending
@@ -2225,6 +2228,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             var settled = false
             try {
+                var packDestBytes = 0L
                 val check = withContext(Dispatchers.IO) {
                     val engineStagedParts = mutableSetOf<PackPartRequest>()
                     for (part in request.parts) {
@@ -2245,15 +2249,20 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                                 request.metadata.size,
                             ) { it in engineStagedParts }
                         }
+                    packDestBytes = destBytes
                     resolveSpaceVolumes(appContext, outUri)
-                        .checkFreeSpace(cacheBytes, destBytes)
+                        .checkFreeSpace(cacheBytes, destBytes.coerceAtLeast(0L))
                 }
                 if (selectionGeneration != checkGeneration) {
                     deleteOutput(outUri)
                     settled = true
                     return@launch
                 }
-                landSpaceCheck(check, request, PackPendingStart.Pack(request))
+                landSpaceCheck(
+                    check, request, PackPendingStart.Pack(request),
+                    unknownCharge = request.platform == PackPlatform.WiiU &&
+                        packDestBytes < 0L,
+                )
                 settled = true
             } finally {
                 if (!settled) {
@@ -2649,15 +2658,19 @@ fun PackScreen(
             title = { Text(stringResource(R.string.pack_space_low_title)) },
             text = {
                 Text(
-                    stringResource(
-                        if (warn.request.mode == PackJobMode.Unpack) {
-                            R.string.pack_unpack_space_low_message
-                        } else {
-                            R.string.pack_space_low_message
-                        },
-                        formatBytes(warn.available),
-                        formatBytes(warn.needed),
-                    )
+                    if (warn.needed < 0L) {
+                        stringResource(R.string.pack_space_unknown_size_message)
+                    } else {
+                        stringResource(
+                            if (warn.request.mode == PackJobMode.Unpack) {
+                                R.string.pack_unpack_space_low_message
+                            } else {
+                                R.string.pack_space_low_message
+                            },
+                            formatBytes(warn.available),
+                            formatBytes(warn.needed),
+                        )
+                    }
                 )
             },
             confirmButton = {

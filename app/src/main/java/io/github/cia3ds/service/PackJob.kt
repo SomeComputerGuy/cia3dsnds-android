@@ -223,12 +223,13 @@ internal object LivePackPickTemps {
 fun wiiuPackSpaceCharges(parts: List<WiiuPackPart>): Pair<Long, Long> {
     var cache = 0L
     var dest = 0L
+    var unknownCharge = false
     for (part in parts) {
         cache = saturatingAdd(cache, part.stagedBytes.coerceAtLeast(0L))
         val fallback = if (part.inputSizeBytes > 0L) {
             part.inputSizeBytes
         } else {
-            part.sizeBytes.coerceAtLeast(0L)
+            part.sizeBytes
         }
         val charge = io.github.cia3ds.util.wiiuChargedDestBytes(
             io.github.cia3ds.util.wiiuSpaceDestBytes(
@@ -237,9 +238,10 @@ fun wiiuPackSpaceCharges(parts: List<WiiuPackPart>): Pair<Long, Long> {
             ),
             fallback,
         )
+        if (charge == 0L && fallback < 0L) unknownCharge = true
         dest = saturatingAdd(dest, charge)
     }
-    return cache to dest
+    return cache to if (unknownCharge) -1L else dest
 }
 
 suspend fun stageUriToTemp(

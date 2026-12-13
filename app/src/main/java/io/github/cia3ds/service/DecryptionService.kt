@@ -472,6 +472,9 @@ class DecryptionService : Service() {
                             appendJobLog(msg)
                             return null
                         }
+                        if (destBytes < 0L) {
+                            return lowSpaceFailure(0L, 0L)
+                        }
                         val space = checkSpace(0L, destBytes)
                         (space as? SpaceCheckResult.Low)?.let { low ->
                             return lowSpaceFailure(low.needed, low.available)
@@ -684,7 +687,7 @@ class DecryptionService : Service() {
                                             getString(R.string.wiiu_folder_not_title),
                                         )
                                 }
-                                val destBytes = wiiuChargedDestBytes(
+                                val chargedDestBytes = wiiuChargedDestBytes(
                                     maxOf(
                                         item.wiiuOutputBytes,
                                         wiiuSpaceDestBytes(
@@ -694,6 +697,13 @@ class DecryptionService : Service() {
                                     ),
                                     item.inputSizeBytes,
                                 )
+                                val destBytes = if (chargedDestBytes == 0L &&
+                                    titlePrep.sizeBytes < 0L
+                                ) {
+                                    -1L
+                                } else {
+                                    chargedDestBytes
+                                }
                                 wiiuSpaceGate(destBytes)?.let { return it }
                                 val candidates = WiiuKeyStore
                                     .get(this@DecryptionService).candidates()
@@ -1363,10 +1373,17 @@ class DecryptionService : Service() {
                 val (cacheBytes, destBytes) =
                     wiiuPackSpaceCharges(request.wiiuParts)
                 val volumes = resolveSpaceVolumes(this@DecryptionService, output)
-                val spaceCheck = volumes.checkFreeSpace(cacheBytes, destBytes)
-                if (!request.ignoreLowSpace && spaceCheck is SpaceCheckResult.Low) {
+                val spaceCheck = volumes.checkFreeSpace(
+                    cacheBytes, destBytes.coerceAtLeast(0L),
+                )
+                if (!request.ignoreLowSpace &&
+                    (spaceCheck is SpaceCheckResult.Low || destBytes < 0L)
+                ) {
+                    val low = spaceCheck as? SpaceCheckResult.Low
+                    val neededBytes = low?.needed ?: destBytes
+                    val availableBytes = low?.available ?: 0L
                     val err = "space preflight failed: " +
-                        "neededBytes=${spaceCheck.needed} availableBytes=${spaceCheck.available}"
+                        "neededBytes=$neededBytes availableBytes=$availableBytes"
                     android.util.Log.e(TAG, err)
                     addLog("ERR: $err")
                     appendJobLog("ERR: $err")
@@ -1374,8 +1391,8 @@ class DecryptionService : Service() {
                         DecryptResult.Failure(
                             getString(
                                 R.string.pack_space_low_error,
-                                formatBytes(spaceCheck.needed),
-                                formatBytes(spaceCheck.available),
+                                formatBytes(neededBytes),
+                                formatBytes(availableBytes),
                             ),
                         ),
                     )
