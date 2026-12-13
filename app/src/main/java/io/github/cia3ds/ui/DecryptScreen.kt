@@ -3814,21 +3814,19 @@ fun DecryptScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val w = pendingLowSpace
                     pendingLowSpace = null
                     state.checkingSpace = false
-                    when (w) {
+                    when (warn) {
                         is PendingSpaceWarning.Single ->
                             startSingleAfterOutputPicked(
-                                w.output, w.inputBytes, w.format, w.ndsFormat,
+                                warn.output, warn.inputBytes, warn.format, warn.ndsFormat,
                                 ignoreLowSpace = true,
                             )
                         is PendingSpaceWarning.Batch ->
                             startBatchAfterTreePicked(
-                                w.tree, w.format, w.ndsFormat,
+                                warn.tree, warn.format, warn.ndsFormat,
                                 ignoreLowSpace = true,
                             )
-                        null -> {}
                     }
                 }) { Text(stringResource(R.string.space_low_continue)) }
             },
@@ -3861,8 +3859,6 @@ fun DecryptScreen(
                 return@LaunchedEffect
             }
             false -> {
-                // superseded since this effect read it must not
-                // be spent (nor a successor consumed unseen).
                 if (!consumeIncomingIfCurrent(incomingUriState, incoming)) {
                     return@LaunchedEffect
                 }
