@@ -3654,12 +3654,12 @@ fun DecryptScreen(
                     ) {
                         controlsContent()
                     }
-                    Box(
-                        Modifier.fillMaxWidth(),
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
                     ) {
-                        Column(modifier = Modifier.padding(top = 4.dp)) {
-                            pickMessages()
-                        }
+                        pickMessages()
                     }
                     if (showInputButton) {
                         Row(
@@ -3708,14 +3708,12 @@ fun DecryptScreen(
                         .fillMaxWidth()
                         .weight(if (isBatch) 1.35f else 1f),
                 )
-                Column(
-                    modifier = Modifier
+                JobLogPanel(
+                    state,
+                    Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    JobLogPanel(state, Modifier.weight(1f))
-                }
+                )
             }
         } else {
             Row(
@@ -3729,14 +3727,12 @@ fun DecryptScreen(
                         .weight(1f)
                         .fillMaxHeight(),
                 )
-                Column(
-                    modifier = Modifier
+                JobLogPanel(
+                    state,
+                    Modifier
                         .weight(1.4f)
                         .fillMaxHeight(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    JobLogPanel(state, Modifier.weight(1f))
-                }
+                )
             }
         }
         JobActionBar(
@@ -3791,10 +3787,8 @@ fun DecryptScreen(
             text = { Text(stringResource(R.string.clear_files_message)) },
             confirmButton = {
                 TextButton(onClick = {
-                    val clearedUris = state.addedFileUris()
                     state.showClearFilesDialog = false
                     state.clearAllFiles()
-                    dropPendingDeliveriesForUris(incomingUriState, clearedUris)
                 }) { Text(stringResource(R.string.action_clear)) }
             },
             dismissButton = {
