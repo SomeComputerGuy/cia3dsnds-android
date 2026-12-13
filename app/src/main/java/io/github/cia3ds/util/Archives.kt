@@ -826,7 +826,7 @@ suspend fun extractArchiveEntryToTemp(
         is ArchiveSource.Staged, ArchiveSource.InPlace -> Unit
         is ArchiveSource.Refused -> return ArchiveExtract.Refused(source.reason)
     }
-    val extracted = when (kind) {
+    return when (kind) {
         ArchiveKind.Zip -> extractZipEntryToTemp(
             ctx, archiveUri, entryIndex, entryName, entrySize, tmpRoot, session, maxBytes,
             archiveName, entryRawName,
@@ -836,7 +836,6 @@ suspend fun extractArchiveEntryToTemp(
             maxBytes,
         )
     }
-    return extracted
 }
 
 fun classifyArchiveEntryPrefix(ctx: Context, entry: ArchiveEntryInfo): NdsVerdict = when {
@@ -883,13 +882,7 @@ internal fun classifyArchiveEntryHead(
                 false -> NdsVerdict.NotNds
                 null -> NdsVerdict.Unknown
             }
-        entryName.isCiaName() ->
-            when (runCatching { Cia3ds.get(ctx).isTwlCia(head) }.getOrNull()) {
-                1 -> NdsVerdict.Nds()
-                0 -> NdsVerdict.NotNds
-                else -> NdsVerdict.Unknown
-            }
-        else -> NdsVerdict.NotNds
+        else -> NdsVerdict.Unknown
     }
 }
 
@@ -1102,8 +1095,6 @@ internal sealed interface ArchiveSource {
     data class Refused(val reason: ArchiveRefusal) : ArchiveSource
 }
 
-// Every StagedArchiveSession not yet closed, held weakly so a
-// session its owner dropped without closing stops sparing its
 // stage at the next sweep instead of forever: a sweep
 // (sweepArchiveTmpDir) spares every live session's staged copies,
 // whichever tab or job owns the session, while close()
