@@ -3,7 +3,7 @@
     native <methods>;
 }
 
-# Progress / log / seed callbacks invoked from native code
+# Progress / log / seed / sniff-cancel callbacks invoked from native code
 -keep class io.github.cia3ds.jni.NativeProgressCallback { *; }
 -keep class io.github.cia3ds.jni.NativeLogCallback { *; }
 -keep class io.github.cia3ds.jni.NativeSeedFetcherCallback { *; }

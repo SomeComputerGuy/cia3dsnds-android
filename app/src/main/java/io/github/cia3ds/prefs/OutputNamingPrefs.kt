@@ -46,15 +46,12 @@ private fun applyTemplate(template: String, name: String, token: String, extensi
             body = body.dropLast(trailingExtension.length)
     }
     val extBytes = ".$extension".toByteArray(Charsets.UTF_8).size
-    val cleaned = body.let { stem ->
-        val usable = if (stem.isBlank() || stem == "." || stem == "..") {
-            "decrypted"
-        } else {
-            stem
-        }
-        usable.takeUtf8Bytes((255 - extBytes).coerceAtLeast(0))
+    val usable = if (body.isBlank() || body == "." || body == "..") {
+        "decrypted"
+    } else {
+        body
     }
-    return "$cleaned.$extension"
+    return "${usable.takeUtf8Bytes((255 - extBytes).coerceAtLeast(0))}.$extension"
 }
 
 @Composable
