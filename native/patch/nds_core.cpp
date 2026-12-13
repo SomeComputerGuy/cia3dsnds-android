@@ -228,9 +228,14 @@ int pread_full_polled(int fd, uint8_t *buf, size_t n, uint64_t off,
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             /* Poll said ready at once, so looping straight back
              * would re-poll and re-read in a busy-spin; sleep
-             * briefly, then let the poll loop re-check the token. */
+             * briefly (resuming after EINTR, as the poll/pread
+             * retries above do, so a signal cannot resurrect the
+             * spin), then let the poll loop re-check the token. */
             struct timespec pause = {0, 10 * 1000 * 1000};
-            (void)nanosleep(&pause, nullptr);
+            struct timespec rem;
+            while (nanosleep(&pause, &rem) != 0 && errno == EINTR) {
+                pause = rem;
+            }
             continue;
         }
         if (r <= 0) {
