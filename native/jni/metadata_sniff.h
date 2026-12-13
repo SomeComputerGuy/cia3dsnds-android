@@ -132,12 +132,16 @@ bool sniff_metadata_from_fd(int fd, SniffedMetadata &out,
  * that will never read needs_seed (the CiaProfileResult fields, the
  * lister enrichment above) may pass it; a caller carrying the value
  * into a seed fetch keeps the default. cancelled, when given, is
- * polled once per CIA content in sniff_cia's walk (and between the
- * container attempts): a crafted all-clear CIA with up to 65535
- * contents otherwise preads every content header while the caller
- * waits to stop. A poll that fires settles nothing: the sniff
- * returns false with out reset, exactly like a failed sniff, and
- * the caller re-checks its own token at its next poll point. */
+ * polled once per CIA content in sniff_cia's walk and per sliced
+ * header read (with a token the sniff's preads run poll-sliced over
+ * a non-blocking source -- the copy_file.h shape -- so a stalled
+ * provider cannot park a read past Stop; without one they stay
+ * plain blocking), and between the container attempts. A crafted
+ * all-clear CIA with up to 65535 contents otherwise preads every
+ * content header while the caller waits to stop. A poll that fires
+ * settles nothing: the sniff returns false with out reset, exactly
+ * like a failed sniff, and the caller re-checks its own token at
+ * its next poll point. */
 bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
                               uint64_t length, SniffedMetadata &out,
                               bool want_needs_seed = true,

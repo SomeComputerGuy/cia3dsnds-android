@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <vector>
@@ -54,6 +56,85 @@ bool pread_bounded(int fd, void *dst, size_t n, uint64_t base,
     if (off > UINT64_MAX - base) return false;
     return pread_full(fd, dst, n, base + off);
 }
+
+/* Poll-sliced bounded pread for a sniff whose caller can cancel:
+ * copy_file.h's copy_loop shape (its wait_ready + O_NONBLOCK
+ * source), so a stalled provider cannot park the sniff past Stop
+ * under g_process_mutex while the caller waits. The token is
+ * polled on every wait iteration, ready or not: a proxy-regular
+ * fd polls ready at once, and a spurious-ready EAGAIN loops back
+ * here, so checking only on a timeout slice would busy-spin past
+ * Stop. False when cancelled, on a poll error, or on a failed or
+ * short read -- the caller settles nothing on false either way
+ * (its own next token poll reports a cancellation). Without a
+ * token the plain blocking pread_bounded keeps its old behaviour. */
+bool wait_readable_for_pread(int fd,
+                             const std::function<bool()> *cancelled) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    for (;;) {
+        pfd.revents = 0;
+        int ready;
+        do {
+            ready = poll(&pfd, 1, 100);
+        } while (ready < 0 && errno == EINTR);
+        if (ready < 0) return false;
+        if (ready > 0 && (pfd.revents & POLLNVAL) != 0) return false;
+        if (cancelled && (*cancelled)()) return false;
+        if (ready > 0
+            && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            return true;
+        }
+    }
+}
+
+bool pread_bounded_polled(int fd, void *dst, size_t n, uint64_t base,
+                          uint64_t length, uint64_t off,
+                          const std::function<bool()> *cancelled) {
+    if (!cancelled) return pread_bounded(fd, dst, n, base, length, off);
+    if (off > length || (uint64_t)n > length - off) return false;
+    if (off > UINT64_MAX - base) return false;
+    uint8_t *p = (uint8_t *)dst;
+    size_t got = 0;
+    while (got < n) {
+        if ((*cancelled)()) return false;
+        if (!wait_readable_for_pread(fd, cancelled)) return false;
+        ssize_t r = pread(fd, p + got, n - got, (off_t)(base + off + got));
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+
+/* Restores a borrowed sniff fd's flags on scope exit (copy_file.h's
+ * FdFlagsGuard shape): the sliced preads above are only genuinely
+ * non-blocking with O_NONBLOCK set for the sniff's duration, and
+ * the flag word lives on the shared open file description, so the
+ * caller's fd must get its flags back on every exit. Regular files
+ * ignore O_NONBLOCK; an fd already non-blocking keeps its mode. */
+struct SniffFdFlagsGuard {
+    int fd = -1;
+    int flags = 0;
+    bool active = false;
+    ~SniffFdFlagsGuard() {
+        if (active) {
+            int rc = fcntl(fd, F_SETFL, flags);
+            (void)rc;
+        }
+    }
+    void arm(int fd_) {
+        int fl = fcntl(fd_, F_GETFL, 0);
+        if (fl >= 0 && (fl & O_NONBLOCK) == 0
+            && fcntl(fd_, F_SETFL, fl | O_NONBLOCK) == 0) {
+            fd = fd_;
+            flags = fl;
+            active = true;
+        }
+    }
+};
 
 // Offset of the TMD in a CIA: header, cert chain and ticket, each
 // padded up to 64 bytes.
@@ -235,11 +316,12 @@ void select_content0_sha256(const uint8_t *records, uint32_t num_contents,
  * num_contents == 0 reads nothing and succeeds with empty records. */
 bool read_cia_records(int fd, uint64_t base, uint64_t length,
                       const CiaTmdLayout &tmd,
-                      std::vector<uint8_t> &records) {
+                      std::vector<uint8_t> &records,
+                      const std::function<bool()> *cancelled) {
     records.assign((size_t)tmd.num_contents * 48, 0);
     return tmd.num_contents == 0 ||
-           pread_bounded(fd, records.data(), records.size(), base, length,
-                         tmd.records_off);
+           pread_bounded_polled(fd, records.data(), records.size(), base,
+                                length, tmd.records_off, cancelled);
 }
 
 /* The title fields both CIA readers report from the layout: the
@@ -295,10 +377,11 @@ bool aes128_cbc_decrypt(const uint8_t *in, size_t len,
  * flags. False when the ticket cannot be read, the key index is
  * not in the table, or the decrypt fails. */
 bool cia_title_key(int fd, uint64_t base, uint64_t length,
-                   const CiaTmdLayout &tmd, uint8_t *title_key) {
+                   const CiaTmdLayout &tmd, uint8_t *title_key,
+                   const std::function<bool()> *cancelled) {
     uint8_t ticket[0x1F2];
-    if (!pread_bounded(fd, ticket, sizeof(ticket), base, length,
-                       tmd.ticket_off)) {
+    if (!pread_bounded_polled(fd, ticket, sizeof(ticket), base, length,
+                              tmd.ticket_off, cancelled)) {
         return false;
     }
     static const ctrtool::KeyBagInitializer key_bag(
@@ -323,9 +406,11 @@ bool cia_title_key(int fd, uint64_t base, uint64_t length,
 bool encrypted_content_needs_seed(int fd, uint64_t base, uint64_t length,
                                   uint64_t off, uint16_t index,
                                   const uint8_t *title_key,
-                                  int &needs_seed) {
+                                  int &needs_seed,
+                                  const std::function<bool()> *cancelled) {
     uint8_t enc[0x200];
-    if (!pread_bounded(fd, enc, sizeof(enc), base, length, off)) {
+    if (!pread_bounded_polled(fd, enc, sizeof(enc), base, length, off,
+                              cancelled)) {
         return false;
     }
     uint8_t civ[16] = {0};
@@ -347,7 +432,7 @@ CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
                SniffedMetadata &out, bool want_needs_seed,
                const std::function<bool()> *cancelled) {
     auto fd_read = [&](uint8_t *dst, size_t n, uint64_t off) {
-        return pread_bounded(fd, dst, n, base, length, off);
+        return pread_bounded_polled(fd, dst, n, base, length, off, cancelled);
     };
     CiaTmdLayout tmd;
     CiaTmdLayoutStatus layout = read_cia_tmd_layout(fd_read, tmd);
@@ -368,6 +453,7 @@ CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
          * is_twl_cia false for a simple layout (ctrtool's Simple-CIA
          * exception, settled there for every reader), so the
          * decrypted/seed verdicts below are the whole answer. */
+        if (cancelled && (*cancelled)()) return CiaSniffStatus::Invalid;
         out.container = "cia";
         fill_title_fields(tmd, out);
         if (want_needs_seed) {
@@ -419,7 +505,8 @@ CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
          * read settles not-decrypted exactly as the old per-record
          * failure did (any_encrypted). */
         std::vector<uint8_t> records;
-        bool records_ok = read_cia_records(fd, base, length, tmd, records);
+        bool records_ok = read_cia_records(fd, base, length, tmd, records,
+                                           cancelled);
         if (!records_ok) any_encrypted = true;
         uint64_t content_pos = 0;
         for (uint32_t i = 0; i < num_contents && records_ok; ++i) {
@@ -486,13 +573,15 @@ CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
                     if (!title_key_tried) {
                         title_key_tried = true;
                         title_key_ok = cia_title_key(fd, base, length,
-                                                     tmd, title_key);
+                                                     tmd, title_key,
+                                                     cancelled);
                     }
                     int ns = 0;
                     if (title_key_ok
                         && encrypted_content_needs_seed(fd, base, length,
                                                         off, index,
-                                                        title_key, ns)) {
+                                                        title_key, ns,
+                                                        cancelled)) {
                         if (ns) any_seed = true;
                         else seed_known_clear = true;
                     } else {
@@ -509,8 +598,9 @@ CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
                  * +0x100 is checked too, so it cannot wrap onto
                  * in-file bytes either. */
                 if (off > UINT64_MAX - 0x100
-                    || !pread_bounded(fd, ncch, sizeof(ncch), base, length,
-                                      off + 0x100)) {
+                    || !pread_bounded_polled(fd, ncch, sizeof(ncch), base,
+                                             length, off + 0x100,
+                                             cancelled)) {
                     ncch_decrypted = false;
                     seed_unknown = true;
                 } else if (ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
@@ -536,6 +626,12 @@ CiaSniffStatus sniff_cia(int fd, uint64_t base, uint64_t length,
         claimed_end = content_pos > UINT64_MAX - tmd.content_off
                       ? UINT64_MAX : tmd.content_off + content_pos;
     }
+
+    /* A cancel that fired inside a sliced read above (the bulk
+     * record read settling the walk skipped, a header read on the
+     * last content) must not settle a verdict here: return Invalid
+     * with out untouched (the caller re-polls its token). */
+    if (cancelled && (*cancelled)()) return CiaSniffStatus::Invalid;
 
     out.container = "cia";
     // TWL titles carry bit 47 of the title id (fill_title_fields);
@@ -586,9 +682,11 @@ uint64_t ncch_content_size(const uint8_t *ncch) {
 }
 
 bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
-                SniffedMetadata &out, bool want_needs_seed) {
+                SniffedMetadata &out, bool want_needs_seed,
+                const std::function<bool()> *cancelled) {
     uint8_t ncsd[0x100];
-    if (!pread_bounded(fd, ncsd, sizeof(ncsd), base, length, 0x100))
+    if (!pread_bounded_polled(fd, ncsd, sizeof(ncsd), base, length, 0x100,
+                              cancelled))
         return false;
     if (ncsd[0] != 'N' || ncsd[1] != 'C' || ncsd[2] != 'S' || ncsd[3] != 'D') {
         return false;
@@ -635,8 +733,8 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
             }
             uint8_t ncch[0x100];
             bool readable = extent_ok && off <= UINT64_MAX - 0x100
-                    && pread_bounded(fd, ncch, sizeof(ncch), base,
-                                     length, off + 0x100)
+                    && pread_bounded_polled(fd, ncch, sizeof(ncch), base,
+                                            length, off + 0x100, cancelled)
                     && ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
                     && ncch[3] == 'H';
             /* Every readable partition's seed-crypto flag
@@ -701,9 +799,11 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
  * header carries no title version, and stamping
  * the format version there would feed makerom -ver 2 in Decrypt. */
 bool sniff_ncch(int fd, uint64_t base, uint64_t length,
-                SniffedMetadata &out, bool want_needs_seed) {
+                SniffedMetadata &out, bool want_needs_seed,
+                const std::function<bool()> *cancelled) {
     uint8_t hdr[0x200];
-    if (!pread_bounded(fd, hdr, sizeof(hdr), base, length, 0)) return false;
+    if (!pread_bounded_polled(fd, hdr, sizeof(hdr), base, length, 0,
+                              cancelled)) return false;
     const uint8_t *ncch = hdr + 0x100;
     if (ncch[0] != 'N' || ncch[1] != 'C' || ncch[2] != 'C'
         || ncch[3] != 'H') {
@@ -746,6 +846,16 @@ bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
                               const std::function<bool()> *cancelled) {
     out = SniffedMetadata{};
     if (fd < 0) return false;
+    /* With a cancel token the sniff's preads run poll-sliced
+     * (pread_bounded_polled) over a non-blocking source for the
+     * sniff's duration, copy_file.h's copy_loop shape: a plain
+     * blocking pread on a stalled provider fd would park past Stop
+     * under g_process_mutex, and a poll alone cannot save it on a
+     * proxy-regular fd (ready at once, the read after it parks in
+     * the daemon). The guard restores the borrowed fd's flags on
+     * every exit. */
+    SniffFdFlagsGuard flags_guard;
+    if (cancelled) flags_guard.arm(fd);
     CiaSniffStatus cia = sniff_cia(fd, base_offset, length, out,
                                    want_needs_seed, cancelled);
     if (cia == CiaSniffStatus::Ok) return true;
@@ -761,9 +871,11 @@ bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
      * NCSD/NCCH could mislabel the file. Only a settled Invalid
      * earns those probes. */
     if (cia == CiaSniffStatus::Short) return false;
-    if (sniff_ncsd(fd, base_offset, length, out, want_needs_seed)) {
-        /* The NCSD/NCCH sniffs take no token: a cancel firing
-         * inside one must not settle a verdict after it. */
+    if (sniff_ncsd(fd, base_offset, length, out, want_needs_seed,
+                   cancelled)) {
+        /* A cancel firing inside the NCSD sniff (its sliced reads
+         * settle false, the walk still completes) must not settle
+         * a verdict after it either. */
         if (cancelled && (*cancelled)()) {
             out = SniffedMetadata{};
             return false;
@@ -772,7 +884,8 @@ bool sniff_metadata_at_offset(int fd, uint64_t base_offset,
     }
     out = SniffedMetadata{};
     if (cancelled && (*cancelled)()) return false;
-    if (sniff_ncch(fd, base_offset, length, out, want_needs_seed)) {
+    if (sniff_ncch(fd, base_offset, length, out, want_needs_seed,
+                   cancelled)) {
         if (cancelled && (*cancelled)()) {
             out = SniffedMetadata{};
             return false;
@@ -838,7 +951,7 @@ bool sniff_cia_twl_fd(int fd, SniffedMetadata &out) {
          * the only record read the TWL verdict needs (the TMD hash
          * gate in twl_cia refuses extraction when it stays empty). */
         std::vector<uint8_t> records;
-        if (read_cia_records(fd, 0, UINT64_MAX, tmd, records)) {
+        if (read_cia_records(fd, 0, UINT64_MAX, tmd, records, nullptr)) {
             select_content0_sha256(records.data(), tmd.num_contents,
                                    out.content0_sha256);
         }
