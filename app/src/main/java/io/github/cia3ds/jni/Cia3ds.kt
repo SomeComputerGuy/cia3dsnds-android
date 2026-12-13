@@ -46,6 +46,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         tmpDir: String,
         originalName: String,
         wantCci: Boolean,
+        inputSizeHint: Long,
         progress: NativeProgressCallback?,
         log: NativeLogCallback?,
         seedFetcher: NativeSeedFetcherCallback?,
@@ -188,6 +189,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
         outputPfd: ParcelFileDescriptor? = null,
         format: OutputFormat,
         originalName: String,
+        // The caller-known input size (see processNds), handed to
+        // native for its pipe-backed staging count check: non-positive
+        // means unknown and native verifies no count.
+        inputSizeBytes: Long = -1L,
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
     ): DecryptResult {
@@ -236,6 +241,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 tmpDir,
                 originalName,
                 format.useNcsdRebuild,
+                inputSizeBytes.takeIf { it > 0 } ?: -1L,
                 pcb,
                 lcb,
                 scb,
@@ -288,12 +294,17 @@ class Cia3ds private constructor(private val appCtx: Context) {
         output: Uri,
         format: OutputFormat,
         originalName: String,
+        // The caller-known input size for native's pipe staging
+        // (see decrypt): the batch service passes its item's
+        // inputSizeBytes, -1 when no size is known.
+        inputSizeBytes: Long = -1L,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         decrypt(
             input = input,
             output = output,
             format = format,
             originalName = originalName,
+            inputSizeBytes = inputSizeBytes,
             progressEmit = progressEmit,
             logEmit = logEmit,
         )
@@ -309,12 +320,14 @@ class Cia3ds private constructor(private val appCtx: Context) {
         outputPfd: ParcelFileDescriptor,
         format: OutputFormat,
         originalName: String,
+        inputSizeBytes: Long = -1L,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         decrypt(
             input = input,
             outputPfd = outputPfd,
             format = format,
             originalName = originalName,
+            inputSizeBytes = inputSizeBytes,
             progressEmit = progressEmit,
             logEmit = logEmit,
         )

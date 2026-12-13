@@ -72,6 +72,10 @@ struct CiaInfo {
      * 1/0/-1), carried out of the sniff that filled this struct so
      * the seed gate need not sniff the same input again. */
     int needs_seed = -1;
+    /* The sniff's claimed extent (SniffedMetadata::claimed_size),
+     * carried with the rest so the already-decrypted exit can
+     * compare it against the actual input/staged size. */
+    uint64_t claimed_size = 0;
     CiaKind kind = CiaKind::Unknown;
 };
 
@@ -782,7 +786,7 @@ jint decrypt_cia_impl(
     JNIEnv *env, jobject /*thiz*/,
     jint inFd, jint outFd,
     jstring jSeedDb, jstring jTmpDir,
-    jstring jOriginalName, jboolean wantCci,
+    jstring jOriginalName, jboolean wantCci, jlong inputSizeHint,
     jobject progressCallback,
     jobject logCallback,
     jobject seedFetcherCallback) {
@@ -885,6 +889,7 @@ jint decrypt_cia_impl(
         info.already_decrypted = sniffed.already_decrypted;
         info.is_ncsd = (sniffed.container == "ncsd");
         info.needs_seed = sniffed.needs_seed;
+        info.claimed_size = sniffed.claimed_size;
         info.kind = classify_kind(info.title_id);
         emit_metadata(sink, info);
     }
@@ -930,8 +935,30 @@ jint decrypt_cia_impl(
      * sniff below); the guard keeps the conversion note to one
      * line. */
     bool converted_already_decrypted = false;
-    auto already_decrypted_exit = [&]() -> bool {
+    /* The actual input size at the fd ask (a regular file's fstat
+     * size; 0 when the fd carries none): the staged ask below
+     * passes the staged file's size instead. */
+    uint64_t fd_actual_size = 0;
+    {
+        struct stat in_st;
+        if (fstat(inFd, &in_st) == 0 && S_ISREG(in_st.st_mode)
+            && in_st.st_size > 0) {
+            fd_actual_size = (uint64_t)in_st.st_size;
+        }
+    }
+    auto already_decrypted_exit = [&](uint64_t actual_size) -> bool {
         if (!info.already_decrypted || converted_already_decrypted) {
+            return false;
+        }
+        /* Headers alone settled the verdict: a file (or a staged
+         * pipe copy) that ends after its NCCH/partition headers
+         * still reads already-decrypted. Claimed extents past the
+         * actual bytes are a truncated input, not a no-op -- fall
+         * through to the pipeline, whose own reads refuse it. */
+        if (actual_size != 0 && info.claimed_size > actual_size) {
+            sink.emitf("the input's headers claim %llu bytes but the input holds %llu; treating it as truncated.",
+                       (unsigned long long)info.claimed_size,
+                       (unsigned long long)actual_size);
             return false;
         }
         if (produced_is_ncsd(wantCci, info.is_ncsd, info.kind) == info.is_ncsd) {
@@ -944,7 +971,7 @@ jint decrypt_cia_impl(
         return false;
     };
 
-    if (already_decrypted_exit()) return 10;
+    if (already_decrypted_exit(fd_actual_size)) return 10;
 
     FdGuard fd_guard;
 
@@ -980,7 +1007,18 @@ jint decrypt_cia_impl(
             copy_opts.progress = [&](int pct) {
                 progress.post(5 + pct * 5 / 100, "Staging input");
             };
-            if (!copy_fd_to_path(inFd, input_path, copy_out, copy_opts)) {
+            /* The reported input size (the NDS shape): for a
+             * pipe-backed fd it is both the progress denominator
+             * and the expected count the staging copy verifies, so
+             * a provider ending its stream early fails here as a
+             * read error instead of staging a truncated file the
+             * staged sniff would happily read headers off. A
+             * regular source verifies against its fstat size
+             * regardless (copy_file.h). */
+            uint64_t size_hint = inputSizeHint > 0
+                                 ? (uint64_t)inputSizeHint : 0;
+            if (!copy_fd_to_path(inFd, input_path, copy_out, copy_opts,
+                                 size_hint, size_hint)) {
                 if (copy_out.cancelled) {
                     sink.emit("Cancelled by user.");
                     return 13;
@@ -1036,6 +1074,7 @@ jint decrypt_cia_impl(
         info.already_decrypted = staged.already_decrypted;
         info.is_ncsd = (staged.container == "ncsd");
         info.needs_seed = staged.needs_seed;
+        info.claimed_size = staged.claimed_size;
         info.kind = classify_kind(info.title_id);
         emit_metadata(sink, info);
 
@@ -1053,7 +1092,15 @@ jint decrypt_cia_impl(
      * must return 10 without the seed fetch's possible network work.
      * The guard in already_decrypted_exit keeps this to one line
      * when the first ask already ran. */
-    if (already_decrypted_exit()) return 10;
+    uint64_t staged_actual_size = 0;
+    {
+        struct stat staged_st;
+        if (stat(input_path_for_tools.c_str(), &staged_st) == 0
+            && staged_st.st_size > 0) {
+            staged_actual_size = (uint64_t)staged_st.st_size;
+        }
+    }
+    if (already_decrypted_exit(staged_actual_size)) return 10;
 
     /* Poll before the seed fetch too: it can spend seconds in the
      * Kotlin callback (bounded there by connect/read timeouts, but
@@ -1813,13 +1860,14 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     JNIEnv *env, jobject thiz,
     jint inFd, jint outFd,
     jstring jSeedDb, jstring jTmpDir,
-    jstring jOriginalName, jboolean wantCci,
+    jstring jOriginalName, jboolean wantCci, jlong inputSizeHint,
     jobject progressCallback,
     jobject logCallback,
     jobject seedFetcherCallback) {
     try {
         return decrypt_cia_impl(env, thiz, inFd, outFd, jSeedDb, jTmpDir,
-                                jOriginalName, wantCci, progressCallback,
+                                jOriginalName, wantCci, inputSizeHint,
+                                progressCallback,
                                 logCallback, seedFetcherCallback);
     } catch (...) {
         if (env->ExceptionCheck()) env->ExceptionClear();
