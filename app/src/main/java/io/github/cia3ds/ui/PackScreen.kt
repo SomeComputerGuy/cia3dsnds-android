@@ -143,19 +143,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-// The Pack tab's state: a base slot, one update slot, any number
-// of DLC slots, or a picked bundle to unpack -- never the Decrypt
-// tab's input model, so it lives in its own ViewModel beside
-// DecryptUiState and survives tab switches and rotation the same
-// way. The platform follows the base pick (3DS today, set when a
-// base or a bundle lands); slot and unpack-row models stay
-// platform-neutral (name, kind, title ID, version, size, checked)
-// so a later platform's base slot can set it without reshaping
-// them, and no other platform packs yet.
-
-// One slot's picked part, sniffed at pick time: everything the
-// tile shows and the matcher/job build need, and nothing
-// platform-specific in shape.
 data class PackPartInfo(
     val source: BatchSource,
     val displayName: String,
@@ -165,51 +152,28 @@ data class PackPartInfo(
     val version: String,
     val alreadyDecrypted: Boolean,
     val container: String,
-    // The raw NCCH header version (+0x12) the metadata blob
-    // carries; never displayed as a title version.
     val ncchVersion: Int,
     val contentSize: Long,
     val gameName: String?,
     val icon: Bitmap?,
-    // A pipe-backed Direct input (measured at pick time): the
-    // pack request carries it so the space charges price the
-    // copy the native engine stages. False for archive parts
-    // and regular-file parts.
     val inputNeedsStaging: Boolean = false,
 ) {
     fun toMatchPart(): MatchPart = MatchPart(
         titleId = titleId,
         kind = kind,
         container = container,
-        // The one bit-47 test lives in PackMatch
-        // (isDsiWareTitleId); the matcher applies it again
-        // itself, so a sniff that missed the flag still
-        // refuses DSiWare parts.
         isTwl = kind == TitleKind.TWL || isDsiWareTitleId(titleId),
         alreadyDecrypted = alreadyDecrypted,
     )
 }
 
-// One pick slot (base, update, or one DLC): its part once a pick
-// landed, the loading flag while that pick resolves, and the
-// pick's refusal wording rendered in the VM.
 class PackSlotState(val id: Int, val labelRes: Int) {
     var part by mutableStateOf<PackPartInfo?>(null)
     var loading by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
-    // This slot's own pick generation (the Decrypt
-    // inputGeneration pattern, per slot): bumped when this
-    // slot's pick is superseded (resetSlot, the one path every
-    // clear funnels through), and snapshot by resolvePicks so a
-    // stale result for this slot drops without touching a
-    // parallel pick resolving for another slot.
     var generation = 0
 }
 
-// A picked bundle (unpack mode): the listed entries (Azahar's
-// lister rules widened to every entry -- see BundleList) and the
-// checked map over them. The metadata entry IS listed, unchecked
-// by default; every other entry starts checked.
 data class BundlePickState(
     val uri: Uri,
     val displayName: String,
@@ -218,38 +182,18 @@ data class BundlePickState(
     val hasMoreThan50: Boolean,
     val selected: SnapshotStateMap<Int, Boolean>,
 ) {
-    // The checked count, maintained by setSelected (initialised
-    // from the map bundleOutcome built) instead of re-walking the
-    // whole selection map on every read: reads happen per
-    // recomposition and per pack-percent tick, and a foreign
-    // bundle can list 10^5+ entries.
-    var selectedCount by mutableStateOf(selected.values.count { it })
-        private set
+    val selectedCount: Int get() = selected.values.count { it }
 
     val allSelected: Boolean get() = entries.isNotEmpty() &&
         selectedCount == entries.size
-
-    fun setSelected(index: Int, checked: Boolean) {
-        val was = selected[index] == true
-        selected[index] = checked
-        if (was != checked) {
-            selectedCount += if (checked) 1 else -1
-        }
-    }
 }
 
-// A low-space warning's charge snapshot: the built request is
-// kept whole, so Continue starts exactly what was charged.
 data class PackPendingSpace(
     val request: PackJobRequest,
     val available: Long,
     val needed: Long,
 )
 
-// A start the space preflight cleared while this ViewModel could
-// not call the composition's notification launcher or the bound
-// service: the composable consumes it with its current pair,
-// exactly like Decrypt's PendingStart.
 sealed interface PackPendingStart {
     val request: PackJobRequest
     data class Pack(override val request: PackJobRequest) : PackPendingStart
@@ -266,28 +210,15 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     private val appContext: Context
         get() = getApplication<Application>()
 
-    // The platform the current base pick targets; null until a
-    // base (or a bundle) lands, cleared with them.
     var platform by mutableStateOf<PackPlatform?>(null)
 
     val baseSlot = PackSlotState(0, R.string.pack_base_label)
     val updateSlot = PackSlotState(1, R.string.pack_update_label)
-    // DLC slots in pick order; the last one may be the trailing
-    // empty selector (part == null), which choosing fills and a
-    // fresh trailing slot then follows it.
     val dlcSlots = mutableStateListOf<PackSlotState>()
     private var nextSlotId = 2
 
-    // Non-null in unpack mode (a bundle pick replaces collect).
     var bundle by mutableStateOf<BundlePickState?>(null)
 
-    // The installed VIEW bundle delivery's persistable-grant
-    // release (IncomingFile.releaseGrant), kept while the bundle
-    // it installed lives here: the grant is the only access a
-    // restored delivery's later opens have, so it runs when the
-    // bundle ends (cleared, or superseded by a landed part) --
-    // never at consume time. Null for picker bundles (the
-    // picker's session grant covers them).
     private var incomingGrantRelease: (() -> Unit)? = null
 
     private fun releaseIncomingGrant() {
@@ -296,34 +227,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         release?.invoke()
     }
 
-    // The selection generation: bumped on every change to what
-    // a start would pack or unpack (a part landing in any slot,
-    // a slot or bundle clearing, a bundle entry unticked). The
-    // output-picked space checks snapshot it and drop their
-    // result when it moves, so an in-flight check cannot start
-    // the previous selection. Kept separate from each slot's own
-    // pick generation (PackSlotState.generation), whose
-    // parallel-pick semantics the update/DLC (and first base)
-    // landing must preserve.
     var selectionGeneration by mutableStateOf(0)
         private set
     var pendingPickSlotId by mutableStateOf<Int?>(null)
 
     private val slotJobs = mutableMapOf<Int, Job>()
 
-    // Bumped when a slot pick job ends (resolvePicks' finally):
-    // the anyLoading getter below reads it so a spared job's end
-    // re-reads the gates even though its own slot may no longer
-    // be composed to trigger them.
     private var slotJobsVersion by mutableStateOf(0)
 
-    // True while any slot pick still resolves: the slots' own
-    // loading flags, plus every still-active slot job. The jobs
-    // matter for the spared case resetSlot keeps loading set on
-    // a slot object a supersede then drops from dlcSlots
-    // (installBundle, a base replacement): the flag leaves every
-    // composed list with the object, so the gates would read
-    // idle while the spared loop still resolves and lands.
     val anyLoading: Boolean
         get() {
             slotJobsVersion
@@ -332,33 +243,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 slotJobs.values.any { it.isActive }
         }
 
-    // The never-cancelled scope the take-back cleanups run on
-    // (deleteOutputAsync, closePartSession): both owe a picker-
-    // created output / a staged session back even when this
-    // ViewModel is cleared in the queued window, which cancels
-    // viewModelScope -- a cleanup launched there is born
-    // cancelled and its NonCancellable body never starts. Nothing
-    // cancels this scope; each cleanup runs to completion and the
-    // scope is dropped with the ViewModel (MainActivity's
-    // cleanupScope rule).
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // True once PackMirror has replayed a bound service's pack
-    // state at least once (the Decrypt twin's settled rule): the
-    // incoming-delivery effect waits for it before consuming
-    // against this state, so a still-running job is mirrored
-    // (and its input lock read) before a delivery lands over it.
     var serviceMirrorSettled by mutableStateOf(false)
 
-    // Job mirror, written only by PackMirror (and by a launch
-    // refusal here): the running job's progress, the finished
-    // job's terminal result until the next slot change, and the
-    // ownership flag that keeps a held terminal state from
-    // resurrecting onto a fresh pick.
     var packRunning by mutableStateOf(false)
-    // The running job's stopping mark (PackState.Running.stopping),
-    // mirrored beside packRunning: while true the pill shows
-    // "Stopping…" with no tap, exactly as the Decrypt twin's does.
     var packStopping by mutableStateOf(false)
     var decryptRunning by mutableStateOf(false)
     var packPercent by mutableStateOf(0)
@@ -366,62 +255,22 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     var packLaunched by mutableStateOf(false)
     var runningPackMode by mutableStateOf<PackJobMode?>(null)
     var lastPackResult by mutableStateOf<DecryptResult?>(null)
-    // Why the mirrored job was cancelled (user stop vs the
-    // Android 15 foreground-time limit), from PackState.Cancelled:
-    // the finished pill reads it instead of always claiming the
-    // user cancelled. Cleared with the terminal mirror and on Done.
     var packCancelReason by mutableStateOf<CancelReason?>(null)
     var lastPackMode by mutableStateOf<PackJobMode?>(null)
     var lastUnpackedCount by mutableStateOf(0)
 
-    // The pack log mirror: session header, then the current/last
-    // pack job's BatchLog pulled by cursor (catchUpPackLog).
     val packLogLines = mutableStateListOf<String>().apply { addAll(SessionInfo.header()) }
     var mirroredPackLog: BatchLog? = null
     var packLogSeen = 0
-    // The store's eviction count at the last catch-up (the
-    // Decrypt mirror's twin, see BatchLog.CursorRead): a change
-    // means the store replaced lines this mirror still holds.
-    var packLogEvicted = 0
     val packListState = LazyListState()
     val packLogFollowing = mutableStateOf(true)
 
-    // The matcher refusal wording the collect verdict last
-    // logged (null when no refusal stands): the verdict is
-    // derived state recomputed on every composition, and this
-    // tab's composition is disposed on every tab switch while
-    // this ViewModel survives, so the verdict effect's key alone
-    // re-logs the same refusal on every return. Holding the last
-    // logged wording here (the Decrypt mirror's
-    // singleOutcomeLoggedFor rule) logs it once per continuous
-    // refusal instead, until the verdict reads null, a
-    // different refusal stands, or a bundle is picked
-    // (installBundle, where the verdict footer is unmounted).
     var loggedRefusalText: String? = null
 
     var showStopDialog by mutableStateOf(false)
     var pendingLowSpace by mutableStateOf<PackPendingSpace?>(null)
-    // True while an output-picked space preflight
-    // (onPackOutputPicked/onUnpackTreePicked) is running and
-    // until the pending start/warning it produced is consumed
-    // or dismissed: Pack/Unpack stay disabled meanwhile so a
-    // second tap cannot launch a second picker whose check
-    // races (and overwrites) the first, orphaning the first
-    // picker's created output (the Decrypt checkingSpace rule).
-    // Cleared on consumption/dismissal, and by any selection
-    // change (bumpSelectionGeneration), which supersedes the
-    // in-flight check.
     var checkingSpace by mutableStateOf(false)
     var pendingStart by mutableStateOf<PackPendingStart?>(null)
-    // True while a start this tab produced is still unlaunched:
-    // its space preflight in flight (an unconsumed pending
-    // start/warning keeps checkingSpace set) or the pending
-    // start waiting for the composable effect that consumes
-    // it -- which does not run while this tab is off-screen.
-    // The Decrypt tab's gate reads this (via MainActivity) so
-    // its own start is not offered -- and then refused Busy
-    // and dropped -- while this start waits; the Decrypt twin
-    // (DecryptUiState.preStartBusy) gates this tab the same way.
     val preStartBusy: Boolean
         get() = checkingSpace || pendingStart != null
 
@@ -434,17 +283,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     private fun slotById(id: Int): PackSlotState? =
         listOf(baseSlot, updateSlot).plus(dlcSlots).firstOrNull { it.id == id }
 
-    // Where a refused pick's reason is written: the origin slot
-    // while it is still rendered, exactly the test the DLC
-    // landing resolves its slot by (installPart). A base
-    // replacement earlier in the same batch clears dlcSlots
-    // while sparing the resolving job, so its origin DLC slot
-    // is orphaned -- no screen renders its error and the
-    // verdict's hasSlotError scan never sees it, reading Valid
-    // over a refusal. An orphaned origin attaches to the
-    // trailing (empty) DLC selector, or the base slot when
-    // there is none; in bundle mode only the base slot's error
-    // renders, so every refusal lands there.
     private fun refusalErrorSlot(slot: PackSlotState): PackSlotState {
         if (bundle != null) return baseSlot
         if (slot === baseSlot || slot === updateSlot || slot in dlcSlots) {
@@ -455,17 +293,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
 
     private fun bumpSelectionGeneration() {
         selectionGeneration += 1
-        // A selection change supersedes any in-flight space
-        // check (its result lands stale and is dropped): clear
-        // its busy flag here, at the supersede, so a later
-        // check's invokeOnCompletion guard (generation still
-        // current) is the only thing that can clear a newer
-        // check's flag -- never the stale check landing.
         checkingSpace = false
     }
 
-    // A slot change clears the finished job's terminal mirror:
-    // the bottom bar re-arms for the new pick, never the old job.
     private fun clearTerminalMirror() {
         lastPackResult = null
         packCancelReason = null
@@ -480,7 +310,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         packLogLines.addAll(SessionInfo.header())
         mirroredPackLog = null
         packLogSeen = 0
-        packLogEvicted = 0
         packLogFollowing.value = true
     }
 
@@ -490,84 +319,27 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             mirroredPackLog = log
             packLogLines.clear()
             packLogSeen = 0
-            packLogEvicted = 0
             clearTerminalMirror()
         }
-        // One synchronized cursor read (the batch mirror's
-        // protocol): the slice plus the new cursor come back
-        // from the same moment, and a resync replaces the
-        // mirror whole. The BatchLog's own header rides the
-        // read, so the cleared mirror regains it here. An
-        // eviction behind the cursor (the Decrypt twin's case)
-        // also replaces the mirror whole, or the evicted lines
-        // would outlive the store's bound in this mirror.
         val read = log.readFrom(packLogSeen)
-        if (!read.resynced && packLogSeen != 0 &&
-            read.evictedBodies != packLogEvicted
-        ) {
-            val whole = log.readFrom(0)
-            packLogLines.clear()
-            packLogLines.addAll(whole.lines)
-            packLogSeen = whole.cursor
-            packLogEvicted = whole.evictedBodies
-        } else {
-            if (read.resynced) packLogLines.clear()
-            if (read.lines.isNotEmpty()) packLogLines.addAll(read.lines)
-            packLogSeen = read.cursor
-            packLogEvicted = read.evictedBodies
-        }
+        if (read.resynced) packLogLines.clear()
+        if (read.lines.isNotEmpty()) packLogLines.addAll(read.lines)
+        packLogSeen = read.cursor
         if (packLogLines.size < sizeBefore) packLogFollowing.value = true
     }
 
-    // Append one user-facing outcome line to the pack log the
-    // user is looking at, at the moment it happens: a refusal no
-    // service log line covers (the service could not start this
-    // job). There is no separate status line over the panel: this
-    // log is the one place such a message shows, and a job
-    // outcome additionally stays in the bottom bar as before.
-    // Every line also reaches the saved log
-    // (LogStream.appendUiLine), so Save/Copy contain what the
-    // panel showed even when no job ever started -- and a repeat
-    // of the last line appends again (a second identical refusal
-    // is a real second line), exactly like the Decrypt twin's
-    // appendLogLine: never dedupe by text.
     fun appendPackLogLine(line: String) {
-        // Escaped at this choke point, like the Decrypt twin's
-        // appendLogLine: a name carrying CR/LF must not forge extra
-        // visual panel lines (see the shared util.panelLine).
         val safeLine = panelLine(line)
         packLogLines += safeLine
         LogStream.appendUiLine(appContext, safeLine)
     }
 
-    // Log the collect verdict's matcher refusal once per
-    // continuous refusal (see loggedRefusalText): a null or
-    // different wording ends the episode, so the same refusal
-    // arising again after an intervening valid or empty state
-    // logs again, while composition re-entry (a tab switch or a
-    // rotation) with the refusal still standing does not. The
-    // occurrence-site refusals above keep appendPackLogLine's
-    // never-dedupe rule; only this derived verdict is guarded.
     fun logRefusalOnce(refusalText: String?) {
         if (refusalText == loggedRefusalText) return
         loggedRefusalText = refusalText
         if (refusalText != null) appendPackLogLine(refusalText)
     }
 
-    // The picker already created this output; a superseded or
-    // refused start takes it back on IO (a provider delete is a
-    // binder call, never main-thread work in a picker callback),
-    // under NonCancellable so clearing this ViewModel in the
-    // queued window cannot strand it, with the outcome logged
-    // rather than discarded (a refused delete strands the empty
-    // output the same way a thrown one does). Suspends: callers
-    // already inside a coroutine (the space check's finally)
-    // run it inline, because launching into viewModelScope from
-    // a coroutine that ViewModel clearing just cancelled would
-    // be born cancelled and never enter the NonCancellable. The
-    // launched form below runs on cleanupScope instead, for the
-    // same born-cancelled reason: a ViewModel cleared before the
-    // launch runs strands the empty output.
     private suspend fun deleteOutput(uri: Uri) {
         val result = withContext(NonCancellable + Dispatchers.IO) {
             runCatching { DocumentFile.fromSingleUri(appContext, uri)?.delete() }
@@ -584,11 +356,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         cleanupScope.launch { deleteOutput(uri) }
     }
 
-    // A pick temp's checked delete (deleteOutput's rule for cache
-    // files): a refused delete strands up to a whole staged copy
-    // of cache silently otherwise, so the outcome is logged. A
-    // file that never came to exist (its staging refused before
-    // creating it) is neither deleted nor logged.
     private fun deleteTempChecked(file: File) {
         val deleted = runCatching { file.delete() }.getOrDefault(false)
         if (!deleted && file.exists()) {
@@ -604,27 +371,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         pendingStart = null
     }
 
-    // A pending low-space warning names the output and numbers of
-    // the selection it was built from; a new input (an incoming
-    // VIEW delivery can land while the dialog is up, Decrypt's
-    // resetForNewInput rule) must not inherit it, and the output
-    // the picker created for it goes back unused.
     private fun dropPendingLowSpace() {
         pendingLowSpace?.request?.output?.let { deleteOutputAsync(it) }
         pendingLowSpace = null
     }
 
-    // A pending start/warning holds a picker-created output no
-    // job will write once this state is cleared (the activity
-    // finishing while unbound): take both back here, on
-    // cleanupScope like every other drop above, or the empty
-    // outputs strand in user storage.
     override fun onCleared() {
-        // The installed VIEW bundle's grant share too (as in
-        // the drops above): no bundle end will run it once this
-        // state is cleared, but a job running from the bundle
-        // still opens its uri per part -- deferred to its settle
-        // (releaseTransferredGrant).
         val release = incomingGrantRelease
         incomingGrantRelease = null
         if (release != null) DecryptionService.releaseTransferredGrant(release)
@@ -633,23 +385,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         super.onCleared()
     }
 
-    // An archive part's staged-copy session ends with the part:
-    // a started job took the session on the request it was handed
-    // (and refreshed the part's source with a fresh one -- see
-    // startWithService), so closing here only ever closes a
-    // session this state still owns; close is idempotent. Every
-    // caller here is on the main thread (slot clears, landings,
-    // dropped outcomes), and close() deletes staged files and
-    // closes held ZipFiles, so it runs on IO like the Decrypt
-    // twin's reset close; the session stays registered (sparing
-    // its temps from a pick-time sweep) until the IO close runs.
-    // On cleanupScope, not viewModelScope: a ViewModel cleared
-    // before the launch runs would strand the staged session
-    // (deleteOutputAsync's born-cancelled rule above). joinJob is
-    // the slot pick this supersede just cancelled (resetSlot): it
-    // settles before the close, so the close never pulls staged
-    // files or ZipFiles from under a pick still unwinding -- the
-    // Decrypt twin's resetForNewInput join rule.
     private fun closePartSession(part: PackPartInfo, joinJob: Job? = null) {
         val session = (part.source as? BatchSource.ArchiveEntry)?.session
             ?: return
@@ -661,21 +396,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Every supersede of a slot funnels through here, so this is
-    // where the slot's pick generation bumps: a still-resolving
-    // pick for this slot then drops its result, and no other
-    // slot's parallel pick is touched. exceptJob is the
-    // resolving job itself when it lands the supersede
-    // (installBundle): its own loop must survive to adopt the
-    // bump and continue its batch.
     private fun resetSlot(slot: PackSlotState, exceptJob: Job? = null) {
         slot.generation += 1
-        // A spared job is still resolving this slot's pick (the
-        // resolving job landing a supersede mid-batch): its
-        // loading flag must stay set until its own loop's finally
-        // clears it, or every gate that reads loading (the Unpack
-        // pill, the choose button, the loading tiles) opens while
-        // the next file in the batch is still resolving.
         var sparedJob = false
         var cancelledJob: Job? = null
         slotJobs.remove(slot.id)?.let { job ->
@@ -687,26 +409,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 sparedJob = true
             }
         }
-        // The cancelled pick settles before its part's session
-        // closes (closePartSession's join rule); a spared job is
-        // still landing this supersede and owns its session.
         slot.part?.let { closePartSession(it, cancelledJob) }
         slot.part = null
         if (!sparedJob) slot.loading = false
         slot.error = null
     }
 
-    // Cancels slot jobs keyed by a slot no screen lists any
-    // more: a supersede that spared its landing job (resetSlot's
-    // exceptJob) then dropped that job's origin DLC slot
-    // (installBundle, a base replacement), leaving the entry
-    // keyed by an unlisted id while the spared batch goes on
-    // resolving and can still land over a later clear. No listed
-    // slot's reset can reach such an entry, so the
-    // whole-selection supersedes sweep them here, after their
-    // own resets (which cancel and join-capture every listed
-    // slot's job as before); exceptJob, the landing job itself,
-    // keeps resolving its batch.
     private fun cancelOrphanedSlotJobs(exceptJob: Job? = null) {
         val listedIds = mutableSetOf(baseSlot.id, updateSlot.id)
         dlcSlots.forEach { listedIds += it.id }
@@ -718,15 +426,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             slotJobs.remove(slotId)
             job.cancel()
         }
-        // Rereads anyLoading (see its getter): the cancelled
-        // jobs no longer count as loading.
         slotJobsVersion += 1
     }
 
-    // The trailing empty DLC selector exists exactly while the
-    // last DLC slot is filled (or there is none yet): parts may be
-    // picked in any order, so a DLC selector is offered even
-    // before a base game lands.
     private fun refreshEmptyDlcSlot() {
         if (dlcSlots.isEmpty() || dlcSlots.last().part != null) {
             dlcSlots += PackSlotState(nextSlotId++, R.string.pack_dlc_label)
@@ -736,11 +438,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     fun clearAllSlots() {
         releaseIncomingGrant()
         bumpSelectionGeneration()
-        // resetSlot below cancels each listed slot's job itself
-        // and captures it for the join before its part session
-        // closes; cancelOrphanedSlotJobs after the clear cancels
-        // entries keyed by slots no longer listed (a spared
-        // job's dropped origin), which no reset can reach.
         resetSlot(baseSlot)
         resetSlot(updateSlot)
         dlcSlots.toList().forEach { resetSlot(it) }
@@ -759,28 +456,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             clearAllSlots()
             return
         }
-        // No pick-generation bump of any wider scope: resetSlot
-        // bumps this slot's own generation and cancels only this
-        // slot's job, so a parallel pick resolving for another
-        // slot keeps its snapshot and still lands. The landed
-        // pendings go too, as clearAllSlots drops them: a start
-        // checked against the pre-clear selection must not fire
-        // over the cleared slot when the binding lands.
         bumpSelectionGeneration()
         dropPendingStart()
         dropPendingLowSpace()
         resetSlot(slot)
-        // As in clearAllSlots: sweep jobs keyed by slots no
-        // screen lists (a spared job's dropped origin), which
-        // no reset can reach -- left running, one could still
-        // land this cleared part when it finishes. The sweep
-        // only cancels unlisted ids, so a parallel pick for a
-        // still-listed slot keeps its snapshot, as above.
         cancelOrphanedSlotJobs()
         if (slot !== updateSlot) {
-            // A cleared DLC leaves no gap: later DLCs keep their
-            // pick order, and the trailing selector follows if
-            // the cleared slot was the last filled one.
             dlcSlots.remove(slot)
             refreshEmptyDlcSlot()
         }
@@ -789,47 +470,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearBundle() {
-        releaseIncomingGrant()
-        bumpSelectionGeneration()
-        // As in clearAllSlots: resetSlot cancels and captures
-        // each listed slot's job itself, and
-        // cancelOrphanedSlotJobs after the resets cancels
-        // entries keyed by slots no longer listed.
-        // Reset every slot as clearAllSlots does: a cancelled
-        // re-pick never reaches the generation-mismatch clear
-        // in resolvePick (the CancellationException rethrows
-        // first), so without this the base slot's loading flag
-        // sticks true and the collect-mode Choose button (which
-        // requires !loading) never comes back.
-        resetSlot(baseSlot)
-        resetSlot(updateSlot)
-        dlcSlots.toList().forEach { resetSlot(it) }
-        cancelOrphanedSlotJobs()
-        bundle = null
-        platform = null
-        dropPendingStart()
-        dropPendingLowSpace()
-        clearTerminalMirror()
-        packLaunched = false
+        clearAllSlots()
     }
 
     fun setEntrySelected(index: Int, checked: Boolean) {
-        bundle?.setSelected(index, checked)
-        // The unpack-mode slot change for starts too: an
-        // in-flight space check built its request from the
-        // previous tick set, so it must not land -- and a start
-        // the check already landed pending (service unbound)
-        // is built from that same tick set, so it goes too,
-        // with its low-space warning, exactly as every other
-        // selection change drops both.
+        bundle?.let { it.selected[index] = checked }
         dropPendingStart()
         dropPendingLowSpace()
         bumpSelectionGeneration()
-        // Changing the selection is the unpack-mode slot change:
-        // clear the finished job's terminal mirror (as every
-        // slot change does) so the bottom bar re-arms to the
-        // Unpack button for the new selection instead of staying
-        // on the old job's terminal pill.
         clearTerminalMirror()
         packLaunched = false
     }
