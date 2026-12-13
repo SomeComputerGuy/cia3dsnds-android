@@ -118,7 +118,12 @@ fun SettingsScreen() {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                val example = applyTemplate(template, "MyGame", OutputFormat.Cia)
+                val example = applyTemplate(
+                    template,
+                    "MyGame",
+                    stringResource(R.string.fallback_decrypted_stem),
+                    OutputFormat.Cia,
+                )
                 Text(
                     stringResource(R.string.settings_output_naming_example, example),
                     style = MaterialTheme.typography.bodySmall,

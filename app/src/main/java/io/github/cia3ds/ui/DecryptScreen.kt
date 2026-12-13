@@ -3070,11 +3070,11 @@ fun DecryptScreen(
                         InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
                         InputMode.Archive -> archiveEntries.firstOrNull()?.name?.substringAfterLast('/')?.substringBeforeLast('.')
                         else -> null
-                    } ?: decryptedStem
+                    }?.takeIf { it.isNotBlank() } ?: decryptedStem
                     val suggestedName = if (state.isNds()) {
-                        applyTemplate(outputTemplateState.value, baseName, ndsFormat)
+                        applyTemplate(outputTemplateState.value, baseName, decryptedStem, ndsFormat)
                     } else {
-                        applyTemplate(outputTemplateState.value, baseName, format)
+                        applyTemplate(outputTemplateState.value, baseName, decryptedStem, format)
                     }
                     pickOutputFile.launch(suggestedName)
                 }
