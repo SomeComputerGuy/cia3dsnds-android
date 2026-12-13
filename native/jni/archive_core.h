@@ -71,10 +71,10 @@ struct ArchiveLimits {
      * mirroring the prefix budget. An entry keeps its whole
      * (per-entry-capped) name only when it fits the remaining
      * budget; past it the entry keeps only its leaf capped at
-     * 255 bytes in the caller's sanitiser form (stem first bytes
-     * plus extension, the form the caller sanitises the
-     * extracted full name to, so scanned and extracted names
-     * agree). 0 retains only those capped leaves. */
+     * 255 bytes in the caller's sanitiser form (unsafe set stripped,
+     * then stem first bytes plus extension, the form the caller
+     * sanitises the extracted full name to, so scanned and
+     * extracted names agree). 0 retains only those capped leaves. */
     uint64_t maxRetainedNameBytes;
 };
 

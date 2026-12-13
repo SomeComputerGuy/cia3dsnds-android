@@ -1677,21 +1677,28 @@ class StagedArchiveSession {
     // sweep's spared set never carries paths whose files are
     // already gone. Untracking after the delete keeps a sweep
     // racing the pair sparing the path until the file is gone.
-    internal fun dropTempFile(file: File) {
-        if (runCatching { file.delete() }.getOrDefault(false) != true &&
-            file.exists()
-        ) {
+    // True when the file is gone (a temp that never came to exist
+    // counts as gone): the checked-delete callers that must log a
+    // refused delete in their own log read it instead of deleting
+    // again to learn the outcome.
+    internal fun dropTempFile(file: File): Boolean {
+        val deleted = runCatching { file.delete() }.getOrDefault(false) == true ||
+            !file.exists()
+        if (!deleted) {
             Log.w(TAG, "could not delete archive temp ${file.name}")
         }
         untrackTempFile(file)
+        return deleted
     }
 
     // Whether a sweep must spare this file for this session:
     // membership only, never a set built for the answer, so a
     // per-file recheck during a sweep stays O(1) in the tracked
-    // temps (the staged set is the session's few copies).
+    // temps (the staged copies are the session's few, tested
+    // against byUri's values directly).
     internal fun spares(file: File): Boolean =
-        file in liveTempFiles || file in stagedFiles()
+        file in liveTempFiles ||
+            byUri.values.any { (it as? ArchiveStaging.Staged)?.file == file }
 
     // Everything a sweep must spare for this session: staged
     // copies and live entry/head temps alike.

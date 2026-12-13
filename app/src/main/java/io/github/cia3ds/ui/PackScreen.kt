@@ -1451,10 +1451,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     handedOff = true
                     return partOutcome
                 } finally {
-                    deleteTempChecked(tmp)
+                    // Through the session: the extract registered
+                    // the temp there, and dropTempFile deletes it
+                    // and drops the tracking together.
+                    session.dropTempFile(tmp)
                 }
             } finally {
-                deleteTempChecked(headTmp)
+                session.dropTempFile(headTmp)
             }
         } finally {
             // A handed-off session stays registered (and

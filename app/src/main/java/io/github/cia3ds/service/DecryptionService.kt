@@ -746,6 +746,12 @@ class DecryptionService : Service() {
                     }
 
                     var tempFile: java.io.File? = null
+                    // The session that tracked tempFile (its
+                    // extract registered it there): the per-item
+                    // finally deletes through it, dropping the
+                    // tracking with the file instead of leaving a
+                    // dead path for the session's whole lifetime.
+                    var tempSession: StagedArchiveSession? = null
                     // One item, producing its result: every early exit
                     // (pre-extract space, extract failure) returns a
                     // result here and falls through to the shared
@@ -945,6 +951,7 @@ class DecryptionService : Service() {
                                 // the file to delete it.
                                 if (extracted is ArchiveExtract.Extracted) {
                                     tempFile = extracted.file
+                                    tempSession = src.session
                                 }
                                 ensureActive()
                                 if (extracted is ArchiveExtract.Refused) {
@@ -1259,14 +1266,19 @@ class DecryptionService : Service() {
                         runItem()
                     } finally {
                         // Each item deletes its own temp here, on
-                        // every exit including cancellation. Checked
+                        // every exit including cancellation, through
+                        // its session (dropTempFile deletes and drops
+                        // the tracking together; the session-less
+                        // fallback never runs today -- tempFile only
+                        // ever holds an archive extract). Checked
                         // like the pack temps (deleteTempChecked):
                         // a refused delete would strand the extract
                         // temp silently until a later sweep.
                         tempFile?.let { f ->
-                            if (runCatching { f.delete() }.getOrNull() != true &&
-                                f.exists()
-                            ) {
+                            val deleted = tempSession?.dropTempFile(f)
+                                ?: (runCatching { f.delete() }.getOrNull() == true ||
+                                    !f.exists())
+                            if (!deleted) {
                                 val err = "could not delete temp file ${f.name}"
                                 android.util.Log.e(TAG, err)
                                 addLog("ERR: $err")
@@ -1869,6 +1881,15 @@ class DecryptionService : Service() {
 
         val temps = mutableListOf<File>()
 
+        // The session each archive-entry temp in temps is tracked
+        // by (its extract registered it there; the pack job's own
+        // staged/decrypt temps carry none): deleteTempChecked
+        // deletes a tracked temp through its session, dropping the
+        // tracking with the file, so a job extracting many entries
+        // does not carry every dead path in the session's set for
+        // the session's lifetime.
+        val tempSessions = mutableMapOf<File, StagedArchiveSession>()
+
         // Deletes one job temp through a checked delete: a
         // delete() that refuses (returns false without throwing)
         // leaks a GB-scale staged temp just as a throwing one
@@ -1876,10 +1897,19 @@ class DecryptionService : Service() {
         // of discarding it. True when the file is gone (a temp
         // that no longer exists is already clean); on false the
         // caller keeps the temp tracked in temps, so the job
-        // finally's sweep retries it instead of losing it.
+        // finally's sweep retries it instead of losing it. A
+        // tracked archive temp goes through its session
+        // (dropTempFile: delete and untrack together -- the
+        // tracking drops even on a refused delete, whose file the
+        // temps retry above, then a later sweep, still owns).
         fun deleteTempChecked(file: File): Boolean {
-            val deleted = runCatching { file.delete() }.getOrNull() == true ||
-                !file.exists()
+            val session = tempSessions.remove(file)
+            val deleted = if (session != null) {
+                session.dropTempFile(file)
+            } else {
+                runCatching { file.delete() }.getOrNull() == true ||
+                    !file.exists()
+            }
             if (!deleted) {
                 val err = "could not delete temp file ${file.name}"
                 android.util.Log.e(TAG, err)
@@ -2460,6 +2490,7 @@ class DecryptionService : Service() {
                             // it inside the extract call and throws.
                             if (extracted is ArchiveExtract.Extracted) {
                                 temps += extracted.file
+                                tempSessions[extracted.file] = src.session
                             }
                             currentCoroutineContext().ensureActive()
                             if (extracted is ArchiveExtract.Refused) {
