@@ -23,7 +23,11 @@ static inline bool pread_full(int fd, void *buf, size_t n, uint64_t off) {
     while (got < n) {
         ssize_t r = pread(fd, p + got, n - got, (off_t)(off + got));
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
+        /* EOF short read: no errno to report (a retried EINTR must
+         * not stand in for one); callers harvesting errno on failure
+         * are promised 0 here. */
+        if (r == 0) { errno = 0; return false; }
+        if (r < 0) return false;
         got += (size_t)r;
     }
     return true;

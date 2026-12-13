@@ -218,9 +218,13 @@ static int modcrypt_xor_segment(mbedtls_aes_context *aes,
  * cancelled within one iteration instead of spinning past Stop.
  * percent is the caller's chunk-top percentage, repeated while the
  * chunk is in flight. Returns 0, ECANCELED when progress requested
- * an abort, or -1 on a read failure (errno preserved). With no
- * progress callback there is nobody to cancel, and the plain
- * blocking pread_full keeps its old behaviour. */
+ * an abort, or -1 on a read failure (errno preserved; 0 on an EOF
+ * short read, which has no errno of its own -- a retry iteration's
+ * EAGAIN/EINTR must not be reported for it, and a successful read
+ * likewise leaves errno 0, so a later non-read failure in the
+ * caller inherits the caller's preset 0, not a stale retry errno).
+ * With no progress callback there is nobody to cancel, and the
+ * plain blocking pread_full keeps its old behaviour. */
 static int pread_full_polled(int fd, uint8_t *buf, size_t want,
                              uint64_t pos,
                              int (*progress)(void *ctx, int percent),
@@ -271,11 +275,13 @@ static int pread_full_polled(int fd, uint8_t *buf, size_t want,
         } while (n < 0 && errno == EINTR);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n <= 0) {
+            if (n == 0) errno = 0;  /* EOF short read: no errno to report */
             rc = -1;
             break;
         }
         got += (size_t)n;
     }
+    if (rc == 0) errno = 0;  /* a retry's EAGAIN/EINTR must not outlive the read */
     if (restore_flags) {
         int saved_errno = errno;
         int rc_flags = fcntl(fd, F_SETFL, saved_flags);
