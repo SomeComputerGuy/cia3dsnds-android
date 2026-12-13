@@ -353,7 +353,23 @@ class SeedFetcher(private val appCtx: Context) {
                 log("seed: not on CDN; no seed fetched")
                 try {
                     seedDir.mkdirs()
-                    cached.createNewFile()
+                    // Refresh a surviving entry's mtime: when the
+                    // expired negative entry's delete above was
+                    // refused, the file is still here and
+                    // createNewFile() is a no-op on it, so without
+                    // the touch its mtime stays expired and every
+                    // later lookup re-pays the CDN fetch the
+                    // negative cache exists to avoid. Entries of
+                    // any other size judge by their content on the
+                    // next lookup, so touching a survivor of a
+                    // refused corrupt/zero delete changes nothing
+                    // for them.
+                    if (!cached.createNewFile() &&
+                        !cached.setLastModified(System.currentTimeMillis())
+                    ) {
+                        log("seed: could not refresh no-seed cache for $tid")
+                        Log.w("SeedFetcher", "could not refresh no-seed cache for $tid")
+                    }
                 } catch (_: Throwable) {}
             } else {
                 log("seed: CDN unreachable for $tid; no seed fetched (no negative cache written)")
@@ -461,10 +477,9 @@ class SeedFetcher(private val appCtx: Context) {
     // Deletes one cache entry through a checked delete: a
     // delete() that refuses (returns false without throwing)
     // leaves the corrupt, zero or expired entry in place -- for
-    // the expired negative cache its old mtime then survives the
-    // all-404 createNewFile below, and every later lookup re-pays
-    // the CDN fetch the negative cache exists to avoid -- so log
-    // the failure instead of discarding it silently.
+    // the expired negative cache the all-404 path below refreshes
+    // the survivor's mtime, so the negative cache still holds --
+    // so log the failure instead of discarding it silently.
     private fun deleteCacheEntryChecked(
         cached: File,
         log: (String) -> Unit,
