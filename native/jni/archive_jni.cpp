@@ -120,15 +120,6 @@ bool JniCallbacks::entryHead(const std::string &name,
     return ok == JNI_TRUE;
 }
 
-std::string ascii_only(const std::string &text) {
-    std::string out = text;
-    for (char &c : out) {
-        unsigned char u = (unsigned char)c;
-        if (u < 0x20 || u >= 0x7f) c = '?';
-    }
-    return out;
-}
-
 bool setup_callbacks(JNIEnv *env, jobject callback, JniCallbacks &out) {
     jclass cls = env->GetObjectClass(callback);
     if (cls == nullptr) {
@@ -170,7 +161,7 @@ bool apply_callback_failure(const JniCallbacks &cb, ArchiveStatus &status,
 
 jstring message_string(JNIEnv *env, const std::string &message) {
     if (message.empty()) return nullptr;
-    jstring js = new_string_or_empty(env, ascii_only(message).c_str());
+    jstring js = new_string_or_empty(env, message.c_str());
     if (js == nullptr && env->ExceptionCheck()) env->ExceptionClear();
     return js;
 }
@@ -351,9 +342,7 @@ Java_io_github_cia3ds_jni_ArchiveNative_nativeScan(
     ArchiveScanOutcome outcome;
     if (callback != nullptr && setup_callbacks(env, callback, cb)) {
         outcome = archive_scan_fd((int)fd, cb, limits);
-        if (apply_callback_failure(cb, outcome.status, outcome.message)) {
-            outcome.entries.clear();
-        }
+        apply_callback_failure(cb, outcome.status, outcome.message);
     } else {
         outcome.status = ArchiveStatus::IO_ERROR;
     }
