@@ -338,10 +338,7 @@ class DecryptionService : Service() {
                 return@launch
             }
             val tmpRoot = cacheDir.resolve(ARCHIVE_TMP_DIR_NAME).apply { mkdirs() }
-            sweepArchiveTmpDir(
-                this@DecryptionService,
-                stagedSession?.stagedFiles() ?: emptySet(),
-            )
+            sweepArchiveTmpDir(this@DecryptionService)
             val results = mutableListOf<BatchResult>()
             val createdOutputUris = mutableMapOf<Int, Uri>()
             val partOutputNames = mutableMapOf<Int, String>()
@@ -1020,10 +1017,7 @@ class DecryptionService : Service() {
 
         val tmpRoot = cacheDir.resolve(ARCHIVE_TMP_DIR_NAME).apply { mkdirs() }
         val packTmpRoot = cacheDir.resolve("cia3ds-pack-tmp").apply { mkdirs() }
-        sweepArchiveTmpDir(
-            this@DecryptionService,
-            jobSessions.flatMap { it.stagedFiles() }.toSet(),
-        )
+        sweepArchiveTmpDir(this@DecryptionService)
         packTmpRoot.listFiles()?.forEach { file ->
             if (file.absoluteFile in LivePackPickTemps.liveFiles()) return@forEach
             file.delete()

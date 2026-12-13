@@ -163,12 +163,10 @@ bool carve_ncsd_partitions(const std::string &input_path,
     bool failed = false;
     for (int i = 0; i < 8; ++i) {
         if (ncsd.partitions[i].size_blocks == 0) continue;
-        uint64_t off = 0;
-        uint64_t len = 0;
-        if (!ncsd_partition_extent(ncsd, ncsd.partitions[i], off, len)) {
-            failed = true;
-            break;
-        }
+        uint64_t off = (uint64_t)ncsd.partitions[i].offset_blocks *
+                ncsd.block_size;
+        uint64_t len = (uint64_t)ncsd.partitions[i].size_blocks *
+                ncsd.block_size;
         uint8_t ncch_hdr[0x200];
         bool ncch_hdr_ok = skip_update_cfa
             && pread_full(fd, ncch_hdr, sizeof(ncch_hdr), off);

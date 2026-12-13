@@ -466,7 +466,7 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
                  "modcrypt header flag");
         } else {
             emit("decrypting modcrypt areas");
-            AreaProgress mp{&progress, &cancelled, 30, 4};
+            AreaProgress mp{&cancelled, &progress, 30, 4};
             int mrc = nds_modcrypt_apply(fd, hdr, modcrypt_areas,
                                          area_progress, &mp);
             if (mrc == ECANCELED) return 13;

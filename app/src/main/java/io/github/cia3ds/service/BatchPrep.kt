@@ -203,7 +203,6 @@ private fun groupedFolderKey(uri: Uri): String {
 
 private fun reserveBatchOutputName(
     baseName: String,
-    fallbackStem: String,
     verdictIsNds: Boolean,
     format: OutputFormat,
     ndsFormat: NdsOutputFormat,
@@ -212,9 +211,9 @@ private fun reserveBatchOutputName(
     existingOutNames: Set<String>,
 ): String {
     val candidate = if (verdictIsNds) {
-        applyTemplate(template, baseName, fallbackStem, ndsFormat)
+        applyTemplate(template, baseName, ndsFormat)
     } else {
-        applyTemplate(template, baseName, fallbackStem, format)
+        applyTemplate(template, baseName, format)
     }
     return resolveBatchOutputName(candidate, usedOutNames, existingOutNames)
 }
@@ -447,7 +446,6 @@ suspend fun buildBatchItemsForArchive(
             }
             val reservedName = reserveBatchOutputName(
                 baseName = baseName,
-                fallbackStem = decryptedStem,
                 verdictIsNds = verdict is NdsVerdict.Nds,
                 format = format,
                 ndsFormat = ndsFormat,
@@ -588,7 +586,6 @@ suspend fun buildBatchItemsForDirect(
         }
         val reservedName = reserveBatchOutputName(
             baseName = baseName,
-            fallbackStem = decryptedStem,
             verdictIsNds = verdict is NdsVerdict.Nds,
             format = format,
             ndsFormat = ndsFormat,

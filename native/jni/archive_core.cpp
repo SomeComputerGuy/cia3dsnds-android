@@ -539,7 +539,6 @@ bool fd_seekable(int fd) {
 
 ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                                    const ArchiveLimits &limits) {
-    ArchiveMemBudgetGuard memBudgetGuard;
     ArchiveScanOutcome out;
     out.limitBytes = cia3ds_archive_memlimit_bytes();
     if (fd < 0) {
@@ -711,7 +710,6 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
                                          int outFd, ArchiveCallbacks &cb,
                                          const ArchiveLimits &limits,
                                          int64_t maxOutputBytes) {
-    ArchiveMemBudgetGuard memBudgetGuard;
     ArchiveExtractOutcome out;
     out.limitBytes = cia3ds_archive_memlimit_bytes();
     if (fd < 0 || outFd < 0 || entryIndex < 0) {

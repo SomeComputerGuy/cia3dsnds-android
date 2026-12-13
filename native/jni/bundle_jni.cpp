@@ -177,8 +177,6 @@ int bundle_session_fail(const LogSink &sink, const CopyOutcome &out,
         sink.emit("Cancelled by user.");
     } else if (rc == BUNDLE_BAD_NAME) {
         sink.emit("ERR: bundle: invalid entry name.");
-    } else if (rc == BUNDLE_TOO_MANY) {
-        sink.emit("ERR: bundle: too many entries for one bundle.");
     } else if (out.error != 0) {
         emit_copy_error(sink, "bundle", out, true);
     }

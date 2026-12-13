@@ -230,30 +230,6 @@ internal fun streamableArchiveStageHasRoom(
     reportedSize > 0 && freeBytes != null &&
         freeBytes >= reportedSize && freeBytes - reportedSize >= reportedSize
 
-internal fun bareVolumeMagicMatches(head: ByteArray, name: String?): Boolean {
-    if (name == null) return false
-    fun startsWith(vararg bytes: Int): Boolean {
-        if (head.size < bytes.size) return false
-        return bytes.indices.all { (head[it].toInt() and 0xFF) == bytes[it] }
-    }
-    val leaf = name.substringAfterLast('/').substringAfterLast('\\')
-        .lowercase(java.util.Locale.ROOT)
-    val bareFamily = if (leaf.length >= 4 && leaf[leaf.length - 4] == '.' &&
-        leaf[leaf.length - 2].isDigit() && leaf[leaf.length - 1].isDigit()
-    ) {
-        leaf[leaf.length - 3]
-    } else {
-        return false
-    }
-    return when (bareFamily) {
-        'r' -> startsWith(0x52, 0x61, 0x72, 0x21, 0x1A, 0x07)
-        'z' -> startsWith(0x50, 0x4B, 0x03, 0x04) ||
-            startsWith(0x50, 0x4B, 0x05, 0x06) ||
-            startsWith(0x50, 0x4B, 0x07, 0x08)
-        else -> false
-    }
-}
-
 internal fun refusalForArchiveStatus(status: Int): ArchiveRefusal? = when (status) {
     ArchiveStatus.OK, ArchiveStatus.CANCELLED -> null
     ArchiveStatus.NOT_ARCHIVE, ArchiveStatus.UNSUPPORTED -> ArchiveRefusal.Unsupported
@@ -386,8 +362,6 @@ private suspend fun readHeadBytes(stream: InputStream, maxBytes: Int): ByteArray
 
 private fun multiVolumeHeadRefusal(head: ByteArray, archiveName: String?): ArchiveRefusal? = when {
     isSpannedZipHead(head) -> ArchiveRefusal.MultiVolume
-    archiveName?.hasBareMultiVolumeSuffix() == true &&
-        bareVolumeMagicMatches(head, archiveName) -> ArchiveRefusal.MultiVolume
     else -> null
 }
 
@@ -397,7 +371,7 @@ suspend fun scanArchive(
     archiveName: String?,
     session: StagedArchiveSession,
 ): ArchiveScan {
-    if (archiveName?.isContainerMultiVolumeArchiveName() == true) {
+    if (archiveName?.isMultiVolumeArchiveName() == true) {
         return ArchiveScan.Refused(ArchiveRefusal.MultiVolume)
     }
     val head = session.headFor(uri) ?: session.headBytesFor(ctx, uri)

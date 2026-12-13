@@ -322,7 +322,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             clearTerminalMirror()
         }
         val read = log.readFrom(packLogSeen)
-        if (read.resynced) packLogLines.clear()
         if (read.lines.isNotEmpty()) packLogLines.addAll(read.lines)
         packLogSeen = read.cursor
         if (packLogLines.size < sizeBefore) packLogFollowing.value = true
@@ -1994,8 +1993,6 @@ private fun refusalMessage(refusal: Refusal): String {
     val tid = upperTitleId(refusal.titleId)
     val other = upperTitleId(refusal.otherTitleId)
     return when (refusal.kind) {
-        RefusalKind.BaseMissingId, RefusalKind.PartMissingId ->
-            stringResource(R.string.pack_refuse_missing_id)
         RefusalKind.BaseIsDsiWare, RefusalKind.PartIsDsiWare ->
             stringResource(R.string.pack_refuse_dsiware, tid)
         RefusalKind.BaseIsDemo ->
@@ -2020,8 +2017,6 @@ private fun refusalMessage(refusal: Refusal): String {
             )
         RefusalKind.UpdateMismatch ->
             stringResource(R.string.pack_refuse_update_mismatch, tid, other)
-        RefusalKind.SecondUpdate ->
-            stringResource(R.string.pack_refuse_second_update, tid)
         RefusalKind.DlcWrongKind ->
             stringResource(
                 R.string.pack_refuse_dlc_kind,

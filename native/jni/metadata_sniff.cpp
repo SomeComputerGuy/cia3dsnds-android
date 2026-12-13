@@ -400,17 +400,15 @@ bool sniff_ncsd(int fd, uint64_t base, uint64_t length,
         for (int i = 0; i < 8; ++i) {
             if (header.partitions[i].size_blocks == 0) continue;
             any = true;
-            uint64_t off = 0;
-            uint64_t len = 0;
-            bool extent_ok = ncsd_partition_extent(
-                header, header.partitions[i], off, len);
-            if (extent_ok && off + len > claimed_end) {
+            uint64_t off = (uint64_t)header.partitions[i].offset_blocks *
+                    header.block_size;
+            uint64_t len = (uint64_t)header.partitions[i].size_blocks *
+                    header.block_size;
+            if (off + len > claimed_end) {
                 claimed_end = off + len;
             }
-            if (!extent_ok) claimed_complete = false;
             uint8_t ncch[0x100];
-            bool readable = extent_ok
-                    && pread_bounded(fd, ncch, sizeof(ncch), base,
+            bool readable = pread_bounded(fd, ncch, sizeof(ncch), base,
                                      length, off + 0x100)
                     && ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
                     && ncch[3] == 'H';

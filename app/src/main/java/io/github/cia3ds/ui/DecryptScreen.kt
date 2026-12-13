@@ -333,7 +333,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             batchCancelled = false
         }
         val read = log.readFrom(batchLogSeen)
-        if (read.resynced) batchLogLines.clear()
         if (read.lines.isNotEmpty()) batchLogLines.addAll(read.lines)
         batchLogSeen = read.cursor
         if (batchLogLines.size < sizeBefore) logFollowing.value = true
@@ -346,9 +345,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
         val read = log.bodyFrom(0, singleLogSeen)
         if (!read.found) return
-        if (read.resynced) {
-            replaceLogBody(read.lines)
-        } else if (read.lines.isNotEmpty()) {
+        if (read.lines.isNotEmpty()) {
             logLines.addAll(read.lines)
             mirroredLogSize += read.lines.size
         }
@@ -1639,11 +1636,6 @@ fun DecryptScreen(
 
     var showStopDialog by remember { mutableStateOf(false) }
 
-    var controlsContentHeightPx by state::controlsContentHeightPx
-    var controlsContentHeightSingleColumn by state::controlsContentHeightSingleColumn
-    var pickMessagesHeightPx by state::pickMessagesHeightPx
-    var pickMessagesHeightSingleColumn by state::pickMessagesHeightSingleColumn
-
     val isBatch = when (inputMode) {
         InputMode.Archive -> archiveEntryCount > 1
         InputMode.MultiPick -> true
@@ -1788,10 +1780,6 @@ fun DecryptScreen(
             InputMode.None -> false
         } && state.effectiveNdsVerdict() == NdsVerdict.Unknown
         val singleDetecting = singleUnsettled && (previewLoading || archiveScanning)
-        val singlePreviewFailed = inputMode == InputMode.SingleFile &&
-            singleFileUri != null && !previewLoading &&
-            !state.singlePreviewFetched &&
-            state.effectiveNdsVerdict() == NdsVerdict.NotNds
         val archiveRefused = inputMode == InputMode.Archive && archiveScanRefusal != null
         val archiveEmpty = inputMode == InputMode.Archive && !archiveScanning &&
             archiveScanRefusal == null && archiveEntryCount == 0
@@ -1826,9 +1814,9 @@ fun DecryptScreen(
                         else -> null
                     }?.takeIf { it.isNotBlank() } ?: decryptedStem
                     val suggestedName = if (state.isNds()) {
-                        applyTemplate(outputTemplateState.value, baseName, decryptedStem, ndsFormat)
+                        applyTemplate(outputTemplateState.value, baseName, ndsFormat)
                     } else {
-                        applyTemplate(outputTemplateState.value, baseName, decryptedStem, format)
+                        applyTemplate(outputTemplateState.value, baseName, format)
                     }
                     pickOutputFile.launch(suggestedName)
                 }

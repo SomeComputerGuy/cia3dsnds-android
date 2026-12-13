@@ -117,7 +117,6 @@ fun SettingsScreen() {
                 val example = applyTemplate(
                     template,
                     "MyGame",
-                    stringResource(R.string.fallback_decrypted_stem),
                     OutputFormat.Cia,
                 )
                 Text(
