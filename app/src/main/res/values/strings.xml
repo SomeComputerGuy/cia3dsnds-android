@@ -408,6 +408,10 @@
         <item quantity="one">%1$d ticket skipped (personalized)</item>
         <item quantity="other">%1$d tickets skipped (personalized)</item>
     </plurals>
+    <plurals name="wiiu_result_failed_files">
+        <item quantity="one">%1$d file could not be read</item>
+        <item quantity="other">%1$d files could not be read</item>
+    </plurals>
     <string name="wiiu_import_too_large">That file is too large to import.</string>
     <string name="wiiu_vault_unreadable">Could not read that file.</string>
     <string name="wiiu_store_failed">Could not save the keys.</string>

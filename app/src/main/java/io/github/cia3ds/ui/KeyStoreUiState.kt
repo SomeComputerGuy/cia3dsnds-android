@@ -48,6 +48,8 @@ import java.util.UUID
 
 data class KeyStoreMessage(val text: String, val isError: Boolean)
 
+private data class PickedKeyFiles(val read: KeyFilesRead, val failedFiles: Int)
+
 class KeyStoreUiState(application: Application) : AndroidViewModel(application) {
 
     private val appContext: Context
@@ -123,12 +125,12 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                KeyFilesRead.ReadFailed
+                PickedKeyFiles(KeyFilesRead.ReadFailed, 0)
             }
-            when (read) {
+            when (val result = read.read) {
                 is KeyFilesRead.Success -> {
-                    val result = try {
-                        store.addAll(read.items)
+                    val stored = try {
+                        store.addAll(result.items)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -141,16 +143,17 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                     showMessage(
                         formatAddResult(
                             appContext,
-                            added = result.added,
-                            alreadyStored = result.alreadyStored,
-                            ignoredLines = read.ignoredLines,
-                            ignoredEntries = read.ignoredEntries,
-                            skippedPersonalized = read.skippedPersonalized,
+                            added = stored.added,
+                            alreadyStored = stored.alreadyStored,
+                            ignoredLines = result.ignoredLines,
+                            ignoredEntries = result.ignoredEntries,
+                            skippedPersonalized = result.skippedPersonalized,
+                            failedFiles = read.failedFiles,
                         ),
                     )
                 }
                 else -> showMessage(
-                    keyFilesReadErrorText(read) ?: appContext.getString(
+                    keyFilesReadErrorText(result) ?: appContext.getString(
                         R.string.wiiu_key_file_read_failed,
                     ),
                     isError = true,
@@ -252,7 +255,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private suspend fun readPickedKeyFiles(uris: List<Uri>): KeyFilesRead {
+    private suspend fun readPickedKeyFiles(uris: List<Uri>): PickedKeyFiles {
         val unwrapTitleKey: (ByteArray, ByteArray) -> ByteArray? = { encrypted, titleId ->
             try {
                 Cia3ds.get(appContext).wiiuUnwrapTicketKey(encrypted, titleId)
@@ -268,6 +271,9 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
             var ignoredLines = 0
             var ignoredEntries = 0
             var skippedPersonalized = 0
+            var failedFiles = 0
+            var anySucceeded = false
+            var firstFailure: KeyFilesRead? = null
             for (uri in uris) {
                 currentCoroutineContext().ensureActive()
                 val name = displayName(appContext, uri)
@@ -276,7 +282,14 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    return KeyFilesRead.ReadFailed
+                    null
+                }
+                if (head == null) {
+                    failedFiles++
+                    if (firstFailure == null) {
+                        firstFailure = KeyFilesRead.ReadFailed
+                    }
+                    continue
                 }
                 val pickedRead = if (
                     WiiuVaultParser.sniff(head, head.size) == null &&
@@ -293,20 +306,31 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                 }
                 when (pickedRead) {
                     is KeyFilesRead.Success -> {
+                        anySucceeded = true
                         items.addAll(pickedRead.items)
                         ignoredLines += pickedRead.ignoredLines
                         ignoredEntries += pickedRead.ignoredEntries
                         skippedPersonalized += pickedRead.skippedPersonalized
                     }
-                    else -> return pickedRead
+                    else -> {
+                        failedFiles++
+                        if (firstFailure == null) {
+                            firstFailure = pickedRead
+                        }
+                    }
                 }
             }
-            return KeyFilesRead.Success(
-                items = items,
-                ignoredLines = ignoredLines,
-                ignoredEntries = ignoredEntries,
-                skippedPersonalized = skippedPersonalized,
-            )
+            val read = if (anySucceeded) {
+                KeyFilesRead.Success(
+                    items = items,
+                    ignoredLines = ignoredLines,
+                    ignoredEntries = ignoredEntries,
+                    skippedPersonalized = skippedPersonalized,
+                )
+            } else {
+                firstFailure ?: KeyFilesRead.ReadFailed
+            }
+            return PickedKeyFiles(read, failedFiles)
         } finally {
             session.close()
         }
@@ -526,6 +550,7 @@ private fun formatAddResult(
     ignoredLines: Int = 0,
     ignoredEntries: Int = 0,
     skippedPersonalized: Int = 0,
+    failedFiles: Int = 0,
 ): String {
     val parts = ArrayList<String>()
     if (added > 0) {
@@ -553,6 +578,13 @@ private fun formatAddResult(
             R.plurals.wiiu_result_skipped_personalized,
             skippedPersonalized,
             skippedPersonalized,
+        )
+    }
+    if (failedFiles > 0) {
+        parts += ctx.resources.getQuantityString(
+            R.plurals.wiiu_result_failed_files,
+            failedFiles,
+            failedFiles,
         )
     }
     if (parts.isEmpty()) {
