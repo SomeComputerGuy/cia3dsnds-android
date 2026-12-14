@@ -536,6 +536,9 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                     onClick = {
                         if (downloading) {
                             keyStoreState.cancelDownload()
+                            showUrl = false
+                            clearUrlDialog()
+                            showResult(ctx.getString(R.string.single_cancelled))
                         } else {
                             showUrl = false
                             clearUrlDialog()
