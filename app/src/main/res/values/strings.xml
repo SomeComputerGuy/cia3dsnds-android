@@ -367,6 +367,12 @@
     <string name="wiiu_folder_corrupt">This folder is corrupt.</string>
     <string name="settings_decryption_title">Decryption settings</string>
     <string name="wiiu_section_title">WiiU</string>
+    <string name="wiiu_log_input">Input: %1$s — %2$s</string>
+    <string name="wiiu_log_kind_nus">NUS folder, encrypted</string>
+    <string name="wiiu_log_kind_installed">installed folder</string>
+    <string name="wiiu_log_kind_wud">.wud</string>
+    <string name="wiiu_log_kind_wux">.wux</string>
+    <string name="wiiu_log_kind_wua">.wua</string>
     <string name="wiiu_keys_label">Keys</string>
     <string name="wiiu_keys_help_disc">• A disc key is needed to read a disc.</string>
     <string name="wiiu_keys_help_title">• A title key comes from the disc\'s ticket, or from stored keys matched by title ID.</string>

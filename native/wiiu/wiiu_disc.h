@@ -36,8 +36,11 @@ struct WiiuWipedBuffer {
 
 constexpr int kWiiuBadFstMagic = 36;
 
+struct WiiuJobLog;
+
 struct WiiuEnv {
     const Log *log = nullptr;
+    WiiuJobLog *jobLog = nullptr;
     std::function<bool()> cancelled;
     std::function<void(uint64_t done, uint64_t total, const std::string &msg)> progress;
 
