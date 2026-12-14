@@ -10,6 +10,7 @@ import android.os.StatFs
 import android.system.OsConstants
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.OutputFormat
+import StagedArchiveSession
 import io.github.cia3ds.util.openInputStreamCancellable
 import java.io.File
 import java.io.IOException
@@ -69,13 +70,13 @@ data class WiiuPackPart(
     val dataBytes: Long = 0L,
     val fileCount: Int = 0,
     val inputSizeBytes: Long = 0L,
-    val archiveSession: io.github.cia3ds.util.StagedArchiveSession? = null,
+    val archiveSession: StagedArchiveSession? = null,
 )
 
 fun refreshedArchiveSession(
-    current: io.github.cia3ds.util.StagedArchiveSession?,
-): io.github.cia3ds.util.StagedArchiveSession? =
-    current?.let { io.github.cia3ds.util.StagedArchiveSession() }
+    current: StagedArchiveSession?,
+): StagedArchiveSession? =
+    current?.let { StagedArchiveSession() }
 
 data class WiiuUnpackTitleRequest(
     val root: String,
@@ -210,6 +211,10 @@ internal object LivePackPickTemps {
     private val files = mutableSetOf<File>()
     private val inUse = mutableSetOf<File>()
     private val deferredDeletes = mutableSetOf<File>()
+    private val sessionsInUse =
+        mutableSetOf<StagedArchiveSession>()
+    private val deferredSessionCloses =
+        mutableSetOf<StagedArchiveSession>()
 
     fun register(file: File) {
         synchronized(files) { files.add(file.absoluteFile) }
@@ -235,6 +240,28 @@ internal object LivePackPickTemps {
         val key = file.absoluteFile
         if (key in inUse) {
             deferredDeletes.add(key)
+            true
+        } else {
+            false
+        }
+    }
+
+    fun acquireSession(session: StagedArchiveSession) {
+        synchronized(files) { sessionsInUse.add(session) }
+    }
+
+    fun releaseSession(
+        session: StagedArchiveSession,
+    ): Boolean = synchronized(files) {
+        sessionsInUse.remove(session)
+        deferredSessionCloses.remove(session)
+    }
+
+    fun deferCloseSession(
+        session: StagedArchiveSession,
+    ): Boolean = synchronized(files) {
+        if (session in sessionsInUse) {
+            deferredSessionCloses.add(session)
             true
         } else {
             false

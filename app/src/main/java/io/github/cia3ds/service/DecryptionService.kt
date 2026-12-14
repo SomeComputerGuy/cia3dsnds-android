@@ -1054,6 +1054,27 @@ class DecryptionService : Service() {
             null
         }
         stagedBundle?.let { LivePackPickTemps.acquire(it) }
+        val packSessions = if (request.mode == PackJobMode.Pack) {
+            request.parts
+                .mapNotNull { (it.source as? BatchSource.ArchiveEntry)?.session }
+                .plus(request.wiiuParts.mapNotNull { it.archiveSession })
+                .distinct()
+        } else {
+            emptyList()
+        }
+        val stagedPackFiles = if (request.mode == PackJobMode.Pack) {
+            request.wiiuParts.mapNotNull { part ->
+                part.uri
+                    ?.takeIf { it.scheme == "file" }
+                    ?.path
+                    ?.let { File(it) }
+                    ?.takeIf { it.absoluteFile in LivePackPickTemps.liveFiles() }
+            }.distinct()
+        } else {
+            emptyList()
+        }
+        packSessions.forEach { LivePackPickTemps.acquireSession(it) }
+        stagedPackFiles.forEach { LivePackPickTemps.acquire(it) }
         val job = scope.launch(start = CoroutineStart.LAZY) {
             runPackJob(request, coroutineContext[Job]!!, packLogToken)
         }
@@ -1064,6 +1085,17 @@ class DecryptionService : Service() {
             ) {
                 runCatching { stagedBundle.delete() }
                 LivePackPickTemps.unregister(stagedBundle)
+            }
+            stagedPackFiles.forEach { stagedFile ->
+                if (LivePackPickTemps.release(stagedFile)) {
+                    runCatching { stagedFile.delete() }
+                    LivePackPickTemps.unregister(stagedFile)
+                }
+            }
+            packSessions.forEach { session ->
+                if (LivePackPickTemps.releaseSession(session)) {
+                    runCatching { session.close() }
+                }
             }
             runCatching { if (heldLock.isHeld) heldLock.release() }
             if (wakeLock === heldLock) wakeLock = null
