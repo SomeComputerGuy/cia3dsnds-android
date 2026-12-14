@@ -15,11 +15,6 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 
-enum class KeyRole(val jsonName: String) {
-    Disc("disc"),
-    Title("title"),
-}
-
 data class WiiuKey(
     val key: String,
     val label: String,
@@ -27,25 +22,10 @@ data class WiiuKey(
     val addedAt: Long,
     val titleId: String? = null,
     val productCode: String? = null,
-    val role: KeyRole? = null,
-    val matchedProduct: String? = null,
-    val matchedName: String? = null,
-    val matchedAt: Long? = null,
 ) {
     override fun toString(): String =
         "WiiuKey(key=${key.take(4)}…, label=$label, source=$source, addedAt=$addedAt, " +
-            "titleId=$titleId, productCode=$productCode, role=$role, " +
-            "matchedProduct=$matchedProduct, matchedName=$matchedName, matchedAt=$matchedAt)"
-}
-
-data class KeyMatch(
-    val key: String,
-    val role: KeyRole,
-    val product: String? = null,
-    val name: String? = null,
-) {
-    override fun toString(): String =
-        "KeyMatch(key=${key.take(4)}…, role=$role, product=$product, name=$name)"
+            "titleId=$titleId, productCode=$productCode)"
 }
 
 data class AddResult(val added: Int, val alreadyStored: Int)
@@ -202,43 +182,6 @@ class WiiuKeyStore internal constructor(
         }
     }
 
-    suspend fun recordMatches(matches: List<KeyMatch>) {
-        if (matches.isEmpty()) return
-        withContext(Dispatchers.IO) {
-            mutex.withLock {
-                retryLoad = true
-                val rows = keysLocked().toMutableList()
-                val indexByKey = keyIndex(rows)
-                var changed = false
-                for (match in matches) {
-                    val index = indexByKey[match.key.lowercase()] ?: continue
-                    val existing = rows[index]
-                    val product = match.product?.let { sanitizeStoredText(it).ifEmpty { null } }
-                        ?: existing.matchedProduct
-                    val name = match.name?.let { sanitizeStoredText(it).ifEmpty { null } }
-                        ?: existing.matchedName
-                    val unchanged = existing.role == match.role &&
-                        existing.matchedProduct == product &&
-                        existing.matchedName == name &&
-                        existing.matchedAt != null
-                    if (!unchanged) {
-                        rows[index] = existing.copy(
-                            role = match.role,
-                            matchedProduct = product,
-                            matchedName = name,
-                            matchedAt = System.currentTimeMillis(),
-                        )
-                        changed = true
-                    }
-                }
-                if (changed) {
-                    persistLocked(rows)
-                    bump()
-                }
-            }
-        }
-    }
-
     suspend fun candidates(): KeyCandidates = withContext(Dispatchers.IO) {
         mutex.withLock {
             keysLocked()
@@ -352,18 +295,6 @@ class WiiuKeyStore internal constructor(
                 addedAt = obj.optLong("addedAt"),
                 titleId = if (titleId.isHexOfLength(16)) titleId else null,
                 productCode = productCode,
-                role = when (obj.optString("role")) {
-                    KeyRole.Disc.jsonName -> KeyRole.Disc
-                    KeyRole.Title.jsonName -> KeyRole.Title
-                    else -> null
-                },
-                matchedProduct = obj.optString("matchedProduct").ifEmpty { null },
-                matchedName = sanitizeStoredText(obj.optString("matchedName")).ifEmpty { null },
-                matchedAt = if (obj.has("matchedAt") && !obj.isNull("matchedAt")) {
-                    obj.optLong("matchedAt")
-                } else {
-                    null
-                },
             )
         }
         keysUnreadable = false
@@ -387,10 +318,6 @@ class WiiuKeyStore internal constructor(
             obj.put("addedAt", row.addedAt)
             if (row.titleId != null) obj.put("titleId", row.titleId)
             if (row.productCode != null) obj.put("productCode", row.productCode)
-            if (row.role != null) obj.put("role", row.role.jsonName)
-            if (row.matchedProduct != null) obj.put("matchedProduct", row.matchedProduct)
-            if (row.matchedName != null) obj.put("matchedName", row.matchedName)
-            if (row.matchedAt != null) obj.put("matchedAt", row.matchedAt)
             array.put(obj)
         }
         val atomic = AtomicFile(keysFile)

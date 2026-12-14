@@ -2,9 +2,8 @@ package io.github.cia3ds.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,12 +16,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -37,14 +42,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import io.github.cia3ds.R
-import io.github.cia3ds.wiiu.KeyRole
 import io.github.cia3ds.wiiu.WiiuKey
 import io.github.cia3ds.wiiu.WiiuKeyStore
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun KeysScreen(keyStoreState: KeyStoreUiState) {
     val ctx = LocalContext.current
@@ -81,62 +84,72 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                 row.label.contains(trimmedQuery, ignoreCase = true) ||
                     row.titleId?.contains(trimmedQuery, ignoreCase = true) == true ||
                     row.productCode?.contains(trimmedQuery, ignoreCase = true) == true ||
-                    row.matchedProduct?.contains(trimmedQuery, ignoreCase = true) == true ||
-                    row.matchedName?.contains(trimmedQuery, ignoreCase = true) == true
             }
         }
     }
     val allKeys = remember(loadedKeys) { loadedKeys.mapTo(HashSet()) { it.key } }
 
+    var menuExpanded by remember { mutableStateOf(false) }
+
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Spacer(Modifier.weight(1f))
-            KeysHelpButton()
-        }
-        if (loadedKeys.isNotEmpty()) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                label = { Text(stringResource(R.string.wiiu_keys_search)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-            )
-        }
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            TextButton(
-                onClick = { selected = selected + allKeys },
-                enabled = allKeys.isNotEmpty(),
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(R.string.wiiu_select_all))
-            }
-            TextButton(
-                onClick = { selected = emptySet() },
-                enabled = selected.isNotEmpty(),
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(R.string.wiiu_select_none))
-            }
-            TextButton(
-                onClick = { confirmDelete = true },
-                enabled = selected.isNotEmpty() && !busy,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(
-                    stringResource(R.string.wiiu_delete_selected, selected.size),
-                    color = if (selected.isEmpty() || busy) {
-                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-                    } else {
-                        MaterialTheme.colorScheme.error
-                    },
+            if (loadedKeys.isNotEmpty()) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text(stringResource(R.string.wiiu_keys_search)) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
                 )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            KeysHelpButton()
+            Box {
+                IconButton(onClick = { menuExpanded = true }) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = stringResource(R.string.wiiu_keys_menu),
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.wiiu_select_all)) },
+                        enabled = allKeys.isNotEmpty(),
+                        onClick = {
+                            menuExpanded = false
+                            selected = selected + allKeys
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.wiiu_select_none)) },
+                        enabled = selected.isNotEmpty(),
+                        onClick = {
+                            menuExpanded = false
+                            selected = emptySet()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                stringResource(R.string.wiiu_delete_selected, selected.size),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        },
+                        enabled = selected.isNotEmpty() && !busy,
+                        onClick = {
+                            menuExpanded = false
+                            confirmDelete = true
+                        },
+                    )
+                }
             }
         }
 
@@ -253,10 +266,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                                     )
                                 }
                                 Text(
-                                    text = matchLine(row),
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                                Text(
                                     text = sourceLine(row),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -326,20 +335,6 @@ internal fun KeysHelpButton() {
             onDismiss = { showHelp = false },
         )
     }
-}
-
-@Composable
-private fun matchLine(row: WiiuKey): String {
-    val roleText = when (row.role) {
-        KeyRole.Disc -> stringResource(R.string.wiiu_match_disc)
-        KeyRole.Title -> stringResource(R.string.wiiu_match_title)
-        null -> return stringResource(R.string.wiiu_not_matched)
-    }
-    val suffix = when (row.role) {
-        KeyRole.Title -> row.matchedName ?: row.titleId ?: ""
-        else -> listOfNotNull(row.matchedProduct, row.matchedName).joinToString(" ")
-    }
-    return if (suffix.isEmpty()) roleText else "$roleText · $suffix"
 }
 
 @Composable

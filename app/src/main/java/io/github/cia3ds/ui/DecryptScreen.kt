@@ -123,8 +123,6 @@ import io.github.cia3ds.jni.WiiuOp
 import io.github.cia3ds.jni.WiiuProbe
 import io.github.cia3ds.jni.WiiuProbeState
 import io.github.cia3ds.wiiu.KeyCandidates
-import io.github.cia3ds.wiiu.KeyMatch
-import io.github.cia3ds.wiiu.KeyRole
 import io.github.cia3ds.wiiu.WiiuKeyStore
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
@@ -1524,7 +1522,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     wiiuIcon = icon
                     if (info.ready) wiiuKeyFeedback = null
                     if (inputGeneration != generation) return null
-                    recordWiiuMatches(store, candidates, info)
                     info
                 }
             }
@@ -1571,45 +1568,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 wiiuSettledCallback = null
                 callback?.invoke(info)
             }
-        }
-    }
-
-    private suspend fun recordWiiuMatches(
-        store: WiiuKeyStore,
-        candidates: KeyCandidates,
-        info: WiiuInfo,
-    ) {
-        val product = info.productCode.ifBlank { null }
-        val firstTitleName = info.titles.firstOrNull()
-            ?.let { it.name.ifBlank { it.shortName } }
-            ?.ifBlank { null }
-        val matches = buildList {
-            if (info.discKeyIndex >= 0) {
-                candidates.dbKeyAt(info.discKeyIndex)?.let { dbKey ->
-                    add(KeyMatch(dbKey, KeyRole.Disc, product, firstTitleName))
-                }
-            }
-            info.titles.forEach { title ->
-                if (title.keyIndex >= 0 && title.keySource == WiiuKeySource.TitleKey) {
-                    candidates.dbKeyAt(title.keyIndex)?.let { dbKey ->
-                        add(
-                            KeyMatch(
-                                dbKey,
-                                KeyRole.Title,
-                                product,
-                                title.name.ifBlank { title.shortName }.ifBlank { null },
-                            ),
-                        )
-                    }
-                }
-            }
-        }
-        try {
-            store.recordMatches(matches)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "ERR: recording WiiU probe matches failed", e)
         }
     }
 

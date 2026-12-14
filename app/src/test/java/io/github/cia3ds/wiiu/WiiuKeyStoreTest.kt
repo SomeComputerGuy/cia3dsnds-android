@@ -152,31 +152,6 @@ class WiiuKeyStoreTest {
     }
 
     @Test
-    fun recordMatchesBatchesIntoOneBumpAndNoOpsWhenUnchanged() = runBlocking {
-        val dir = tmp.newFolder()
-        val store = store(dir)
-        store.add(listOf(parsed(keyA), parsed(keyB)), source = "pasted")
-        val bumped = store.revision.value
-
-        val matches = listOf(
-            KeyMatch(keyA, KeyRole.Disc, product = "WUP-P-ARPP", name = "Game A"),
-            KeyMatch(keyB, KeyRole.Title, product = null, name = null),
-        )
-        store.recordMatches(matches)
-        assertEquals(bumped + 1, store.revision.value)
-        val rows = store.keys().associateBy { it.key }
-        assertEquals(KeyRole.Disc, rows[keyA]?.role)
-        assertEquals("WUP-P-ARPP", rows[keyA]?.matchedProduct)
-        assertEquals(KeyRole.Title, rows[keyB]?.role)
-
-        store.recordMatches(matches)
-        assertEquals(bumped + 1, store.revision.value)
-
-        store.recordMatches(emptyList())
-        assertEquals(bumped + 1, store.revision.value)
-    }
-
-    @Test
     fun staleConsoleFilesAreDeletedOnFirstUse() = runBlocking {
         val dir = tmp.newFolder()
         File(dir, "otp.bin").writeBytes(ByteArray(1024))

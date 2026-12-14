@@ -436,10 +436,8 @@
     </plurals>
     <string name="wiiu_delete">Delete</string>
     <string name="wiiu_no_label">No label</string>
-    <string name="wiiu_match_disc">Disc key</string>
-    <string name="wiiu_match_title">Title key</string>
-    <string name="wiiu_not_matched">Not matched yet</string>
-    <string name="wiiu_keys_search">Search label, title ID, product code or name</string>
+    <string name="wiiu_keys_search">Search label, title ID or product code</string>
+    <string name="wiiu_keys_menu">Key actions</string>
     <string name="wiiu_keys_shown">Shown: %1$d/%2$d · Selected: %3$d</string>
     <string name="wiiu_keys_no_match">No keys match your search.</string>
     <string name="wiiu_keys_loading">Loading keys…</string>
