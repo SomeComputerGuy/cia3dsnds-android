@@ -3,6 +3,7 @@ package io.github.cia3ds.ui
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -15,6 +16,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -26,6 +29,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
@@ -237,38 +241,49 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Button(
                         onClick = { showPaste = true },
                         enabled = !busy,
-                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.heightIn(min = 40.dp),
                     ) {
-                        Text(stringResource(R.string.wiiu_paste_keys))
+                        Text(
+                            stringResource(R.string.wiiu_paste_keys),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
                     }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
                     OutlinedButton(
                         onClick = { keyFileLauncher.launch(arrayOf("*/*")) },
                         enabled = !busy,
-                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.heightIn(min = 40.dp),
                     ) {
-                        Text(stringResource(R.string.wiiu_import_key_file))
+                        Text(
+                            stringResource(R.string.wiiu_import_key_file),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
                     }
                     OutlinedButton(
                         onClick = { showUrl = true },
                         enabled = !busy,
-                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.heightIn(min = 40.dp),
                     ) {
-                        Text(stringResource(R.string.wiiu_import_url))
+                        Text(
+                            stringResource(R.string.wiiu_import_url),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
                     }
-                    HelpButton(
-                        contentDescription = stringResource(R.string.wiiu_import_types_help_description),
-                        onClick = { showImportTypes = true },
-                    )
+                    CompositionLocalProvider(
+                        LocalMinimumInteractiveComponentSize provides 36.dp,
+                    ) {
+                        HelpButton(
+                            contentDescription = stringResource(R.string.wiiu_import_types_help_description),
+                            onClick = { showImportTypes = true },
+                        )
+                    }
                 }
                 message?.let { text ->
                     Text(
