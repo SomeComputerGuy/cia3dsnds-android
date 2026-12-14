@@ -298,7 +298,7 @@ class WiiuKeyStore internal constructor(
 
     private fun persistLocked(rows: List<WiiuKey>) {
         if (keysUnreadable) {
-            throw IOException("stored WiiU keys are unreadable")
+            throw IOException("stored Wii U keys are unreadable")
         }
         writeKeysLocked(rows)
         cachedKeys = rows.toList()

@@ -18,7 +18,7 @@
     <string name="settings_appearance_dark">Dark</string>
     <string name="settings_output_naming_title">Output filename</string>
     <string name="settings_output_naming_template_label">Template</string>
-    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-trim/dsi/dsi-trim for NDS/DSi; wua/wux/wud for WiiU). The extension is added automatically. This template applies to decryption only — bundles are named after the base game, and unpacked files keep their names from the bundle.</string>
+    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-trim/dsi/dsi-trim for NDS/DSi; wua/wux/wud for Wii U). The extension is added automatically. This template applies to decryption only — bundles are named after the base game, and unpacked files keep their names from the bundle.</string>
     <string name="settings_output_naming_example">Example: %1$s</string>
     <string name="settings_output_naming_reset">Reset to default</string>
 
@@ -116,7 +116,7 @@
 
     <string name="about_title">About</string>
     <string name="about_version">Version %1$s</string>
-    <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds/.cci, Nintendo DS/DSi .nds/.dsi/.srl and WiiU .wud/.wux files, picked singly or from an archive, and creator of .bcci/.bcxi bundles and unpacker of .bcci/.bcxi/.bcia bundles.</string>
+    <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds/.cci, Nintendo DS/DSi .nds/.dsi/.srl and Wii U .wud/.wux files, picked singly or from an archive, and creator of .bcci/.bcxi bundles and unpacker of .bcci/.bcxi/.bcia bundles.</string>
     <string name="about_attribution">Built on ctrtool and makerom by 3DSGuy/Project_CTR (MIT). seeddb.bin generated with SEEDconv by d0k3. Original Windows tool by matiffeder; redux by xxmichibxx.</string>
     <string name="about_license_title">License</string>
     <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0 and the vendored libblz code is GPL-3.0-or-later. Upstream cia3ds-android\'s original code remains under the MIT License. This fork\'s additions (the NDS/DSi code, the archive reading code, the Bundle code and any other code new in this fork) are under GPL-3.0. The full texts are shown below.</string>
@@ -266,23 +266,23 @@
     <string name="pack_refuse_bundle_corrupt">This bundle is corrupt, or not a ROM bundle.</string>
     <string name="pack_refuse_encrypted_cxi">An encrypted .cxi/.app base can\'t be packed — the pack job reads .cia and .cci/.3ds files. Pick the .cia, .cci or .3ds instead.</string>
     <string name="pack_refuse_bundle_empty">This bundle has no ROM files to unpack.</string>
-    <string name="pack_refuse_wiiu_base_not_game">The base must be a WiiU game title — this is %1$s (%2$s).</string>
-    <string name="pack_refuse_wiiu_update_kind">The update slot needs a WiiU update (0005000E…); this is %1$s (%2$s).</string>
-    <string name="pack_refuse_wiiu_dlc_kind">The DLC slot needs WiiU DLC (0005000C…); this is %1$s (%2$s).</string>
+    <string name="pack_refuse_wiiu_base_not_game">The base must be a Wii U game title — this is %1$s (%2$s).</string>
+    <string name="pack_refuse_wiiu_update_kind">The update slot needs a Wii U update (0005000E…); this is %1$s (%2$s).</string>
+    <string name="pack_refuse_wiiu_dlc_kind">The DLC slot needs Wii U DLC (0005000C…); this is %1$s (%2$s).</string>
     <string name="pack_wiiu_refuse_no_disc_key">No disc key in Settings matches this disc — add the disc key, then pick it again.</string>
     <string name="pack_wiiu_refuse_no_title_key">No title key matches this title — add its title key in Settings, or pick it with its title.tik.</string>
     <string name="pack_wiiu_refuse_ticket_base">This game has no title.tik — pick the title folder with its ticket, or add its title key in Settings.</string>
     <string name="pack_wiiu_refuse_ticket_update">This update has no title.tik — pick the update folder with its ticket, or add its title key in Settings.</string>
     <string name="pack_wiiu_refuse_ticket_dlc">This DLC has no title.tik — pick the DLC folder with its ticket, or add its title key in Settings.</string>
-    <string name="pack_wiiu_refuse_corrupt">This WiiU title is corrupt, or not a complete title.</string>
+    <string name="pack_wiiu_refuse_corrupt">This Wii U title is corrupt, or not a complete title.</string>
     <string name="pack_wiiu_refuse_not_wua">This .wua has no title to bundle or unpack.</string>
     <string name="pack_wiiu_refuse_multi_gm">This disc holds more than one game — use the Decrypt tab for it.</string>
-    <string name="pack_wiiu_refuse_mixed">3DS and WiiU titles can\'t mix in one bundle — clear the other titles first.</string>
-    <string name="pack_wiiu_refuse_second_dlc">Already has DLC (%1$s) — a WiiU bundle carries one DLC title.</string>
-    <string name="pack_wiiu_refuse_second_dlc_not_added">Already has DLC (%1$s) — not added. A WiiU bundle carries one DLC title.</string>
-    <string name="pack_wiiu_refuse_archive_multi">This archive holds more than one WiiU title — pick one title folder.</string>
-    <string name="pack_choose_wiiu_folder">Choose WiiU folder…</string>
-    <string name="pack_accepted_formats_wiiu">• WiiU: a .wud/.wux disc or a .wua as the base; updates and DLC as a NUS folder (title.tmd + title.tik + .app files), an installed folder (code/content/meta), a one-title .wua, or an archive holding one NUS folder. Loose .app/.tmd/.tik files need their folder — pick the folder. Nothing is downloaded.</string>
+    <string name="pack_wiiu_refuse_mixed">3DS and Wii U titles can\'t mix in one bundle — clear the other titles first.</string>
+    <string name="pack_wiiu_refuse_second_dlc">Already has DLC (%1$s) — a Wii U bundle carries one DLC title.</string>
+    <string name="pack_wiiu_refuse_second_dlc_not_added">Already has DLC (%1$s) — not added. A Wii U bundle carries one DLC title.</string>
+    <string name="pack_wiiu_refuse_archive_multi">This archive holds more than one Wii U title — pick one title folder.</string>
+    <string name="pack_choose_wiiu_folder">Choose Wii U folder…</string>
+    <string name="pack_accepted_formats_wiiu">• Wii U: a .wud/.wux disc or a .wua as the base; updates and DLC as a NUS folder (title.tmd + title.tik + .app files), an installed folder (code/content/meta), a one-title .wua, or an archive holding one NUS folder. Loose .app/.tmd/.tik files need their folder — pick the folder. Nothing is downloaded.</string>
     <string name="pack_wiiu_unpack_label">Titles in this .wua</string>
     <plurals name="pack_wiiu_titles_count">
         <item quantity="one">%1$d title</item>
@@ -332,8 +332,7 @@
         <item quantity="one">%1$d file in this bundle</item>
         <item quantity="other">%1$d files in this bundle</item>
     </plurals>
-    <string name="format_label_wiiu">WiiU Output Format</string>
-    <string name="format_label_wiiu_inline">WiiU Output:</string>
+    <string name="format_label_wiiu">Wii U Output Format</string>
     <string name="format_desc_wua">.wua: decrypted disc contents in a compressed archive for Cemu. Needs the disc key.</string>
     <string name="format_desc_wux">.wux: the encrypted disc image compressed by storing each distinct sector once. No keys needed.</string>
     <string name="format_desc_wud">.wud: the raw disc image, decompressed from the .wux. No keys needed.</string>
@@ -365,7 +364,7 @@
     <string name="wiiu_disc_corrupt">This disc image is corrupt.</string>
     <string name="wiiu_folder_corrupt">This folder is corrupt.</string>
     <string name="settings_decryption_title">Decryption settings</string>
-    <string name="wiiu_section_title">WiiU</string>
+    <string name="wiiu_section_title">Wii U</string>
     <string name="wiiu_keys_label">Keys</string>
     <string name="wiiu_keys_help_disc">• A disc key is needed to read a disc.</string>
     <string name="wiiu_keys_help_title">• A title key comes from the disc\'s ticket, or from stored keys matched by title ID.</string>
@@ -424,7 +423,7 @@
     <string name="wiiu_download_failed">Download failed.</string>
     <string name="wiiu_source_pasted">Pasted</string>
     <string name="wiiu_source_url">URL</string>
-    <string name="wiiu_keys_screen_title">WiiU keys</string>
+    <string name="wiiu_keys_screen_title">Wii U keys</string>
     <string name="wiiu_select_all">Select all</string>
     <string name="wiiu_select_none">Select none</string>
     <string name="wiiu_delete_selected">Delete selected (%1$d)</string>

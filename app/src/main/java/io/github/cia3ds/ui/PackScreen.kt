@@ -1407,7 +1407,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
-                    Log.e(TAG, "WiiU folder pick resolution failed", t)
+                    Log.e(TAG, "Wii U folder pick resolution failed", t)
                     null
                 }
                 if (slotJobs[slotId] !== coroutineContext[Job]) return@launch
