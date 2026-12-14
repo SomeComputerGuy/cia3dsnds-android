@@ -639,7 +639,7 @@ internal suspend fun readWiiuArchiveRootBytes(
     }
 }
 
-class WiiuZipFolderAccess(
+internal class WiiuZipFolderAccess(
     private val ctx: Context,
     private val uri: Uri,
     private val session: StagedArchiveSession,
