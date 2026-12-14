@@ -564,17 +564,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         wiiuProbePending = false
         wiiuSettledCallback = null
         probedCandidatesHash = null
-        wiiuInfo = null
-        wiiuProbeFailure = null
-        wiiuIcon = null
-        wiiuKeyFeedback = null
+        clearWiiuProbe()
         wiiuFormat = WiiuOp.Wua
         skippedWiiuNames = emptyList()
         wiiuFolderUri = null
         wiiuFolderName = null
         wiiuFolderKind = null
         wiiuFolderSize = 0L
-        wiiuFolderError = null
         val cancelledScanJob = archiveScanJob
         archiveScanJob?.cancel()
         archiveScanJob = null
@@ -966,6 +962,28 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun wiiuEntriesPickLists(
+        scan: WiiuBatchFolderScan.Entries,
+        treeUri: Uri,
+        authority: String?,
+    ): Pair<List<Triple<Uri, String, Long>>, List<MultiPickEntryInfo>> =
+        scan.files.map { child ->
+            Triple(
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, child.id),
+                child.name,
+                child.size,
+            )
+        } to scan.titles.map { title ->
+            MultiPickEntryInfo(
+                uri = DocumentsContract.buildTreeDocumentUri(
+                    authority, title.child.id,
+                ),
+                name = title.child.name,
+                size = -1L,
+                wiiuKind = title.kind,
+            )
+        }
+
     fun acceptWiiuFolder(treeUri: Uri) {
         acceptJob?.cancel()
         acceptJob = null
@@ -992,23 +1010,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 is WiiuBatchFolderScan.Entries -> {
                     resetForNewInput()
                     inputMode = InputMode.MultiPick
-                    val triples = scan.files.map { child ->
-                        Triple(
-                            DocumentsContract.buildDocumentUriUsingTree(treeUri, child.id),
-                            child.name,
-                            child.size,
-                        )
-                    }
-                    val titleEntries = scan.titles.map { title ->
-                        MultiPickEntryInfo(
-                            uri = DocumentsContract.buildTreeDocumentUri(
-                                authority, title.child.id,
-                            ),
-                            name = title.child.name,
-                            size = -1L,
-                            wiiuKind = title.kind,
-                        )
-                    }
+                    val (triples, titleEntries) = wiiuEntriesPickLists(
+                        scan, treeUri, authority,
+                    )
                     startMultiPickScan(
                         preGathered = triples,
                         extraEntries = titleEntries,
@@ -1247,11 +1251,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 wiiuFolderName = null
                 wiiuFolderKind = null
                 wiiuFolderSize = 0L
-                wiiuInfo = null
-                wiiuProbeFailure = null
-                wiiuIcon = null
-                wiiuKeyFeedback = null
-                wiiuFolderError = null
+                clearWiiuProbe()
                 previewLoading = false
             }
             InputMode.MultiPick -> {}
@@ -1305,25 +1305,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     is WiiuBatchFolderScan.Entries -> {
-                        for (child in scan.files) {
-                            triples += Triple(
-                                DocumentsContract.buildDocumentUriUsingTree(
-                                    treeUri, child.id,
-                                ),
-                                child.name,
-                                child.size,
-                            )
-                        }
-                        for (title in scan.titles) {
-                            titleEntries += MultiPickEntryInfo(
-                                uri = DocumentsContract.buildTreeDocumentUri(
-                                    authority, title.child.id,
-                                ),
-                                name = title.child.name,
-                                size = -1L,
-                                wiiuKind = title.kind,
-                            )
-                        }
+                        val (entryTriples, entryTitles) = wiiuEntriesPickLists(
+                            scan, treeUri, authority,
+                        )
+                        triples += entryTriples
+                        titleEntries += entryTitles
                     }
                     WiiuBatchFolderScan.Empty -> {
                         appendLogLine(
@@ -1459,6 +1445,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun clearWiiuProbe(failure: WiiuProbeFailure? = null) {
+        wiiuInfo = null
+        wiiuProbeFailure = failure
+        wiiuFolderError = null
+        wiiuIcon = null
+        wiiuKeyFeedback = null
+    }
+
     private suspend fun probeWiiuAndApply(generation: Int): WiiuInfo? {
         val store = WiiuKeyStore.get(appContext)
         val candidates = store.candidates()
@@ -1490,6 +1484,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 }
                 WiiuFolderProbePrep.NotTitle, WiiuFolderProbePrep.SeveralTitles -> {
                     if (inputGeneration != generation) return null
+                    clearWiiuProbe()
                     wiiuFolderError = appContext.getString(
                         if (prep == WiiuFolderProbePrep.NotTitle) {
                             R.string.wiiu_folder_not_title
@@ -1497,10 +1492,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             R.string.wiiu_folder_pick_one
                         },
                     )
-                    wiiuInfo = null
-                    wiiuProbeFailure = null
-                    wiiuIcon = null
-                    wiiuKeyFeedback = null
                     return null
                 }
                 WiiuFolderProbePrep.Failed -> WiiuProbe.Failed("cannot read this folder")
@@ -1513,11 +1504,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         return when (probe) {
             is WiiuProbe.Failed -> {
                 Log.e(TAG, "ERR: WiiU probe failed: ${probe.reason}")
-                wiiuInfo = null
-                wiiuProbeFailure = WiiuProbeFailure.Engine
-                wiiuFolderError = null
-                wiiuIcon = null
-                wiiuKeyFeedback = null
+                clearWiiuProbe(WiiuProbeFailure.Engine)
                 null
             }
             is WiiuProbe.Parsed -> {
@@ -1525,11 +1512,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 val failure = wiiuProbeFailureFor(info)
                 if (failure != null) {
                     Log.e(TAG, "ERR: WiiU probe did not settle a disc: state=${info.state} failure=$failure")
-                    wiiuInfo = null
-                    wiiuProbeFailure = failure
-                    wiiuFolderError = null
-                    wiiuIcon = null
-                    wiiuKeyFeedback = null
+                    clearWiiuProbe(failure)
                     null
                 } else {
                     val icon = info.iconBytes?.let { bytes ->
@@ -1550,13 +1533,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     fun startWiiuProbe(onSettled: ((WiiuInfo?) -> Unit)? = null) {
         if (singleFileUri == null && wiiuFolderUri == null) return
+        if (onSettled != null) wiiuSettledCallback = onSettled
         if (wiiuProbeJob?.isActive == true) {
             wiiuProbePending = true
-            if (onSettled != null) wiiuSettledCallback = onSettled
             return
         }
         val probeGeneration = inputGeneration
-        if (onSettled != null) wiiuSettledCallback = onSettled
         previewLoading = true
         wiiuProbeJob = viewModelScope.launch {
             var info: WiiuInfo? = null
@@ -1569,11 +1551,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     } catch (t: Throwable) {
                         if (inputGeneration == probeGeneration) {
                             Log.e(TAG, "ERR: WiiU probe failed", t)
-                            wiiuInfo = null
-                            wiiuProbeFailure = WiiuProbeFailure.Engine
-                            wiiuFolderError = null
-                            wiiuIcon = null
-                            wiiuKeyFeedback = null
+                            clearWiiuProbe(WiiuProbeFailure.Engine)
                         }
                         null
                     }
@@ -1962,7 +1940,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                                 picked[index].second,
                                 picked[index].third,
                                 isArchive = index in skippedArchiveSet,
-                                isWiiu = index in split.skippedWiiuIndices.toSet(),
+                                isWiiu = index in wiiuDiscSet,
                             )
                         }
                     (supported + wiiuDiscs) to skippedList
@@ -3007,31 +2985,27 @@ fun DecryptScreen(
                             onClick = { state.removeMultiPickEntry(entry) },
                             enabled = tileClearEnabled,
                         )
-                        if (entry.wiiuKind != null) {
-                            PreviewCard(
-                                title = entry.name,
-                                subtitle = stringResource(
-                                    if (entry.wiiuKind == WiiuFolderKind.Nus) {
+                        PreviewCard(
+                            title = entry.name,
+                            subtitle = stringResource(
+                                when (entry.wiiuKind) {
+                                    WiiuFolderKind.Nus ->
                                         R.string.wiiu_folder_kind_nus
-                                    } else {
+                                    WiiuFolderKind.Installed ->
                                         R.string.wiiu_folder_kind_installed
-                                    }
-                                ),
-                                icon = null,
-                                reserveIconSlot = false,
-                                subtitleMaxLines = 2,
-                                clear = entryClear,
-                            )
-                        } else {
-                            PreviewCard(
-                                title = entry.name,
-                                subtitle = stringResource(R.string.wiiu_disc_image),
-                                icon = null,
-                                reserveIconSlot = false,
-                                formatIconRes = R.drawable.ic_wiiu_disc,
-                                clear = entryClear,
-                            )
-                        }
+                                    null -> R.string.wiiu_disc_image
+                                }
+                            ),
+                            icon = null,
+                            reserveIconSlot = false,
+                            subtitleMaxLines = if (entry.wiiuKind != null) 2 else 1,
+                            formatIconRes = if (entry.wiiuKind != null) {
+                                null
+                            } else {
+                                R.drawable.ic_wiiu_disc
+                            },
+                            clear = entryClear,
+                        )
                     }
                 }
                 if (multiPickSkipped.isNotEmpty()) {
@@ -3844,6 +3818,8 @@ internal fun PreviewCard(
     unsupported: Boolean = false,
     formatIconRes: Int? = null,
     placeholderIsThreeDs: Boolean? = null,
+    unsupportedContentDescription: String? = null,
+    extra: @Composable () -> Unit = {},
 ) {
     val imageBitmap = remember(icon) { icon?.asImageBitmap() }
     Card(
@@ -3884,7 +3860,7 @@ internal fun PreviewCard(
                         } else if (unsupported) {
                             Icon(
                                 imageVector = Icons.Filled.Cancel,
-                                contentDescription = null,
+                                contentDescription = unsupportedContentDescription,
                                 tint = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -3947,6 +3923,7 @@ internal fun PreviewCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    extra()
                 }
                 if (clear != null) {
                     IconButton(onClick = clear.onClick, enabled = clear.enabled) {
@@ -4279,170 +4256,127 @@ private fun WiiuPreviewCard(
     keyFeedback: String? = null,
 ) {
     var showKeysHelp by remember { mutableStateOf(false) }
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-        ),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(RoundedCornerShape(8.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (icon != null) {
-                    Image(
-                        bitmap = icon.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else if (showUnsupportedMark) {
-                    Icon(
-                        imageVector = Icons.Filled.Cancel,
-                        contentDescription = stringResource(R.string.unsupported_file),
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else if (loading && info == null && failure == null) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                } else if (info != null || failure != null) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_wiiu_disc),
-                        contentDescription = null,
-                        tint = Color.Unspecified,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                val heading = info?.titles?.firstOrNull()
-                    ?.let { it.name.ifBlank { it.shortName } }
-                    ?.ifBlank { null }
-                    ?: info?.productCode?.ifBlank { null }
-                    ?: fileName
-                Text(
-                    text = heading,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (info == null) {
-                    if (failedMessage != null) {
-                        Text(
-                            text = failedMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+    val heading = info?.titles?.firstOrNull()
+        ?.let { it.name.ifBlank { it.shortName } }
+        ?.ifBlank { null }
+        ?: info?.productCode?.ifBlank { null }
+        ?: fileName
+    val formatPart = if (info == null) {
+        ""
+    } else {
+        when (info.container) {
+            WiiuContainer.Wux -> {
+                val pct = if (info.imageSize > 0) {
+                    info.fileSize * 1000 / info.imageSize
                 } else {
-                    val formatPart = when (info.container) {
-                        WiiuContainer.Wux -> {
-                            val pct = if (info.imageSize > 0) {
-                                info.fileSize * 1000 / info.imageSize
-                            } else {
-                                0L
-                            }
-                            stringResource(
-                                R.string.wiiu_format_wux,
-                                String.format(Locale.ROOT, "%d.%d%%", pct / 10, pct % 10),
-                            )
-                        }
-                        WiiuContainer.Wud -> "WUD"
-                        WiiuContainer.Nus -> stringResource(R.string.wiiu_folder_kind_nus)
-                        WiiuContainer.Folder -> stringResource(R.string.wiiu_folder_kind_installed)
-                        WiiuContainer.Unknown -> ""
-                    }
-                    val productLine = buildList {
-                        if (!heading.equals(info.productCode, ignoreCase = true)) {
-                            info.productCode.ifBlank { null }?.let { add(it) }
-                        }
-                        info.regionHint.ifBlank { null }?.let { add(it) }
-                    }.joinToString("  ·  ")
-                    val subtitle = productLine.ifEmpty { formatPart }
-                    if (subtitle.isNotEmpty()) {
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    val factLine = buildList {
-                        if (formatPart.isNotEmpty() && productLine.isNotEmpty()) {
-                            add(formatPart)
-                        }
-                        if (info.container == WiiuContainer.Wud && info.imageSize > 0) {
-                            add(formatBytes(info.imageSize))
-                        }
-                        info.titles.forEach { title ->
-                            if (title.titleId.isNotBlank()) {
-                                add("${title.titleId} · v${title.version}")
-                            }
-                        }
-                        if ((info.container == WiiuContainer.Nus ||
-                                info.container == WiiuContainer.Folder) &&
-                            info.dataBytes > 0
-                        ) {
-                            add(formatBytes(info.dataBytes))
-                        }
-                    }.joinToString("  ·  ")
-                    if (factLine.isNotEmpty()) {
-                        Text(
-                            text = factLine,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = wiiuBlockReason(info),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (!info.ready && selectedOp == WiiuOp.Wua) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (!info.ready) {
-                            HelpButton(
-                                contentDescription = stringResource(R.string.wiiu_keys_screen_title),
-                                onClick = { showKeysHelp = true },
-                            )
-                        }
-                    }
-                    keyFeedback?.let { feedback ->
-                        Text(
-                            text = feedback,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.tertiary,
-                        )
-                    }
+                    0L
                 }
-            }
-            IconButton(onClick = clear.onClick, enabled = clear.enabled) {
-                Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = stringResource(R.string.action_clear),
+                stringResource(
+                    R.string.wiiu_format_wux,
+                    String.format(Locale.ROOT, "%d.%d%%", pct / 10, pct % 10),
                 )
             }
+            WiiuContainer.Wud -> "WUD"
+            WiiuContainer.Nus -> stringResource(R.string.wiiu_folder_kind_nus)
+            WiiuContainer.Folder -> stringResource(R.string.wiiu_folder_kind_installed)
+            WiiuContainer.Unknown -> ""
         }
     }
+    val productLine = if (info == null) {
+        ""
+    } else {
+        buildList {
+            if (!heading.equals(info.productCode, ignoreCase = true)) {
+                info.productCode.ifBlank { null }?.let { add(it) }
+            }
+            info.regionHint.ifBlank { null }?.let { add(it) }
+        }.joinToString("  ·  ")
+    }
+    val factLine = if (info == null) {
+        ""
+    } else {
+        buildList {
+            if (formatPart.isNotEmpty() && productLine.isNotEmpty()) {
+                add(formatPart)
+            }
+            if (info.container == WiiuContainer.Wud && info.imageSize > 0) {
+                add(formatBytes(info.imageSize))
+            }
+            info.titles.forEach { title ->
+                if (title.titleId.isNotBlank()) {
+                    add("${title.titleId} · v${title.version}")
+                }
+            }
+            if ((info.container == WiiuContainer.Nus ||
+                    info.container == WiiuContainer.Folder) &&
+                info.dataBytes > 0
+            ) {
+                add(formatBytes(info.dataBytes))
+            }
+        }.joinToString("  ·  ")
+    }
+    val blockReason = info?.let { wiiuBlockReason(it) }
+    val blockReasonIsError = info != null && !info.ready && selectedOp == WiiuOp.Wua
+    PreviewCard(
+        title = heading,
+        subtitle = if (info == null) {
+            failedMessage ?: ""
+        } else {
+            productLine.ifEmpty { formatPart }
+        },
+        icon = icon,
+        subtitleMaxLines = if (info == null) 2 else 1,
+        loading = loading && info == null && failure == null,
+        unsupported = showUnsupportedMark,
+        unsupportedContentDescription = stringResource(R.string.unsupported_file),
+        formatIconRes = if (info == null && failure == null) {
+            null
+        } else {
+            R.drawable.ic_wiiu_disc
+        },
+        filterQuality = FilterQuality.None,
+        clear = clear,
+        extra = {
+            if (factLine.isNotEmpty()) {
+                Text(
+                    text = factLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (blockReason != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = blockReason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (blockReasonIsError) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (info?.ready == false) {
+                        HelpButton(
+                            contentDescription = stringResource(R.string.wiiu_keys_screen_title),
+                            onClick = { showKeysHelp = true },
+                        )
+                    }
+                }
+                keyFeedback?.let { feedback ->
+                    Text(
+                        text = feedback,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
+            }
+        },
+    )
     if (showKeysHelp && info != null) {
         HelpDialog(
             title = stringResource(R.string.wiiu_keys_screen_title),
@@ -4921,20 +4855,18 @@ private fun WiiuFormatRow(
     FormatSection(
         inlineLabel = inlineLabel,
         stackedLabel = stackedLabel,
-        help = buildList {
-            add(stringResource(R.string.format_desc_wua))
-            if (otherOp != null) {
-                add(
-                    stringResource(
-                        if (otherOp == WiiuOp.Wux) {
-                            R.string.format_desc_wux
-                        } else {
-                            R.string.format_desc_wud
-                        },
-                    ),
+        help = listOfNotNull(
+            stringResource(R.string.format_desc_wua),
+            otherOp?.let { other ->
+                stringResource(
+                    if (other == WiiuOp.Wux) {
+                        R.string.format_desc_wux
+                    } else {
+                        R.string.format_desc_wud
+                    },
                 )
-            }
-        },
+            },
+        ),
         showHelp = showHelp,
         onShowHelpChange = onShowHelpChange,
     ) {
@@ -4942,18 +4874,12 @@ private fun WiiuFormatRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            FilterChip(
-                selected = op == WiiuOp.Wua,
-                onClick = { onOpChange(WiiuOp.Wua) },
-                enabled = enabled,
-                label = { Text(".${WiiuOp.Wua.extension}") },
-            )
-            if (otherOp != null) {
+            listOfNotNull(WiiuOp.Wua, otherOp).forEach { option ->
                 FilterChip(
-                    selected = op == otherOp,
-                    onClick = { onOpChange(otherOp) },
+                    selected = op == option,
+                    onClick = { onOpChange(option) },
                     enabled = enabled,
-                    label = { Text(".${otherOp.extension}") },
+                    label = { Text(".${option.extension}") },
                 )
             }
         }
