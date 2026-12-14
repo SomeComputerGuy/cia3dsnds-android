@@ -138,6 +138,31 @@ class WiiuKeyParserTest {
     }
 
     @Test
+    fun spacedKeyWithTitleIdAndName() {
+        val spaced = keyA.chunked(4).joinToString(" ")
+        val result = WiiuKeyParser.parseText("$spaced 0005000010101C00 Mario Kart 8")
+        assertEquals(keyA, result.keys[0].key)
+        assertEquals("0005000010101c00", result.keys[0].titleId)
+        assertEquals("Mario Kart 8", result.keys[0].label)
+    }
+
+    @Test
+    fun hyphenatedKeyWithProductCode() {
+        val hyphenated = keyA.chunked(4).joinToString("-")
+        val result = WiiuKeyParser.parseText("WUP-P-ARPP $hyphenated")
+        assertEquals(keyA, result.keys[0].key)
+        assertEquals("WUP-P-ARPP", result.keys[0].productCode)
+        assertEquals("", result.keys[0].label)
+    }
+
+    @Test
+    fun titleIdOnlyLineIsIgnored() {
+        val result = WiiuKeyParser.parseText("0005000010101C00")
+        assertTrue(result.keys.isEmpty())
+        assertEquals(1, result.ignoredLines)
+    }
+
+    @Test
     fun junkLinesAreCountedNotReturned() {
         val text = listOf(
             "not a key at all",
