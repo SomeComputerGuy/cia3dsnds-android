@@ -272,27 +272,22 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 else -> DecryptResult.Failure("Engine error code $rc")
             }
         }
-        return if (outputPfd != null) {
-            runNative(
-                input = input,
-                outputPfd = outputPfd,
-                errorLabel = "Native decrypt threw",
-                progressEmit = progressEmit,
-                logEmit = logEmit,
-                nativeCall = nativeCall,
-                mapResult = mapResult,
-            )
-        } else {
-            runNative(
-                input = input,
-                output = output!!,
-                errorLabel = "Native decrypt threw",
-                progressEmit = progressEmit,
-                logEmit = logEmit,
-                nativeCall = nativeCall,
-                mapResult = mapResult,
-            )
-        }
+        return runNativeJob(
+            output = output,
+            errorLabel = "Native decrypt threw",
+            progressEmit = progressEmit,
+            logEmit = logEmit,
+            openInputs = {
+                runCatching {
+                    appCtx.contentResolver.openFileDescriptor(input, "r")
+                }.getOrNull()?.let { listOf(it) }
+            },
+            borrowedOutput = outputPfd,
+            nativeCall = { inFds, outFd, pcb, lcb ->
+                nativeCall(inFds[0], outFd, pcb, lcb)
+            },
+            mapResult = mapResult,
+        )
     }
 
     fun decryptAsFlow(
@@ -771,35 +766,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         else -> DecryptResult.Failure("Engine error code $rc")
     }
 
-    private suspend fun processWiiu(
-        input: Uri,
-        output: Uri,
-        op: WiiuOp,
-        candidates: List<ByteArray>,
-        titleIds: LongArray,
-        progressEmit: (Int, String) -> Unit,
-        logEmit: (String) -> Unit = {},
-    ): DecryptResult = runNative(
-        input = input,
-        output = output,
-        errorLabel = "Native WiiU process threw",
-        progressEmit = progressEmit,
-        logEmit = logEmit,
-        nativeCall = { inFd, outFd, pcb, lcb ->
-            withFlattenedKeys(candidates) { flat ->
-                nativeWiiuProcess(
-                    inFd,
-                    outFd,
-                    op.code,
-                    flat,
-                    titleIds,
-                    pcb,
-                    lcb,
-                )
-            }
-        },
-    ) { rc -> wiiuResultFor(rc) }
-
     fun wiiuProcessAsFlow(
         input: Uri,
         output: Uri,
@@ -807,7 +773,26 @@ class Cia3ds private constructor(private val appCtx: Context) {
         candidates: List<ByteArray>,
         titleIds: LongArray,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
-        processWiiu(input, output, op, candidates, titleIds, progressEmit, logEmit)
+        runNative(
+            input = input,
+            output = output,
+            errorLabel = "Native WiiU process threw",
+            progressEmit = progressEmit,
+            logEmit = logEmit,
+            nativeCall = { inFd, outFd, pcb, lcb ->
+                withFlattenedKeys(candidates) { flat ->
+                    nativeWiiuProcess(
+                        inFd,
+                        outFd,
+                        op.code,
+                        flat,
+                        titleIds,
+                        pcb,
+                        lcb,
+                    )
+                }
+            },
+        ) { rc -> wiiuResultFor(rc) }
     }
 
     fun wiiuUnwrapTicketKey(
@@ -855,40 +840,32 @@ class Cia3ds private constructor(private val appCtx: Context) {
             }
         }
 
-    private suspend fun processWiiuFolders(
-        output: Uri,
-        titles: List<WiiuFolderTitle>,
-        candidates: List<ByteArray>,
-        titleIds: LongArray,
-        progressEmit: (Int, String) -> Unit,
-        logEmit: (String) -> Unit = {},
-    ): DecryptResult = runNativeNoInput(
-        input = null,
-        output = output,
-        errorLabel = "Native WiiU folders process threw",
-        progressEmit = progressEmit,
-        logEmit = logEmit,
-        nativeCall = { _, outFd, pcb, lcb ->
-            withFlattenedKeys(candidates) { flat ->
-                nativeWiiuFoldersToWua(
-                    outFd,
-                    titles.toTypedArray(),
-                    flat,
-                    titleIds,
-                    pcb,
-                    lcb,
-                )
-            }
-        },
-    ) { rc -> wiiuResultFor(rc) }
-
     fun wiiuFoldersToWuaAsFlow(
         output: Uri,
         titles: List<WiiuFolderTitle>,
         candidates: List<ByteArray>,
         titleIds: LongArray,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
-        processWiiuFolders(output, titles, candidates, titleIds, progressEmit, logEmit)
+        runNativeJob(
+            output = output,
+            errorLabel = "Native WiiU folders process threw",
+            progressEmit = progressEmit,
+            logEmit = logEmit,
+            openInputs = { emptyList() },
+            nativeCall = { _, outFd, pcb, lcb ->
+                withFlattenedKeys(candidates) { flat ->
+                    nativeWiiuFoldersToWua(
+                        outFd,
+                        titles.toTypedArray(),
+                        flat,
+                        titleIds,
+                        pcb,
+                        lcb,
+                    )
+                }
+            },
+            mapResult = { rc -> wiiuResultFor(rc) },
+        )
     }
 
     suspend fun wiiuListWua(input: Uri): List<WuaTitleInfo>? =
@@ -912,40 +889,32 @@ class Cia3ds private constructor(private val appCtx: Context) {
             }
         }
 
-    private suspend fun processWiiuBundle(
-        output: Uri,
-        sources: List<WiiuBundleSource>,
-        candidates: List<ByteArray>,
-        titleIds: LongArray,
-        progressEmit: (Int, String) -> Unit,
-        logEmit: (String) -> Unit = {},
-    ): DecryptResult = runNativeNoInput(
-        input = null,
-        output = output,
-        errorLabel = "Native WiiU bundle process threw",
-        progressEmit = progressEmit,
-        logEmit = logEmit,
-        nativeCall = { _, outFd, pcb, lcb ->
-            withFlattenedKeys(candidates) { flat ->
-                nativeWiiuBundleToWua(
-                    outFd,
-                    sources.toTypedArray(),
-                    flat,
-                    titleIds,
-                    pcb,
-                    lcb,
-                )
-            }
-        },
-    ) { rc -> wiiuResultFor(rc) }
-
     fun wiiuBundleToWuaAsFlow(
         output: Uri,
         sources: List<WiiuBundleSource>,
         candidates: List<ByteArray>,
         titleIds: LongArray,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
-        processWiiuBundle(output, sources, candidates, titleIds, progressEmit, logEmit)
+        runNativeJob(
+            output = output,
+            errorLabel = "Native WiiU bundle process threw",
+            progressEmit = progressEmit,
+            logEmit = logEmit,
+            openInputs = { emptyList() },
+            nativeCall = { _, outFd, pcb, lcb ->
+                withFlattenedKeys(candidates) { flat ->
+                    nativeWiiuBundleToWua(
+                        outFd,
+                        sources.toTypedArray(),
+                        flat,
+                        titleIds,
+                        pcb,
+                        lcb,
+                    )
+                }
+            },
+            mapResult = { rc -> wiiuResultFor(rc) },
+        )
     }
 
     fun wiiuUnpackWuaAsFlow(
@@ -1068,59 +1037,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         },
         nativeCall = { inFds, outFd, pcb, lcb ->
             nativeCall(inFds[0], outFd, pcb, lcb)
-        },
-        mapResult = mapResult,
-    )
-
-    private suspend fun runNative(
-        input: Uri,
-        outputPfd: ParcelFileDescriptor,
-        errorLabel: String,
-        progressEmit: (Int, String) -> Unit,
-        logEmit: (String) -> Unit,
-        nativeCall: (Int, Int, NativeProgressCallback, NativeLogCallback) -> Int,
-        mapResult: (Int) -> DecryptResult,
-    ): DecryptResult = runNativeJob(
-        output = null,
-        errorLabel = errorLabel,
-        progressEmit = progressEmit,
-        logEmit = logEmit,
-        openInputs = {
-            runCatching {
-                appCtx.contentResolver.openFileDescriptor(input, "r")
-            }.getOrNull()?.let { listOf(it) }
-        },
-        borrowedOutput = outputPfd,
-        nativeCall = { inFds, outFd, pcb, lcb ->
-            nativeCall(inFds[0], outFd, pcb, lcb)
-        },
-        mapResult = mapResult,
-    )
-
-    private suspend fun runNativeNoInput(
-        input: Uri?,
-        output: Uri,
-        errorLabel: String,
-        progressEmit: (Int, String) -> Unit,
-        logEmit: (String) -> Unit,
-        nativeCall: (Int, Int, NativeProgressCallback, NativeLogCallback) -> Int,
-        mapResult: (Int) -> DecryptResult,
-    ): DecryptResult = runNativeJob(
-        output = output,
-        errorLabel = errorLabel,
-        progressEmit = progressEmit,
-        logEmit = logEmit,
-        openInputs = {
-            if (input == null) {
-                emptyList()
-            } else {
-                runCatching {
-                    appCtx.contentResolver.openFileDescriptor(input, "r")
-                }.getOrNull()?.let { listOf(it) }
-            }
-        },
-        nativeCall = { inFds, outFd, pcb, lcb ->
-            nativeCall(inFds.firstOrNull() ?: -1, outFd, pcb, lcb)
         },
         mapResult = mapResult,
     )
@@ -1488,6 +1404,17 @@ sealed interface NdsVerdict {
     data class Nds(val info: NdsInfo? = null) : NdsVerdict
 }
 
+private fun parseNativeKv(raw: String?): Map<String, String>? {
+    if (raw.isNullOrBlank()) return null
+    val kv = mutableMapOf<String, String>()
+    for (line in raw.lines()) {
+        val cut = line.indexOf('=')
+        if (cut <= 0) continue
+        kv[line.substring(0, cut).trim()] = line.substring(cut + 1).trim()
+    }
+    return kv
+}
+
 data class NdsInfo(
     val family: NdsFamily,
     val title: String = "",
@@ -1506,13 +1433,7 @@ data class NdsInfo(
 
     companion object {
         fun fromNative(raw: String?): NdsInfo? {
-            if (raw.isNullOrBlank()) return null
-            val kv = mutableMapOf<String, String>()
-            for (line in raw.lines()) {
-                val cut = line.indexOf('=')
-                if (cut <= 0) continue
-                kv[line.substring(0, cut).trim()] = line.substring(cut + 1).trim()
-            }
+            val kv = parseNativeKv(raw) ?: return null
             val family = NdsFamily.fromNative(kv["family"] ?: return null) ?: return null
             val truncated = kv["truncated"] == "1"
             return NdsInfo(
@@ -1663,13 +1584,7 @@ data class WiiuInfo(
 
     companion object {
         fun fromNative(raw: String?, iconBytes: ByteArray? = null): WiiuInfo? {
-            if (raw.isNullOrBlank()) return null
-            val kv = mutableMapOf<String, String>()
-            for (line in raw.lines()) {
-                val cut = line.indexOf('=')
-                if (cut <= 0) continue
-                kv[line.substring(0, cut).trim()] = line.substring(cut + 1).trim()
-            }
+            val kv = parseNativeKv(raw) ?: return null
             val state = kv["state"] ?: return null
             val titles = mutableListOf<WiiuTitle>()
             var i = 0
@@ -1778,10 +1693,8 @@ class WiiuFolderTitle(
         fun plain(
             access: WiiuFolderAccess,
             dirs: Array<String> = emptyArray(),
-            titleId: Long = 0,
-            version: Int = -1,
         ): WiiuFolderTitle =
-            WiiuFolderTitle(access, false, null, null, titleId, version, dirs)
+            WiiuFolderTitle(access, false, null, null, 0, -1, dirs)
     }
 }
 
@@ -2000,13 +1913,7 @@ data class WuaTitleInfo(
 ) {
     companion object {
         fun fromNative(raw: String?): List<WuaTitleInfo>? {
-            if (raw.isNullOrBlank()) return null
-            val kv = mutableMapOf<String, String>()
-            for (line in raw.lines()) {
-                val cut = line.indexOf('=')
-                if (cut <= 0) continue
-                kv[line.substring(0, cut).trim()] = line.substring(cut + 1).trim()
-            }
+            val kv = parseNativeKv(raw) ?: return null
             val titles = mutableListOf<WuaTitleInfo>()
             var i = 0
             while (true) {
