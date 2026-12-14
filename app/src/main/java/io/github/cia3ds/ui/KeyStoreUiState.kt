@@ -17,6 +17,8 @@ import io.github.cia3ds.util.ArchiveExtract
 import io.github.cia3ds.util.ArchiveRefusal
 import io.github.cia3ds.util.ArchiveScan
 import io.github.cia3ds.util.StagedArchiveSession
+import io.github.cia3ds.util.ZipCopyLimitExceeded
+import io.github.cia3ds.util.copyToCancellable
 import io.github.cia3ds.util.detectArchiveKind
 import io.github.cia3ds.util.extractArchiveEntryToTemp
 import io.github.cia3ds.util.readArchiveHeadBytes
@@ -93,6 +95,15 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     private fun showMessage(text: String, isError: Boolean = false) {
         _messages.trySend(KeyStoreMessage(text, isError))
     }
+
+    private fun unwrapTitleKey(encrypted: ByteArray, titleId: ByteArray): ByteArray? =
+        try {
+            Cia3ds.get(appContext).wiiuUnwrapTicketKey(encrypted, titleId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            null
+        }
 
     private fun launchOp(block: suspend () -> Unit): Job? {
         if (_busy.value) return null
@@ -256,15 +267,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
     }
 
     private suspend fun readPickedKeyFiles(uris: List<Uri>): PickedKeyFiles {
-        val unwrapTitleKey: (ByteArray, ByteArray) -> ByteArray? = { encrypted, titleId ->
-            try {
-                Cia3ds.get(appContext).wiiuUnwrapTicketKey(encrypted, titleId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                null
-            }
-        }
         val session = StagedArchiveSession()
         try {
             val items = ArrayList<SourcedKey>()
@@ -295,13 +297,13 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                     WiiuVaultParser.sniff(head, head.size) == null &&
                         detectArchiveKind(head, name) != null
                 ) {
-                    readArchiveKeys(uri, name, session, unwrapTitleKey)
+                    readArchiveKeys(uri, name, session)
                 } else {
                     readKeyFiles(
                         listOf(name to {
                             appContext.contentResolver.openInputStream(uri)
                         }),
-                        unwrapTitleKey,
+                        ::unwrapTitleKey,
                     )
                 }
                 when (pickedRead) {
@@ -340,7 +342,6 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         uri: Uri,
         archiveName: String?,
         session: StagedArchiveSession,
-        unwrapTitleKey: (ByteArray, ByteArray) -> ByteArray?,
     ): KeyFilesRead {
         val entries = when (val scan = scanArchive(appContext, uri, archiveName, session)) {
             is ArchiveScan.Refused -> return if (
@@ -396,7 +397,7 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
                         when (
                             val entryRead = readKeyFiles(
                                 listOf(entry.name to { file.inputStream() }),
-                                unwrapTitleKey,
+                                ::unwrapTitleKey,
                             )
                         ) {
                             is KeyFilesRead.Success -> {
@@ -439,40 +440,23 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
         host: String,
         leaf: String?,
     ): KeyFilesRead {
-        val unwrapTitleKey: (ByteArray, ByteArray) -> ByteArray? = { encrypted, titleId ->
-            try {
-                Cia3ds.get(appContext).wiiuUnwrapTicketKey(encrypted, titleId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                null
-            }
-        }
         val session = StagedArchiveSession()
         val tmpDir = File(appContext.cacheDir, ARCHIVE_TMP_DIR_NAME)
         tmpDir.mkdirs()
         val staged = File(tmpDir, UUID.randomUUID().toString() + ".download")
         session.trackTempFile(staged)
         try {
-            var stagedBytes = 0L
-            var tooLarge = false
-            stream.use { input ->
-                staged.outputStream().use { out ->
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        stagedBytes += read
-                        if (stagedBytes > WiiuVaultParser.MAX_DECOMPRESSED_BYTES) {
-                            tooLarge = true
-                            break
-                        }
-                        out.write(buffer, 0, read)
+            try {
+                stream.use { input ->
+                    staged.outputStream().use { out ->
+                        input.copyToCancellable(
+                            out, WiiuVaultParser.MAX_DECOMPRESSED_BYTES.toLong(),
+                        )
                     }
                 }
+            } catch (e: ZipCopyLimitExceeded) {
+                return KeyFilesRead.TooLarge
             }
-            if (tooLarge) return KeyFilesRead.TooLarge
             currentCoroutineContext().ensureActive()
             val head = readArchiveHeadBytesFromFile(staged)
             if (WiiuVaultParser.sniff(head, head.size) != null ||
@@ -480,11 +464,11 @@ class KeyStoreUiState(application: Application) : AndroidViewModel(application) 
             ) {
                 return readKeyFiles(
                     listOf(host to { staged.inputStream() }),
-                    unwrapTitleKey,
+                    ::unwrapTitleKey,
                 )
             }
             val uri = Uri.fromFile(staged)
-            return readArchiveKeys(uri, leaf, session, unwrapTitleKey)
+            return readArchiveKeys(uri, leaf, session)
         } finally {
             session.dropTempFile(staged)
             session.close()
