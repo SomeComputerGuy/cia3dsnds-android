@@ -516,7 +516,7 @@ static jint wiiu_process_impl(
 
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
-    sink.emitf("== cia3ds: process Wii U (op=%d) ==", (int)op);
+    sink.emitf("== cia3ds: process WiiU (op=%d) ==", (int)op);
 
     CandidateGuard guard;
     guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
@@ -640,7 +640,7 @@ static jint wiiu_folders_to_wua_impl(
 
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
-    sink.emitf("== cia3ds: process Wii U title folders ==");
+    sink.emitf("== cia3ds: process WiiU title folders ==");
 
     CandidateGuard guard;
     guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
@@ -783,7 +783,7 @@ static jint wiiu_bundle_to_wua_impl(
 
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
-    sink.emitf("== cia3ds: process Wii U bundle ==");
+    sink.emitf("== cia3ds: process WiiU bundle ==");
 
     CandidateGuard guard;
     guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
@@ -897,7 +897,7 @@ static jint wiiu_unpack_wua_impl(
 
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
-    sink.emitf("== cia3ds: unpack Wii U title ==");
+    sink.emitf("== cia3ds: unpack WiiU title ==");
 
     std::string rootText;
     if (root) {

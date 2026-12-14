@@ -250,7 +250,7 @@ class PackUiLogicTest {
         }
         assertTrue("strings.xml not found from ${System.getProperty("user.dir")}", file != null)
         val xml = file!!.readText()
-        assertTrue(xml.contains("Choose Wii U folder…"))
+        assertTrue(xml.contains("Choose WiiU folder…"))
         assertFalse(xml.contains("folder or archive"))
         assertTrue(xml.contains("archive holding one NUS folder"))
         assertFalse(xml.contains("archive holding one such folder"))

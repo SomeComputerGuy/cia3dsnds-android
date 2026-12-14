@@ -422,6 +422,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     val controlsScrollState = ScrollState(0)
     var showThreeDsFormatHelp by mutableStateOf(false)
     var showNdsFormatHelp by mutableStateOf(false)
+    var showWiiuFormatHelp by mutableStateOf(false)
     var showAcceptedFormatsHelp by mutableStateOf(false)
     var showClearFilesDialog by mutableStateOf(false)
 
@@ -629,6 +630,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         singleFileError = null
         showThreeDsFormatHelp = false
         showNdsFormatHelp = false
+        showWiiuFormatHelp = false
         showAcceptedFormatsHelp = false
         showClearFilesDialog = false
         resetRuntime()
@@ -1266,7 +1268,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (inputGeneration != generation) return null
         return when (probe) {
             is WiiuProbe.Failed -> {
-                Log.e(TAG, "ERR: Wii U probe failed: ${probe.reason}")
+                Log.e(TAG, "ERR: WiiU probe failed: ${probe.reason}")
                 wiiuInfo = null
                 wiiuProbeFailure = WiiuProbeFailure.Engine
                 wiiuFolderError = null
@@ -1278,7 +1280,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 val info = probe.info
                 val failure = wiiuProbeFailureFor(info)
                 if (failure != null) {
-                    Log.e(TAG, "ERR: Wii U probe did not settle a disc: state=${info.state} failure=$failure")
+                    Log.e(TAG, "ERR: WiiU probe did not settle a disc: state=${info.state} failure=$failure")
                     wiiuInfo = null
                     wiiuProbeFailure = failure
                     wiiuFolderError = null
@@ -1322,7 +1324,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         throw t
                     } catch (t: Throwable) {
                         if (inputGeneration == probeGeneration) {
-                            Log.e(TAG, "ERR: Wii U probe failed", t)
+                            Log.e(TAG, "ERR: WiiU probe failed", t)
                             wiiuInfo = null
                             wiiuProbeFailure = WiiuProbeFailure.Engine
                             wiiuFolderError = null
@@ -1385,7 +1387,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "ERR: recording Wii U probe matches failed", e)
+            Log.e(TAG, "ERR: recording WiiU probe matches failed", e)
         }
     }
 
@@ -1414,7 +1416,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
-                    Log.e(TAG, "ERR: Wii U candidate fingerprint failed", t)
+                    Log.e(TAG, "ERR: WiiU candidate fingerprint failed", t)
                     null
                 }
                 if (inputGeneration != watchGeneration) return@collect
@@ -2165,6 +2167,7 @@ fun DecryptScreen(
     var ndsFormat by state::ndsFormat
     var showThreeDsFormatHelp by state::showThreeDsFormatHelp
     var showNdsFormatHelp by state::showNdsFormatHelp
+    var showWiiuFormatHelp by state::showWiiuFormatHelp
     var showAcceptedFormatsHelp by state::showAcceptedFormatsHelp
     var requestedFormat by state::requestedFormat
     var archiveGrouped by state::archiveGrouped
@@ -2855,7 +2858,10 @@ fun DecryptScreen(
 
                 if (showWiiuRow && wiiuInfo != null) {
                     WiiuFormatRow(
-                        label = stringResource(R.string.format_label_wiiu),
+                        stackedLabel = stringResource(R.string.format_label_wiiu),
+                        inlineLabel = stringResource(R.string.format_label_wiiu_inline),
+                        showHelp = showWiiuFormatHelp,
+                        onShowHelpChange = { showWiiuFormatHelp = it },
                         op = wiiuFormat,
                         otherOp = if (inputMode == InputMode.WiiuFolder) {
                             null
@@ -4444,32 +4450,6 @@ internal fun HelpDialog(
 }
 
 @Composable
-private fun FormatHeader(label: String, help: List<String>) {
-    var showHelp by remember { mutableStateOf(false) }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelLarge,
-            modifier = Modifier.weight(1f),
-        )
-        HelpButton(
-            contentDescription = stringResource(R.string.format_help),
-            onClick = { showHelp = true },
-        )
-    }
-    if (showHelp) {
-        HelpDialog(
-            title = label,
-            help = help,
-            onDismiss = { showHelp = false },
-        )
-    }
-}
-
-@Composable
 private fun FormatSection(
     inlineLabel: String,
     stackedLabel: String,
@@ -4639,16 +4619,21 @@ private fun NdsFormatRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WiiuFormatRow(
-    label: String,
+    stackedLabel: String,
+    inlineLabel: String,
+    showHelp: Boolean,
+    onShowHelpChange: (Boolean) -> Unit,
     op: WiiuOp,
     otherOp: WiiuOp?,
     onOpChange: (WiiuOp) -> Unit,
     enabled: Boolean,
 ) {
-    FormatHeader(
-        label = label,
+    FormatSection(
+        inlineLabel = inlineLabel,
+        stackedLabel = stackedLabel,
         help = buildList {
             add(stringResource(R.string.format_desc_wua))
             if (otherOp != null) {
@@ -4663,24 +4648,27 @@ private fun WiiuFormatRow(
                 )
             }
         },
-    )
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        showHelp = showHelp,
+        onShowHelpChange = onShowHelpChange,
     ) {
-        FilterChip(
-            selected = op == WiiuOp.Wua,
-            onClick = { onOpChange(WiiuOp.Wua) },
-            enabled = enabled,
-            label = { Text(".${WiiuOp.Wua.extension}") },
-        )
-        if (otherOp != null) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             FilterChip(
-                selected = op == otherOp,
-                onClick = { onOpChange(otherOp) },
+                selected = op == WiiuOp.Wua,
+                onClick = { onOpChange(WiiuOp.Wua) },
                 enabled = enabled,
-                label = { Text(".${otherOp.extension}") },
+                label = { Text(".${WiiuOp.Wua.extension}") },
             )
+            if (otherOp != null) {
+                FilterChip(
+                    selected = op == otherOp,
+                    onClick = { onOpChange(otherOp) },
+                    enabled = enabled,
+                    label = { Text(".${otherOp.extension}") },
+                )
+            }
         }
     }
 }

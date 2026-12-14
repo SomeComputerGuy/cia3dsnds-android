@@ -711,18 +711,18 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     clearStaleCancel()
                     val result = withFlattenedKeys(candidates) { flat ->
                         nativeWiiuProbe(pfd.fd, flat, titleIds)
-                    } ?: return@use WiiuProbe.Failed("native Wii U probe failed")
+                    } ?: return@use WiiuProbe.Failed("native WiiU probe failed")
                     if (result.failed) {
-                        return@use WiiuProbe.Failed("native Wii U probe failed")
+                        return@use WiiuProbe.Failed("native WiiU probe failed")
                     }
                     val info = WiiuInfo.fromNative(result.text, result.icon)
-                        ?: return@use WiiuProbe.Failed("native Wii U probe returned no info")
+                        ?: return@use WiiuProbe.Failed("native WiiU probe returned no info")
                     WiiuProbe.Parsed(info)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                WiiuProbe.Failed(t.message ?: "Wii U probe failed")
+                WiiuProbe.Failed(t.message ?: "WiiU probe failed")
             }
         }
 
@@ -761,7 +761,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
     private fun wiiuResultFor(rc: Int): DecryptResult = when (rc) {
         0 -> DecryptResult.Success
         13 -> DecryptResult.Cancelled
-        30 -> DecryptResult.Failure("Not a Wii U disc image, or this output does not apply to this input")
+        30 -> DecryptResult.Failure("Not a WiiU disc image, or this output does not apply to this input")
         31 -> DecryptResult.Failure("Disc key missing or does not match this disc")
         32 -> DecryptResult.Failure("No title key matches this disc: add the game's title key in Settings")
         33 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
@@ -782,7 +782,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
     ): DecryptResult = runNative(
         input = input,
         output = output,
-        errorLabel = "Native Wii U process threw",
+        errorLabel = "Native WiiU process threw",
         progressEmit = progressEmit,
         logEmit = logEmit,
         nativeCall = { inFd, outFd, pcb, lcb ->
@@ -834,24 +834,24 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 return@withContext when (probe) {
                     is WiiuInstalledProbe.Settled -> WiiuProbe.Parsed(probe.info)
                     WiiuInstalledProbe.Failed ->
-                        WiiuProbe.Failed("native Wii U folder probe failed")
+                        WiiuProbe.Failed("native WiiU folder probe failed")
                 }
             }
             try {
                 clearStaleCancel()
                 val result = withFlattenedKeys(candidates) { flat ->
                     nativeWiiuProbeFolder(title, flat, titleIds)
-                } ?: return@withContext WiiuProbe.Failed("native Wii U folder probe failed")
+                } ?: return@withContext WiiuProbe.Failed("native WiiU folder probe failed")
                 if (result.failed) {
-                    return@withContext WiiuProbe.Failed("native Wii U folder probe failed")
+                    return@withContext WiiuProbe.Failed("native WiiU folder probe failed")
                 }
                 val info = WiiuInfo.fromNative(result.text, result.icon)
-                    ?: return@withContext WiiuProbe.Failed("native Wii U folder probe returned no info")
+                    ?: return@withContext WiiuProbe.Failed("native WiiU folder probe returned no info")
                 WiiuProbe.Parsed(info)
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                WiiuProbe.Failed(t.message ?: "Wii U folder probe failed")
+                WiiuProbe.Failed(t.message ?: "WiiU folder probe failed")
             }
         }
 
@@ -865,7 +865,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
     ): DecryptResult = runNativeNoInput(
         input = null,
         output = output,
-        errorLabel = "Native Wii U folders process threw",
+        errorLabel = "Native WiiU folders process threw",
         progressEmit = progressEmit,
         logEmit = logEmit,
         nativeCall = { _, outFd, pcb, lcb ->
@@ -922,7 +922,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
     ): DecryptResult = runNativeNoInput(
         input = null,
         output = output,
-        errorLabel = "Native Wii U bundle process threw",
+        errorLabel = "Native WiiU bundle process threw",
         progressEmit = progressEmit,
         logEmit = logEmit,
         nativeCall = { _, outFd, pcb, lcb ->
@@ -956,7 +956,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         runNative(
             input = input,
             output = output,
-            errorLabel = "Native Wii U unpack threw",
+            errorLabel = "Native WiiU unpack threw",
             progressEmit = progressEmit,
             logEmit = logEmit,
             nativeCall = { inFd, outFd, pcb, lcb ->

@@ -197,7 +197,7 @@ class WiiuFlowTest {
         assertEquals(
             WiiuFailureKind.Folder,
             wiiuFailureKindOf(
-                InputMode.WiiuFolder, null, null, null, "Not a Wii U title folder",
+                InputMode.WiiuFolder, null, null, null, "Not a WiiU title folder",
             ),
         )
         val ready = WiiuInfo(container = WiiuContainer.Wud, state = WiiuProbeState.Ready)
@@ -229,7 +229,7 @@ class WiiuFlowTest {
         )
         assertTrue(
             wiiuUnsupportedMarkOf(
-                InputMode.WiiuFolder, null, null, "Not a Wii U title folder",
+                InputMode.WiiuFolder, null, null, "Not a WiiU title folder",
             ),
         )
         assertFalse(
@@ -262,7 +262,7 @@ class WiiuFlowTest {
             wiiuUnsupportedMarkOf(
                 InputMode.WiiuFolder,
                 WiiuInfo(container = WiiuContainer.Folder, state = WiiuProbeState.Ready),
-                null, "Not a Wii U title folder",
+                null, "Not a WiiU title folder",
             ),
         )
     }
@@ -292,7 +292,7 @@ class WiiuFlowTest {
         assertEquals(
             WiiuFailureText.FolderMessage,
             wiiuFailureTextOf(
-                WiiuFailureKind.Folder, null, "Not a Wii U title folder",
+                WiiuFailureKind.Folder, null, "Not a WiiU title folder",
             ),
         )
         assertEquals(null, wiiuFailureTextOf(null, null, null))
@@ -332,7 +332,7 @@ class WiiuFlowTest {
         )
         assertTrue(
             wiiuSettleKeyIndependent(
-                InputMode.WiiuFolder, null, null, "Not a Wii U title folder", null,
+                InputMode.WiiuFolder, null, null, "Not a WiiU title folder", null,
             ),
         )
         val noKey = WiiuInfo(
