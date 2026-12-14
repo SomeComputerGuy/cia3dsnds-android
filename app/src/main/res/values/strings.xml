@@ -129,6 +129,7 @@
     <string name="about_license_bzip2">bzip2 (bzip2 licence)</string>
     <string name="about_license_file_icons">file-icon-vectors — MIT License</string>
     <string name="about_license_microtar">microtar — MIT License</string>
+    <string name="about_license_zarchive">ZArchive — MIT No Attribution License</string>
     <string name="about_license_load_failed">Could not load the full license text.</string>
     <string name="about_license_project_ctr">ctrtool, makerom (Project_CTR) — MIT License</string>
     <string name="about_license_libyaml">libyaml — MIT License</string>
@@ -141,7 +142,7 @@
     <string name="about_contributors_title">Contributors</string>
     <string name="about_contributors">• Hinoaaaaaf212 (https://github.com/Hinoaaaaaf212): cia3ds-android\n• SomeComputerGuy (https://github.com/SomeComputerGuy): NDS/DSi support, archive reading and bundles\n\nSource: https://github.com/SomeComputerGuy/cia3dsnds-android</string>
     <string name="about_license_third_party_title">Third-party components</string>
-    <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0-or-later\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• libarchive: BSD-2-Clause (a few parts public domain, CC0 or BSD-3, see the license text)\n• liblzma (xz): 0BSD\n• zstd: BSD-3-Clause\n• bzip2: bzip2 licence\n• file-icon-vectors: MIT\n• microtar (rxi): MIT\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
+    <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0-or-later\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• libarchive: BSD-2-Clause (a few parts public domain, CC0 or BSD-3, see the license text)\n• liblzma (xz): 0BSD\n• zstd: BSD-3-Clause\n• bzip2: bzip2 licence\n• file-icon-vectors: MIT\n• microtar (rxi): MIT\n• ZArchive (Exzap): MIT No Attribution\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
 
     <string name="error_generic">Decryption failed: %1$s</string>
     <string name="error_could_not_start">Could not start: %1$s</string>

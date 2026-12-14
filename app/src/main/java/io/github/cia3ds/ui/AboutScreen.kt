@@ -237,6 +237,7 @@ private val licenseAssets = listOf(
     R.string.about_license_bzip2 to "LICENSE-bzip2",
     R.string.about_license_file_icons to "LICENSE-file-icons",
     R.string.about_license_microtar to "LICENSE-microtar",
+    R.string.about_license_zarchive to "LICENSE-zarchive",
 )
 
 @Composable

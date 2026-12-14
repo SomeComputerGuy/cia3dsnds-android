@@ -24,6 +24,7 @@ val licenseAssets = listOf(
     rootProject.file("native/third_party/zstd/LICENSE") to "LICENSE-zstd",
     rootProject.file("native/third_party/bzip2/LICENSE") to "LICENSE-bzip2",
     rootProject.file("native/third_party/file-icons/LICENSE") to "LICENSE-file-icons",
+    rootProject.file("native/third_party/zarchive/LICENSE") to "LICENSE-zarchive",
 )
 licenseAssets.forEach { (file, _) ->
     require(file.isFile) { "license file not found: $file" }
