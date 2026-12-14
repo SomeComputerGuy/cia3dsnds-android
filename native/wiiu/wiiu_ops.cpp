@@ -223,12 +223,27 @@ int matchGmTitle(OpenDisc &disc, const GmVolume &gm,
     for (size_t i = 0; i < candidates.size(); i++) {
         if (!candidateMatchesGm(candidates[i], gm)) continue;
         if (env.isCancelled()) return kWiiuCancelled;
-        if (!wiiuFstMagicMatches(first, candidates[i].key)) continue;
-        out.keyIndex = (int)i;
-        out.source = "titlekey";
-        out.titleKey = candidates[i].key;
-        out.hasTitleKey = true;
-        return 0;
+        if (wiiuFstMagicMatches(first, candidates[i].key)) {
+            out.keyIndex = (int)i;
+            out.source = "titlekey";
+            out.titleKey = candidates[i].key;
+            out.hasTitleKey = true;
+            return 0;
+        }
+        WiiuKey unwrapped{};
+        uint64_t unwrapTid = gm.ticket.titleId != 0 ? gm.ticket.titleId
+                                                    : candidates[i].titleId;
+        wiiuUnwrapTitleKeyBytes(unwrapTid, candidates[i].key.data(),
+                                commonKey, unwrapped);
+        bool ok = wiiuFstMagicMatches(first, unwrapped);
+        if (ok) {
+            out.keyIndex = (int)i;
+            out.source = "titlekey";
+            out.titleKey = unwrapped;
+            out.hasTitleKey = true;
+        }
+        wiiuZeroize(unwrapped);
+        if (ok) return 0;
     }
     if (env.isCancelled()) return kWiiuCancelled;
     {

@@ -269,10 +269,24 @@ int openNusVolume(const WiiuNusTitle &title,
         if (env.isCancelled()) return kWiiuCancelled;
         int trc = tryKey(candidates[i].key, mode);
         if (trc == kWiiuIo || trc == kWiiuCorrupt) return trc;
+        WiiuKey effectiveKey = candidates[i].key;
+        if (trc == kWiiuNoTitleKey) {
+            WiiuKey unwrapped{};
+            wiiuUnwrapTitleKeyBytes(candidates[i].titleId,
+                                    candidates[i].key.data(), commonKey,
+                                    unwrapped);
+            trc = tryKey(unwrapped, mode);
+            if (trc == kWiiuIo || trc == kWiiuCorrupt) {
+                wiiuZeroize(unwrapped);
+                return trc;
+            }
+            if (trc == 0) effectiveKey = unwrapped;
+            wiiuZeroize(unwrapped);
+        }
         if (trc == 0) {
             vol.keySource = "titlekey";
             vol.keyIndex = (int)i;
-            titleKey = candidates[i].key;
+            titleKey = effectiveKey;
             haveKey = true;
         }
     }

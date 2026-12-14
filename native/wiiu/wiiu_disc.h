@@ -184,6 +184,9 @@ bool wiiuParseTmd(const uint8_t *data, size_t len, WiiuTmd &out);
 
 void wiiuUnwrapTitleKey(const WiiuTicket &ticket, const WiiuKey &commonKey,
                         WiiuKey &titleKeyOut);
+void wiiuUnwrapTitleKeyBytes(uint64_t titleId, const uint8_t encrypted[16],
+                             const WiiuKey &commonKey,
+                             WiiuKey &titleKeyOut);
 
 struct WiiuClusterSource {
     std::function<WiiuReadStatus(uint32_t clusterIndex,
