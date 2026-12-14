@@ -10,7 +10,7 @@ import android.os.StatFs
 import android.system.OsConstants
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.OutputFormat
-import StagedArchiveSession
+import io.github.cia3ds.util.StagedArchiveSession
 import io.github.cia3ds.util.openInputStreamCancellable
 import java.io.File
 import java.io.IOException
