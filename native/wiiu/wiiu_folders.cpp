@@ -862,7 +862,6 @@ int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
                      const std::vector<WiiuCandidate> &candidates,
                      const WiiuKey &commonKey, const WiiuEnv &env) {
     if (titles.empty()) return kWiiuNotWiiu;
-    if (env.log) env.log->emit("wiiu: checking title folders");
     WiiuPreparedBundle bundle;
     int rc = prepareFolderTitles(titles, candidates, commonKey, env, bundle);
     if (rc != 0) return rc;
