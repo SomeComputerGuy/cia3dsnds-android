@@ -68,7 +68,8 @@
     <string name="accepted_formats_title">Accepted Formats:</string>
     <string name="accepted_formats_3ds">• 3DS: .cia, .3ds, .cci</string>
     <string name="accepted_formats_nds">• DS / DSi: .nds, .dsi, .srl</string>
-    <string name="accepted_formats_wiiu">• WiiU: .wud, .wux</string>
+    <string name="accepted_formats_wiiu">• WiiU: .wud, .wux, or a WiiU game folder (NUS or installed)</string>
+    <string name="accepted_formats_folders">• Folders: any folder — 3DS and DS/DSi files, WiiU discs and WiiU game folders inside it are added to the list, at any depth</string>
     <string name="accepted_formats_archives">• Archives: .zip, .7z, .rar, .tar</string>
     <string name="accepted_formats_compressed_archives">• Compressed archives: .tar.gz, .tgz, .tar.bz2, .tbz2, .tbz, .tar.xz, .txz, .tar.zst, .tzst, .tar.lzma</string>
     <string name="accepted_formats_compressed">• Compressed files: .gz, .bz2, .xz, .zst, .lzma</string>
@@ -338,6 +339,7 @@
     <string name="format_desc_wud">.wud: the raw disc image, decompressed from the .wux. No keys needed.</string>
     <string name="unsupported_file">Unsupported file</string>
     <string name="wiiu_not_supported">Not a supported game or archive</string>
+    <string name="wiiu_disc_image">WiiU disc image</string>
     <string name="wiiu_skipped_reason">WiiU images: pick one at a time</string>
     <string name="wiiu_cant_decrypt">Can\'t decrypt: check WiiU key setup</string>
     <string name="wiiu_still_no_key">Still no matching key</string>
@@ -351,7 +353,7 @@
     <string name="wiiu_key_status_ready">Keys match this disc</string>
     <string name="wiiu_format_wux">WUX · %1$s</string>
     <string name="wiiu_probe_failed">Could not read this disc image.</string>
-    <string name="wiiu_pick_folder">Choose a WiiU folder</string>
+    <string name="pick_folder">Choose a folder</string>
     <string name="wiiu_folder_not_title">Not a WiiU title folder</string>
     <string name="wiiu_folder_pick_one">Pick one title folder</string>
     <string name="wiiu_folder_kind_nus">NUS (encrypted)</string>

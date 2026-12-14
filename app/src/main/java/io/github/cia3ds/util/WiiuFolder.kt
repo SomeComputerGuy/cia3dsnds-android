@@ -495,3 +495,82 @@ fun wiiuTreeDisplayName(ctx: Context, treeUri: Uri): String {
     } ?: return "folder"
     return docId.substringAfterLast('/').substringAfterLast(':').ifBlank { "folder" }
 }
+
+data class BatchFolderTitleChild(val child: SafChild, val kind: WiiuFolderKind)
+
+sealed interface WiiuBatchFolderScan {
+    data object RootTitle : WiiuBatchFolderScan
+
+    data class Entries(
+        val files: List<SafChild>,
+        val titles: List<BatchFolderTitleChild>,
+    ) : WiiuBatchFolderScan
+
+    data object Empty : WiiuBatchFolderScan
+    data object Failed : WiiuBatchFolderScan
+}
+
+internal fun scanBatchFolderListings(
+    rootId: String,
+    listing: (String) -> List<SafChild>?,
+): WiiuBatchFolderScan {
+    val files = mutableListOf<SafChild>()
+    val titles = mutableListOf<BatchFolderTitleChild>()
+    val visited = mutableSetOf<String>()
+    val stack = ArrayDeque<SafChild>()
+    stack.addLast(SafChild("", rootId, true, -1L))
+    var isRoot = true
+    while (stack.isNotEmpty()) {
+        val dir = stack.removeLast()
+        if (!visited.add(dir.id)) continue
+        val children = listing(dir.id)
+        if (children == null) {
+            if (isRoot) return WiiuBatchFolderScan.Failed
+            continue
+        }
+        val rootNow = isRoot
+        isRoot = false
+        val shape = wiiuFolderShape(
+            children.map { WiiuFolderChild(it.name, it.isDir) },
+        )
+        if (shape != null) {
+            if (rootNow) return WiiuBatchFolderScan.RootTitle
+            val kind = if (shape == WiiuFolderDetection.Nus) {
+                WiiuFolderKind.Nus
+            } else {
+                WiiuFolderKind.Installed
+            }
+            titles += BatchFolderTitleChild(dir, kind)
+            continue
+        }
+        val subdirs = mutableListOf<SafChild>()
+        for (child in children) {
+            if (child.isDir) {
+                subdirs += child
+            } else if (child.name.isSupportedInputName()) {
+                files += child
+            }
+        }
+        for (subdir in subdirs.asReversed()) {
+            stack.addLast(subdir)
+        }
+    }
+    return if (files.isEmpty() && titles.isEmpty()) {
+        WiiuBatchFolderScan.Empty
+    } else {
+        WiiuBatchFolderScan.Entries(files, titles)
+    }
+}
+
+fun scanWiiuBatchFolder(ctx: Context, treeUri: Uri): WiiuBatchFolderScan {
+    val appCtx = ctx.applicationContext
+    val rootId = try {
+        DocumentsContract.getTreeDocumentId(treeUri)
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        return WiiuBatchFolderScan.Failed
+    }
+    return scanBatchFolderListings(rootId) {
+        listSafChildren(appCtx, treeUri, it)
+    }
+}

@@ -15,6 +15,7 @@ import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
+import io.github.cia3ds.jni.WiiuOp
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.util.ArchiveEntryInfo
@@ -26,6 +27,7 @@ import io.github.cia3ds.util.listSafChildren
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.archiveGroupedBaseName
 import io.github.cia3ds.util.settleArchiveEntryVerdictDetailed
+import io.github.cia3ds.util.WiiuFolderKind
 import io.github.cia3ds.util.takeUtf8Bytes
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -38,7 +40,12 @@ data class MultiPickEntryInfo(
     val size: Long,
     val verdict: NdsVerdict = NdsVerdict.Unknown,
     val ciaProfile: CiaProfileAttempt = CiaProfileAttempt.NotTried,
-)
+    val wiiuKind: WiiuFolderKind? = null,
+    val isWiiuDisc: Boolean = false,
+) {
+    val isWiiuEntry: Boolean
+        get() = wiiuKind != null || isWiiuDisc
+}
 
 internal fun resolveBatchOutputName(
     candidate: String,
@@ -180,11 +187,12 @@ private fun reserveBatchOutputName(
     template: String,
     usedOutNames: MutableSet<String>,
     existingOutNames: Set<String>,
+    wiiuOp: WiiuOp? = null,
 ): String {
-    val candidate = if (verdictIsNds) {
-        applyTemplate(template, baseName, ndsFormat)
-    } else {
-        applyTemplate(template, baseName, format)
+    val candidate = when {
+        wiiuOp != null -> applyTemplate(template, baseName, wiiuOp)
+        verdictIsNds -> applyTemplate(template, baseName, ndsFormat)
+        else -> applyTemplate(template, baseName, format)
     }
     return resolveBatchOutputName(candidate, usedOutNames, existingOutNames)
 }
@@ -490,6 +498,59 @@ suspend fun buildBatchItemsForDirect(
         currentCoroutineContext().ensureActive()
         val baseName = entry.name.substringBeforeLast('.')
             .takeIf { it.isNotBlank() } ?: decryptedStem
+        if (entry.wiiuKind != null) {
+            val reservedName = reserveBatchOutputName(
+                baseName = entry.name.takeIf { it.isNotBlank() } ?: decryptedStem,
+                verdictIsNds = false,
+                format = format,
+                ndsFormat = ndsFormat,
+                template = template,
+                usedOutNames = usedOutNames,
+                existingOutNames = existingOutNames,
+                wiiuOp = WiiuOp.Wua,
+            )
+            out.add(
+                BatchItem(
+                    source = BatchSource.Folder(entry.uri, entry.wiiuKind),
+                    output = null,
+                    outputName = reservedName,
+                    outputDirUri = outDir.uri,
+                    displayName = entry.name,
+                    inputSizeBytes = entry.size,
+                    verdict = entry.verdict,
+                    isCia = false,
+                    inputName = entry.name,
+                ),
+            )
+            continue
+        }
+        if (entry.isWiiuDisc) {
+            val reservedName = reserveBatchOutputName(
+                baseName = baseName,
+                verdictIsNds = false,
+                format = format,
+                ndsFormat = ndsFormat,
+                template = template,
+                usedOutNames = usedOutNames,
+                existingOutNames = existingOutNames,
+                wiiuOp = WiiuOp.Wua,
+            )
+            out.add(
+                BatchItem(
+                    source = BatchSource.Direct(entry.uri),
+                    output = null,
+                    outputName = reservedName,
+                    outputDirUri = outDir.uri,
+                    displayName = entry.name,
+                    inputSizeBytes = entry.size,
+                    verdict = entry.verdict,
+                    isCia = false,
+                    wiiuOp = WiiuOp.Wua,
+                    inputName = entry.name,
+                ),
+            )
+            continue
+        }
         var verdict = entry.verdict
         if (verdict == NdsVerdict.Unknown) {
             verdict = try {

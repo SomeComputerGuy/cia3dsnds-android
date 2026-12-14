@@ -174,7 +174,9 @@ import io.github.cia3ds.util.wiiuChargedDestBytes
 import io.github.cia3ds.util.wiiuSpaceDestBytes
 import io.github.cia3ds.util.WiiuFolderKind
 import io.github.cia3ds.util.WiiuFolderProbePrep
+import io.github.cia3ds.util.WiiuBatchFolderScan
 import io.github.cia3ds.util.prepareWiiuFolderForProbe
+import io.github.cia3ds.util.scanWiiuBatchFolder
 import io.github.cia3ds.util.wiiuTreeDisplayName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -973,13 +975,60 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 }.getOrNull()
             }
             if (inputGeneration != acceptGeneration) return@launch
-            resetForNewInput()
-            inputMode = InputMode.WiiuFolder
-            wiiuFolderUri = treeUri
-            wiiuFolderName = name
-            previewLoading = true
-            ensureWiiuRevisionWatch()
-            startWiiuProbe()
+            val authority = treeUri.authority
+            val scan = if (authority == null) {
+                null
+            } else {
+                withContext(Dispatchers.IO) {
+                    runCatchingCancellable {
+                        scanWiiuBatchFolder(appContext, treeUri)
+                    }.getOrNull()
+                }
+            }
+            if (inputGeneration != acceptGeneration) return@launch
+            when (scan) {
+                is WiiuBatchFolderScan.Entries -> {
+                    resetForNewInput()
+                    inputMode = InputMode.MultiPick
+                    val triples = scan.files.map { child ->
+                        Triple(
+                            DocumentsContract.buildDocumentUriUsingTree(treeUri, child.id),
+                            child.name,
+                            child.size,
+                        )
+                    }
+                    val titleEntries = scan.titles.map { title ->
+                        MultiPickEntryInfo(
+                            uri = DocumentsContract.buildTreeDocumentUri(
+                                authority, title.child.id,
+                            ),
+                            name = title.child.name,
+                            size = -1L,
+                            wiiuKind = title.kind,
+                        )
+                    }
+                    startMultiPickScan(
+                        preGathered = triples,
+                        extraEntries = titleEntries,
+                    )
+                }
+                WiiuBatchFolderScan.RootTitle -> {
+                    resetForNewInput()
+                    inputMode = InputMode.WiiuFolder
+                    wiiuFolderUri = treeUri
+                    wiiuFolderName = name
+                    previewLoading = true
+                    ensureWiiuRevisionWatch()
+                    startWiiuProbe()
+                }
+                WiiuBatchFolderScan.Empty -> {
+                    singleFileError = appContext.getString(R.string.wiiu_folder_not_title)
+                }
+                WiiuBatchFolderScan.Failed, null -> {
+                    singleFileError =
+                        appContext.getString(R.string.wiiu_folder_probe_failed)
+                }
+            }
         }
     }
     fun acceptAdditionalUris(uris: List<Uri>) {
@@ -1491,9 +1540,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             InputMode.Archive -> archiveEntries.map {
                 BatchSpaceCandidate(it.name, it.size, it.verdict, null)
             }
-            InputMode.MultiPick -> multiPickEntries.map {
-                BatchSpaceCandidate(it.name, it.size, it.verdict, it.uri)
-            }
+            InputMode.MultiPick -> multiPickEntries
+                .filter { !it.isWiiuEntry }
+                .map {
+                    BatchSpaceCandidate(it.name, it.size, it.verdict, it.uri)
+                }
             else -> emptyList()
         }
         val totalBytes = spaceCandidates.sumOf { it.size }
@@ -1623,6 +1674,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun startMultiPickScan(
         uris: List<Uri> = emptyList(),
         preGathered: List<Triple<Uri, String, Long>>? = null,
+        extraEntries: List<MultiPickEntryInfo> = emptyList(),
     ) {
         val scanGeneration = inputGeneration
         multiPickScanJob?.cancel()
@@ -1651,8 +1703,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         }
                         MultiPickEntryInfo(uri, name, size, verdict)
                     }
+                    val wiiuDiscSet = split.skippedWiiuIndices.toSet()
+                    val wiiuDiscs = split.skippedWiiuIndices.map { index ->
+                        val (uri, name, size) = picked[index]
+                        MultiPickEntryInfo(uri, name, size, isWiiuDisc = true)
+                    }
                     val skippedList = picked.indices
-                        .filter { it !in supportedSet }
+                        .filter { it !in supportedSet && it !in wiiuDiscSet }
                         .map { index ->
                             MultiPickSkippedInfo(
                                 picked[index].first,
@@ -1662,10 +1719,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                                 isWiiu = index in split.skippedWiiuIndices.toSet(),
                             )
                         }
-                    supported to skippedList
+                    (supported + wiiuDiscs) to skippedList
                 }
                 if (inputGeneration == scanGeneration && multiPickScanJob === scanJob) {
-                    multiPickEntries = multiPickEntries + entries
+                    multiPickEntries = multiPickEntries + entries + extraEntries
                     multiPickSkipped = multiPickSkipped + skipped
                     multiPickScanFailed = false
                 }
@@ -1690,7 +1747,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val loadGeneration = inputGeneration
         val appCtx = appContext
         val pending = multiPickEntries.filter { entry ->
-            entry.verdict == NdsVerdict.NotNds &&
+            !entry.isWiiuEntry &&
+                entry.verdict == NdsVerdict.NotNds &&
                 entry.uri !in multiPickPreviews &&
                 entry.uri !in multiPickPreviewFailed &&
                 multiPickPreviewLoading[entry.uri] != true
@@ -1787,6 +1845,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             }
             multiPickEntries.size == 1 && multiPickSkipped.isEmpty() -> {
                 val entry = multiPickEntries.single()
+                if (entry.wiiuKind != null) {
+                    resetForNewInput(
+                        keepIncomingGrant = entry.uri == incomingGrantUri,
+                    )
+                    inputMode = InputMode.WiiuFolder
+                    wiiuFolderUri = entry.uri
+                    wiiuFolderName = entry.name
+                    previewLoading = true
+                    ensureWiiuRevisionWatch()
+                    startWiiuProbe()
+                    return
+                }
                 val carriedVerdict = entry.verdict
                 val previewFetched = multiPickPreviews.containsKey(entry.uri)
                 val cachedPreview = multiPickPreviews[entry.uri]
@@ -2261,7 +2331,9 @@ fun DecryptScreen(
         val inputButtonEnabled = state.inputControlsEnabled && !packPreStartBusy
         val entryVerdicts = when (inputMode) {
             InputMode.Archive -> archiveEntries.map { it.verdict }
-            InputMode.MultiPick -> multiPickEntries.map { it.verdict }
+            InputMode.MultiPick -> multiPickEntries
+                .filter { !it.isWiiuEntry }
+                .map { it.verdict }
             else -> emptyList()
         }
         val batchHasNds = entryVerdicts.any { it is NdsVerdict.Nds }
@@ -2442,6 +2514,13 @@ fun DecryptScreen(
                 ) {
                     Text(stringResource(R.string.single_pick))
                 }
+                OutlinedButton(
+                    enabled = !inputSwitchDisabled,
+                    onClick = { pickWiiuFolder.launch(null) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.pick_folder))
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2464,6 +2543,7 @@ fun DecryptScreen(
                             stringResource(R.string.accepted_formats_3ds),
                             stringResource(R.string.accepted_formats_nds),
                             stringResource(R.string.accepted_formats_wiiu),
+                            stringResource(R.string.accepted_formats_folders),
                             stringResource(R.string.accepted_formats_archives),
                             stringResource(R.string.accepted_formats_compressed_archives),
                             stringResource(R.string.accepted_formats_compressed),
@@ -2471,13 +2551,6 @@ fun DecryptScreen(
                         onDismiss = { showAcceptedFormatsHelp = false },
                         hangingIndent = true,
                     )
-                }
-                OutlinedButton(
-                    enabled = !inputSwitchDisabled,
-                    onClick = { pickWiiuFolder.launch(null) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(stringResource(R.string.wiiu_pick_folder))
                 }
             }
 
@@ -2579,14 +2652,15 @@ fun DecryptScreen(
             } else if (inputMode == InputMode.MultiPick) {
                 val tileClearEnabled = !inputSwitchDisabled && !multiPickScanning
                 val threeDsEntries = multiPickEntries.filter {
-                    it.verdict == NdsVerdict.NotNds
+                    !it.isWiiuEntry && it.verdict == NdsVerdict.NotNds
                 }
                 val ndsEntries = multiPickEntries.filter {
                     it.verdict is NdsVerdict.Nds
                 }
                 val unknownEntries = multiPickEntries.filter {
-                    it.verdict == NdsVerdict.Unknown
+                    !it.isWiiuEntry && it.verdict == NdsVerdict.Unknown
                 }
+                val wiiuEntries = multiPickEntries.filter { it.isWiiuEntry }
                 if (threeDsEntries.isNotEmpty()) {
                     TileGroupList(
                         entries = threeDsEntries,
@@ -2661,6 +2735,45 @@ fun DecryptScreen(
                                 enabled = tileClearEnabled,
                             ),
                         )
+                    }
+                }
+                if (wiiuEntries.isNotEmpty()) {
+                    TileGroupList(
+                        entries = wiiuEntries,
+                        key = { it.uri },
+                        viewportHeight = tileGroupHeight(
+                            wiiuEntries.size, windowHeight * 0.6f,
+                        ),
+                    ) { entry ->
+                        val entryClear = ClearAction(
+                            onClick = { state.removeMultiPickEntry(entry) },
+                            enabled = tileClearEnabled,
+                        )
+                        if (entry.wiiuKind != null) {
+                            PreviewCard(
+                                title = entry.name,
+                                subtitle = stringResource(
+                                    if (entry.wiiuKind == WiiuFolderKind.Nus) {
+                                        R.string.wiiu_folder_kind_nus
+                                    } else {
+                                        R.string.wiiu_folder_kind_installed
+                                    }
+                                ),
+                                icon = null,
+                                reserveIconSlot = false,
+                                subtitleMaxLines = 2,
+                                clear = entryClear,
+                            )
+                        } else {
+                            PreviewCard(
+                                title = entry.name,
+                                subtitle = stringResource(R.string.wiiu_disc_image),
+                                icon = null,
+                                reserveIconSlot = false,
+                                formatIconRes = R.drawable.ic_wiiu_disc,
+                                clear = entryClear,
+                            )
+                        }
                     }
                 }
                 if (multiPickSkipped.isNotEmpty()) {

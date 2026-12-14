@@ -174,4 +174,81 @@ class WiiuFolderTest {
         assertEquals(WiiuContainer.Unknown, WiiuContainer.fromNative("other"))
         assertEquals(WiiuContainer.Unknown, WiiuContainer.fromNative(null))
     }
+
+    private fun safFile(name: String, id: String = name) =
+        SafChild(name, id, isDir = false, size = 100L)
+
+    private fun safDir(name: String, id: String = name) =
+        SafChild(name, id, isDir = true, size = -1L)
+
+    @Test
+    fun batchScanRootTitleFolderIsOneGame() {
+        val listings = mapOf(
+            "root" to listOf(
+                safFile("title.tmd"), safFile("title.tik"), safFile("00000001.app"),
+            ),
+        )
+        assertEquals(
+            WiiuBatchFolderScan.RootTitle,
+            scanBatchFolderListings("root") { listings[it] },
+        )
+    }
+
+    @Test
+    fun batchScanFindsGamesAtAnyDepthWithoutDescendingIntoTitles() {
+        val listings = mapOf(
+            "root" to listOf(
+                safFile("top.nds", "id-top"),
+                safFile("disc.wux", "id-disc"),
+                safFile("notes.txt", "id-notes"),
+                safFile("packed.zip", "id-packed"),
+                safDir("sub", "id-sub"),
+                safDir("Smash [Game] [0005000010144F00]", "id-nus"),
+                safDir("Installed Game", "id-installed"),
+            ),
+            "id-sub" to listOf(
+                safFile("inner.cia", "id-inner"),
+                safFile("deep.dsi", "id-deep"),
+            ),
+            "id-nus" to listOf(
+                safFile("title.tmd", "id-nus-tmd"),
+                safFile("00000001.app", "id-nus-app"),
+                safFile("inside.nds", "id-nus-inside"),
+            ),
+            "id-installed" to listOf(
+                safDir("meta", "id-installed-meta"),
+                safDir("code", "id-installed-code"),
+            ),
+        )
+        val scan = scanBatchFolderListings("root") { listings[it] }
+        val entries = scan as WiiuBatchFolderScan.Entries
+        assertEquals(
+            listOf("id-top", "id-disc", "id-inner", "id-deep"),
+            entries.files.map { it.id },
+        )
+        assertEquals(
+            listOf("id-nus" to WiiuFolderKind.Nus, "id-installed" to WiiuFolderKind.Installed),
+            entries.titles.map { it.child.id to it.kind },
+        )
+    }
+
+    @Test
+    fun batchScanEmptyAndUnreadableFolders() {
+        val empty = mapOf("root" to listOf(safFile("readme.txt"), safDir("sub", "id-sub")))
+        assertEquals(
+            WiiuBatchFolderScan.Empty,
+            scanBatchFolderListings("root") { empty[it] },
+        )
+        assertEquals(
+            WiiuBatchFolderScan.Failed,
+            scanBatchFolderListings("root") { null },
+        )
+        val unreadableSubdir = mapOf(
+            "root" to listOf(safDir("sub", "id-sub"), safFile("game.3ds", "id-game")),
+        )
+        val scan = scanBatchFolderListings("root") { unreadableSubdir[it] }
+        val entries = scan as WiiuBatchFolderScan.Entries
+        assertEquals(listOf("id-game"), entries.files.map { it.id })
+        assertEquals(emptyList<BatchFolderTitleChild>(), entries.titles)
+    }
 }
