@@ -4,12 +4,9 @@ package io.github.cia3ds.ui
 
 import android.app.Application
 import io.github.cia3ds.jni.BundleEntry
-import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.TitleKind
-import io.github.cia3ds.service.BatchLog
 import io.github.cia3ds.service.PackJobMode
 import io.github.cia3ds.service.PackJobRequest
-import io.github.cia3ds.service.PackState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -100,34 +97,6 @@ class PackUiLogicTest {
             listOf("Game", "v1", "00040000000EDF00", "100 B"),
             packEntrySubtitleParts(e),
         )
-    }
-
-    private fun log() = BatchLog(listOf("header"))
-
-    private fun packLog() = BatchLog(listOf("header"), isPackJob = true)
-
-    @Test
-    fun packLogCatchUpGating() {
-        val seen = packLog()
-        val foreign = packLog()
-        val decryptLog = log()
-        val running = PackState.Running(1, "", PackJobMode.Pack)
-        val done = PackState.Done(
-            DecryptResult.Success, PackJobMode.Pack, "out.bcci",
-        )
-        assertTrue(mayCatchUpPackLog(running, foreign, seen, false))
-        assertTrue(mayCatchUpPackLog(done, seen, seen, false))
-        assertFalse(mayCatchUpPackLog(done, foreign, seen, false))
-        assertFalse(
-            mayCatchUpPackLog(PackState.Cancelled(PackJobMode.Pack), foreign, seen, false),
-        )
-        assertFalse(mayCatchUpPackLog(running, null, seen, false))
-        assertTrue(mayCatchUpPackLog(done, foreign, seen, true))
-        assertTrue(
-            mayCatchUpPackLog(PackState.Cancelled(PackJobMode.Pack), foreign, seen, true),
-        )
-        assertFalse(mayCatchUpPackLog(running, decryptLog, seen, false))
-        assertFalse(mayCatchUpPackLog(done, decryptLog, decryptLog, true))
     }
 
     @Test

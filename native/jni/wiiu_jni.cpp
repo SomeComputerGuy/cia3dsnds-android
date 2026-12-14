@@ -512,17 +512,23 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbe(
 static jint wiiu_process_impl(
     JNIEnv *env, jobject thiz, jint inFd, jint outFd, jint op,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
-    jobject progressCallback, jobject logCallback) {
+    jobject progressCallback, jobject logCallback,
+    jstring inputLabel, jstring outputName) {
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
-    sink.emitf("== cia3ds: process WiiU (op=%d) ==", (int)op);
 
     CandidateGuard guard;
     guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
     WiiuEnv wenv = makeWiiuEnv(&sink, &progress);
+    std::string inputText;
+    std::string outputText;
+    if (inputLabel) jstringToStdString(env, inputLabel, inputText);
+    if (outputName) jstringToStdString(env, outputName, outputText);
+    WiiuJobLog jobLog(&sink, inputText, outputText);
+    wenv.jobLog = &jobLog;
 
     int rc = wiiuProcess((int)inFd, (int)outFd, (int)op, guard.candidates,
                          wiiuBundledCommonKey(), wenv);
@@ -534,8 +540,9 @@ extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProcess(
     JNIEnv *env, jobject thiz, jint inFd, jint outFd, jint op,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
-    jobject progressCallback, jobject logCallback) {
-    return guardInt(env, [&] { return wiiu_process_impl(env, thiz, inFd, outFd, op, candidateKeys, candidateTitleIds, progressCallback, logCallback); });
+    jobject progressCallback, jobject logCallback,
+    jstring inputLabel, jstring outputName) {
+    return guardInt(env, [&] { return wiiu_process_impl(env, thiz, inFd, outFd, op, candidateKeys, candidateTitleIds, progressCallback, logCallback, inputLabel, outputName); });
 }
 
 static jbyteArray wiiu_unwrap_ticket_key_impl(
@@ -618,17 +625,23 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbeFolder(
 static jint wiiu_folders_to_wua_impl(
     JNIEnv *env, jobject thiz, jint outFd, jobjectArray titles,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
-    jobject progressCallback, jobject logCallback) {
+    jobject progressCallback, jobject logCallback,
+    jstring inputLabel, jstring outputName) {
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
-    sink.emitf("== cia3ds: process WiiU title folders ==");
 
     CandidateGuard guard;
     guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
     WiiuEnv wenv = makeWiiuEnv(&sink, &progress);
+    std::string inputText;
+    std::string outputText;
+    if (inputLabel) jstringToStdString(env, inputLabel, inputText);
+    if (outputName) jstringToStdString(env, outputName, outputText);
+    WiiuJobLog jobLog(&sink, inputText, outputText);
+    wenv.jobLog = &jobLog;
 
     int rc = kWiiuNotWiiu;
     std::deque<FolderAccessAdapter> adapters;
@@ -672,8 +685,9 @@ extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
     JNIEnv *env, jobject thiz, jint outFd, jobjectArray titles,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
-    jobject progressCallback, jobject logCallback) {
-    return guardInt(env, [&] { return wiiu_folders_to_wua_impl(env, thiz, outFd, titles, candidateKeys, candidateTitleIds, progressCallback, logCallback); });
+    jobject progressCallback, jobject logCallback,
+    jstring inputLabel, jstring outputName) {
+    return guardInt(env, [&] { return wiiu_folders_to_wua_impl(env, thiz, outFd, titles, candidateKeys, candidateTitleIds, progressCallback, logCallback, inputLabel, outputName); });
 }
 
 static jobject wiiu_list_wua_impl(JNIEnv *env,
@@ -721,17 +735,23 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuListWua(JNIEnv *env,
 static jint wiiu_bundle_to_wua_impl(
     JNIEnv *env, jobject thiz, jint outFd, jobjectArray sources,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
-    jobject progressCallback, jobject logCallback) {
+    jobject progressCallback, jobject logCallback,
+    jstring inputLabel, jstring outputName) {
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
-    sink.emitf("== cia3ds: process WiiU bundle ==");
 
     CandidateGuard guard;
     guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
     WiiuEnv wenv = makeWiiuEnv(&sink, &progress);
+    std::string inputText;
+    std::string outputText;
+    if (inputLabel) jstringToStdString(env, inputLabel, inputText);
+    if (outputName) jstringToStdString(env, outputName, outputText);
+    WiiuJobLog jobLog(&sink, inputText, outputText);
+    wenv.jobLog = &jobLog;
 
     int rc = kWiiuNotWiiu;
     std::deque<FolderAccessAdapter> adapters;
@@ -814,23 +834,30 @@ extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuBundleToWua(
     JNIEnv *env, jobject thiz, jint outFd, jobjectArray sources,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
-    jobject progressCallback, jobject logCallback) {
-    return guardInt(env, [&] { return wiiu_bundle_to_wua_impl(env, thiz, outFd, sources, candidateKeys, candidateTitleIds, progressCallback, logCallback); });
+    jobject progressCallback, jobject logCallback,
+    jstring inputLabel, jstring outputName) {
+    return guardInt(env, [&] { return wiiu_bundle_to_wua_impl(env, thiz, outFd, sources, candidateKeys, candidateTitleIds, progressCallback, logCallback, inputLabel, outputName); });
 }
 
 static jint wiiu_unpack_wua_impl(
     JNIEnv *env, jobject thiz, jint inFd, jint outFd, jstring root,
-    jobject progressCallback, jobject logCallback) {
+    jobject progressCallback, jobject logCallback,
+    jstring inputLabel, jstring outputName) {
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
-    sink.emitf("== cia3ds: unpack WiiU title ==");
 
     std::string rootText;
     if (root) jstringToStdString(env, root, rootText);
 
     WiiuEnv wenv = makeWiiuEnv(&sink, &progress);
+    std::string inputText;
+    std::string outputText;
+    if (inputLabel) jstringToStdString(env, inputLabel, inputText);
+    if (outputName) jstringToStdString(env, outputName, outputText);
+    WiiuJobLog jobLog(&sink, inputText, outputText);
+    wenv.jobLog = &jobLog;
 
     int rc = wiiuUnpackWuaTitle((int)inFd, (int)outFd, rootText, wenv);
     return rc;
@@ -839,7 +866,8 @@ static jint wiiu_unpack_wua_impl(
 extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnpackWua(
     JNIEnv *env, jobject thiz, jint inFd, jint outFd, jstring root,
-    jobject progressCallback, jobject logCallback) {
-    return guardInt(env, [&] { return wiiu_unpack_wua_impl(env, thiz, inFd, outFd, root, progressCallback, logCallback); });
+    jobject progressCallback, jobject logCallback,
+    jstring inputLabel, jstring outputName) {
+    return guardInt(env, [&] { return wiiu_unpack_wua_impl(env, thiz, inFd, outFd, root, progressCallback, logCallback, inputLabel, outputName); });
 }
 

@@ -36,7 +36,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -69,7 +68,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -126,8 +124,8 @@ import io.github.cia3ds.wiiu.KeyCandidates
 import io.github.cia3ds.wiiu.WiiuKeyStore
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
+import io.github.cia3ds.service.AppLog
 import io.github.cia3ds.service.BatchItem
-import io.github.cia3ds.service.BatchLog
 import io.github.cia3ds.service.BatchResult
 import io.github.cia3ds.service.BatchStart
 import io.github.cia3ds.service.BatchSource
@@ -140,9 +138,7 @@ import io.github.cia3ds.service.PackState
 import io.github.cia3ds.service.buildBatchItemsForDirect
 import io.github.cia3ds.service.buildBatchItemsForArchive
 import io.github.cia3ds.service.deleteBatchOutputs
-import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.PickFileKind
-import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.ArchiveEntryInfo
 import io.github.cia3ds.util.ArchiveEntryTile
@@ -412,16 +408,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     var pendingStart by mutableStateOf<PendingStart?>(null)
     var singleFileError by mutableStateOf<String?>(null)
-    val logLines = mutableStateListOf<String>().apply { addAll(SessionInfo.header()) }
-    var mirroredLogSize = 0
-    var mirroredSingleLog: BatchLog? = null
-    var singleLogSeen = 0
     var singleOutcomeLoggedFor: Any? = null
-    val batchLogLines = mutableStateListOf<String>()
-    var mirroredBatchLog: BatchLog? = null
-    var batchLogSeen = 0
-    val logListState = LazyListState()
-    val logFollowing = mutableStateOf(true)
     val controlsScrollState = ScrollState(0)
     var showThreeDsFormatHelp by mutableStateOf(false)
     var showNdsFormatHelp by mutableStateOf(false)
@@ -429,75 +416,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var showAcceptedFormatsHelp by mutableStateOf(false)
     var showClearFilesDialog by mutableStateOf(false)
 
-    fun resetLog() {
-        logLines.clear()
-        logLines.addAll(SessionInfo.header())
-        mirroredLogSize = 0
-        mirroredSingleLog = null
-        singleLogSeen = 0
-        singleOutcomeLoggedFor = null
-        logFollowing.value = true
-    }
-
     fun clearBatchMirror() {
-        batchLogLines.clear()
-        mirroredBatchLog = null
-        batchLogSeen = 0
         finishedBatchResults = null
         batchCancelled = false
         cancelReason = null
     }
 
-    fun replaceLogBody(lines: List<String>) {
-        val headerSize = logLines.size - mirroredLogSize
-        val shrank = headerSize + lines.size < logLines.size
-        while (logLines.size > headerSize) logLines.removeAt(logLines.lastIndex)
-        logLines.addAll(lines)
-        mirroredLogSize = lines.size
-        if (shrank) logFollowing.value = true
-    }
-
-    fun catchUpBatchLog(log: BatchLog) {
-        val sizeBefore = batchLogLines.size
-        if (mirroredBatchLog !== log) {
-            mirroredBatchLog = log
-            batchLogLines.clear()
-            batchLogSeen = 0
-            finishedBatchResults = null
-            batchCancelled = false
-        }
-        val read = log.readFrom(batchLogSeen)
-        if (read.lines.isNotEmpty()) batchLogLines.addAll(read.lines)
-        batchLogSeen = read.cursor
-        if (batchLogLines.size < sizeBefore) logFollowing.value = true
-    }
-
-    fun catchUpSingleLog(log: BatchLog) {
-        if (mirroredSingleLog !== log) {
-            mirroredSingleLog = log
-            singleLogSeen = 0
-        }
-        val read = log.bodyFrom(0, singleLogSeen)
-        if (!read.found) return
-        if (read.lines.isNotEmpty()) {
-            logLines.addAll(read.lines)
-            mirroredLogSize += read.lines.size
-        }
-        singleLogSeen = read.offset
-    }
-
     fun appendLogLine(line: String, scrollToEnd: Boolean = false) {
-        val inBatchView = (batchJob || runningBatch?.isBatch == true) &&
-            batchLogLines.isNotEmpty()
-        if (inBatchView) {
-            batchLogLines += line
-        } else {
-            logLines += line
-            mirroredLogSize += 1
-        }
-        LogStream.appendUiLine(appContext, line)
+        AppLog.uiLine(appContext, line)
         if (scrollToEnd) {
-            logFollowing.value = true
+            AppLog.following.value = true
         }
     }
 
@@ -518,17 +446,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     fun clearAllFiles() {
         if (!canClearFiles) return
-        val batchView = (batchJob || runningBatch?.isBatch == true) &&
-            batchLogLines.isNotEmpty()
-        val keptLines = if (batchView) batchLogLines.toList() else logLines.toList()
-        val headerSize = (logLines.size - mirroredLogSize).coerceIn(0, keptLines.size)
-        val keptFollowing = logFollowing.value
         resetForNewInput()
         inputMode = InputMode.None
-        logLines.clear()
-        logLines.addAll(keptLines)
-        mirroredLogSize = keptLines.size - headerSize
-        logFollowing.value = keptFollowing
     }
 
     fun resetRuntime() {
@@ -545,7 +464,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         percent = 0
         lastResult = null
         metadata = DecryptMetadata()
-        resetLog()
     }
 
     fun resetForNewInput(keepIncomingGrant: Boolean = false) {
@@ -720,7 +638,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun showAlreadyDecryptedSkip() {
-        resetLog()
         appendLogLine(appContext.getString(R.string.error_already_decrypted))
         isRunning = false
         lastResult = DecryptResult.AlreadyDecrypted
@@ -844,7 +761,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 percent = 0
                 lastResult = null
                 metadata = DecryptMetadata()
-                resetLog()
                 requestedFormat = format
             }
             BatchStart.Busy, BatchStart.StartFailed -> {
@@ -2400,7 +2316,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 requestedFormat = format
                 batchJob = true
                 clearBatchMirror()
-                logFollowing.value = true
+                AppLog.following.value = true
             }
             BatchStart.Busy -> {
                 deleteOutputsAsync(items)
@@ -3337,7 +3253,6 @@ fun DecryptScreen(
                         .heightIn(max = windowHeight * 0.6f),
                 )
                 JobLogPanel(
-                    state,
                     Modifier
                         .fillMaxWidth()
                         .weight(1f),
@@ -3356,7 +3271,6 @@ fun DecryptScreen(
                         .fillMaxHeight(),
                 )
                 JobLogPanel(
-                    state,
                     Modifier
                         .weight(1.4f)
                         .fillMaxHeight(),
@@ -3554,9 +3468,7 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
             state.packStatus = running.status
         }
     }
-    val jobLog = service?.batchLog?.collectAsState()?.value
-    val logVersion = jobLog?.version?.collectAsState()?.value ?: 0
-    LaunchedEffect(bs, jobLog, logVersion) {
+    LaunchedEffect(bs) {
         state.jobRunning = bs is BatchState.Running
         state.runningBatch = bs as? BatchState.Running
         state.isRunning = bs is BatchState.Running && !bs.isBatch
@@ -3569,20 +3481,6 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
             BatchState.Idle -> false
         }
         if (bs is BatchState.Running && isBatchJob) state.batchJob = true
-        if (jobLog != null && !jobLog.isPackJob) {
-            val ownLog = when {
-                bs is BatchState.Running -> true
-                isBatchJob -> jobLog === state.mirroredBatchLog || state.batchJob
-                else -> jobLog === state.mirroredSingleLog || state.singleJob
-            }
-            if (ownLog) {
-                if (isBatchJob) {
-                    state.catchUpBatchLog(jobLog)
-                } else {
-                    state.catchUpSingleLog(jobLog)
-                }
-            }
-        }
         when (bs) {
             is BatchState.Running -> {
                 if (isBatchJob) return@LaunchedEffect
@@ -3610,14 +3508,6 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 state.metadata = r.metadata
                 val outcomeKey: Any = bs
                 if (state.singleOutcomeLoggedFor !== outcomeKey) {
-                    if (jobLog != null && jobLog === state.mirroredSingleLog) {
-                        val body = jobLog.bodyFrom(0, 0)
-                        if (body.found) {
-                            state.replaceLogBody(body.lines)
-                            state.mirroredSingleLog = jobLog
-                            state.singleLogSeen = body.offset
-                        }
-                    }
                     val outcomeLine = when (val result = r.result) {
                         is DecryptResult.Success ->
                             if (r.metadata.alreadyDecrypted) {
@@ -3675,14 +3565,12 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
 }
 
 @Composable
-private fun JobLogPanel(state: DecryptUiState, modifier: Modifier = Modifier) {
-    val batchJobView = state.batchJob || state.runningBatch?.isBatch == true
-    val lines = if (batchJobView) state.batchLogLines.ifEmpty { state.logLines }
-        else state.logLines
+private fun JobLogPanel(modifier: Modifier = Modifier) {
+    val lines = AppLog.lines.collectAsState().value
     LogPanel(
         lines = lines,
-        listState = state.logListState,
-        following = state.logFollowing,
+        listState = AppLog.listState,
+        following = AppLog.following,
         modifier = modifier,
     )
 }

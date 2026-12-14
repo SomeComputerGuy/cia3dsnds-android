@@ -7,6 +7,7 @@ import android.net.FakeUri
 import androidx.compose.runtime.mutableStateOf
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.NdsVerdict
+import io.github.cia3ds.service.AppLog
 import io.github.cia3ds.service.BatchResult
 import io.github.cia3ds.service.MultiPickEntryInfo
 import org.junit.Assert.assertEquals
@@ -93,8 +94,9 @@ class DecryptUiStateTest {
         state.singleFileError = "boom"
         state.showThreeDsFormatHelp = true
         state.showClearFilesDialog = true
-        state.logLines.addAll(listOf("header", "line one", "line two"))
-        state.mirroredLogSize = 2
+        AppLog.reset()
+        AppLog.append("line one")
+        AppLog.append("line two")
         assertTrue(state.canClearFiles)
 
         state.clearAllFiles()
@@ -111,12 +113,12 @@ class DecryptUiStateTest {
         assertEquals(NdsVerdict.Unknown, state.ndsVerdict)
         assertFalse(state.hasFilesAdded)
         assertFalse(state.canClearFiles)
-        assertEquals(listOf("header", "line one", "line two"), state.logLines.toList())
-        assertEquals(2, state.mirroredLogSize)
+        assertEquals(listOf("line one", "line two"), AppLog.lines.value)
+        AppLog.reset()
     }
 
     @Test
-    fun clearAllFilesKeepsTheBatchLogAsTheVisibleLog() {
+    fun clearAllFilesKeepsTheSharedLog() {
         val state = DecryptUiState(Application())
         state.inputMode = InputMode.MultiPick
         state.multiPickEntries = listOf(
@@ -127,8 +129,9 @@ class DecryptUiStateTest {
         state.finishedBatchResults = listOf(
             BatchResult("a.cia", DecryptResult.Success),
         )
-        state.logLines.add("header")
-        state.batchLogLines.addAll(listOf("header", "== 1/2 a.cia ==", "ok"))
+        AppLog.reset()
+        AppLog.append("== 1/2 a.cia ==")
+        AppLog.append("ok")
 
         state.clearAllFiles()
 
@@ -136,12 +139,8 @@ class DecryptUiStateTest {
         assertTrue(state.multiPickEntries.isEmpty())
         assertFalse(state.batchJob)
         assertNull(state.finishedBatchResults)
-        assertTrue(state.batchLogLines.isEmpty())
-        assertEquals(
-            listOf("header", "== 1/2 a.cia ==", "ok"),
-            state.logLines.toList(),
-        )
-        assertEquals(2, state.mirroredLogSize)
+        assertEquals(listOf("== 1/2 a.cia ==", "ok"), AppLog.lines.value)
+        AppLog.reset()
     }
 
     @Test
