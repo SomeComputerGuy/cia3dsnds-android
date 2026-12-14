@@ -375,9 +375,9 @@
         <item quantity="other">%1$d keys stored</item>
     </plurals>
     <string name="wiiu_manage_keys">Manage keys</string>
-    <string name="wiiu_paste_keys">Paste keys</string>
-    <string name="wiiu_import_key_file">Import key file</string>
-    <string name="wiiu_import_url">Import from URL</string>
+    <string name="wiiu_paste_keys">Paste keys manually</string>
+    <string name="wiiu_import_key_file">Import file</string>
+    <string name="wiiu_import_url">Import URL</string>
     <string name="wiiu_paste_label">Keys, one per line</string>
     <string name="wiiu_add">Add</string>
     <string name="wiiu_action_cancel">Cancel</string>
@@ -445,7 +445,10 @@
     <string name="wiiu_keys_empty_hint">Add keys in Settings.</string>
     <string name="wiiu_keys_unreadable">Stored keys could not be read.</string>
     <string name="wiiu_keys_help_description">Keys help</string>
-    <string name="wiiu_import_url_help_description">Import-from-URL help</string>
+    <string name="wiiu_import_url_help_description">Import URL help</string>
+    <string name="wiiu_import_types_help_description">Accepted file types help</string>
+    <string name="wiiu_import_file_help">Import file accepts a text file of keys, a .gz file, or an archive (zip, 7z, rar, tar, tar.gz, bz2, xz, zst) containing key text files, a JSON keys file, or ticket (.tik) files.</string>
+    <string name="wiiu_import_url_help_types">Import URL accepts an http:// or https:// address pointing to any of those.</string>
     <string name="wiiu_download_invalid_url">Not a valid URL.</string>
     <string name="wiiu_download_redirect_no_location">Redirect without a location.</string>
     <string name="wiiu_download_too_many_redirects">Too many redirects.</string>
