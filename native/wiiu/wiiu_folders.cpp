@@ -784,7 +784,11 @@ int prepareFolderTitles(const std::vector<WiiuFolderTitle> &titles,
         auto plainPtr = std::make_shared<WiiuPlainTitle>(plain);
         for (size_t i = 0; i < plain.files.size(); i++) {
             const WiiuPlainFile &f = plain.files[i];
-            if (f.size != UINT64_MAX) preparedTitle.dataBytes += f.size;
+            if (f.size == UINT64_MAX) {
+                preparedTitle.dataBytes = UINT64_MAX;
+            } else if (preparedTitle.dataBytes != UINT64_MAX) {
+                preparedTitle.dataBytes += f.size;
+            }
             WiiuPreparedFile file;
             file.path = f.path;
             file.stream = [plainPtr, i](const WiiuEnv &streamEnv,

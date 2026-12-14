@@ -724,7 +724,15 @@ int wiiuPrepareDisc(int inFd,
 int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
                  const WiiuEnv &env) {
     uint64_t totalData = 0;
-    for (const auto &t : titles) totalData += t.dataBytes;
+    bool totalUnknown = false;
+    for (const auto &t : titles) {
+        if (t.dataBytes == UINT64_MAX) {
+            totalUnknown = true;
+        } else {
+            totalData += t.dataBytes;
+        }
+    }
+    if (totalUnknown) totalData = UINT64_MAX;
 
     {
         std::unordered_set<std::string> roots;
@@ -802,9 +810,10 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
         CopyOutcome flushOut;
         if (!copy_flush_fd(outFd, flushOut)) return kWiiuIo;
     }
-    env.post(totalData, totalData, "Done");
+    uint64_t writtenBytes = totalUnknown ? doneBytes : totalData;
+    env.post(writtenBytes, writtenBytes, "Done");
     if (env.log) env.log->emitf("wiiu: WUA archive written (%llu bytes)",
-         (unsigned long long)totalData);
+         (unsigned long long)writtenBytes);
     return 0;
 }
 
