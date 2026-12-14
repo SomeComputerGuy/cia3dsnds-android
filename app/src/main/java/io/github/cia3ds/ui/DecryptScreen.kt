@@ -1960,7 +1960,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val icon = info.iconBytes?.let { bytes ->
             withContext(Dispatchers.IO) { decodeWiiuIcon(bytes) }
         }
-        recordWiiuMatches(store, candidates, info)
         return info to icon
     }
 
