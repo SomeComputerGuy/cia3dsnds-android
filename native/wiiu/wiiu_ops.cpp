@@ -21,6 +21,7 @@ namespace {
 
 constexpr uint64_t kCacheWindow = 64ull * 1024 * 1024;
 constexpr uint32_t kWuxSectorSize = 0x8000;
+constexpr size_t kWuaWriteBuffer = 64 * 1024;
 
 std::string sanitizeValue(const std::string &value) {
     std::string out = value;
@@ -439,6 +440,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
 struct WuaCtx {
     int fd = -1;
     bool error = false;
+    std::vector<uint8_t> pending;
     CopyOutcome ioOut;
     CopyOptions opts;
     uint64_t windowStart = 0;
@@ -449,20 +451,43 @@ void wuaNewFile(int32_t partIndex, void *ctx) {
     if (partIndex != -1) static_cast<WuaCtx *>(ctx)->error = true;
 }
 
+bool wuaFlushPending(WuaCtx *ctx) {
+    if (ctx->error) return false;
+    if (ctx->pending.empty()) return true;
+    if (!copy_file_detail::write_all(ctx->fd, (const char *)ctx->pending.data(),
+                                     ctx->pending.size(), ctx->ioOut,
+                                     ctx->opts)) {
+        ctx->error = true;
+        return false;
+    }
+    ctx->pending.clear();
+    return true;
+}
+
 void wuaWrite(const void *data, size_t length, void *ctxPtr) {
     WuaCtx *ctx = static_cast<WuaCtx *>(ctxPtr);
     if (ctx->error) return;
-    if (!copy_file_detail::write_all(ctx->fd, (const char *)data, length,
-                                     ctx->ioOut, ctx->opts)) {
-        ctx->error = true;
-        return;
+    const uint8_t *bytes = (const uint8_t *)data;
+    if (length >= kWuaWriteBuffer) {
+        if (!ctx->pending.empty() && !wuaFlushPending(ctx)) return;
+        if (!copy_file_detail::write_all(ctx->fd, (const char *)data, length,
+                                         ctx->ioOut, ctx->opts)) {
+            ctx->error = true;
+            return;
+        }
+    } else {
+        ctx->pending.insert(ctx->pending.end(), bytes, bytes + length);
     }
     ctx->windowLen += length;
     if (ctx->windowLen >= kCacheWindow) {
+        if (!wuaFlushPending(ctx)) return;
         copy_file_detail::drop_cache_behind(ctx->fd, ctx->windowStart,
                                             kCacheWindow);
         ctx->windowStart += kCacheWindow;
         ctx->windowLen -= kCacheWindow;
+    }
+    if (ctx->pending.size() >= kWuaWriteBuffer) {
+        wuaFlushPending(ctx);
     }
 }
 
@@ -606,14 +631,17 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
 
         uint64_t done = (i + 1) * sectorSize;
         if (done > imageSize) done = imageSize;
-        int pct = imageSize ? (int)(done * 100 / imageSize) : 100;
+        uint64_t shown = done;
+        if (imageSize > 0 && shown >= imageSize) shown = imageSize - 1;
+        int pct = imageSize ? (int)(shown * 100 / imageSize) : 100;
         if (pct != lastPercent) {
             lastPercent = pct;
-            env.post(done, imageSize, "WUX");
+            env.post(shown, imageSize, "WUX");
         }
     }
 
     if (env.log) env.log->emit("wiiu: writing sector index");
+    env.post(imageSize > 0 ? imageSize - 1 : imageSize, imageSize, "Finishing");
     {
         std::vector<uint8_t> buf(8192 * 4);
         uint64_t entriesDone = 0;
@@ -678,12 +706,15 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
             outWindowStart += kCacheWindow;
             outWindowLen -= kCacheWindow;
         }
-        int pct = imageSize ? (int)(written * 100 / imageSize) : 100;
+        uint64_t shown = written;
+        if (imageSize > 0 && shown >= imageSize) shown = imageSize - 1;
+        int pct = imageSize ? (int)(shown * 100 / imageSize) : 100;
         if (pct != lastPercent) {
             lastPercent = pct;
-            env.post(written, imageSize, "WUD");
+            env.post(shown, imageSize, "WUD");
         }
     }
+    env.post(imageSize > 0 ? imageSize - 1 : imageSize, imageSize, "Finishing");
     if (!copy_flush_fd(outFd, ioOut)) return kWiiuIo;
     env.post(imageSize, imageSize, "Done");
     if (env.log) env.log->emitf("wiiu: WUD written (%llu bytes)", (unsigned long long)imageSize);
@@ -785,17 +816,20 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
     WuaCtx ctx;
     ctx.fd = outFd;
     ctx.opts = wiiuEnvCopyOptions(env);
+    ctx.pending.reserve(kWuaWriteBuffer);
     ZArchiveWriter writer(wuaNewFile, wuaWrite, &ctx);
 
     uint64_t doneBytes = 0;
     int lastPercent = -1;
     std::string lastMsg;
     auto postProgress = [&](const std::string &msg) {
-        int pct = totalData ? (int)(doneBytes * 100 / totalData) : 100;
+        uint64_t shown = doneBytes;
+        if (totalData > 0 && shown >= totalData) shown = totalData - 1;
+        int pct = totalData ? (int)(shown * 100 / totalData) : 100;
         if (pct != lastPercent || msg != lastMsg) {
             lastPercent = pct;
             lastMsg = msg;
-            env.post(doneBytes, totalData, msg);
+            env.post(shown, totalData, msg);
         }
     };
 
@@ -846,7 +880,9 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
     }
 
     if (env.log) env.log->emit("wiiu: finishing archive");
+    postProgress("Finishing");
     writer.Finalize();
+    wuaFlushPending(&ctx);
     if (ctx.error) {
         return env.isCancelled() ? kWiiuCancelled : kWiiuIo;
     }
