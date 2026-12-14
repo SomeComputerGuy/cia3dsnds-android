@@ -243,17 +243,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Button(
-                        onClick = { showPaste = true },
-                        enabled = !busy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                        modifier = Modifier.heightIn(min = 40.dp),
-                    ) {
-                        Text(
-                            stringResource(R.string.wiiu_paste_keys),
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                    }
                     OutlinedButton(
                         onClick = { keyFileLauncher.launch(arrayOf("*/*")) },
                         enabled = !busy,
@@ -273,6 +262,17 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                     ) {
                         Text(
                             stringResource(R.string.wiiu_import_url),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { showPaste = true },
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.heightIn(min = 40.dp),
+                    ) {
+                        Text(
+                            stringResource(R.string.wiiu_paste_keys),
                             style = MaterialTheme.typography.labelSmall,
                         )
                     }

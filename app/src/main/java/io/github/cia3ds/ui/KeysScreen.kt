@@ -148,14 +148,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                     onDismissRequest = { importMenuExpanded = false },
                 ) {
                     DropdownMenuItem(
-                        text = { Text(stringResource(R.string.wiiu_paste_keys)) },
-                        enabled = !busy,
-                        onClick = {
-                            importMenuExpanded = false
-                            showPaste = true
-                        },
-                    )
-                    DropdownMenuItem(
                         text = { Text(stringResource(R.string.wiiu_import_key_file)) },
                         enabled = !busy,
                         onClick = {
@@ -169,6 +161,14 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                         onClick = {
                             importMenuExpanded = false
                             showUrl = true
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.wiiu_paste_keys)) },
+                        enabled = !busy,
+                        onClick = {
+                            importMenuExpanded = false
+                            showPaste = true
                         },
                     )
                 }
