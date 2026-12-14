@@ -105,35 +105,6 @@ object WiiuKeyParser {
             )
         }
 
-        val meaningful = leftover.filter { token -> token.any { it != '-' && it != '_' } }
-        val fragments = meaningful.map { token -> token.filterNot { it == '-' || it == '_' } }
-        val hexFragments = fragments.map { fragment ->
-            fragment.isNotEmpty() &&
-                fragment.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
-        }
-        for (start in fragments.indices) {
-            if (!hexFragments[start]) continue
-            var length = 0
-            for (end in start until fragments.size) {
-                if (!hexFragments[end]) break
-                length += fragments[end].length
-                if (length == 32) {
-                    val remainder = meaningful.filterIndexed { index, _ -> index < start || index > end }
-                    val remainderLabel =
-                        (remainder + comment).filter { it.isNotBlank() }.joinToString(" ").trim()
-                    return LineResult.Key(
-                        ParsedKey(
-                            key = fragments.subList(start, end + 1).joinToString("").lowercase(),
-                            label = remainderLabel,
-                            titleId = titleId,
-                            productCode = productCode,
-                        ),
-                    )
-                }
-                if (length > 32) break
-            }
-        }
-
         val compact = body.filterNot { it == ' ' || it == '\t' || it == '-' || it == '_' }
         if (compact.isHexOfLength(32)) {
             return LineResult.Key(ParsedKey(key = compact.lowercase(), label = comment))
