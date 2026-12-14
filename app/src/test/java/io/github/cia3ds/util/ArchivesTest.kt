@@ -708,8 +708,8 @@ class ArchivesTest {
         )
         val seekable = scanSeekable(bytes)
         val streamed = runBlocking { scanZipEntries(ByteArrayInputStream(bytes)) }
-        assertEquals("game.nds", seekable[0].name)
-        assertEquals("game.nds", streamed[0].name)
+        assertEquals("a/b/game.nds", seekable[0].name)
+        assertEquals("a/b/game.nds", streamed[0].name)
         assertEquals(255, seekable[1].name.toByteArray(Charsets.UTF_8).size)
         assertTrue(seekable[1].name.endsWith(".cia"))
         assertEquals(seekable.map { it.name }, streamed.map { it.name })
