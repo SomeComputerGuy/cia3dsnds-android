@@ -381,12 +381,8 @@ object WiiuVaultParser {
 
         suspend fun readEntryBytes(size: Int): ByteArray {
             val out = ByteArray(size)
-            var read = 0
-            while (read < size) {
-                currentCoroutineContext().ensureActive()
-                val n = read(out, read, size - read)
-                if (n < 0) throw VaultImportException(VaultImportError.Corrupt)
-                read += n
+            if (readUpTo(out) < size) {
+                throw VaultImportException(VaultImportError.Corrupt)
             }
             return out
         }
