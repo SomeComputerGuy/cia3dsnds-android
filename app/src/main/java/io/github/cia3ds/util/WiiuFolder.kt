@@ -159,15 +159,19 @@ private sealed interface WiiuFolderDetect {
     data object Failed : WiiuFolderDetect
 }
 
-private fun treeRootId(treeUri: Uri): String? = try {
-    DocumentsContract.getTreeDocumentId(treeUri)
+private fun treeRootId(ctx: Context, treeUri: Uri): String? = try {
+    if (DocumentsContract.isDocumentUri(ctx.applicationContext, treeUri)) {
+        DocumentsContract.getDocumentId(treeUri)
+    } else {
+        DocumentsContract.getTreeDocumentId(treeUri)
+    }
 } catch (t: Throwable) {
     if (t is CancellationException) throw t
     null
 }
 
 private fun rootSafChildren(ctx: Context, treeUri: Uri): List<SafChild>? =
-    treeRootId(treeUri)?.let { listSafChildren(ctx.applicationContext, treeUri, it) }
+    treeRootId(ctx, treeUri)?.let { listSafChildren(ctx.applicationContext, treeUri, it) }
 
 private fun detectWiiuFolderTree(ctx: Context, treeUri: Uri): WiiuFolderDetect {
     val appCtx = ctx.applicationContext
@@ -450,19 +454,20 @@ internal suspend fun prepareWiiuFolderForProbe(
 }
 
 fun wiiuTreeDisplayName(ctx: Context, treeUri: Uri): String {
+    val appCtx = ctx.applicationContext
     val fromDoc = try {
-        DocumentFile.fromTreeUri(ctx.applicationContext, treeUri)?.name
+        val document = DocumentFile.fromTreeUri(appCtx, treeUri)
+        if (DocumentsContract.isDocumentUri(appCtx, treeUri)) {
+            DocumentFile.fromSingleUri(appCtx, treeUri)?.name ?: document?.name
+        } else {
+            document?.name
+        }
     } catch (t: Throwable) {
         if (t is CancellationException) throw t
         null
     }?.trim()?.ifBlank { null }
     if (fromDoc != null) return fromDoc
-    val docId = try {
-        DocumentsContract.getTreeDocumentId(treeUri)
-    } catch (t: Throwable) {
-        if (t is CancellationException) throw t
-        null
-    } ?: return "folder"
+    val docId = treeRootId(appCtx, treeUri) ?: return "folder"
     return docId.substringAfterLast('/').substringAfterLast(':').ifBlank { "folder" }
 }
 
@@ -534,7 +539,7 @@ internal fun scanBatchFolderListings(
 
 fun scanWiiuBatchFolder(ctx: Context, treeUri: Uri): WiiuBatchFolderScan {
     val appCtx = ctx.applicationContext
-    val rootId = treeRootId(treeUri) ?: return WiiuBatchFolderScan.Failed
+    val rootId = treeRootId(appCtx, treeUri) ?: return WiiuBatchFolderScan.Failed
     return scanBatchFolderListings(rootId) {
         listSafChildren(appCtx, treeUri, it)
     }
