@@ -3042,7 +3042,7 @@ fun DecryptScreen(
                         entries = wiiuEntries,
                         key = { it.uri },
                         viewportHeight = tileGroupHeight(
-                            wiiuEntries.size, windowHeight * 0.6f,
+                            wiiuEntries.size, windowHeight * 0.6f, wiiuTiles = true,
                         ),
                     ) { entry ->
                         val entryClear = ClearAction(
@@ -4119,9 +4119,9 @@ private fun <T> TileGroupList(
 }
 
 @Composable
-private fun tileGroupHeight(count: Int, cap: Dp): Dp {
+private fun tileGroupHeight(count: Int, cap: Dp, wiiuTiles: Boolean = false): Dp {
     if (count <= 0) return 0.dp
-    val textHeight = 72.dp * LocalDensity.current.fontScale
+    val textHeight = (if (wiiuTiles) 88.dp else 72.dp) * LocalDensity.current.fontScale
     val perTile = 16.dp + maxOf(textHeight, 48.dp)
     val estimated = perTile * count + 4.dp * (count - 1)
     return if (estimated.value < cap.value) estimated else cap
@@ -4413,6 +4413,17 @@ private fun WiiuPreviewCard(
         },
         clear = clear,
         extra = {
+            if (fileName.isNotBlank() && fileName != "?" && fileName != heading &&
+                fileName != info?.productCode
+            ) {
+                Text(
+                    text = fileName,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (factLine.isNotEmpty()) {
                 Text(
                     text = factLine,
