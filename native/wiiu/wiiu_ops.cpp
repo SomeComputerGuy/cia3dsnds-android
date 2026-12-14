@@ -609,14 +609,11 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
         int pct = imageSize ? (int)(done * 100 / imageSize) : 100;
         if (pct != lastPercent) {
             lastPercent = pct;
-            uint64_t shown = done;
-            if (imageSize > 0 && shown >= imageSize) shown = imageSize - 1;
-            env.post(shown, imageSize, "WUX");
+            env.post(done, imageSize, "WUX");
         }
     }
 
     if (env.log) env.log->emit("wiiu: writing sector index");
-    env.post(imageSize > 0 ? imageSize - 1 : imageSize, imageSize, "Finishing");
     {
         std::vector<uint8_t> buf(8192 * 4);
         uint64_t entriesDone = 0;
@@ -684,12 +681,9 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
         int pct = imageSize ? (int)(written * 100 / imageSize) : 100;
         if (pct != lastPercent) {
             lastPercent = pct;
-            uint64_t shown = written;
-            if (imageSize > 0 && shown >= imageSize) shown = imageSize - 1;
-            env.post(shown, imageSize, "WUD");
+            env.post(written, imageSize, "WUD");
         }
     }
-    env.post(imageSize > 0 ? imageSize - 1 : imageSize, imageSize, "Finishing");
     if (!copy_flush_fd(outFd, ioOut)) return kWiiuIo;
     env.post(imageSize, imageSize, "Done");
     if (env.log) env.log->emitf("wiiu: WUD written (%llu bytes)", (unsigned long long)imageSize);
@@ -797,13 +791,11 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
     int lastPercent = -1;
     std::string lastMsg;
     auto postProgress = [&](const std::string &msg) {
-        uint64_t shown = doneBytes;
-        if (totalData > 0 && shown >= totalData) shown = totalData - 1;
-        int pct = totalData ? (int)(shown * 100 / totalData) : 100;
+        int pct = totalData ? (int)(doneBytes * 100 / totalData) : 100;
         if (pct != lastPercent || msg != lastMsg) {
             lastPercent = pct;
             lastMsg = msg;
-            env.post(shown, totalData, msg);
+            env.post(doneBytes, totalData, msg);
         }
     };
 
@@ -854,7 +846,6 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
     }
 
     if (env.log) env.log->emit("wiiu: finishing archive");
-    postProgress("Finishing");
     writer.Finalize();
     if (ctx.error) {
         return env.isCancelled() ? kWiiuCancelled : kWiiuIo;
