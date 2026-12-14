@@ -513,20 +513,11 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         )
         val stagedFile = part.wiiuStagedFile
         if (sessions.isEmpty() && stagedFile == null) return
-        val deferredSessions = sessions
-            .filter { LivePackPickTemps.deferCloseSession(it) }
-            .toSet()
-        val deferredFile = stagedFile != null &&
-            LivePackPickTemps.deferDelete(stagedFile)
         cleanupScope.launch {
             withContext(NonCancellable + Dispatchers.IO) {
                 runCatching { joinJob?.join() }
-                sessions.forEach { session ->
-                    if (session !in deferredSessions) {
-                        runCatching { session.close() }
-                    }
-                }
-                if (stagedFile != null && !deferredFile) {
+                sessions.forEach { runCatching { it.close() } }
+                if (stagedFile != null) {
                     runCatching { stagedFile.delete() }
                     LivePackPickTemps.unregister(stagedFile)
                 }
