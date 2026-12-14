@@ -468,6 +468,7 @@ suspend fun buildBatchItemsForDirect(
     format: OutputFormat,
     ndsFormat: NdsOutputFormat,
     template: String,
+    wiiuOp: WiiuOp = WiiuOp.Wua,
 ): List<BatchItem> {
     fun directItem(
         entry: MultiPickEntryInfo,
@@ -533,7 +534,7 @@ suspend fun buildBatchItemsForDirect(
                 template = template,
                 usedOutNames = usedOutNames,
                 existingOutNames = existingOutNames,
-                wiiuOp = WiiuOp.Wua,
+                wiiuOp = wiiuOp,
             )
             out.add(
                 BatchItem(
@@ -545,7 +546,7 @@ suspend fun buildBatchItemsForDirect(
                     inputSizeBytes = entry.size,
                     verdict = entry.verdict,
                     isCia = false,
-                    wiiuOp = WiiuOp.Wua,
+                    wiiuOp = wiiuOp,
                     inputName = entry.name,
                 ),
             )

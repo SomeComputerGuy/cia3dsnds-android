@@ -44,9 +44,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -1012,7 +1014,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         extraEntries = titleEntries,
                     )
                 }
-                WiiuBatchFolderScan.RootTitle -> {
+                is WiiuBatchFolderScan.RootTitle -> {
                     resetForNewInput()
                     inputMode = InputMode.WiiuFolder
                     wiiuFolderUri = treeUri
@@ -1033,7 +1035,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     }
     fun acceptAdditionalUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        if (inputMode != InputMode.SingleFile && inputMode != InputMode.MultiPick) return
+        if (inputMode != InputMode.SingleFile && inputMode != InputMode.WiiuFolder &&
+            inputMode != InputMode.MultiPick) return
         inputChangeGeneration++
         additionalAccepting = true
         additionalAcceptJob = viewModelScope.launch {
@@ -1056,6 +1059,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     val name = singleFileName
                     if (name != null && singleFileSize >= 0L) {
                         existingNameSizes += name to singleFileSize
+                    }
+                }
+                InputMode.WiiuFolder -> {
+                    wiiuFolderUri?.let { existingUris += it }
+                    val name = wiiuFolderName
+                    if (name != null && wiiuFolderSize >= 0L) {
+                        existingNameSizes += name to wiiuFolderSize
                     }
                 }
                 InputMode.MultiPick -> {
@@ -1104,6 +1114,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 additionalAccepting = false
                 return@launch
             }
+            val converted = when (val conversion = resolveSingleConversion()) {
+                is SingleConversion.Converted -> conversion
+                is SingleConversion.Failed -> {
+                    appendLogLine(
+                        appContext.getString(conversion.messageRes),
+                        scrollToEnd = true,
+                    )
+                    additionalAccepting = false
+                    return@launch
+                }
+            }
             resetRuntime()
             singleFileError = null
             if (duplicateNames.isNotEmpty()) {
@@ -1114,44 +1135,267 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     scrollToEnd = true,
                 )
             }
-            if (inputMode == InputMode.SingleFile) {
-                val uri = singleFileUri
-                if (uri != null) {
-                    singleSniffJob?.cancel()
-                    singleSniffJob = null
-                    val name = singleFileName
-                        ?: appContext.getString(R.string.fallback_input_name)
-                    if (singleFileName?.isWiiuImageName() == true) {
-                        multiPickSkipped = listOf(
-                            MultiPickSkippedInfo(
-                                uri,
-                                name,
-                                singleFileSize,
-                                isArchive = false,
-                                isWiiu = true,
-                            ),
-                        )
-                    } else {
-                        multiPickEntries = listOf(
-                            MultiPickEntryInfo(
-                                uri,
-                                name,
-                                singleFileSize, ndsVerdict,
-                            ),
-                        )
-                        if (singlePreviewFetched) {
-                            multiPickPreviews[uri] = gamePreview
-                        }
-                    }
-                    singleFileUri = null
-                    singleFileName = null
-                    singleFileSize = -1L
-                    previewLoading = false
-                }
-            }
-            inputMode = InputMode.MultiPick
+            applySingleConversion(converted)
             additionalAccepting = false
             startMultiPickScan(preGathered = fresh)
+        }
+    }
+
+    private sealed interface SingleConversion {
+        data class Converted(
+            val entry: MultiPickEntryInfo?,
+            val carryPreview: Boolean = false,
+            val preview: GamePreview? = null,
+        ) : SingleConversion
+
+        data class Failed(val messageRes: Int) : SingleConversion
+    }
+
+    private suspend fun resolveSingleConversion(): SingleConversion {
+        return when (inputMode) {
+            InputMode.SingleFile -> {
+                val uri = singleFileUri
+                    ?: return SingleConversion.Failed(R.string.wiiu_folder_probe_failed)
+                val name = singleFileName
+                    ?: appContext.getString(R.string.fallback_input_name)
+                if (singleFileName?.isWiiuImageName() == true) {
+                    SingleConversion.Converted(
+                        MultiPickEntryInfo(
+                            uri, name, singleFileSize, isWiiuDisc = true,
+                        ),
+                    )
+                } else {
+                    SingleConversion.Converted(
+                        entry = MultiPickEntryInfo(uri, name, singleFileSize, ndsVerdict),
+                        carryPreview = singlePreviewFetched,
+                        preview = gamePreview,
+                    )
+                }
+            }
+            InputMode.WiiuFolder -> {
+                val uri = wiiuFolderUri
+                    ?: return SingleConversion.Failed(R.string.wiiu_folder_probe_failed)
+                var kind = wiiuFolderKind
+                var size = wiiuFolderSize
+                if (kind == null) {
+                    when (val prep = withContext(Dispatchers.IO) {
+                        prepareWiiuFolderForProbe(appContext, uri)
+                    }) {
+                        is WiiuFolderProbePrep.Nus -> {
+                            kind = WiiuFolderKind.Nus
+                            if (size <= 0L) size = prep.sizeBytes
+                        }
+                        is WiiuFolderProbePrep.Installed -> {
+                            kind = WiiuFolderKind.Installed
+                            if (size <= 0L) size = prep.sizeBytes
+                        }
+                        WiiuFolderProbePrep.NotTitle -> return SingleConversion.Failed(
+                            R.string.wiiu_folder_not_title,
+                        )
+                        WiiuFolderProbePrep.SeveralTitles -> return SingleConversion.Failed(
+                            R.string.wiiu_folder_pick_one,
+                        )
+                        WiiuFolderProbePrep.Failed -> return SingleConversion.Failed(
+                            R.string.wiiu_folder_probe_failed,
+                        )
+                    }
+                }
+                val settledKind = kind
+                    ?: return SingleConversion.Failed(R.string.wiiu_folder_probe_failed)
+                SingleConversion.Converted(
+                    MultiPickEntryInfo(
+                        uri = uri,
+                        name = wiiuFolderName
+                            ?: appContext.getString(R.string.fallback_input_name),
+                        size = size,
+                        wiiuKind = settledKind,
+                    ),
+                )
+            }
+            InputMode.MultiPick -> SingleConversion.Converted(null)
+            else -> SingleConversion.Failed(R.string.wiiu_folder_probe_failed)
+        }
+    }
+
+    private fun applySingleConversion(conversion: SingleConversion.Converted) {
+        when (inputMode) {
+            InputMode.SingleFile -> {
+                singleSniffJob?.cancel()
+                singleSniffJob = null
+                val entry = conversion.entry
+                if (entry != null) {
+                    multiPickEntries = multiPickEntries + entry
+                    if (conversion.carryPreview) {
+                        multiPickPreviews[entry.uri] = conversion.preview
+                    }
+                }
+                singleFileUri = null
+                singleFileName = null
+                singleFileSize = -1L
+                previewLoading = false
+            }
+            InputMode.WiiuFolder -> {
+                wiiuProbeJob?.cancel()
+                wiiuProbeJob = null
+                wiiuRevisionJob?.cancel()
+                wiiuRevisionJob = null
+                val entry = conversion.entry
+                if (entry != null) {
+                    multiPickEntries = multiPickEntries + entry
+                }
+                wiiuFolderUri = null
+                wiiuFolderName = null
+                wiiuFolderKind = null
+                wiiuFolderSize = 0L
+                wiiuInfo = null
+                wiiuProbeFailure = null
+                wiiuIcon = null
+                wiiuKeyFeedback = null
+                wiiuFolderError = null
+                previewLoading = false
+            }
+            InputMode.MultiPick -> {}
+            else -> {}
+        }
+        inputMode = InputMode.MultiPick
+    }
+
+    fun acceptAdditionalFolder(treeUri: Uri) {
+        if (inputMode != InputMode.SingleFile && inputMode != InputMode.WiiuFolder &&
+            inputMode != InputMode.MultiPick) return
+        inputChangeGeneration++
+        additionalAccepting = true
+        val acceptGeneration = inputGeneration
+        additionalAcceptJob = viewModelScope.launch {
+            try {
+                val prepared = withContext(Dispatchers.IO) {
+                    runCatchingCancellable {
+                        val authority = treeUri.authority
+                            ?: return@runCatchingCancellable null
+                        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+                        val name = wiiuTreeDisplayName(appContext, treeUri)
+                        Triple(
+                            authority,
+                            rootId,
+                            scanWiiuBatchFolder(appContext, treeUri) to name,
+                        )
+                    }.getOrNull()
+                }
+                if (inputGeneration != acceptGeneration) return@launch
+                if (prepared == null) {
+                    appendLogLine(
+                        appContext.getString(R.string.wiiu_folder_probe_failed),
+                        scrollToEnd = true,
+                    )
+                    return@launch
+                }
+                val (authority, rootId, scanAndName) = prepared
+                val (scan, folderName) = scanAndName
+                val triples = mutableListOf<Triple<Uri, String, Long>>()
+                val titleEntries = mutableListOf<MultiPickEntryInfo>()
+                when (scan) {
+                    is WiiuBatchFolderScan.RootTitle -> {
+                        titleEntries += MultiPickEntryInfo(
+                            uri = DocumentsContract.buildTreeDocumentUri(
+                                authority, rootId,
+                            ),
+                            name = folderName,
+                            size = -1L,
+                            wiiuKind = scan.kind,
+                        )
+                    }
+                    is WiiuBatchFolderScan.Entries -> {
+                        for (child in scan.files) {
+                            triples += Triple(
+                                DocumentsContract.buildDocumentUriUsingTree(
+                                    treeUri, child.id,
+                                ),
+                                child.name,
+                                child.size,
+                            )
+                        }
+                        for (title in scan.titles) {
+                            titleEntries += MultiPickEntryInfo(
+                                uri = DocumentsContract.buildTreeDocumentUri(
+                                    authority, title.child.id,
+                                ),
+                                name = title.child.name,
+                                size = -1L,
+                                wiiuKind = title.kind,
+                            )
+                        }
+                    }
+                    WiiuBatchFolderScan.Empty -> {
+                        appendLogLine(
+                            appContext.getString(R.string.multi_pick_no_convertible),
+                            scrollToEnd = true,
+                        )
+                        return@launch
+                    }
+                    WiiuBatchFolderScan.Failed -> {
+                        appendLogLine(
+                            appContext.getString(R.string.wiiu_folder_probe_failed),
+                            scrollToEnd = true,
+                        )
+                        return@launch
+                    }
+                }
+                val existingUris = buildSet<Uri> {
+                    singleFileUri?.let { add(it) }
+                    wiiuFolderUri?.let { add(it) }
+                    multiPickEntries.forEach { add(it.uri) }
+                    multiPickSkipped.forEach { add(it.uri) }
+                }
+                val existingNameSizes = buildSet<Pair<String, Long>> {
+                    val singleName = singleFileName
+                    if (singleName != null && singleFileSize >= 0L) {
+                        add(singleName to singleFileSize)
+                    }
+                    val folderSingleName = wiiuFolderName
+                    if (folderSingleName != null && wiiuFolderSize >= 0L) {
+                        add(folderSingleName to wiiuFolderSize)
+                    }
+                    multiPickEntries.forEach {
+                        if (it.size >= 0L) add(it.name to it.size)
+                    }
+                    multiPickSkipped.forEach {
+                        if (it.size >= 0L) add(it.name to it.size)
+                    }
+                }
+                val freshTriples = triples.filter { (uri, name, size) ->
+                    uri !in existingUris &&
+                        !(size >= 0L && (name to size) in existingNameSizes)
+                }
+                val freshTitles = titleEntries.filter { it.uri !in existingUris }
+                if (freshTriples.isEmpty() && freshTitles.isEmpty()) {
+                    appendLogLine(
+                        appContext.getString(R.string.already_in_list, folderName),
+                        scrollToEnd = true,
+                    )
+                    return@launch
+                }
+                val converted = when (val conversion = resolveSingleConversion()) {
+                    is SingleConversion.Converted -> conversion
+                    is SingleConversion.Failed -> {
+                        appendLogLine(
+                            appContext.getString(conversion.messageRes),
+                            scrollToEnd = true,
+                        )
+                        return@launch
+                    }
+                }
+                resetRuntime()
+                singleFileError = null
+                applySingleConversion(converted)
+                startMultiPickScan(
+                    preGathered = freshTriples,
+                    extraEntries = freshTitles,
+                )
+            } finally {
+                if (inputGeneration == acceptGeneration) {
+                    additionalAccepting = false
+                }
+            }
         }
     }
 
@@ -1552,6 +1796,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val stagedArchiveBytes = if (fromArchive) pendingArchiveStageBytes() else 0L
         val capturedFormat = format
         val capturedNdsFormat = ndsFormat
+        val capturedWiiuOp = wiiuFormat
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
                 var peakCacheBytes = 0L
@@ -1595,11 +1840,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 Log.e(TAG, lowSpaceLogLine(totalBytes, check.needed, check.available))
                 pendingLowSpace = PendingSpaceWarning.Batch(
                     treeUri, check.available, check.needed,
-                    capturedFormat, capturedNdsFormat,
+                    capturedFormat, capturedNdsFormat, capturedWiiuOp,
                 )
             } else {
                 pendingStart = PendingStart.BatchTree(
                     template, treeUri, capturedFormat, capturedNdsFormat,
+                    capturedWiiuOp,
                 )
             }
         }.invokeOnCompletion {
@@ -1940,6 +2186,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         capturedFormatOverride: OutputFormat? = null,
         capturedNdsFormatOverride: NdsOutputFormat? = null,
         ignoreLowSpace: Boolean = false,
+        capturedWiiuOpOverride: WiiuOp? = null,
     ) {
         val archiveName = pickedArchiveName
             ?: appContext.getString(R.string.fallback_archive_name)
@@ -1966,6 +2213,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (archiveSnapshot == null && multiSnapshot == null) return
         val capturedFormat = capturedFormatOverride ?: format
         val capturedNdsFormat = capturedNdsFormatOverride ?: ndsFormat
+        val capturedWiiuOp = capturedWiiuOpOverride ?: wiiuFormat
         val capturedGrouped = archiveGrouped
         val capturedSession = if (archiveSnapshot != null) {
             archiveSessionOrCreate()
@@ -2006,6 +2254,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             format = capturedFormat,
                             ndsFormat = capturedNdsFormat,
                             template = template,
+                            wiiuOp = capturedWiiuOp,
                         )
                     }
                 } ?: emptyList()
@@ -2226,6 +2475,11 @@ fun DecryptScreen(
     ) { uris ->
         state.acceptAdditionalUris(uris)
     }
+    val pickAdditionalFolder = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) state.acceptAdditionalFolder(uri)
+    }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -2269,11 +2523,12 @@ fun DecryptScreen(
         format: OutputFormat? = null,
         ndsFormat: NdsOutputFormat? = null,
         ignoreLowSpace: Boolean = false,
+        wiiuOp: WiiuOp? = null,
     ) {
         requestNotificationsIfNeeded()
         state.startBatch(
             outputTemplateState.value, uri, format, ndsFormat,
-            ignoreLowSpace,
+            ignoreLowSpace, wiiuOp,
         )
     }
 
@@ -2305,6 +2560,7 @@ fun DecryptScreen(
                 state.startBatch(
                     pending.template, pending.tree,
                     pending.format, pending.ndsFormat, pending.ignoreLowSpace,
+                    pending.wiiuOp,
                 )
             }
             is PendingStart.PreparedBatch ->
@@ -2328,6 +2584,8 @@ fun DecryptScreen(
                 (multiPickScanFailed && !multiPickScanning)
             else -> false
         }
+        val showTrashRow = showInputButton ||
+            (inputMode == InputMode.WiiuFolder && wiiuFolderUri != null)
         val inputButtonEnabled = state.inputControlsEnabled && !packPreStartBusy
         val entryVerdicts = when (inputMode) {
             InputMode.Archive -> archiveEntries.map { it.verdict }
@@ -2940,7 +3198,7 @@ fun DecryptScreen(
                     ) {
                         controlsContent()
                     }
-                    if (singleColumn && showInputButton) {
+                    if (singleColumn && showTrashRow) {
                         Spacer(Modifier.height(4.dp))
                     }
                     Column(
@@ -2950,8 +3208,7 @@ fun DecryptScreen(
                     ) {
                         pickMessages()
                     }
-                    if (showInputButton ||
-                        (inputMode == InputMode.WiiuFolder && wiiuFolderUri != null)) {
+                    if (showTrashRow) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2959,13 +3216,41 @@ fun DecryptScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            if (showInputButton) {
+                            if (singleColumn) {
+                                IconButton(
+                                    enabled = inputButtonEnabled,
+                                    onClick = launchAdditionalPicker,
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Outlined.InsertDriveFile,
+                                        contentDescription =
+                                            stringResource(R.string.add_files),
+                                    )
+                                }
+                                IconButton(
+                                    enabled = inputButtonEnabled,
+                                    onClick = { pickAdditionalFolder.launch(null) },
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.FolderOpen,
+                                        contentDescription =
+                                            stringResource(R.string.add_folder),
+                                    )
+                                }
+                            } else {
                                 OutlinedButton(
                                     enabled = inputButtonEnabled,
                                     onClick = launchAdditionalPicker,
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Text(stringResource(R.string.add_files))
+                                }
+                                OutlinedButton(
+                                    enabled = inputButtonEnabled,
+                                    onClick = { pickAdditionalFolder.launch(null) },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(stringResource(R.string.add_folder))
                                 }
                             }
                             IconButton(
@@ -3122,7 +3407,7 @@ fun DecryptScreen(
                         is PendingSpaceWarning.Batch ->
                             startBatchAfterTreePicked(
                                 warn.tree, warn.format, warn.ndsFormat,
-                                ignoreLowSpace = true,
+                                ignoreLowSpace = true, wiiuOp = warn.wiiuOp,
                             )
                     }
                 }) { Text(stringResource(R.string.space_low_continue)) }
@@ -4350,6 +4635,7 @@ sealed interface PendingSpaceWarning {
         override val needed: Long,
         val format: OutputFormat,
         val ndsFormat: NdsOutputFormat,
+        val wiiuOp: WiiuOp? = null,
     ) : PendingSpaceWarning
 }
 
@@ -4368,6 +4654,7 @@ sealed interface PendingStart {
         val tree: Uri,
         val format: OutputFormat,
         val ndsFormat: NdsOutputFormat,
+        val wiiuOp: WiiuOp? = null,
         val ignoreLowSpace: Boolean = false,
     ) : PendingStart
     data class PreparedBatch(

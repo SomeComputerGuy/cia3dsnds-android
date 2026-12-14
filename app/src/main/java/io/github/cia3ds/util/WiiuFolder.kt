@@ -499,7 +499,7 @@ fun wiiuTreeDisplayName(ctx: Context, treeUri: Uri): String {
 data class BatchFolderTitleChild(val child: SafChild, val kind: WiiuFolderKind)
 
 sealed interface WiiuBatchFolderScan {
-    data object RootTitle : WiiuBatchFolderScan
+    data class RootTitle(val kind: WiiuFolderKind) : WiiuBatchFolderScan
 
     data class Entries(
         val files: List<SafChild>,
@@ -534,12 +534,12 @@ internal fun scanBatchFolderListings(
             children.map { WiiuFolderChild(it.name, it.isDir) },
         )
         if (shape != null) {
-            if (rootNow) return WiiuBatchFolderScan.RootTitle
             val kind = if (shape == WiiuFolderDetection.Nus) {
                 WiiuFolderKind.Nus
             } else {
                 WiiuFolderKind.Installed
             }
+            if (rootNow) return WiiuBatchFolderScan.RootTitle(kind)
             titles += BatchFolderTitleChild(dir, kind)
             continue
         }

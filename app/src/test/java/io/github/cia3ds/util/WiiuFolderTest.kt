@@ -189,7 +189,7 @@ class WiiuFolderTest {
             ),
         )
         assertEquals(
-            WiiuBatchFolderScan.RootTitle,
+            WiiuBatchFolderScan.RootTitle(WiiuFolderKind.Nus),
             scanBatchFolderListings("root") { listings[it] },
         )
     }
