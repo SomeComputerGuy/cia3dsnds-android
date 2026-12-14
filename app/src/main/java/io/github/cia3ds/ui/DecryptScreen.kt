@@ -965,7 +965,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     private fun wiiuEntriesPickLists(
         scan: WiiuBatchFolderScan.Entries,
         treeUri: Uri,
-        authority: String?,
     ): Pair<List<Triple<Uri, String, Long>>, List<MultiPickEntryInfo>> =
         scan.files.map { child ->
             Triple(
@@ -975,8 +974,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             )
         } to scan.titles.map { title ->
             MultiPickEntryInfo(
-                uri = DocumentsContract.buildTreeDocumentUri(
-                    authority, title.child.id,
+                uri = DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri, title.child.id,
                 ),
                 name = title.child.name,
                 size = -1L,
@@ -1011,7 +1010,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     resetForNewInput()
                     inputMode = InputMode.MultiPick
                     val (triples, titleEntries) = wiiuEntriesPickLists(
-                        scan, treeUri, authority,
+                        scan, treeUri,
                     )
                     startMultiPickScan(
                         preGathered = triples,
@@ -1270,15 +1269,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             try {
                 val prepared = withContext(Dispatchers.IO) {
                     runCatchingCancellable {
-                        val authority = treeUri.authority
-                            ?: return@runCatchingCancellable null
-                        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
                         val name = wiiuTreeDisplayName(appContext, treeUri)
-                        Triple(
-                            authority,
-                            rootId,
-                            scanWiiuBatchFolder(appContext, treeUri) to name,
-                        )
+                        scanWiiuBatchFolder(appContext, treeUri) to name
                     }.getOrNull()
                 }
                 if (inputGeneration != acceptGeneration) return@launch
@@ -1289,16 +1281,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     )
                     return@launch
                 }
-                val (authority, rootId, scanAndName) = prepared
-                val (scan, folderName) = scanAndName
+                val (scan, folderName) = prepared
                 val triples = mutableListOf<Triple<Uri, String, Long>>()
                 val titleEntries = mutableListOf<MultiPickEntryInfo>()
                 when (scan) {
                     is WiiuBatchFolderScan.RootTitle -> {
                         titleEntries += MultiPickEntryInfo(
-                            uri = DocumentsContract.buildTreeDocumentUri(
-                                authority, rootId,
-                            ),
+                            uri = treeUri,
                             name = folderName,
                             size = -1L,
                             wiiuKind = scan.kind,
@@ -1306,7 +1295,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     }
                     is WiiuBatchFolderScan.Entries -> {
                         val (entryTriples, entryTitles) = wiiuEntriesPickLists(
-                            scan, treeUri, authority,
+                            scan, treeUri,
                         )
                         triples += entryTriples
                         titleEntries += entryTitles

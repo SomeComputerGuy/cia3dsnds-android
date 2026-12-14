@@ -1718,7 +1718,11 @@ class WiiuTreeFolderAccess(
     private var plainFailed = false
 
     private fun rootId(): String? = try {
-        DocumentsContract.getTreeDocumentId(treeUri)
+        if (DocumentsContract.isDocumentUri(appCtx, treeUri)) {
+            DocumentsContract.getDocumentId(treeUri)
+        } else {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        }
     } catch (t: CancellationException) {
         throw t
     } catch (t: Throwable) {
