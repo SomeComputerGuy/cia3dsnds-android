@@ -210,6 +210,10 @@ internal object LivePackPickTemps {
     private val files = mutableSetOf<File>()
     private val inUse = mutableSetOf<File>()
     private val deferredDeletes = mutableSetOf<File>()
+    private val sessionsInUse =
+        mutableSetOf<io.github.cia3ds.util.StagedArchiveSession>()
+    private val deferredSessionCloses =
+        mutableSetOf<io.github.cia3ds.util.StagedArchiveSession>()
 
     fun register(file: File) {
         synchronized(files) { files.add(file.absoluteFile) }
@@ -235,6 +239,28 @@ internal object LivePackPickTemps {
         val key = file.absoluteFile
         if (key in inUse) {
             deferredDeletes.add(key)
+            true
+        } else {
+            false
+        }
+    }
+
+    fun acquireSession(session: io.github.cia3ds.util.StagedArchiveSession) {
+        synchronized(files) { sessionsInUse.add(session) }
+    }
+
+    fun releaseSession(
+        session: io.github.cia3ds.util.StagedArchiveSession,
+    ): Boolean = synchronized(files) {
+        sessionsInUse.remove(session)
+        deferredSessionCloses.remove(session)
+    }
+
+    fun deferCloseSession(
+        session: io.github.cia3ds.util.StagedArchiveSession,
+    ): Boolean = synchronized(files) {
+        if (session in sessionsInUse) {
+            deferredSessionCloses.add(session)
             true
         } else {
             false
