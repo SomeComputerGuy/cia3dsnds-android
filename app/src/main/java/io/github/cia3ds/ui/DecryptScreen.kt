@@ -177,8 +177,6 @@ import io.github.cia3ds.util.WiiuFolderProbePrep
 import io.github.cia3ds.util.WiiuBatchFolderScan
 import io.github.cia3ds.util.prepareWiiuFolderForProbe
 import io.github.cia3ds.util.scanWiiuBatchFolder
-import androidx.compose.material.icons.outlined.FolderOpen
-import androidx.compose.material.icons.outlined.InsertDriveFile
 import io.github.cia3ds.util.wiiuTreeDisplayName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -1014,7 +1012,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         extraEntries = titleEntries,
                     )
                 }
-                is WiiuBatchFolderScan.RootTitle -> {
+                WiiuBatchFolderScan.RootTitle -> {
                     resetForNewInput()
                     inputMode = InputMode.WiiuFolder
                     wiiuFolderUri = treeUri
@@ -1035,8 +1033,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     }
     fun acceptAdditionalUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        if (inputMode != InputMode.SingleFile && inputMode != InputMode.WiiuFolder &&
-            inputMode != InputMode.MultiPick) return
+        if (inputMode != InputMode.SingleFile && inputMode != InputMode.MultiPick) return
         inputChangeGeneration++
         additionalAccepting = true
         additionalAcceptJob = viewModelScope.launch {
@@ -1071,13 +1068,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         if (skipped.size >= 0L) {
                             existingNameSizes += skipped.name to skipped.size
                         }
-                    }
-                }
-                InputMode.WiiuFolder -> {
-                    wiiuFolderUri?.let { existingUris += it }
-                    val name = wiiuFolderName
-                    if (name != null && wiiuFolderSize >= 0L) {
-                        existingNameSizes += name to wiiuFolderSize
                     }
                 }
                 else -> {
@@ -1124,194 +1114,44 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     scrollToEnd = true,
                 )
             }
-            if (!moveSingleIntoMultiPick()) {
-                additionalAccepting = false
-                return@launch
+            if (inputMode == InputMode.SingleFile) {
+                val uri = singleFileUri
+                if (uri != null) {
+                    singleSniffJob?.cancel()
+                    singleSniffJob = null
+                    val name = singleFileName
+                        ?: appContext.getString(R.string.fallback_input_name)
+                    if (singleFileName?.isWiiuImageName() == true) {
+                        multiPickSkipped = listOf(
+                            MultiPickSkippedInfo(
+                                uri,
+                                name,
+                                singleFileSize,
+                                isArchive = false,
+                                isWiiu = true,
+                            ),
+                        )
+                    } else {
+                        multiPickEntries = listOf(
+                            MultiPickEntryInfo(
+                                uri,
+                                name,
+                                singleFileSize, ndsVerdict,
+                            ),
+                        )
+                        if (singlePreviewFetched) {
+                            multiPickPreviews[uri] = gamePreview
+                        }
+                    }
+                    singleFileUri = null
+                    singleFileName = null
+                    singleFileSize = -1L
+                    previewLoading = false
+                }
             }
+            inputMode = InputMode.MultiPick
             additionalAccepting = false
             startMultiPickScan(preGathered = fresh)
-        }
-    }
-
-    private fun moveSingleIntoMultiPick(): Boolean {
-        when (inputMode) {
-            InputMode.SingleFile -> {
-                val uri = singleFileUri ?: return false
-                singleSniffJob?.cancel()
-                singleSniffJob = null
-                val name = singleFileName
-                    ?: appContext.getString(R.string.fallback_input_name)
-                if (singleFileName?.isWiiuImageName() == true) {
-                    multiPickEntries = multiPickEntries + MultiPickEntryInfo(
-                        uri, name, singleFileSize, isWiiuDisc = true,
-                    )
-                } else {
-                    multiPickEntries = multiPickEntries + MultiPickEntryInfo(
-                        uri, name, singleFileSize, ndsVerdict,
-                    )
-                    if (singlePreviewFetched) {
-                        multiPickPreviews[uri] = gamePreview
-                    }
-                }
-                singleFileUri = null
-                singleFileName = null
-                singleFileSize = -1L
-                previewLoading = false
-            }
-            InputMode.WiiuFolder -> {
-                val uri = wiiuFolderUri ?: return false
-                val kind = wiiuFolderKind ?: return false
-                wiiuProbeJob?.cancel()
-                wiiuProbeJob = null
-                wiiuRevisionJob?.cancel()
-                wiiuRevisionJob = null
-                multiPickEntries = multiPickEntries + MultiPickEntryInfo(
-                    uri = uri,
-                    name = wiiuFolderName
-                        ?: appContext.getString(R.string.fallback_input_name),
-                    size = wiiuFolderSize,
-                    wiiuKind = kind,
-                )
-                wiiuFolderUri = null
-                wiiuFolderName = null
-                wiiuFolderKind = null
-                wiiuFolderSize = 0L
-                wiiuInfo = null
-                wiiuProbeFailure = null
-                wiiuIcon = null
-                wiiuKeyFeedback = null
-                wiiuFolderError = null
-                previewLoading = false
-            }
-            InputMode.MultiPick -> {}
-            else -> return false
-        }
-        inputMode = InputMode.MultiPick
-        return true
-    }
-
-    fun acceptAdditionalFolder(treeUri: Uri) {
-        if (inputMode != InputMode.SingleFile && inputMode != InputMode.WiiuFolder &&
-            inputMode != InputMode.MultiPick) return
-        inputChangeGeneration++
-        additionalAccepting = true
-        val acceptGeneration = inputGeneration
-        additionalAcceptJob = viewModelScope.launch {
-            try {
-                val prepared = withContext(Dispatchers.IO) {
-                    runCatchingCancellable {
-                        val authority = treeUri.authority
-                            ?: return@runCatchingCancellable null
-                        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
-                        val name = wiiuTreeDisplayName(appContext, treeUri)
-                        Triple(
-                            authority,
-                            rootId,
-                            scanWiiuBatchFolder(appContext, treeUri) to name,
-                        )
-                    }.getOrNull()
-                }
-                if (inputGeneration != acceptGeneration) return@launch
-                if (prepared == null) {
-                    appendLogLine(
-                        appContext.getString(R.string.wiiu_folder_probe_failed),
-                        scrollToEnd = true,
-                    )
-                    return@launch
-                }
-                val (authority, rootId, scanAndName) = prepared
-                val (scan, folderName) = scanAndName
-                val triples = mutableListOf<Triple<Uri, String, Long>>()
-                val titleEntries = mutableListOf<MultiPickEntryInfo>()
-                when (scan) {
-                    is WiiuBatchFolderScan.RootTitle -> {
-                        titleEntries += MultiPickEntryInfo(
-                            uri = DocumentsContract.buildTreeDocumentUri(
-                                authority, rootId,
-                            ),
-                            name = folderName,
-                            size = -1L,
-                            wiiuKind = scan.kind,
-                        )
-                    }
-                    is WiiuBatchFolderScan.Entries -> {
-                        for (child in scan.files) {
-                            triples += Triple(
-                                DocumentsContract.buildDocumentUriUsingTree(
-                                    treeUri, child.id,
-                                ),
-                                child.name,
-                                child.size,
-                            )
-                        }
-                        for (title in scan.titles) {
-                            titleEntries += MultiPickEntryInfo(
-                                uri = DocumentsContract.buildTreeDocumentUri(
-                                    authority, title.child.id,
-                                ),
-                                name = title.child.name,
-                                size = -1L,
-                                wiiuKind = title.kind,
-                            )
-                        }
-                    }
-                    WiiuBatchFolderScan.Empty -> {
-                        appendLogLine(
-                            appContext.getString(R.string.wiiu_folder_not_title),
-                            scrollToEnd = true,
-                        )
-                        return@launch
-                    }
-                    WiiuBatchFolderScan.Failed -> {
-                        appendLogLine(
-                            appContext.getString(R.string.wiiu_folder_probe_failed),
-                            scrollToEnd = true,
-                        )
-                        return@launch
-                    }
-                }
-                val existingUris = buildSet<Uri> {
-                    singleFileUri?.let { add(it) }
-                    wiiuFolderUri?.let { add(it) }
-                    multiPickEntries.forEach { add(it.uri) }
-                    multiPickSkipped.forEach { add(it.uri) }
-                }
-                val existingNameSizes = buildSet<Pair<String, Long>> {
-                    multiPickEntries.forEach {
-                        if (it.size >= 0L) add(it.name to it.size)
-                    }
-                    multiPickSkipped.forEach {
-                        if (it.size >= 0L) add(it.name to it.size)
-                    }
-                }
-                val freshTriples = triples.filter { (uri, name, size) ->
-                    uri !in existingUris &&
-                        !(size >= 0L && (name to size) in existingNameSizes)
-                }
-                val freshTitles = titleEntries.filter { it.uri !in existingUris }
-                if (freshTriples.isEmpty() && freshTitles.isEmpty()) {
-                    appendLogLine(
-                        appContext.getString(R.string.already_in_list, folderName),
-                        scrollToEnd = true,
-                    )
-                    return@launch
-                }
-                resetRuntime()
-                singleFileError = null
-                if (!moveSingleIntoMultiPick()) {
-                    appendLogLine(
-                        appContext.getString(R.string.wiiu_folder_not_title),
-                        scrollToEnd = true,
-                    )
-                    return@launch
-                }
-                multiPickEntries = multiPickEntries + freshTitles
-                startMultiPickScan(preGathered = freshTriples)
-            } finally {
-                if (inputGeneration == acceptGeneration) {
-                    additionalAccepting = false
-                }
-            }
         }
     }
 
@@ -2387,12 +2227,6 @@ fun DecryptScreen(
         state.acceptAdditionalUris(uris)
     }
 
-    val pickAdditionalFolder = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { uri ->
-        if (uri != null) state.acceptAdditionalFolder(uri)
-    }
-
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
@@ -3125,41 +2959,13 @@ fun DecryptScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            if (singleColumn) {
-                                IconButton(
-                                    enabled = inputButtonEnabled,
-                                    onClick = launchAdditionalPicker,
-                                ) {
-                                    Icon(
-                                        Icons.Outlined.InsertDriveFile,
-                                        contentDescription =
-                                            stringResource(R.string.add_files),
-                                    )
-                                }
-                                IconButton(
-                                    enabled = inputButtonEnabled,
-                                    onClick = { pickAdditionalFolder.launch(null) },
-                                ) {
-                                    Icon(
-                                        Icons.Outlined.FolderOpen,
-                                        contentDescription =
-                                            stringResource(R.string.pick_folder),
-                                    )
-                                }
-                            } else {
+                            if (showInputButton) {
                                 OutlinedButton(
                                     enabled = inputButtonEnabled,
                                     onClick = launchAdditionalPicker,
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Text(stringResource(R.string.add_files))
-                                }
-                                OutlinedButton(
-                                    enabled = inputButtonEnabled,
-                                    onClick = { pickAdditionalFolder.launch(null) },
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Text(stringResource(R.string.pick_folder))
                                 }
                             }
                             IconButton(
