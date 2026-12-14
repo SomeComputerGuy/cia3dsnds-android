@@ -64,6 +64,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     var showPaste by remember { mutableStateOf(false) }
     var showUrl by remember { mutableStateOf(false) }
     var showImportTypes by remember { mutableStateOf(false) }
+    var showNamingHelp by remember { mutableStateOf(false) }
     val busy by keyStoreState.busy.collectAsState()
 
     LaunchedEffect(Unit) {
@@ -143,37 +144,48 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
-                OutlinedTextField(
-                    value = template,
-                    onValueChange = {
-                        template = it
-                        saveOutputTemplate(ctx, it)
-                    },
-                    label = { Text(stringResource(R.string.settings_output_naming_template_label)) },
-                    singleLine = true,
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                )
-                Text(
-                    stringResource(R.string.settings_output_naming_help),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    HelpButton(
+                        contentDescription = stringResource(R.string.settings_output_naming_help_description),
+                        onClick = { showNamingHelp = true },
+                    )
+                    OutlinedTextField(
+                        value = template,
+                        onValueChange = {
+                            template = it
+                            saveOutputTemplate(ctx, it)
+                        },
+                        label = { Text(stringResource(R.string.settings_output_naming_template_label)) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 val example = applyTemplate(
                     template,
                     "MyGame",
                     OutputFormat.Cia,
                 )
-                Text(
-                    stringResource(R.string.settings_output_naming_example, example),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                TextButton(
-                    onClick = {
-                        template = DEFAULT_OUTPUT_TEMPLATE
-                        saveOutputTemplate(ctx, DEFAULT_OUTPUT_TEMPLATE)
-                    },
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(stringResource(R.string.settings_output_naming_reset))
+                    Text(
+                        stringResource(R.string.settings_output_naming_example, example),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = {
+                            template = DEFAULT_OUTPUT_TEMPLATE
+                            saveOutputTemplate(ctx, DEFAULT_OUTPUT_TEMPLATE)
+                        },
+                    ) {
+                        Text(stringResource(R.string.settings_output_naming_reset))
+                    }
                 }
             }
         }
@@ -271,6 +283,19 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                 }
             }
         }
+    }
+
+    if (showNamingHelp) {
+        HelpDialog(
+            title = stringResource(R.string.settings_output_naming_title),
+            help = listOf(
+                stringResource(R.string.settings_output_naming_help),
+                stringResource(R.string.settings_output_naming_help_format),
+                stringResource(R.string.settings_output_naming_help_extension),
+                stringResource(R.string.settings_output_naming_help_decryption_only),
+            ),
+            onDismiss = { showNamingHelp = false },
+        )
     }
 
     if (showPaste) {

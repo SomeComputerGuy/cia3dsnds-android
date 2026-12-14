@@ -18,7 +18,11 @@
     <string name="settings_appearance_dark">Dark</string>
     <string name="settings_output_naming_title">Output filename</string>
     <string name="settings_output_naming_template_label">Template</string>
-    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-trim/dsi/dsi-trim for NDS/DSi; wua/wux/wud for WiiU). The extension is added automatically. This template applies to decryption only — bundles are named after the base game, and unpacked files keep their names from the bundle.</string>
+    <string name="settings_output_naming_help">• {name} is the input filename, without its extension.</string>
+    <string name="settings_output_naming_help_format">• {format} is the output format: cia, cci or 3ds for 3DS; nds, nds-trim, dsi or dsi-trim for NDS/DSi; wua, wux or wud for WiiU.</string>
+    <string name="settings_output_naming_help_extension">• The extension is added automatically.</string>
+    <string name="settings_output_naming_help_decryption_only">• This template is for decryption only. Bundles are named after the base game, and unpacked files keep their names from the bundle.</string>
+    <string name="settings_output_naming_help_description">Output filename help</string>
     <string name="settings_output_naming_example">Example: %1$s</string>
     <string name="settings_output_naming_reset">Reset to default</string>
 
