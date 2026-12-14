@@ -31,7 +31,7 @@ fun listSafChildren(
                 val idCol = cursor.getColumnIndexOrThrow(projection[0])
                 val nameCol = cursor.getColumnIndexOrThrow(projection[1])
                 val mimeCol = cursor.getColumnIndexOrThrow(projection[2])
-                val sizeCol = cursor.getColumnIndexOrThrow(projection[3])
+                val sizeCol = cursor.getColumnIndex(projection[3])
                 val out = mutableListOf<SafChild>()
                 while (cursor.moveToNext()) {
                     val name = cursor.getString(nameCol) ?: continue
@@ -40,7 +40,7 @@ fun listSafChildren(
                         cursor.getString(mimeCol) ==
                             DocumentsContract.Document.MIME_TYPE_DIR
                     val size =
-                        if (cursor.isNull(sizeCol)) -1L else cursor.getLong(sizeCol)
+                        if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else -1L
                     out += SafChild(name, id, isDir, size)
                 }
                 out
