@@ -236,11 +236,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    stringResource(R.string.settings_decryption_title),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
                     stringResource(R.string.wiiu_section_title),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
@@ -248,20 +243,14 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        stringResource(R.string.wiiu_keys_label),
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    KeysHelpButton()
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    OutlinedButton(
+                        onClick = onManageKeys,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.wiiu_manage_keys))
+                    }
                     if (loadError) {
                         Text(
                             stringResource(R.string.wiiu_keys_unreadable),
@@ -276,12 +265,7 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                             modifier = Modifier.weight(1f),
                         )
                     } ?: Spacer(Modifier.weight(1f))
-                    OutlinedButton(
-                        onClick = onManageKeys,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Text(stringResource(R.string.wiiu_manage_keys))
-                    }
+                    KeysHelpButton()
                 }
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),

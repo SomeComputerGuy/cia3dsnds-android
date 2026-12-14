@@ -317,8 +317,9 @@ internal fun KeysHelpButton() {
     )
     if (showHelp) {
         HelpDialog(
-            title = stringResource(R.string.wiiu_keys_screen_title),
+            title = stringResource(R.string.wiiu_title_keys_title),
             help = listOf(
+                stringResource(R.string.wiiu_keys_help_intro),
                 stringResource(R.string.wiiu_keys_help_disc),
                 stringResource(R.string.wiiu_keys_help_title),
             ),

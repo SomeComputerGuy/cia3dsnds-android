@@ -365,11 +365,11 @@
     <string name="wiiu_folder_help_corrupt">• If the folder data is corrupt, no key will match.</string>
     <string name="wiiu_disc_corrupt">This disc image is corrupt.</string>
     <string name="wiiu_folder_corrupt">This folder is corrupt.</string>
-    <string name="settings_decryption_title">Decryption settings</string>
-    <string name="wiiu_section_title">WiiU</string>
-    <string name="wiiu_keys_label">Keys</string>
+    <string name="wiiu_section_title">WiiU Decryption Settings</string>
     <string name="wiiu_keys_help_disc">• A disc key is needed to read a disc.</string>
-    <string name="wiiu_keys_help_title">• A title key comes from the disc\'s ticket, or from stored keys matched by title ID.</string>
+    <string name="wiiu_keys_help_title">• A title key comes from the disc\'s ticket, or from stored keys by title ID.</string>
+    <string name="wiiu_title_keys_title">WiiU Title Keys</string>
+    <string name="wiiu_keys_help_intro">Keys must be added to decrypt WiiU games.</string>
     <plurals name="wiiu_keys_stored_count">
         <item quantity="one">%1$d key stored</item>
         <item quantity="other">%1$d keys stored</item>
