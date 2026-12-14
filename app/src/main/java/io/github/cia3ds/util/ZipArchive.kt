@@ -23,7 +23,6 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.io.PushbackInputStream
 import java.io.RandomAccessFile
-import java.util.Collections
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -66,8 +65,15 @@ internal class SeekableZip(
     }
 }
 
-internal fun nonDirectoryZipEntries(zip: ZipFile): List<ZipEntry> =
-    Collections.list(zip.entries()).filterNot { it.isDirectory }
+internal fun nonDirectoryZipEntries(zip: ZipFile): List<ZipEntry> {
+    val out = mutableListOf<ZipEntry>()
+    val enumeration = zip.entries()
+    while (enumeration.hasMoreElements()) {
+        val entry = enumeration.nextElement()
+        if (!entry.isDirectory) out.add(entry)
+    }
+    return out
+}
 
 private fun seekableZipOf(zip: ZipFile, pfd: ParcelFileDescriptor?): SeekableZip {
     val proxy = pfd != null && classifyPickFd(pfd) == PickFdKind.Proxy
@@ -86,6 +92,101 @@ private suspend fun sessionSeekableZip(
         return null
     }
     return session.cacheSeekableZip(uri, fresh)
+}
+
+internal const val MAX_ZIP_CENTRAL_DIRECTORY_BYTES = 16L * 1024 * 1024
+
+internal fun zipCentralDirectoryEntryCount(file: File): Long? {
+    fun u16(bytes: ByteArray, at: Int): Int =
+        (bytes[at].toInt() and 0xFF) or ((bytes[at + 1].toInt() and 0xFF) shl 8)
+    fun u32(bytes: ByteArray, at: Int): Long {
+        var value = 0L
+        for (i in 3 downTo 0) {
+            value = (value shl 8) or (bytes[at + i].toInt() and 0xFF).toLong()
+        }
+        return value
+    }
+    fun u64(bytes: ByteArray, at: Int): ULong {
+        var value = 0uL
+        for (i in 7 downTo 0) {
+            value = (value shl 8) or (bytes[at + i].toInt().toUByte().toULong())
+        }
+        return value
+    }
+    fun saturated(value: ULong): Long =
+        if (value > Long.MAX_VALUE.toULong()) Long.MAX_VALUE else value.toLong()
+    fun signatureAt(bytes: ByteArray, at: Int, third: Int, fourth: Int): Boolean =
+        at + 3 < bytes.size &&
+            bytes[at] == 0x50.toByte() && bytes[at + 1] == 0x4B.toByte() &&
+            bytes[at + 2] == third.toByte() && bytes[at + 3] == fourth.toByte()
+    return try {
+        RandomAccessFile(file, "r").use { raf ->
+            val length = raf.length()
+            if (length < 22) {
+                null
+            } else {
+                val window = minOf(length, 22L + 65535L)
+                val start = length - window
+                val tail = ByteArray(window.toInt())
+                raf.seek(start)
+                raf.readFully(tail)
+                var eocd = -1
+                var at = tail.size - 22
+                while (at >= 0) {
+                    if (signatureAt(tail, at, 0x05, 0x06) &&
+                        at + 22 + u16(tail, at + 20) <= tail.size
+                    ) {
+                        eocd = at
+                        break
+                    }
+                    at -= 1
+                }
+                if (eocd < 0) {
+                    null
+                } else {
+                    var total: Long? = u16(tail, eocd + 10).toLong()
+                    var cdSize = u32(tail, eocd + 12)
+                    if (total == 0xFFFFL || cdSize == 0xFFFFFFFFL) {
+                        val record = try {
+                            raf.seek(start + eocd - 20)
+                            val locator = ByteArray(20)
+                            raf.readFully(locator)
+                            if (!signatureAt(locator, 0, 0x06, 0x07)) {
+                                null
+                            } else {
+                                val recordOffset = u64(locator, 8)
+                                if (recordOffset > Long.MAX_VALUE.toULong()) {
+                                    null
+                                } else {
+                                    raf.seek(recordOffset.toLong())
+                                    ByteArray(56).also { raf.readFully(it) }
+                                }
+                            }
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (record != null && signatureAt(record, 0, 0x06, 0x06)) {
+                            if (total == 0xFFFFL) total = saturated(u64(record, 32))
+                            if (cdSize == 0xFFFFFFFFL) cdSize = saturated(u64(record, 40))
+                        } else if (total == 0xFFFFL) {
+                            total = null
+                        }
+                    }
+                    if (total != null && total > MAX_ARCHIVE_ENTRIES) {
+                        total
+                    } else if (cdSize > MAX_ZIP_CENTRAL_DIRECTORY_BYTES) {
+                        throw ZipScanRefusal(ArchiveRefusal.Damaged)
+                    } else {
+                        total
+                    }
+                }
+            }
+        }
+    } catch (e: ZipScanRefusal) {
+        throw e
+    } catch (_: Throwable) {
+        null
+    }
 }
 
 internal data class ZipStoredEntry(val offset: Long?, val size: Long, val crc: Long)
@@ -325,6 +426,9 @@ internal fun openZipFileOrRefuse(file: File): ZipFile? {
     }
 }
 
+private suspend fun openSeekableZip(ctx: Context, uri: Uri): SeekableZip? =
+    openSeekableZipBlocking(ctx, uri)
+
 private fun openSeekableZipBlocking(ctx: Context, uri: Uri): SeekableZip? {
     val pfd = runCatching { ctx.contentResolver.openFileDescriptor(uri, "r") }.getOrNull() ?: return null
     var zip: ZipFile? = null
@@ -361,21 +465,19 @@ private suspend fun <T> withEntryStream(
 ): T = zip.getInputStream(entry).use { block(it) }
 
 internal suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteArray =
-    withStreamCloseOnCancel(input) { readUpToBytes(input, keepBytes) }
-
-private suspend fun readUpToBytes(input: InputStream, keepBytes: Int): ByteArray {
-    val buf = ByteArrayOutputStream()
-    val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
-    var remaining = keepBytes
-    while (remaining > 0) {
-        currentCoroutineContext().ensureActive()
-        val read = input.read(scratch, 0, minOf(scratch.size, remaining))
-        if (read <= 0) break
-        buf.write(scratch, 0, read)
-        remaining -= read
+    withStreamCloseOnCancel(input) {
+        val buf = ByteArrayOutputStream()
+        val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
+        var remaining = keepBytes
+        while (remaining > 0) {
+            currentCoroutineContext().ensureActive()
+            val read = input.read(scratch, 0, minOf(scratch.size, remaining))
+            if (read <= 0) break
+            buf.write(scratch, 0, read)
+            remaining -= read
+        }
+        buf.toByteArray()
     }
-    return buf.toByteArray()
-}
 
 internal suspend fun readBannerWindow(
     input: InputStream,
@@ -390,7 +492,16 @@ internal suspend fun readBannerWindow(
         if (read <= 0) return@withStreamCloseOnCancel ByteArray(0)
         toSkip -= read
     }
-    readUpToBytes(input, length)
+    val buf = ByteArrayOutputStream()
+    var remaining = length
+    while (remaining > 0) {
+        currentCoroutineContext().ensureActive()
+        val read = input.read(scratch, 0, minOf(scratch.size, remaining))
+        if (read <= 0) break
+        buf.write(scratch, 0, read)
+        remaining -= read
+    }
+    buf.toByteArray()
 }
 
 internal suspend fun scanZipEntries(
@@ -408,16 +519,23 @@ internal suspend fun scanZipEntries(
         var headersSeen = 0
         var totalDecompressed = 0L
         try {
-            val head = readUpToBytes(input, 4)
-            val opensZip = head.size == 4 &&
+            val head = ByteArray(4)
+            var headLen = 0
+            while (headLen < head.size) {
+                currentCoroutineContext().ensureActive()
+                val read = input.read(head, headLen, head.size - headLen)
+                if (read <= 0) break
+                headLen += read
+            }
+            val opensZip = headLen == 4 &&
                 head[0] == 0x50.toByte() && head[1] == 0x4B.toByte() &&
                 ((head[2] == 0x03.toByte() && head[3] == 0x04.toByte()) ||
                     (head[2] == 0x05.toByte() && head[3] == 0x06.toByte()))
             if (!opensZip) {
                 throw ZipScanRefusal(ArchiveRefusal.Unsupported)
             }
-            val pushed = PushbackInputStream(input, head.size)
-            pushed.unread(head)
+            val pushed = PushbackInputStream(input, headLen)
+            pushed.unread(head, 0, headLen)
             val zin = ZipInputStream(pushed)
             var completed = false
             try {
@@ -792,7 +910,7 @@ internal suspend fun scanZipArchive(
         }
         return ArchiveScan.Entries(entries)
     }
-    val seekable = sessionSeekableZip(session, uri) { openSeekableZipBlocking(ctx, uri) }
+    val seekable = sessionSeekableZip(session, uri) { openSeekableZip(ctx, uri) }
     if (seekable != null) {
         val scanned = scanSeekableZip(
             seekable.zipFile, fallbackBase,
@@ -888,7 +1006,7 @@ internal suspend fun extractZipEntryToTemp(
                 openZipFileOrRefuse(stagedFile)?.let { raw -> seekableZipOf(raw, null) }
             }
         } else {
-            sessionSeekableZip(session, zipUri) { openSeekableZipBlocking(ctx, zipUri) }
+            sessionSeekableZip(session, zipUri) { openSeekableZip(ctx, zipUri) }
         }
     } catch (e: ZipScanRefusal) {
         session.dropTempFile(tmp)

@@ -129,11 +129,13 @@ private suspend fun buildWiiuFolderTitleFromListing(
         WiiuFolderKind.Installed -> {
             val title = WiiuFolderTitle.plain(access, dirs = access.dirs())
             var size = 0L
+            var files = 0
             var sizeUnknown = false
             val count = access.fileCount()
             if (count < 0) return WiiuFolderPrep.Failed
             for (i in 0 until count) {
                 currentCoroutineContext().ensureActive()
+                files++
                 val fileSize = access.fileSize(i)
                 if (fileSize > 0) {
                     size += fileSize
@@ -141,7 +143,7 @@ private suspend fun buildWiiuFolderTitleFromListing(
                     sizeUnknown = true
                 }
             }
-            WiiuFolderPrep.Title(title, kind, if (sizeUnknown) -1L else size, count)
+            WiiuFolderPrep.Title(title, kind, if (sizeUnknown) -1L else size, files)
         }
     }
 }
@@ -159,19 +161,15 @@ private sealed interface WiiuFolderDetect {
     data object Failed : WiiuFolderDetect
 }
 
-private fun treeRootId(treeUri: Uri): String? = try {
-    DocumentsContract.getTreeDocumentId(treeUri)
-} catch (t: Throwable) {
-    if (t is CancellationException) throw t
-    null
-}
-
-private fun rootSafChildren(ctx: Context, treeUri: Uri): List<SafChild>? =
-    treeRootId(treeUri)?.let { listSafChildren(ctx.applicationContext, treeUri, it) }
-
 private fun detectWiiuFolderTree(ctx: Context, treeUri: Uri): WiiuFolderDetect {
     val appCtx = ctx.applicationContext
-    val root = rootSafChildren(appCtx, treeUri) ?: return WiiuFolderDetect.Failed
+    val rootId = try {
+        DocumentsContract.getTreeDocumentId(treeUri)
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        return WiiuFolderDetect.Failed
+    }
+    val root = listSafChildren(appCtx, treeUri, rootId) ?: return WiiuFolderDetect.Failed
     val children = root.map { WiiuFolderChild(it.name, it.isDir) }
     return when (val shape = wiiuFolderShape(children)) {
         WiiuFolderDetection.Nus -> WiiuFolderDetect.TitleShape(
@@ -215,7 +213,13 @@ suspend fun buildWiiuFolderTitlePrep(
     kind: WiiuFolderKind,
 ): WiiuFolderPrep {
     val appCtx = ctx.applicationContext
-    val root = rootSafChildren(appCtx, treeUri) ?: return WiiuFolderPrep.Failed
+    val rootId = try {
+        DocumentsContract.getTreeDocumentId(treeUri)
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        return WiiuFolderPrep.Failed
+    }
+    val root = listSafChildren(appCtx, treeUri, rootId) ?: return WiiuFolderPrep.Failed
     val shape = wiiuFolderShape(root.map { WiiuFolderChild(it.name, it.isDir) })
     val expected = when (kind) {
         WiiuFolderKind.Nus -> WiiuFolderDetection.Nus
@@ -312,23 +316,30 @@ internal fun wiiuInstalledIdentity(appXml: String?, metaXml: String?): Pair<ULon
     var version = 0
     var haveId = false
     var haveVersion = false
-    val sources = listOf(
-        appXml to ::wiiuParseHexU64,
-        metaXml to { text: String -> wiiuParseDecimalU32(text)?.toULong() },
-    )
-    for ((xml, parseVersion) in sources) {
-        if (xml == null) continue
+    if (appXml != null) {
+        wiiuXmlTagValue(appXml, "title_id")?.let { text ->
+            wiiuParseHexU64(text)?.takeIf { it != 0UL }?.let {
+                titleId = it; haveId = true
+            }
+        }
+        wiiuXmlTagValue(appXml, "title_version")?.let { text ->
+            wiiuParseHexU64(text)?.let {
+                version = (it and 0xFFFFUL).toInt(); haveVersion = true
+            }
+        }
+    }
+    if ((!haveId || !haveVersion) && metaXml != null) {
         if (!haveId) {
-            wiiuXmlTagValue(xml, "title_id")?.let { text ->
+            wiiuXmlTagValue(metaXml, "title_id")?.let { text ->
                 wiiuParseHexU64(text)?.takeIf { it != 0UL }?.let {
                     titleId = it; haveId = true
                 }
             }
         }
         if (!haveVersion) {
-            wiiuXmlTagValue(xml, "title_version")?.let { text ->
-                parseVersion(text)?.let {
-                    version = (it and 0xFFFFUL).toInt(); haveVersion = true
+            wiiuXmlTagValue(metaXml, "title_version")?.let { text ->
+                wiiuParseDecimalU32(text)?.let {
+                    version = (it and 0xFFFFu).toInt(); haveVersion = true
                 }
             }
         }
@@ -339,7 +350,8 @@ internal fun wiiuInstalledIdentity(appXml: String?, metaXml: String?): Pair<ULon
 internal fun wiiuMetaFieldValue(metaXml: String?, tag: String): String {
     val xml = metaXml ?: return ""
     return wiiuXmlTagValue(xml, tag)
-        ?.replace('\r', ' ')?.replace('\n', ' ')?.replace('\t', ' ') ?: ""
+        ?.map { if (it == '\r' || it == '\n' || it == '\t') ' ' else it }
+        ?.joinToString("") ?: ""
 }
 
 internal sealed interface WiiuInstalledProbe {
@@ -416,34 +428,54 @@ internal suspend fun prepareWiiuFolderForProbe(
     ctx: Context,
     treeUri: Uri,
 ): WiiuFolderProbePrep {
-    return when (val built = prepareWiiuFolder(ctx, treeUri)) {
-        is WiiuFolderPrep.Title -> when (built.kind) {
-            WiiuFolderKind.Nus -> WiiuFolderProbePrep.Nus(built.title, built.sizeBytes)
-            WiiuFolderKind.Installed -> when (
-                val probe = (built.title.access as WiiuTreeFolderAccess)
-                    .probeInstalledShallow()
-            ) {
-                is WiiuInstalledProbe.Settled -> WiiuFolderProbePrep.Installed(
-                    if (built.sizeBytes > 0L && probe.info.dataBytes == 0L) {
-                        probe.info.copy(
-                            dataBytes = built.sizeBytes,
-                            titles = probe.info.titles.map {
-                                it.copy(
-                                    dataBytes = built.sizeBytes,
-                                    fileCount = built.fileCount,
-                                )
-                            },
-                        )
-                    } else {
-                        probe.info
-                    },
-                    built.sizeBytes,
+    val appCtx = ctx.applicationContext
+    return when (val detect = detectWiiuFolderTree(appCtx, treeUri)) {
+        is WiiuFolderDetect.TitleShape -> when (detect.kind) {
+            WiiuFolderKind.Nus -> when (
+                val built = buildWiiuFolderTitleFromListing(
+                    appCtx, treeUri, WiiuFolderKind.Nus, detect.root,
                 )
-                WiiuInstalledProbe.Failed -> WiiuFolderProbePrep.Failed
+            ) {
+                is WiiuFolderPrep.Title -> WiiuFolderProbePrep.Nus(
+                    built.title, built.sizeBytes,
+                )
+                WiiuFolderPrep.NotTitle -> WiiuFolderProbePrep.NotTitle
+                else -> WiiuFolderProbePrep.Failed
+            }
+            WiiuFolderKind.Installed -> when (
+                val built = buildWiiuFolderTitleFromListing(
+                    appCtx, treeUri, WiiuFolderKind.Installed, detect.root,
+                )
+            ) {
+                is WiiuFolderPrep.Title -> when (
+                    val probe = (built.title.access as WiiuTreeFolderAccess)
+                        .probeInstalledShallow()
+                ) {
+                    is WiiuInstalledProbe.Settled -> WiiuFolderProbePrep.Installed(
+                        if (built.sizeBytes > 0L && probe.info.dataBytes == 0L) {
+                            probe.info.copy(
+                                dataBytes = built.sizeBytes,
+                                titles = probe.info.titles.map {
+                                    it.copy(
+                                        dataBytes = built.sizeBytes,
+                                        fileCount = built.fileCount,
+                                    )
+                                },
+                            )
+                        } else {
+                            probe.info
+                        },
+                        built.sizeBytes,
+                    )
+                    WiiuInstalledProbe.Failed -> WiiuFolderProbePrep.Failed
+                }
+                WiiuFolderPrep.NotTitle -> WiiuFolderProbePrep.NotTitle
+                else -> WiiuFolderProbePrep.Failed
             }
         }
-        WiiuFolderPrep.NotTitle -> WiiuFolderProbePrep.NotTitle
-        else -> WiiuFolderProbePrep.Failed
+        WiiuFolderDetect.NotTitle -> WiiuFolderProbePrep.NotTitle
+        WiiuFolderDetect.SeveralTitles -> WiiuFolderProbePrep.SeveralTitles
+        WiiuFolderDetect.Failed -> WiiuFolderProbePrep.Failed
     }
 }
 
@@ -532,7 +564,12 @@ internal fun scanBatchFolderListings(
 
 fun scanWiiuBatchFolder(ctx: Context, treeUri: Uri): WiiuBatchFolderScan {
     val appCtx = ctx.applicationContext
-    val rootId = treeRootId(treeUri) ?: return WiiuBatchFolderScan.Failed
+    val rootId = try {
+        DocumentsContract.getTreeDocumentId(treeUri)
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        return WiiuBatchFolderScan.Failed
+    }
     return scanBatchFolderListings(rootId) {
         listSafChildren(appCtx, treeUri, it)
     }

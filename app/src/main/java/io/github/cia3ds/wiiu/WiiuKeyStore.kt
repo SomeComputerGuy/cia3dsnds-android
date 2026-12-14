@@ -133,7 +133,10 @@ class WiiuKeyStore internal constructor(
             mutex.withLock {
                 retryLoad = true
                 val rows = keysLocked().toMutableList()
-                val indexByKey = keyIndex(rows)
+                val indexByKey = HashMap<String, Int>(rows.size * 2)
+                rows.forEachIndexed { index, row ->
+                    if (row.key !in indexByKey) indexByKey[row.key] = index
+                }
                 var added = 0
                 var alreadyStored = 0
                 var changed = false
@@ -208,7 +211,10 @@ class WiiuKeyStore internal constructor(
             mutex.withLock {
                 retryLoad = true
                 val rows = keysLocked().toMutableList()
-                val indexByKey = keyIndex(rows)
+                val indexByKey = HashMap<String, Int>(rows.size * 2)
+                rows.forEachIndexed { index, row ->
+                    if (row.key !in indexByKey) indexByKey[row.key] = index
+                }
                 var changed = false
                 for (match in matches) {
                     val index = indexByKey[match.key.lowercase()] ?: continue
@@ -243,20 +249,16 @@ class WiiuKeyStore internal constructor(
         mutex.withLock {
             keysLocked()
             val decoded = cachedDecoded.orEmpty()
-            KeyCandidates(
-                decoded.map { it.bytes.copyOf() },
-                LongArray(decoded.size) { decoded[it].titleId },
-                decoded.map { it.key },
-            )
+            val keys = ArrayList<ByteArray>(decoded.size)
+            val titleIds = ArrayList<Long>(decoded.size)
+            val dbKeys = ArrayList<String>(decoded.size)
+            for (entry in decoded) {
+                keys += entry.bytes.copyOf()
+                titleIds += entry.titleId
+                dbKeys += entry.key
+            }
+            KeyCandidates(keys, titleIds.toLongArray(), dbKeys)
         }
-    }
-
-    private fun keyIndex(rows: List<WiiuKey>): HashMap<String, Int> {
-        val indexByKey = HashMap<String, Int>(rows.size * 2)
-        rows.forEachIndexed { index, row ->
-            if (row.key !in indexByKey) indexByKey[row.key] = index
-        }
-        return indexByKey
     }
 
     private fun keysLocked(): List<WiiuKey> {

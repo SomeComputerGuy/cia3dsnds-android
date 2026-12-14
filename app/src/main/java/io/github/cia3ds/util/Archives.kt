@@ -185,28 +185,23 @@ internal class TileCaptureBudget(
     }
 }
 
-internal fun headStartsWith(head: ByteArray, vararg bytes: Int, offset: Int = 0): Boolean {
-    if (head.size < offset + bytes.size) return false
-    return bytes.indices.all { (head[offset + it].toInt() and 0xFF) == bytes[it] }
-}
-
 fun detectArchiveKind(head: ByteArray, name: String?): ArchiveKind? {
     if (name != null && name.isSupportedInputName()) return null
-    if (headStartsWith(head, 0x50, 0x4B, 0x07, 0x08)) return null
-    if (headStartsWith(head, 0x50, 0x4B, 0x03, 0x04) ||
-        headStartsWith(head, 0x50, 0x4B, 0x05, 0x06)
-    ) {
+    fun startsWith(vararg bytes: Int, offset: Int = 0): Boolean {
+        if (head.size < offset + bytes.size) return false
+        return bytes.indices.all { (head[offset + it].toInt() and 0xFF) == bytes[it] }
+    }
+    if (startsWith(0x50, 0x4B, 0x07, 0x08)) return null
+    if (startsWith(0x50, 0x4B, 0x03, 0x04) || startsWith(0x50, 0x4B, 0x05, 0x06)) {
         return ArchiveKind.Zip
     }
-    if (headStartsWith(head, 0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C)) return ArchiveKind.Native
-    if (headStartsWith(head, 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07)) return ArchiveKind.Native
-    if (headStartsWith(head, 0x1F, 0x8B)) return ArchiveKind.Native
-    if (headStartsWith(head, 0x42, 0x5A, 0x68)) return ArchiveKind.Native
-    if (headStartsWith(head, 0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00)) return ArchiveKind.Native
-    if (headStartsWith(head, 0x28, 0xB5, 0x2F, 0xFD)) return ArchiveKind.Native
-    if (headStartsWith(head, 0x75, 0x73, 0x74, 0x61, 0x72, offset = 257)) {
-        return ArchiveKind.Native
-    }
+    if (startsWith(0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C)) return ArchiveKind.Native
+    if (startsWith(0x52, 0x61, 0x72, 0x21, 0x1A, 0x07)) return ArchiveKind.Native
+    if (startsWith(0x1F, 0x8B)) return ArchiveKind.Native
+    if (startsWith(0x42, 0x5A, 0x68)) return ArchiveKind.Native
+    if (startsWith(0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00)) return ArchiveKind.Native
+    if (startsWith(0x28, 0xB5, 0x2F, 0xFD)) return ArchiveKind.Native
+    if (startsWith(0x75, 0x73, 0x74, 0x61, 0x72, offset = 257)) return ArchiveKind.Native
     if (name != null && (name.isArchiveName() || name.isMultiVolumeArchiveName())) {
         return if (name.substringAfterLast('/').substringAfterLast('\\')
                 .lowercase(java.util.Locale.ROOT).endsWith(".zip")
@@ -219,11 +214,17 @@ fun detectArchiveKind(head: ByteArray, name: String?): ArchiveKind? {
     return null
 }
 
-internal fun isSevenZipHead(head: ByteArray): Boolean =
-    headStartsWith(head, 0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C)
+internal fun isSevenZipHead(head: ByteArray): Boolean {
+    val signature = byteArrayOf(0x37, 0x7A, 0xBC.toByte(), 0xAF.toByte(), 0x27, 0x1C)
+    return head.size >= signature.size &&
+        signature.indices.all { head[it] == signature[it] }
+}
 
-internal fun isSpannedZipHead(head: ByteArray): Boolean =
-    headStartsWith(head, 0x50, 0x4B, 0x07, 0x08)
+internal fun isSpannedZipHead(head: ByteArray): Boolean {
+    val signature = byteArrayOf(0x50, 0x4B, 0x07, 0x08)
+    return head.size >= signature.size &&
+        signature.indices.all { head[it] == signature[it] }
+}
 
 internal fun streamableArchiveStageHasRoom(
     reportedSize: Long,
@@ -285,11 +286,11 @@ internal fun archiveEntryTempFile(tmpRoot: File, entryName: String): File {
 internal suspend fun readArchiveHeadBytes(ctx: Context, uri: Uri, maxBytes: Int = 512): ByteArray {
     val input = openInputStreamCancellable(ctx, uri)
         ?: throw IOException("could not open archive: $uri")
-    return input.use { stream -> readPrefixBytes(stream, maxBytes) }
+    return input.use { stream -> readHeadBytes(stream, maxBytes) }
 }
 
 internal suspend fun readArchiveHeadBytesFromFile(file: File, maxBytes: Int = 512): ByteArray =
-    file.inputStream().use { stream -> readPrefixBytes(stream, maxBytes) }
+    file.inputStream().use { stream -> readHeadBytes(stream, maxBytes) }
 
 internal suspend fun <T> withStreamCloseOnCancel(stream: InputStream, block: suspend () -> T): T {
     val parent = currentCoroutineContext()[Job] ?: return block()
@@ -306,44 +307,66 @@ internal suspend fun <T> withStreamCloseOnCancel(stream: InputStream, block: sus
     }
 }
 
-private suspend fun <T> openResourceCancellable(
-    open: () -> T?,
-    close: (T) -> Unit,
-): T? {
+internal suspend fun openInputStreamCancellable(
+    ctx: Context,
+    uri: Uri,
+): InputStream? {
     val opened = CoroutineScope(
         currentCoroutineContext() + Dispatchers.IO + NonCancellable,
     ).async {
-        open()
+        ctx.contentResolver.openInputStream(uri)
     }
     try {
         return opened.await()
     } catch (t: CancellationException) {
         opened.invokeOnCompletion { cause ->
             if (cause == null) {
-                runCatching { runBlocking { opened.await() }?.let(close) }
+                runCatching { runBlocking { opened.await() }?.close() }
             }
         }
         throw t
     }
 }
 
-internal suspend fun openInputStreamCancellable(
-    ctx: Context,
-    uri: Uri,
-): InputStream? = openResourceCancellable<InputStream>(
-    { ctx.contentResolver.openInputStream(uri) },
-) { it.close() }
-
 internal suspend fun openFileDescriptorCancellable(
     ctx: Context,
     uri: Uri,
     mode: String = "r",
-): ParcelFileDescriptor? = openResourceCancellable<ParcelFileDescriptor>(
-    { ctx.contentResolver.openFileDescriptor(uri, mode) },
-) { it.close() }
+): ParcelFileDescriptor? {
+    val opened = CoroutineScope(
+        currentCoroutineContext() + Dispatchers.IO + NonCancellable,
+    ).async {
+        ctx.contentResolver.openFileDescriptor(uri, mode)
+    }
+    try {
+        return opened.await()
+    } catch (t: CancellationException) {
+        opened.invokeOnCompletion { cause ->
+            if (cause == null) {
+                runCatching { runBlocking { opened.await() }?.close() }
+            }
+        }
+        throw t
+    }
+}
 
-private fun multiVolumeHeadRefusal(head: ByteArray): ArchiveRefusal? =
-    if (isSpannedZipHead(head)) ArchiveRefusal.MultiVolume else null
+private suspend fun readHeadBytes(stream: InputStream, maxBytes: Int): ByteArray =
+    withStreamCloseOnCancel(stream) {
+        val buf = ByteArray(maxBytes)
+        var readTotal = 0
+        while (readTotal < maxBytes) {
+            currentCoroutineContext().ensureActive()
+            val read = stream.read(buf, readTotal, maxBytes - readTotal)
+            if (read <= 0) break
+            readTotal += read
+        }
+        buf.copyOf(readTotal)
+    }
+
+private fun multiVolumeHeadRefusal(head: ByteArray, archiveName: String?): ArchiveRefusal? = when {
+    isSpannedZipHead(head) -> ArchiveRefusal.MultiVolume
+    else -> null
+}
 
 suspend fun scanArchive(
     ctx: Context,
@@ -356,7 +379,7 @@ suspend fun scanArchive(
     }
     val head = session.headFor(uri) ?: session.headBytesFor(ctx, uri)
     if (head != null) {
-        multiVolumeHeadRefusal(head)?.let { refusal ->
+        multiVolumeHeadRefusal(head, archiveName)?.let { refusal ->
             return ArchiveScan.Refused(refusal)
         }
     }
@@ -365,7 +388,7 @@ suspend fun scanArchive(
     val scanHead = head ?: session.headFor(uri)
         ?: return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
     if (head == null) {
-        multiVolumeHeadRefusal(scanHead)?.let { refusal ->
+        multiVolumeHeadRefusal(scanHead, archiveName)?.let { refusal ->
             return ArchiveScan.Refused(refusal)
         }
     }
@@ -435,6 +458,15 @@ suspend fun extractArchiveEntryToTemp(
     }
 }
 
+fun wiiuStageMissingBytes(pairs: List<Pair<Long, Long?>>): Long =
+    pairs.sumOf { (scanned, destLength) ->
+        if (scanned >= 0L && destLength != null && destLength == scanned) {
+            0L
+        } else {
+            scanned.coerceAtLeast(0L)
+        }
+    }
+
 suspend fun stageWiiuArchiveTitle(
     ctx: Context,
     archiveUri: Uri,
@@ -451,14 +483,12 @@ suspend fun stageWiiuArchiveTitle(
         if (rel.isBlank() || rel.endsWith("/")) continue
         if (include(rel)) selected += entry to rel
     }
-    val needed = selected.sumOf { (entry, rel) ->
-        val dest = File(destDir, rel)
-        if (entry.size >= 0L && dest.isFile && dest.length() == entry.size) {
-            0L
-        } else {
-            entry.size.coerceAtLeast(0L)
-        }
-    }
+    val needed = wiiuStageMissingBytes(
+        selected.map { (entry, rel) ->
+            val dest = File(destDir, rel)
+            entry.size to if (dest.isFile) dest.length() else null
+        },
+    )
     val free = runCatching { StatFs(ctx.cacheDir.path).availableBytes }
         .getOrNull()
     if (!wiiuStageFits(needed, free)) {
@@ -1108,7 +1138,7 @@ class StagedArchiveSession {
             return ArchiveSource.InPlace
         }
         val head = headBytesFor(ctx, uri) ?: return ArchiveSource.InPlace
-        multiVolumeHeadRefusal(head)?.let { refusal ->
+        multiVolumeHeadRefusal(head, archiveName)?.let { refusal ->
             return ArchiveSource.Refused(refusal)
         }
         val reportedSize = runCatching {
@@ -1187,6 +1217,8 @@ internal fun sweepArchiveTmpDir(ctx: Context) {
     }
 }
 
+internal class ArchiveStageCapExceeded : Exception("archive staging exceeds its space cap")
+
 internal suspend fun stageArchiveToCache(
     ctx: Context,
     uri: Uri,
@@ -1217,7 +1249,22 @@ internal suspend fun stageArchiveToCache(
         val copied = withStreamCloseOnCancel(input) {
             input.use { stream ->
                 stage.outputStream().use { out ->
-                    stream.copyToCancellable(out, capBytes)
+                    val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+                    var written = 0L
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        if (written + read > capBytes) throw ArchiveStageCapExceeded()
+                        try {
+                            out.write(buf, 0, read)
+                        } catch (t: Throwable) {
+                            if (isNoSpaceError(t)) throw ArchiveStageCapExceeded()
+                            throw t
+                        }
+                        written += read
+                    }
+                    written
                 }
             }
         }
@@ -1230,7 +1277,7 @@ internal suspend fun stageArchiveToCache(
             return ArchiveStaging.Refused(ArchiveRefusal.Unreadable)
         }
         ArchiveStaging.Staged(stage)
-    } catch (t: ZipCopyLimitExceeded) {
+    } catch (t: ArchiveStageCapExceeded) {
         session.dropTempFile(stage)
         Log.w(
             TAG,
