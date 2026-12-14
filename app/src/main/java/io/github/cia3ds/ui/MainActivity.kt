@@ -450,7 +450,7 @@ fun Cia3dsApp(incomingUri: MutableState<IncomingFile?>) {
                             onBack = { screen = Screen.Decrypt },
                         )
                         Screen.Keys -> SubScreenTopBar(
-                            titleRes = R.string.wiiu_keys_screen_title,
+                            titleRes = R.string.wiiu_title_keys_title,
                             onBack = { screen = Screen.Settings },
                         )
                         Screen.About -> SubScreenTopBar(

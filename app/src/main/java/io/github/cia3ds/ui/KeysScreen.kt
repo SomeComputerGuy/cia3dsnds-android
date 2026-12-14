@@ -27,6 +27,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -80,7 +81,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
     var storeResult by remember { mutableStateOf<KeyStoreMessage?>(null) }
     var showPaste by remember { mutableStateOf(false) }
     var showUrl by remember { mutableStateOf(false) }
-    var showImportTypes by remember { mutableStateOf(false) }
 
     val keyFileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
@@ -116,6 +116,7 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
     val allKeys = remember(loadedKeys) { loadedKeys.mapTo(HashSet()) { it.key } }
 
     var menuExpanded by remember { mutableStateOf(false) }
+    var importMenuExpanded by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Row(
@@ -135,6 +136,43 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                 Spacer(Modifier.weight(1f))
             }
             KeysHelpButton()
+            Box {
+                IconButton(onClick = { importMenuExpanded = true }) {
+                    Icon(
+                        imageVector = Icons.Filled.Edit,
+                        contentDescription = stringResource(R.string.wiiu_import_menu),
+                    )
+                }
+                DropdownMenu(
+                    expanded = importMenuExpanded,
+                    onDismissRequest = { importMenuExpanded = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.wiiu_paste_keys)) },
+                        enabled = !busy,
+                        onClick = {
+                            importMenuExpanded = false
+                            showPaste = true
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.wiiu_import_key_file)) },
+                        enabled = !busy,
+                        onClick = {
+                            importMenuExpanded = false
+                            keyFileLauncher.launch(arrayOf("*/*"))
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.wiiu_import_url)) },
+                        enabled = !busy,
+                        onClick = {
+                            importMenuExpanded = false
+                            showUrl = true
+                        },
+                    )
+                }
+            }
             Box {
                 IconButton(onClick = { menuExpanded = true }) {
                     Icon(
@@ -177,43 +215,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
                     )
                 }
             }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Button(
-                onClick = { showPaste = true },
-                enabled = !busy,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(R.string.wiiu_paste_keys))
-            }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedButton(
-                onClick = { keyFileLauncher.launch(arrayOf("*/*")) },
-                enabled = !busy,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(R.string.wiiu_import_key_file))
-            }
-            OutlinedButton(
-                onClick = { showUrl = true },
-                enabled = !busy,
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(R.string.wiiu_import_url))
-            }
-            HelpButton(
-                contentDescription = stringResource(R.string.wiiu_import_types_help_description),
-                onClick = { showImportTypes = true },
-            )
         }
 
         storeResult?.let { result ->
@@ -355,17 +356,6 @@ fun KeysScreen(keyStoreState: KeyStoreUiState) {
         )
     }
 
-    if (showImportTypes) {
-        HelpDialog(
-            title = stringResource(R.string.wiiu_import_key_file),
-            help = listOf(
-                stringResource(R.string.wiiu_import_file_help),
-                stringResource(R.string.wiiu_import_url_help_types),
-            ),
-            onDismiss = { showImportTypes = false },
-        )
-    }
-
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
@@ -440,7 +430,7 @@ private fun sourceLine(row: WiiuKey): String {
 private enum class UrlAuthChoice { None, Basic, Bearer }
 
 @Composable
-private fun PasteKeysDialog(keyStoreState: KeyStoreUiState, onDismiss: () -> Unit) {
+internal fun PasteKeysDialog(keyStoreState: KeyStoreUiState, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
     val busy by keyStoreState.busy.collectAsState()
     var pasteText by remember { mutableStateOf("") }
@@ -491,7 +481,7 @@ private fun PasteKeysDialog(keyStoreState: KeyStoreUiState, onDismiss: () -> Uni
 }
 
 @Composable
-private fun ImportUrlDialog(keyStoreState: KeyStoreUiState, onDismiss: () -> Unit) {
+internal fun ImportUrlDialog(keyStoreState: KeyStoreUiState, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
     val downloading by keyStoreState.downloading.collectAsState()
     val urlError by keyStoreState.urlError.collectAsState()

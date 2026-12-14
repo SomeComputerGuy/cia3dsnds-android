@@ -447,6 +447,7 @@
     <string name="wiiu_keys_help_description">Keys help</string>
     <string name="wiiu_import_url_help_description">Import URL help</string>
     <string name="wiiu_import_types_help_description">Accepted file types help</string>
+    <string name="wiiu_import_menu">Import keys</string>
     <string name="wiiu_import_file_help">Import file accepts a text file of keys, a .gz file, or an archive (zip, 7z, rar, tar, tar.gz, bz2, xz, zst) containing key text files, a JSON keys file, or ticket (.tik) files.</string>
     <string name="wiiu_import_url_help_types">Import URL accepts an http:// or https:// address pointing to any of those.</string>
     <string name="wiiu_download_invalid_url">Not a valid URL.</string>

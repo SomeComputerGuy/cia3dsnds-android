@@ -1,5 +1,7 @@
 package io.github.cia3ds.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -34,6 +36,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.OutputFormat
@@ -56,9 +59,28 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
     val revision by store.revision.collectAsState()
     val loadError by store.loadError.collectAsState()
     var keyCount by remember { mutableStateOf<Int?>(null) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var messageIsError by remember { mutableStateOf(false) }
+    var showPaste by remember { mutableStateOf(false) }
+    var showUrl by remember { mutableStateOf(false) }
+    var showImportTypes by remember { mutableStateOf(false) }
+    val busy by keyStoreState.busy.collectAsState()
+
+    LaunchedEffect(Unit) {
+        keyStoreState.messages.collect { outcome ->
+            message = outcome.text
+            messageIsError = outcome.isError
+        }
+    }
 
     LaunchedEffect(revision) {
         keyCount = withContext(Dispatchers.IO) { store.keys().size }
+    }
+
+    val keyFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) keyStoreState.importKeyFiles(uris)
     }
 
     Column(
@@ -187,18 +209,92 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                             stringResource(R.string.wiiu_keys_unreadable),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center,
                             modifier = Modifier.weight(1f),
                         )
                     } else keyCount?.let { count ->
                         Text(
                             pluralStringResource(R.plurals.wiiu_keys_stored_count, count, count),
                             style = MaterialTheme.typography.bodySmall,
+                            textAlign = TextAlign.Center,
                             modifier = Modifier.weight(1f),
                         )
                     } ?: Spacer(Modifier.weight(1f))
                     KeysHelpButton()
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        onClick = { showPaste = true },
+                        enabled = !busy,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.wiiu_paste_keys))
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { keyFileLauncher.launch(arrayOf("*/*")) },
+                        enabled = !busy,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.wiiu_import_key_file))
+                    }
+                    OutlinedButton(
+                        onClick = { showUrl = true },
+                        enabled = !busy,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.wiiu_import_url))
+                    }
+                    HelpButton(
+                        contentDescription = stringResource(R.string.wiiu_import_types_help_description),
+                        onClick = { showImportTypes = true },
+                    )
+                }
+                message?.let { text ->
+                    Text(
+                        text,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (messageIsError) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
             }
         }
+    }
+
+    if (showPaste) {
+        PasteKeysDialog(
+            keyStoreState = keyStoreState,
+            onDismiss = { showPaste = false },
+        )
+    }
+
+    if (showUrl) {
+        ImportUrlDialog(
+            keyStoreState = keyStoreState,
+            onDismiss = { showUrl = false },
+        )
+    }
+
+    if (showImportTypes) {
+        HelpDialog(
+            title = stringResource(R.string.wiiu_import_key_file),
+            help = listOf(
+                stringResource(R.string.wiiu_import_file_help),
+                stringResource(R.string.wiiu_import_url_help_types),
+            ),
+            onDismiss = { showImportTypes = false },
+        )
     }
 }
