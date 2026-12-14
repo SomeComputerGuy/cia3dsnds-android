@@ -43,6 +43,22 @@ std::string siPath(int partitionIndex, const char *file) {
     return buf;
 }
 
+struct ProgressThrottle {
+    int lastPercent = -1;
+    std::string lastMsg;
+    void post(const WiiuEnv &env, uint64_t done, uint64_t total,
+              const std::string &msg) {
+        uint64_t shown = done;
+        if (total > 0 && shown >= total) shown = total - 1;
+        int pct = total ? (int)(shown * 100 / total) : 100;
+        if (pct != lastPercent || msg != lastMsg) {
+            lastPercent = pct;
+            lastMsg = msg;
+            env.post(shown, total, msg);
+        }
+    }
+};
+
 struct GmVolume {
     int partitionIndex = -1;
     std::string partitionName;
@@ -78,15 +94,14 @@ int loadProvenDisc(OpenDisc &disc, const WiiuKey &discKey,
     disc.discKey = discKey;
     disc.hasDiscKey = true;
 
+    bool anyGm = false;
     for (size_t i = 0; i < disc.partitions.size(); i++) {
-        if (startsWith(disc.partitions[i].name, "SI")) {
+        const std::string &name = disc.partitions[i].name;
+        if (startsWith(name, "SI")) {
             if (disc.siIndex >= 0) return kWiiuCorrupt;
             disc.siIndex = (int)i;
         }
-    }
-    bool anyGm = false;
-    for (const auto &p : disc.partitions) {
-        if (startsWith(p.name, "GM")) anyGm = true;
+        if (startsWith(name, "GM")) anyGm = true;
     }
     if (disc.siIndex < 0 || !anyGm) return kWiiuCorrupt;
 
@@ -136,18 +151,7 @@ int loadProvenDisc(OpenDisc &disc, const WiiuKey &discKey,
 
 bool gmPartitionTitleId(const std::string &name, uint64_t &out) {
     if (!startsWith(name, "GM") || name.size() < 18) return false;
-    uint64_t id = 0;
-    for (size_t i = 2; i < 18; i++) {
-        char c = name[i];
-        unsigned digit;
-        if (c >= '0' && c <= '9') digit = (unsigned)(c - '0');
-        else if (c >= 'a' && c <= 'f') digit = (unsigned)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') digit = (unsigned)(c - 'A' + 10);
-        else return false;
-        id = (id << 4) | digit;
-    }
-    out = id;
-    return true;
+    return wiiuParseHexExact(name.data() + 2, 16, out);
 }
 
 bool candidateMatchesGm(const WiiuCandidate &candidate,
@@ -230,15 +234,15 @@ int matchGmTitle(OpenDisc &disc, const GmVolume &gm,
     {
         WiiuKey titleKey{};
         wiiuUnwrapTitleKey(gm.ticket, commonKey, titleKey);
-        if (wiiuFstMagicMatches(first, titleKey)) {
+        bool ok = wiiuFstMagicMatches(first, titleKey);
+        if (ok) {
             out.keyIndex = -1;
             out.source = "common";
             out.titleKey = titleKey;
             out.hasTitleKey = true;
-            wiiuZeroize(titleKey);
-            return 0;
         }
         wiiuZeroize(titleKey);
+        if (ok) return 0;
     }
     return kWiiuNoTitleKey;
 }
@@ -291,14 +295,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
     std::vector<WiiuPartition> partitions;
     int discIdx = -1;
     int drc = findDiscKey(disc.image, candidates, env, discIdx, &partitions);
-    if (drc == kWiiuCancelled) {
-        out.probeFailed = true;
-        return kWiiuCancelled;
-    }
-    if (drc == kWiiuIo) {
-        out.probeFailed = true;
-        return kWiiuIo;
-    }
+    if (wiiuProbeFatal(out, drc)) return drc;
     if (drc == kWiiuCorrupt) {
         out.discKeyIndex = discIdx;
         out.state = "corrupt";
@@ -313,18 +310,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
 
     int rc = loadProvenDisc(disc, candidates[discIdx].key,
                             std::move(partitions), env);
-    if (rc == kWiiuCancelled) {
-        out.probeFailed = true;
-        return kWiiuCancelled;
-    }
-    if (rc == kWiiuIo) {
-        out.probeFailed = true;
-        return kWiiuIo;
-    }
-    if (rc != 0) {
-        out.state = "corrupt";
-        return 0;
-    }
+    if (auto br = wiiuProbeBail(out, rc)) return *br;
 
     for (const auto &gm : disc.gms) {
         WiiuTitleProbe t;
@@ -342,14 +328,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
         GmVolume &gm = disc.gms[gi];
         GmKeyMatch match;
         int mrc = matchGmTitle(disc, gm, candidates, commonKey, env, match);
-        if (mrc == kWiiuCancelled) {
-            out.probeFailed = true;
-            return kWiiuCancelled;
-        }
-        if (mrc == kWiiuIo) {
-            out.probeFailed = true;
-            return kWiiuIo;
-        }
+        if (wiiuProbeFatal(out, mrc)) return mrc;
         if (mrc == kWiiuCorrupt) {
             out.state = "corrupt";
             return 0;
@@ -363,14 +342,7 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
         out.titles[gi].keySource = match.source;
         out.titles[gi].keyIndex = match.keyIndex;
         int lrc = loadMatchedGm(disc, gm, match.titleKey);
-        if (lrc == kWiiuIo) {
-            out.probeFailed = true;
-            return kWiiuIo;
-        }
-        if (lrc != 0) {
-            out.state = "corrupt";
-            return 0;
-        }
+        if (auto br = wiiuProbeBail(out, lrc)) return *br;
     }
     if (anyMissing) {
         out.state = "notitlekey";
@@ -387,49 +359,11 @@ int probeImpl(int fd, const std::vector<WiiuCandidate> &candidates,
         totalData += bytes;
         WiiuClusterSource source = wiiuDiscClusterSource(disc.image, gm.fst);
 
-        std::vector<uint8_t> metaData;
-        bool found = false;
-        int erc = wiiuExtractFile(source, gm.fst, "meta/meta.xml",
-                                  kWiiuMetaMaxBytes, env, metaData, found);
-        if (erc == kWiiuCancelled) {
-            out.probeFailed = true;
-            return kWiiuCancelled;
-        }
-        if (erc == kWiiuIo) {
-            out.probeFailed = true;
-            return kWiiuIo;
-        }
-        if (erc != 0) {
-            out.state = "corrupt";
-            return 0;
-        }
-        if (found) {
-            out.titles[gi].name = wiiuMetaField(metaData, "longname_en");
-            out.titles[gi].shortName = wiiuMetaField(metaData, "shortname_en");
-            out.titles[gi].publisher = wiiuMetaField(metaData, "publisher_en");
-            if (out.titles[gi].name.empty()) {
-                out.titles[gi].name = out.titles[gi].shortName;
-            }
-        }
+        int erc = wiiuFillProbeMeta(source, gm.fst, env, out.titles[gi]);
+        if (auto br = wiiuProbeBail(out, erc)) return *br;
         if (gi == 0) {
-            std::vector<uint8_t> iconData;
-            bool iconFound = false;
-            int irc = wiiuExtractFile(source, gm.fst, "meta/iconTex.tga",
-                                      kWiiuIconMaxBytes, env, iconData,
-                                      iconFound);
-            if (irc == kWiiuCancelled) {
-                out.probeFailed = true;
-                return kWiiuCancelled;
-            }
-            if (irc == kWiiuIo) {
-                out.probeFailed = true;
-                return kWiiuIo;
-            }
-            if (irc != 0) {
-                out.state = "corrupt";
-                return 0;
-            }
-            if (iconFound) out.icon = std::move(iconData);
+            int irc = wiiuFillProbeIcon(source, gm.fst, env, out);
+            if (auto br = wiiuProbeBail(out, irc)) return *br;
         }
     }
     out.dataBytes = totalData;
@@ -529,6 +463,13 @@ void storeU64Le(uint8_t *p, uint64_t v) {
     storeU32Le(p + 4, (uint32_t)(v >> 32));
 }
 
+std::string wuaTitleRoot(const WiiuPreparedTitle &title) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%016llx_v%u",
+                  (unsigned long long)title.folderId, title.folderVersion);
+    return buf;
+}
+
 int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
     WudImage image;
     WiiuReadStatus st = image.open(inFd);
@@ -594,7 +535,7 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
     uint64_t appended = 0;
     uint64_t outWindowStart = arrayStart;
     uint64_t outWindowLen = 0;
-    int lastPercent = -1;
+    ProgressThrottle throttle;
 
     for (uint64_t i = 0; i < count; i++) {
         if (env.isCancelled()) return kWiiuCancelled;
@@ -629,15 +570,8 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
         }
         index[(size_t)i] = physIdx;
 
-        uint64_t done = (i + 1) * sectorSize;
-        if (done > imageSize) done = imageSize;
-        uint64_t shown = done;
-        if (imageSize > 0 && shown >= imageSize) shown = imageSize - 1;
-        int pct = imageSize ? (int)(shown * 100 / imageSize) : 100;
-        if (pct != lastPercent) {
-            lastPercent = pct;
-            env.post(shown, imageSize, "WUX");
-        }
+        throttle.post(env, std::min<uint64_t>((i + 1) * sectorSize, imageSize),
+                      imageSize, "WUX");
     }
 
     if (env.log) env.log->emit("wiiu: writing sector index");
@@ -687,7 +621,7 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
     uint64_t written = 0;
     uint64_t outWindowStart = 0;
     uint64_t outWindowLen = 0;
-    int lastPercent = -1;
+    ProgressThrottle throttle;
     while (written < imageSize) {
         if (env.isCancelled()) return kWiiuCancelled;
         size_t want = (size_t)std::min<uint64_t>(buf.size(), imageSize - written);
@@ -706,13 +640,7 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
             outWindowStart += kCacheWindow;
             outWindowLen -= kCacheWindow;
         }
-        uint64_t shown = written;
-        if (imageSize > 0 && shown >= imageSize) shown = imageSize - 1;
-        int pct = imageSize ? (int)(shown * 100 / imageSize) : 100;
-        if (pct != lastPercent) {
-            lastPercent = pct;
-            env.post(shown, imageSize, "WUD");
-        }
+        throttle.post(env, written, imageSize, "WUD");
     }
     if (env.log) env.log->emit("wiiu: finishing disc image");
     env.post(imageSize > 0 ? imageSize - 1 : imageSize, imageSize, "Finishing");
@@ -799,18 +727,13 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
     for (const auto &t : titles) totalData += t.dataBytes;
 
     {
-        std::vector<std::string> roots;
+        std::unordered_set<std::string> roots;
         for (const auto &t : titles) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "%016llx_v%u",
-                          (unsigned long long)t.folderId, t.folderVersion);
-            for (const auto &seen : roots) {
-                if (seen == buf) {
-                    if (env.log) env.log->emitf("wiiu: two titles share WUA root %s", buf);
-                    return kWiiuCorrupt;
-                }
+            std::string root = wuaTitleRoot(t);
+            if (!roots.insert(root).second) {
+                if (env.log) env.log->emitf("wiiu: two titles share WUA root %s", root.c_str());
+                return kWiiuCorrupt;
             }
-            roots.push_back(buf);
         }
     }
 
@@ -821,26 +744,14 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
     ZArchiveWriter writer(wuaNewFile, wuaWrite, &ctx);
 
     uint64_t doneBytes = 0;
-    int lastPercent = -1;
-    std::string lastMsg;
+    ProgressThrottle throttle;
     auto postProgress = [&](const std::string &msg) {
-        uint64_t shown = doneBytes;
-        if (totalData > 0 && shown >= totalData) shown = totalData - 1;
-        int pct = totalData ? (int)(shown * 100 / totalData) : 100;
-        if (pct != lastPercent || msg != lastMsg) {
-            lastPercent = pct;
-            lastMsg = msg;
-            env.post(shown, totalData, msg);
-        }
+        throttle.post(env, doneBytes, totalData, msg);
     };
 
     for (auto &title : titles) {
         if (env.isCancelled()) return kWiiuCancelled;
-        char folderBuf[64];
-        std::snprintf(folderBuf, sizeof(folderBuf), "%016llx_v%u",
-                      (unsigned long long)title.folderId,
-                      title.folderVersion);
-        std::string folder(folderBuf);
+        std::string folder = wuaTitleRoot(title);
         if (env.log) env.log->emitf("wiiu: writing title %s (%llu files)",
                                      folder.c_str(),
                                      (unsigned long long)title.files.size());
@@ -908,6 +819,31 @@ int wiiuProbe(int fd, const std::vector<WiiuCandidate> &candidates,
     return probeImpl(fd, candidates, commonKey, env, out);
 }
 
+int wiiuFillProbeMeta(const WiiuClusterSource &source, const WiiuFst &fst,
+                      const WiiuEnv &env, WiiuTitleProbe &title) {
+    std::vector<uint8_t> metaData;
+    bool found = false;
+    int rc = wiiuExtractFile(source, fst, "meta/meta.xml", kWiiuMetaMaxBytes,
+                             env, metaData, found);
+    if (rc == 0 && found) {
+        title.name = wiiuMetaField(metaData, "longname_en");
+        title.shortName = wiiuMetaField(metaData, "shortname_en");
+        title.publisher = wiiuMetaField(metaData, "publisher_en");
+        if (title.name.empty()) title.name = title.shortName;
+    }
+    return rc;
+}
+
+int wiiuFillProbeIcon(const WiiuClusterSource &source, const WiiuFst &fst,
+                      const WiiuEnv &env, WiiuProbeInfo &out) {
+    std::vector<uint8_t> iconData;
+    bool found = false;
+    int rc = wiiuExtractFile(source, fst, "meta/iconTex.tga", kWiiuIconMaxBytes,
+                             env, iconData, found);
+    if (rc == 0 && found) out.icon = std::move(iconData);
+    return rc;
+}
+
 std::string wiiuProbeText(const WiiuProbeInfo &info) {
     std::string s;
     auto line = [&](const std::string &k, const std::string &v) {
@@ -919,25 +855,13 @@ std::string wiiuProbeText(const WiiuProbeInfo &info) {
     line("container", !info.container.empty()
                           ? info.container
                           : (info.isWux ? "wux" : (info.isWiiu ? "wud" : "")));
-    {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%llu",
-                      (unsigned long long)info.fileSize);
-        line("fileSize", buf);
-        std::snprintf(buf, sizeof(buf), "%llu",
-                      (unsigned long long)info.imageSize);
-        line("imageSize", buf);
-        std::snprintf(buf, sizeof(buf), "%u", info.sectorSize);
-        line("sectorSize", buf);
-    }
+    line("fileSize", std::to_string(info.fileSize));
+    line("imageSize", std::to_string(info.imageSize));
+    line("sectorSize", std::to_string(info.sectorSize));
     line("productCode", info.productCode);
     line("regionHint", info.regionHint);
     line("state", info.state);
-    {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%d", info.discKeyIndex);
-        line("discKeyIndex", buf);
-    }
+    line("discKeyIndex", std::to_string(info.discKeyIndex));
     {
         std::string joined;
         for (size_t i = 0; i < info.partitions.size(); i++) {
@@ -953,28 +877,18 @@ std::string wiiuProbeText(const WiiuProbeInfo &info) {
         std::snprintf(buf, sizeof(buf), "%016llx",
                       (unsigned long long)t.titleId);
         line(base + ".titleId", buf);
-        std::snprintf(buf, sizeof(buf), "%u", t.version);
-        line(base + ".version", buf);
+        line(base + ".version", std::to_string(t.version));
         line(base + ".keySource", t.keySource.empty() ? "none" : t.keySource);
-        std::snprintf(buf, sizeof(buf), "%d", t.keyIndex);
-        line(base + ".keyIndex", buf);
+        line(base + ".keyIndex", std::to_string(t.keyIndex));
         if (info.state == "ready") {
             line(base + ".name", t.name);
             line(base + ".shortName", t.shortName);
             line(base + ".publisher", t.publisher);
-            std::snprintf(buf, sizeof(buf), "%llu",
-                          (unsigned long long)t.dataBytes);
-            line(base + ".dataBytes", buf);
-            std::snprintf(buf, sizeof(buf), "%u", t.fileCount);
-            line(base + ".fileCount", buf);
+            line(base + ".dataBytes", std::to_string(t.dataBytes));
+            line(base + ".fileCount", std::to_string(t.fileCount));
         }
     }
-    {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%llu",
-                      (unsigned long long)info.dataBytes);
-        line("dataBytes", buf);
-    }
+    line("dataBytes", std::to_string(info.dataBytes));
     if (!s.empty() && s.back() == '\n') s.pop_back();
     return s;
 }

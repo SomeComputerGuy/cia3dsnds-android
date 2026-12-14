@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -53,6 +54,23 @@ struct WiiuProbeInfo {
     std::vector<uint8_t> icon;
 };
 
+inline bool wiiuProbeFatal(WiiuProbeInfo &out, int rc) {
+    if (rc == kWiiuCancelled || rc == kWiiuIo) {
+        out.probeFailed = true;
+        return true;
+    }
+    return false;
+}
+
+inline std::optional<int> wiiuProbeBail(WiiuProbeInfo &out, int rc) {
+    if (wiiuProbeFatal(out, rc)) return rc;
+    if (rc != 0) {
+        out.state = "corrupt";
+        return 0;
+    }
+    return std::nullopt;
+}
+
 const WiiuKey &wiiuBundledCommonKey();
 
 int wiiuProbe(int fd, const std::vector<WiiuCandidate> &candidates,
@@ -60,6 +78,11 @@ int wiiuProbe(int fd, const std::vector<WiiuCandidate> &candidates,
               WiiuProbeInfo &out);
 
 std::string wiiuProbeText(const WiiuProbeInfo &info);
+
+int wiiuFillProbeMeta(const WiiuClusterSource &source, const WiiuFst &fst,
+                      const WiiuEnv &env, WiiuTitleProbe &title);
+int wiiuFillProbeIcon(const WiiuClusterSource &source, const WiiuFst &fst,
+                      const WiiuEnv &env, WiiuProbeInfo &out);
 
 int wiiuProcess(int inFd, int outFd, int op,
                 const std::vector<WiiuCandidate> &candidates,

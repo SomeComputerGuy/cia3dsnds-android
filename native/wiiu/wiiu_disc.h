@@ -218,6 +218,7 @@ int wiiuExtractFile(const WiiuClusterSource &source, const WiiuFst &fst,
 bool wiiuXmlTag(const std::string &xml, const char *tag, std::string &out);
 
 bool wiiuParseHexU64(const std::string &text, uint64_t &out);
+bool wiiuParseHexExact(const char *data, size_t len, uint64_t &out);
 
 uint64_t wiiuFstDataBytes(const WiiuFst &fst, uint32_t *fileCountOut);
 

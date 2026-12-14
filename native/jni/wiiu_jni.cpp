@@ -2,6 +2,7 @@
 
 #include <jni.h>
 
+#include <cstdarg>
 #include <deque>
 #include <mutex>
 #include <cstring>
@@ -16,6 +17,10 @@
 #include "jni_util.h"
 
 namespace {
+
+void clearJniException(JNIEnv *env) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
 
 bool readKey(JNIEnv *env, jbyteArray array, WiiuKey &out) {
     if (!array) return false;
@@ -99,19 +104,19 @@ jobject makeWiiuResult(JNIEnv *env, const std::string &text,
                        const std::vector<uint8_t> &icon, bool failed) {
     jclass cls = env->FindClass("io/github/cia3ds/jni/Cia3ds$WiiuProbeResult");
     if (!cls) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
+        clearJniException(env);
         return nullptr;
     }
     jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
     if (!ctor) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
+        clearJniException(env);
         env->DeleteLocalRef(cls);
         return nullptr;
     }
     jobject obj = env->NewObject(cls, ctor);
     env->DeleteLocalRef(cls);
     if (!obj || env->ExceptionCheck()) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
+        clearJniException(env);
         return nullptr;
     }
     jclass objCls = env->GetObjectClass(obj);
@@ -120,13 +125,13 @@ jobject makeWiiuResult(JNIEnv *env, const std::string &text,
     jfieldID fFailed = env->GetFieldID(objCls, "failed", "Z");
     env->DeleteLocalRef(objCls);
     if (!fText || !fIcon || !fFailed) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
+        clearJniException(env);
         env->DeleteLocalRef(obj);
         return nullptr;
     }
     jstring jtext = env->NewStringUTF(text.c_str());
     if (!jtext) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
+        clearJniException(env);
         env->DeleteLocalRef(obj);
         return nullptr;
     }
@@ -142,7 +147,7 @@ jobject makeWiiuResult(JNIEnv *env, const std::string &text,
         }
     }
     env->SetBooleanField(obj, fFailed, failed ? JNI_TRUE : JNI_FALSE);
-    if (env->ExceptionCheck()) env->ExceptionClear();
+    clearJniException(env);
     return obj;
 }
 
@@ -160,8 +165,33 @@ makeWiiuProgress(ProgressReporter &progress) {
     };
 }
 
-void clearJniException(JNIEnv *env) {
-    if (env->ExceptionCheck()) env->ExceptionClear();
+WiiuEnv makeWiiuEnv(Log *log = nullptr, ProgressReporter *progress = nullptr) {
+    WiiuEnv wenv;
+    wenv.log = log;
+    wenv.cancelled = []() -> bool {
+        return g_cancel.load(std::memory_order_relaxed);
+    };
+    if (progress) wenv.progress = makeWiiuProgress(*progress);
+    return wenv;
+}
+
+uint64_t nonNegOr0(int64_t v) { return v > 0 ? (uint64_t)v : 0; }
+uint64_t nonNegOrMax(int64_t v) { return v < 0 ? UINT64_MAX : (uint64_t)v; }
+
+bool jstringToStdString(JNIEnv *env, jstring value, std::string &out) {
+    if (!jstring_to_string(env, value, out)) return false;
+    size_t nul = out.find('\0');
+    if (nul != std::string::npos) out.resize(nul);
+    return true;
+}
+
+void appendFormatted(std::string &out, const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    out += buf;
 }
 
 bool consumeCallbackException(JNIEnv *env, bool &failed) {
@@ -218,69 +248,42 @@ struct FolderAccessAdapter {
                fileSize;
     }
 
-    int callOpenContent(uint32_t contentId) {
-        if (!usable()) return -1;
-        jint r = env->CallIntMethod(access, openContent, (jint)contentId);
-        if (consumeCallbackException(env, failed)) return -2;
+    int callInt(jmethodID m, jint arg, int missing, int onException,
+                bool requireUsable) {
+        if ((requireUsable && !usable()) || !m) return missing;
+        jint r = env->CallIntMethod(access, m, arg);
+        if (consumeCallbackException(env, failed)) return onException;
         return (int)r;
     }
-    int callOpenH3(uint32_t contentId) {
-        if (!openH3) return -1;
-        jint r = env->CallIntMethod(access, openH3, (jint)contentId);
-        if (consumeCallbackException(env, failed)) return -2;
+    int callInt0(jmethodID m, int missing, int onException,
+                 bool requireUsable) {
+        if ((requireUsable && !usable()) || !m) return missing;
+        jint r = env->CallIntMethod(access, m);
+        if (consumeCallbackException(env, failed)) return onException;
         return (int)r;
     }
-    int64_t callContentOffset(uint32_t contentId) {
-        if (!contentOffset) return 0;
-        jlong r = env->CallLongMethod(access, contentOffset, (jint)contentId);
-        if (consumeCallbackException(env, failed)) return 0;
+    int64_t callLong(jmethodID m, jint arg, int64_t missing) {
+        if (!m) return missing;
+        jlong r = env->CallLongMethod(access, m, arg);
+        if (consumeCallbackException(env, failed)) return missing;
         return (int64_t)r;
     }
-    int64_t callContentSize(uint32_t contentId) {
-        if (!contentSize) return -1;
-        jlong r = env->CallLongMethod(access, contentSize, (jint)contentId);
-        if (consumeCallbackException(env, failed)) return -1;
-        return (int64_t)r;
-    }
-    int64_t callH3Offset(uint32_t contentId) {
-        if (!h3Offset) return 0;
-        jlong r = env->CallLongMethod(access, h3Offset, (jint)contentId);
-        if (consumeCallbackException(env, failed)) return 0;
-        return (int64_t)r;
-    }
-    int64_t callH3Size(uint32_t contentId) {
-        if (!h3Size) return -1;
-        jlong r = env->CallLongMethod(access, h3Size, (jint)contentId);
-        if (consumeCallbackException(env, failed)) return -1;
-        return (int64_t)r;
-    }
-    int64_t callFileOffset(int index) {
-        if (!fileOffset) return 0;
-        jlong r = env->CallLongMethod(access, fileOffset, index);
-        if (consumeCallbackException(env, failed)) return 0;
-        return (int64_t)r;
-    }
-    int callOpenFile(int index) {
-        if (!usable()) return -1;
-        jint r = env->CallIntMethod(access, openFile, index);
-        if (consumeCallbackException(env, failed)) return -2;
-        return (int)r;
-    }
-    int callFileCount() {
-        if (!usable()) return 0;
-        jint r = env->CallIntMethod(access, fileCount);
-        if (consumeCallbackException(env, failed)) return -1;
-        return (int)r;
-    }
+    int callOpenContent(uint32_t id) { return callInt(openContent, (jint)id, -1, -2, true); }
+    int callOpenH3(uint32_t id) { return callInt(openH3, (jint)id, -1, -2, false); }
+    int64_t callContentOffset(uint32_t id) { return callLong(contentOffset, (jint)id, 0); }
+    int64_t callContentSize(uint32_t id) { return callLong(contentSize, (jint)id, -1); }
+    int64_t callH3Offset(uint32_t id) { return callLong(h3Offset, (jint)id, 0); }
+    int64_t callH3Size(uint32_t id) { return callLong(h3Size, (jint)id, -1); }
+    int64_t callFileOffset(int index) { return callLong(fileOffset, index, 0); }
+    int callOpenFile(int index) { return callInt(openFile, index, -1, -2, true); }
+    int callFileCount() { return callInt0(fileCount, 0, -1, true); }
     std::string callFilePath(int index) {
         if (!usable()) return "";
         jstring s = (jstring)env->CallObjectMethod(access, filePath, index);
         consumeCallbackException(env, failed);
         if (!s) return "";
-        const char *u = env->GetStringUTFChars(s, nullptr);
-        clearJniException(env);
-        std::string out = u ? u : "";
-        if (u) env->ReleaseStringUTFChars(s, u);
+        std::string out;
+        jstringToStdString(env, s, out);
         env->DeleteLocalRef(s);
         return out;
     }
@@ -325,6 +328,13 @@ bool initFolderAdapter(JNIEnv *env, jobject access,
     env->DeleteLocalRef(cls);
     clearJniException(env);
     return adapter.usable();
+}
+
+bool anyAdapterFailed(const std::deque<FolderAccessAdapter> &adapters) {
+    for (const auto &adapter : adapters) {
+        if (adapter.failed) return true;
+    }
+    return false;
 }
 
 bool copyByteArray(JNIEnv *env, jbyteArray array,
@@ -389,28 +399,12 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
         if (ticket) env->DeleteLocalRef(ticket);
         if (!ticketOk) return false;
         FolderAccessAdapter *adapterPtr = &adapter;
-        nus.openContent = [adapterPtr](uint32_t contentId) {
-            return adapterPtr->callOpenContent(contentId);
-        };
-        nus.openH3 = [adapterPtr](uint32_t contentId) {
-            return adapterPtr->callOpenH3(contentId);
-        };
-        nus.contentOffset = [adapterPtr](uint32_t contentId) {
-            int64_t v = adapterPtr->callContentOffset(contentId);
-            return v > 0 ? (uint64_t)v : 0;
-        };
-        nus.contentSize = [adapterPtr](uint32_t contentId) {
-            int64_t v = adapterPtr->callContentSize(contentId);
-            return v < 0 ? UINT64_MAX : (uint64_t)v;
-        };
-        nus.h3Offset = [adapterPtr](uint32_t contentId) {
-            int64_t v = adapterPtr->callH3Offset(contentId);
-            return v > 0 ? (uint64_t)v : 0;
-        };
-        nus.h3Size = [adapterPtr](uint32_t contentId) {
-            int64_t v = adapterPtr->callH3Size(contentId);
-            return v < 0 ? UINT64_MAX : (uint64_t)v;
-        };
+        nus.openContent = [adapterPtr](uint32_t id) { return adapterPtr->callOpenContent(id); };
+        nus.openH3 = [adapterPtr](uint32_t id) { return adapterPtr->callOpenH3(id); };
+        nus.contentOffset = [adapterPtr](uint32_t id) { return nonNegOr0(adapterPtr->callContentOffset(id)); };
+        nus.contentSize = [adapterPtr](uint32_t id) { return nonNegOrMax(adapterPtr->callContentSize(id)); };
+        nus.h3Offset = [adapterPtr](uint32_t id) { return nonNegOr0(adapterPtr->callH3Offset(id)); };
+        nus.h3Size = [adapterPtr](uint32_t id) { return nonNegOrMax(adapterPtr->callH3Size(id)); };
         out = std::move(nus);
         return true;
     }
@@ -429,12 +423,8 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
             jstring s = (jstring)env->GetObjectArrayElement(dirs, i);
             clearJniException(env);
             if (!s) continue;
-            const char *u = env->GetStringUTFChars(s, nullptr);
-            clearJniException(env);
-            if (u) {
-                plain.dirs.push_back(u);
-                env->ReleaseStringUTFChars(s, u);
-            }
+            std::string value;
+            if (jstringToStdString(env, s, value)) plain.dirs.push_back(value);
             env->DeleteLocalRef(s);
         }
         env->DeleteLocalRef(dirs);
@@ -452,13 +442,8 @@ bool readFolderTitle(JNIEnv *env, jobject titleObj,
         }
     }
     FolderAccessAdapter *adapterPtr = &adapter;
-    plain.openFile = [adapterPtr](size_t index) {
-        return adapterPtr->callOpenFile((int)index);
-    };
-    plain.fileOffset = [adapterPtr](size_t index) {
-        int64_t v = adapterPtr->callFileOffset((int)index);
-        return v > 0 ? (uint64_t)v : 0;
-    };
+    plain.openFile = [adapterPtr](size_t index) { return adapterPtr->callOpenFile((int)index); };
+    plain.fileOffset = [adapterPtr](size_t index) { return nonNegOr0(adapterPtr->callFileOffset((int)index)); };
     out = std::move(plain);
     return true;
 }
@@ -469,9 +454,33 @@ jobject probe_failed_result(JNIEnv *env) {
     try {
         return makeWiiuResult(env, "", {}, true);
     } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
+        clearJniException(env);
         return nullptr;
     }
+}
+
+namespace {
+
+template <typename F>
+jobject guardProbe(JNIEnv *env, F &&fn) {
+    try {
+        return fn();
+    } catch (...) {
+        clearJniException(env);
+        return probe_failed_result(env);
+    }
+}
+
+template <typename F>
+jint guardInt(JNIEnv *env, F &&fn) {
+    try {
+        return fn();
+    } catch (...) {
+        clearJniException(env);
+        return kWiiuIo;
+    }
+}
+
 }
 
 static jobject wiiu_probe_impl(
@@ -480,10 +489,7 @@ static jobject wiiu_probe_impl(
     CandidateGuard guard;
     guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
-    WiiuEnv wenv;
-    wenv.cancelled = []() -> bool {
-        return g_cancel.load(std::memory_order_relaxed);
-    };
+    WiiuEnv wenv = makeWiiuEnv();
 
     WiiuProbeInfo info;
     int rc = wiiuProbe((int)inFd, guard.candidates, wiiuBundledCommonKey(), wenv,
@@ -499,12 +505,7 @@ extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbe(
     JNIEnv *env, jobject thiz, jint inFd, jbyteArray candidateKeys,
     jlongArray candidateTitleIds) {
-    try {
-        return wiiu_probe_impl(env, thiz, inFd, candidateKeys, candidateTitleIds);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        return probe_failed_result(env);
-    }
+    return guardProbe(env, [&] { return wiiu_probe_impl(env, thiz, inFd, candidateKeys, candidateTitleIds); });
 }
 
 
@@ -521,12 +522,7 @@ static jint wiiu_process_impl(
     CandidateGuard guard;
     guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
-    WiiuEnv wenv;
-    wenv.log = &sink;
-    wenv.cancelled = []() -> bool {
-        return g_cancel.load(std::memory_order_relaxed);
-    };
-    wenv.progress = makeWiiuProgress(progress);
+    WiiuEnv wenv = makeWiiuEnv(&sink, &progress);
 
     int rc = wiiuProcess((int)inFd, (int)outFd, (int)op, guard.candidates,
                          wiiuBundledCommonKey(), wenv);
@@ -539,12 +535,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProcess(
     JNIEnv *env, jobject thiz, jint inFd, jint outFd, jint op,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
     jobject progressCallback, jobject logCallback) {
-    try {
-        return wiiu_process_impl(env, thiz, inFd, outFd, op, candidateKeys, candidateTitleIds, progressCallback, logCallback);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        return 33;
-    }
+    return guardInt(env, [&] { return wiiu_process_impl(env, thiz, inFd, outFd, op, candidateKeys, candidateTitleIds, progressCallback, logCallback); });
 }
 
 static jbyteArray wiiu_unwrap_ticket_key_impl(
@@ -586,7 +577,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnwrapTicketKey(
     try {
         return wiiu_unwrap_ticket_key_impl(env, thiz, encryptedKey, titleId);
     } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
+        clearJniException(env);
         return nullptr;
     }
 }
@@ -605,10 +596,7 @@ static jobject wiiu_probe_folder_impl(
             return makeWiiuResult(env, "", {}, true);
     }
 
-    WiiuEnv wenv;
-    wenv.cancelled = []() -> bool {
-        return g_cancel.load(std::memory_order_relaxed);
-    };
+    WiiuEnv wenv = makeWiiuEnv();
 
     WiiuProbeInfo info;
     int rc = wiiuProbeFolder(folderTitle, guard.candidates,
@@ -624,12 +612,7 @@ extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbeFolder(
     JNIEnv *env, jobject thiz, jobject title, jbyteArray candidateKeys,
     jlongArray candidateTitleIds) {
-    try {
-        return wiiu_probe_folder_impl(env, thiz, title, candidateKeys, candidateTitleIds);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        return probe_failed_result(env);
-    }
+    return guardProbe(env, [&] { return wiiu_probe_folder_impl(env, thiz, title, candidateKeys, candidateTitleIds); });
 }
 
 static jint wiiu_folders_to_wua_impl(
@@ -645,12 +628,7 @@ static jint wiiu_folders_to_wua_impl(
     CandidateGuard guard;
     guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
-    WiiuEnv wenv;
-    wenv.log = &sink;
-    wenv.cancelled = []() -> bool {
-        return g_cancel.load(std::memory_order_relaxed);
-    };
-    wenv.progress = makeWiiuProgress(progress);
+    WiiuEnv wenv = makeWiiuEnv(&sink, &progress);
 
     int rc = kWiiuNotWiiu;
     std::deque<FolderAccessAdapter> adapters;
@@ -683,13 +661,8 @@ static jint wiiu_folders_to_wua_impl(
                               wiiuBundledCommonKey(), wenv);
     } else if (folderReadFailed) {
         rc = kWiiuIo;
-    } else {
-        for (const auto &adapter : adapters) {
-            if (adapter.failed) {
-                rc = kWiiuIo;
-                break;
-            }
-        }
+    } else if (anyAdapterFailed(adapters)) {
+        rc = kWiiuIo;
     }
 
     return rc;
@@ -700,21 +673,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
     JNIEnv *env, jobject thiz, jint outFd, jobjectArray titles,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
     jobject progressCallback, jobject logCallback) {
-    try {
-        return wiiu_folders_to_wua_impl(env, thiz, outFd, titles, candidateKeys, candidateTitleIds, progressCallback, logCallback);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        return 33;
-    }
+    return guardInt(env, [&] { return wiiu_folders_to_wua_impl(env, thiz, outFd, titles, candidateKeys, candidateTitleIds, progressCallback, logCallback); });
 }
 
 static jobject wiiu_list_wua_impl(JNIEnv *env,
                                                    jobject thiz,
                                                    jint inFd) {
-    WiiuEnv wenv;
-    wenv.cancelled = []() -> bool {
-        return g_cancel.load(std::memory_order_relaxed);
-    };
+    WiiuEnv wenv = makeWiiuEnv();
     std::vector<WiiuWuaTitleInfo> titles;
     int rc = wiiuListWua((int)inFd, titles, wenv);
     if (rc == kWiiuNotWiiu) {
@@ -724,40 +689,23 @@ static jobject wiiu_list_wua_impl(JNIEnv *env,
         return makeWiiuResult(env, "", {}, true);
     }
     std::string text;
-    char buf[1024];
     for (size_t i = 0; i < titles.size(); i++) {
         const WiiuWuaTitleInfo &t = titles[i];
-        std::snprintf(buf, sizeof(buf),
-                      "title.%zu.root=%s\n", i, t.root.c_str());
-        text += buf;
-        std::snprintf(buf, sizeof(buf), "title.%zu.titleId=%016llx\n", i,
-                      (unsigned long long)t.titleId);
-        text += buf;
-        std::snprintf(buf, sizeof(buf), "title.%zu.version=%u\n", i,
-                      t.version);
-        text += buf;
-        std::snprintf(buf, sizeof(buf), "title.%zu.name=%s\n", i,
-                      t.name.c_str());
-        text += buf;
-        std::snprintf(buf, sizeof(buf), "title.%zu.shortName=%s\n", i,
-                      t.shortName.c_str());
-        text += buf;
-        std::snprintf(buf, sizeof(buf), "title.%zu.dataBytes=%llu\n", i,
-                      (unsigned long long)t.dataBytes);
-        text += buf;
-        std::snprintf(buf, sizeof(buf), "title.%zu.fileCount=%u\n", i,
-                      t.fileCount);
-        text += buf;
+        appendFormatted(text, "title.%zu.root=%s\n", i, t.root.c_str());
+        appendFormatted(text, "title.%zu.titleId=%016llx\n", i,
+                        (unsigned long long)t.titleId);
+        appendFormatted(text, "title.%zu.version=%u\n", i, t.version);
+        appendFormatted(text, "title.%zu.name=%s\n", i, t.name.c_str());
+        appendFormatted(text, "title.%zu.shortName=%s\n", i, t.shortName.c_str());
+        appendFormatted(text, "title.%zu.dataBytes=%llu\n", i,
+                        (unsigned long long)t.dataBytes);
+        appendFormatted(text, "title.%zu.fileCount=%u\n", i, t.fileCount);
         if (t.hasAppTitleId) {
-            std::snprintf(buf, sizeof(buf),
-                          "title.%zu.appTitleId=%016llx\n", i,
-                          (unsigned long long)t.appTitleId);
-            text += buf;
+            appendFormatted(text, "title.%zu.appTitleId=%016llx\n", i,
+                            (unsigned long long)t.appTitleId);
         }
         if (t.hasAppVersion) {
-            std::snprintf(buf, sizeof(buf), "title.%zu.appVersion=%u\n", i,
-                          t.appVersion);
-            text += buf;
+            appendFormatted(text, "title.%zu.appVersion=%u\n", i, t.appVersion);
         }
     }
     return makeWiiuResult(env, text, {}, false);
@@ -767,12 +715,7 @@ extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuListWua(JNIEnv *env,
                                                    jobject thiz,
                                                    jint inFd) {
-    try {
-        return wiiu_list_wua_impl(env, thiz, inFd);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        return probe_failed_result(env);
-    }
+    return guardProbe(env, [&] { return wiiu_list_wua_impl(env, thiz, inFd); });
 }
 
 static jint wiiu_bundle_to_wua_impl(
@@ -788,12 +731,7 @@ static jint wiiu_bundle_to_wua_impl(
     CandidateGuard guard;
     guard.candidates = readCandidates(env, candidateKeys, candidateTitleIds);
 
-    WiiuEnv wenv;
-    wenv.log = &sink;
-    wenv.cancelled = []() -> bool {
-        return g_cancel.load(std::memory_order_relaxed);
-    };
-    wenv.progress = makeWiiuProgress(progress);
+    WiiuEnv wenv = makeWiiuEnv(&sink, &progress);
 
     int rc = kWiiuNotWiiu;
     std::deque<FolderAccessAdapter> adapters;
@@ -865,13 +803,8 @@ static jint wiiu_bundle_to_wua_impl(
                              wiiuBundledCommonKey(), wenv);
     } else if (folderReadFailed) {
         rc = kWiiuIo;
-    } else {
-        for (const auto &adapter : adapters) {
-            if (adapter.failed) {
-                rc = kWiiuIo;
-                break;
-            }
-        }
+    } else if (anyAdapterFailed(adapters)) {
+        rc = kWiiuIo;
     }
 
     return rc;
@@ -882,12 +815,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuBundleToWua(
     JNIEnv *env, jobject thiz, jint outFd, jobjectArray sources,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
     jobject progressCallback, jobject logCallback) {
-    try {
-        return wiiu_bundle_to_wua_impl(env, thiz, outFd, sources, candidateKeys, candidateTitleIds, progressCallback, logCallback);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        return 33;
-    }
+    return guardInt(env, [&] { return wiiu_bundle_to_wua_impl(env, thiz, outFd, sources, candidateKeys, candidateTitleIds, progressCallback, logCallback); });
 }
 
 static jint wiiu_unpack_wua_impl(
@@ -900,21 +828,9 @@ static jint wiiu_unpack_wua_impl(
     sink.emitf("== cia3ds: unpack WiiU title ==");
 
     std::string rootText;
-    if (root) {
-        const char *u = env->GetStringUTFChars(root, nullptr);
-        clearJniException(env);
-        if (u) {
-            rootText = u;
-            env->ReleaseStringUTFChars(root, u);
-        }
-    }
+    if (root) jstringToStdString(env, root, rootText);
 
-    WiiuEnv wenv;
-    wenv.log = &sink;
-    wenv.cancelled = []() -> bool {
-        return g_cancel.load(std::memory_order_relaxed);
-    };
-    wenv.progress = makeWiiuProgress(progress);
+    WiiuEnv wenv = makeWiiuEnv(&sink, &progress);
 
     int rc = wiiuUnpackWuaTitle((int)inFd, (int)outFd, rootText, wenv);
     return rc;
@@ -924,11 +840,6 @@ extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuUnpackWua(
     JNIEnv *env, jobject thiz, jint inFd, jint outFd, jstring root,
     jobject progressCallback, jobject logCallback) {
-    try {
-        return wiiu_unpack_wua_impl(env, thiz, inFd, outFd, root, progressCallback, logCallback);
-    } catch (...) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        return 33;
-    }
+    return guardInt(env, [&] { return wiiu_unpack_wua_impl(env, thiz, inFd, outFd, root, progressCallback, logCallback); });
 }
 

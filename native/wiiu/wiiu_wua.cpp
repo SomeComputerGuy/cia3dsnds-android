@@ -121,16 +121,7 @@ struct WuaKeeper {
 bool parseTitleRoot(const std::string &name, uint64_t &titleId,
                     uint32_t &version) {
     if (name.size() < 19 || name[16] != '_' || name[17] != 'v') return false;
-    titleId = 0;
-    for (int i = 0; i < 16; i++) {
-        char c = name[(size_t)i];
-        uint32_t nib = 0;
-        if (c >= '0' && c <= '9') nib = (uint32_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') nib = (uint32_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') nib = (uint32_t)(c - 'A' + 10);
-        else return false;
-        titleId = (titleId << 4) | nib;
-    }
+    if (!wiiuParseHexExact(name.data(), 16, titleId)) return false;
     uint64_t ver = 0;
     for (size_t i = 18; i < name.size(); i++) {
         char c = name[i];

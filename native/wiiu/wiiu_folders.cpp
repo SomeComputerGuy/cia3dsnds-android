@@ -349,6 +349,51 @@ int openNusVolume(const WiiuNusTitle &title,
     return 0;
 }
 
+struct ContentHasher {
+    explicit ContentHasher(bool sha1Flag) : useSha1(sha1Flag) {
+        if (useSha1) {
+            mbedtls_sha1_init(&sha1);
+            mbedtls_sha1_starts_ret(&sha1);
+        } else {
+            mbedtls_sha256_init(&sha256);
+            mbedtls_sha256_starts_ret(&sha256, 0);
+        }
+    }
+    ~ContentHasher() {
+        if (useSha1) mbedtls_sha1_free(&sha1);
+        else mbedtls_sha256_free(&sha256);
+    }
+    ContentHasher(const ContentHasher &) = delete;
+    ContentHasher &operator=(const ContentHasher &) = delete;
+    void update(const uint8_t *data, size_t len) {
+        if (useSha1) mbedtls_sha1_update_ret(&sha1, data, len);
+        else mbedtls_sha256_update_ret(&sha256, data, len);
+    }
+    bool matches(const uint8_t *expected) {
+        uint8_t digest[32];
+        if (useSha1) {
+            mbedtls_sha1_finish_ret(&sha1, digest);
+            return std::memcmp(digest, expected, 20) == 0;
+        }
+        mbedtls_sha256_finish_ret(&sha256, digest);
+        return std::memcmp(digest, expected, 32) == 0;
+    }
+    bool useSha1;
+    mbedtls_sha1_context sha1;
+    mbedtls_sha256_context sha256;
+};
+
+bool hashMatches(const uint8_t *data, size_t len, bool useSha1,
+                 const uint8_t *expected) {
+    uint8_t digest[32];
+    if (useSha1) {
+        mbedtls_sha1(data, len, digest);
+        return std::memcmp(digest, expected, 20) == 0;
+    }
+    mbedtls_sha256(data, len, digest, 0);
+    return std::memcmp(digest, expected, 32) == 0;
+}
+
 int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
                       const WiiuEnv &env) {
     if (!vol.fst.hasKey) return kWiiuCorrupt;
@@ -356,25 +401,20 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
     for (uint32_t idx = 0; idx < count; idx++) {
         if (env.isCancelled()) return kWiiuCancelled;
         const WiiuTmdContent &c = *vol.byIndex[idx];
+        auto corrupt = [&](const char *msg) {
+            if (env.log) env.log->emitf("content %08x: %s", c.contentId, msg);
+            return kWiiuCorrupt;
+        };
         const uint64_t stored = vol.sourceImpl->discSize(idx);
         if (vol.sourceImpl->ioFailed()) return kWiiuIo;
-        if (stored == 0) {
-            if (env.log) env.log->emitf("content %08x: %s", c.contentId, "missing .app file");
-            return kWiiuCorrupt;
-        }
+        if (stored == 0) return corrupt("missing .app file");
         const bool useSha1 = (c.type & 0x2000) != 0;
         if ((c.type & 0x0002) != 0) {
-            if (!nus.openH3) {
-                if (env.log) env.log->emitf("content %08x: %s", c.contentId, "missing .h3 file");
-                return kWiiuCorrupt;
-            }
+            if (!nus.openH3) return corrupt("missing .h3 file");
             FdGuard guard;
             guard.fd = nus.openH3(c.contentId);
             if (guard.fd == -2) return kWiiuIo;
-            if (guard.fd < 0) {
-                if (env.log) env.log->emitf("content %08x: %s", c.contentId, "missing .h3 file");
-                return kWiiuCorrupt;
-            }
+            if (guard.fd < 0) return corrupt("missing .h3 file");
             std::vector<uint8_t> h3;
             uint64_t h3Base = nus.h3Offset ? nus.h3Offset(c.contentId) : 0;
             if (h3Base != 0 &&
@@ -386,19 +426,8 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
             int rc = readFdWhole(guard.fd, 32 * 1024 * 1024, env, h3,
                                  h3Limit);
             if (rc != 0) return rc;
-            uint8_t digest[32];
-            if (useSha1) {
-                mbedtls_sha1(h3.data(), h3.size(), digest);
-                if (std::memcmp(digest, c.hash, 20) != 0) {
-                    if (env.log) env.log->emitf("content %08x: %s", c.contentId, ".h3 hash mismatch");
-                    return kWiiuCorrupt;
-                }
-            } else {
-                mbedtls_sha256(h3.data(), h3.size(), digest, 0);
-                if (std::memcmp(digest, c.hash, 32) != 0) {
-                    if (env.log) env.log->emitf("content %08x: %s", c.contentId, ".h3 hash mismatch");
-                    return kWiiuCorrupt;
-                }
+            if (!hashMatches(h3.data(), h3.size(), useSha1, c.hash)) {
+                return corrupt(".h3 hash mismatch");
             }
             const uint64_t blocks = (stored + 0xFFFF) / 0x10000;
             uint8_t hashArea[0x400];
@@ -409,8 +438,7 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
                     idx, group * 0x10000, hashArea, sizeof(hashArea));
                 if (st == WiiuReadStatus::IoError) return kWiiuIo;
                 if (st != WiiuReadStatus::Ok) {
-                    if (env.log) env.log->emitf("content %08x: %s", c.contentId, "unreadable hashed block");
-                    return kWiiuCorrupt;
+                    return corrupt("unreadable hashed block");
                 }
                 if (!wiiuAesCbcDecryptInPlace(hashArea, sizeof(hashArea),
                                               vol.fst.key, zeroIv)) {
@@ -418,14 +446,12 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
                 }
                 const size_t entryIdx = (size_t)(group / 4096);
                 if (h3.size() < entryIdx * 20 + 20) {
-                    if (env.log) env.log->emitf("content %08x: %s", c.contentId, ".h3 file too short");
-                    return kWiiuCorrupt;
+                    return corrupt(".h3 file too short");
                 }
                 uint8_t h3Digest[20];
                 mbedtls_sha1(hashArea + 640, 320, h3Digest);
                 if (std::memcmp(h3Digest, h3.data() + entryIdx * 20, 20) != 0) {
-                    if (env.log) env.log->emitf("content %08x: %s", c.contentId, ".h3 does not cover its H2 block");
-                    return kWiiuCorrupt;
+                    return corrupt(".h3 does not cover its H2 block");
                 }
             }
             continue;
@@ -443,15 +469,7 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
         entry.clusterIndex = (uint16_t)idx;
         entry.offset = 0;
         entry.size = (uint32_t)std::min<uint64_t>(c.size, 0xFFFFFFFFull);
-        mbedtls_sha1_context sha1Ctx;
-        mbedtls_sha256_context sha256Ctx;
-        if (useSha1) {
-            mbedtls_sha1_init(&sha1Ctx);
-            mbedtls_sha1_starts_ret(&sha1Ctx);
-        } else {
-            mbedtls_sha256_init(&sha256Ctx);
-            mbedtls_sha256_starts_ret(&sha256Ctx, 0);
-        }
+        ContentHasher hasher(useSha1);
         std::vector<uint8_t> buf(1024 * 1024);
         uint64_t done = 0;
         int rc = 0;
@@ -464,28 +482,11 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
             rc = wiiuReadFileAt(vol.source, tmpFst, entry, done, buf.data(),
                                 want);
             if (rc != 0) break;
-            if (useSha1) {
-                mbedtls_sha1_update_ret(&sha1Ctx, buf.data(), want);
-            } else {
-                mbedtls_sha256_update_ret(&sha256Ctx, buf.data(), want);
-            }
+            hasher.update(buf.data(), want);
             done += want;
         }
-        uint8_t digest[32];
-        if (useSha1) {
-            mbedtls_sha1_finish_ret(&sha1Ctx, digest);
-            mbedtls_sha1_free(&sha1Ctx);
-            if (rc == 0 && std::memcmp(digest, c.hash, 20) != 0) {
-                if (env.log) env.log->emitf("content %08x: %s", c.contentId, "content hash mismatch");
-                return kWiiuCorrupt;
-            }
-        } else {
-            mbedtls_sha256_finish_ret(&sha256Ctx, digest);
-            mbedtls_sha256_free(&sha256Ctx);
-            if (rc == 0 && std::memcmp(digest, c.hash, 32) != 0) {
-                if (env.log) env.log->emitf("content %08x: %s", c.contentId, "content hash mismatch");
-                return kWiiuCorrupt;
-            }
+        if (rc == 0 && !hasher.matches(c.hash)) {
+            return corrupt("content hash mismatch");
         }
         if (rc != 0) {
             if (env.log) env.log->emitf("content %08x: %s", c.contentId, "unreadable content");
@@ -506,17 +507,10 @@ int probeNus(const WiiuNusTitle &title,
 
     NusVolume vol;
     int rc = openNusVolume(title, candidates, commonKey, env, vol);
-    if (rc == kWiiuCancelled || rc == kWiiuIo) {
-        out.probeFailed = true;
-        return rc;
-    }
-    if (rc == kWiiuCorrupt) {
-        out.state = "corrupt";
-        return 0;
-    }
     WiiuTitleProbe t;
     t.titleId = vol.tmd.titleId;
     t.version = vol.tmd.version;
+    if (wiiuProbeFatal(out, rc)) return rc;
     if (rc == kWiiuNoTitleKey) {
         t.keySource = "none";
         t.keyIndex = -1;
@@ -534,37 +528,10 @@ int probeNus(const WiiuNusTitle &title,
     t.dataBytes = wiiuFstDataBytes(vol.fst, &count);
     t.fileCount = count;
 
-    std::vector<uint8_t> metaData;
-    bool found = false;
-    int erc = wiiuExtractFile(vol.source, vol.fst, "meta/meta.xml",
-                              kWiiuMetaMaxBytes, env, metaData, found);
-    if (erc == kWiiuCancelled || erc == kWiiuIo) {
-        out.probeFailed = true;
-        return erc;
-    }
-    if (erc != 0) {
-        out.state = "corrupt";
-        return 0;
-    }
-    if (found) {
-        t.name = wiiuMetaField(metaData, "longname_en");
-        t.shortName = wiiuMetaField(metaData, "shortname_en");
-        t.publisher = wiiuMetaField(metaData, "publisher_en");
-        if (t.name.empty()) t.name = t.shortName;
-    }
-    std::vector<uint8_t> iconData;
-    bool iconFound = false;
-    int irc = wiiuExtractFile(vol.source, vol.fst, "meta/iconTex.tga",
-                              kWiiuIconMaxBytes, env, iconData, iconFound);
-    if (irc == kWiiuCancelled || irc == kWiiuIo) {
-        out.probeFailed = true;
-        return irc;
-    }
-    if (irc != 0) {
-        out.state = "corrupt";
-        return 0;
-    }
-    if (iconFound) out.icon = std::move(iconData);
+    int erc = wiiuFillProbeMeta(vol.source, vol.fst, env, t);
+    if (auto br = wiiuProbeBail(out, erc)) return *br;
+    int irc = wiiuFillProbeIcon(vol.source, vol.fst, env, out);
+    if (auto br = wiiuProbeBail(out, irc)) return *br;
     out.dataBytes = t.dataBytes;
     out.titles.push_back(std::move(t));
     out.state = "ready";
@@ -636,15 +603,7 @@ int validatePlain(const WiiuPlainTitle &title) {
 }
 
 bool equalLower(const std::string &a, const char *b) {
-    size_t i = 0;
-    for (; b[i] != '\0'; i++) {
-        if (i >= a.size()) return false;
-        char ca = a[i], cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
-        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
-        if (ca != cb) return false;
-    }
-    return i == a.size();
+    return lowerOf(a) == b;
 }
 
 int findPlainFile(const WiiuPlainTitle &title, const char *path) {
@@ -652,6 +611,16 @@ int findPlainFile(const WiiuPlainTitle &title, const char *path) {
         if (equalLower(title.files[i].path, path)) return (int)i;
     }
     return -1;
+}
+
+int openPlainAt(const WiiuPlainTitle &title, size_t index, FdGuard &guard) {
+    guard.fd = title.openFile ? title.openFile(index) : -1;
+    if (guard.fd < 0) return kWiiuIo;
+    uint64_t base = title.fileOffset ? title.fileOffset(index) : 0;
+    if (base != 0 && lseek(guard.fd, (off_t)base, SEEK_SET) < 0) {
+        return kWiiuIo;
+    }
+    return 0;
 }
 
 int readPlainFile(const WiiuPlainTitle &title, const char *path,
@@ -667,12 +636,8 @@ int readPlainFile(const WiiuPlainTitle &title, const char *path,
         return kWiiuCorrupt;
     }
     FdGuard guard;
-    guard.fd = title.openFile ? title.openFile((size_t)index) : -1;
-    if (guard.fd < 0) return kWiiuIo;
-    uint64_t base = title.fileOffset ? title.fileOffset((size_t)index) : 0;
-    if (base != 0 && lseek(guard.fd, (off_t)base, SEEK_SET) < 0) {
-        return kWiiuIo;
-    }
+    int orc = openPlainAt(title, (size_t)index, guard);
+    if (orc != 0) return orc;
     return readFdWhole(guard.fd, maxBytes, env, out,
                        title.files[index].size);
 }
@@ -734,13 +699,9 @@ int streamPlainFile(const WiiuPlainTitle &title, size_t index,
                     const std::function<bool(const uint8_t *, size_t)> &sink) {
     const WiiuPlainFile &file = title.files[index];
     FdGuard guard;
-    guard.fd = title.openFile ? title.openFile(index) : -1;
-    if (guard.fd < 0) return kWiiuIo;
+    int orc = openPlainAt(title, index, guard);
+    if (orc != 0) return orc;
     const bool known = file.size != UINT64_MAX;
-    uint64_t base = title.fileOffset ? title.fileOffset(index) : 0;
-    if (base != 0 && lseek(guard.fd, (off_t)base, SEEK_SET) < 0) {
-        return kWiiuIo;
-    }
     uint64_t done = 0;
     uint8_t buf[64 * 1024];
     while (!known || done < file.size) {

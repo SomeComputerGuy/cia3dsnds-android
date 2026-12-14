@@ -38,10 +38,10 @@ int mapRead(WiiuReadStatus st) {
     switch (st) {
         case WiiuReadStatus::Ok: return 0;
         case WiiuReadStatus::OutOfBounds:
-        case WiiuReadStatus::Corrupt: return 34;
-        case WiiuReadStatus::IoError: return 33;
+        case WiiuReadStatus::Corrupt: return kWiiuCorrupt;
+        case WiiuReadStatus::IoError: return kWiiuIo;
     }
-    return 33;
+    return kWiiuIo;
 }
 
 bool aesCbcDecryptInPlace(uint8_t *data, size_t len, const WiiuKey &key,
@@ -414,7 +414,6 @@ int wiiuParseFstBytes(const uint8_t *data, size_t fstSize,
         }
         volume.entries.push_back(std::move(entry));
     }
-    while (!stack.empty()) stack.pop_back();
 
     out = std::move(volume);
     return 0;
@@ -588,7 +587,6 @@ int wiiuReadFileAt(const WiiuClusterSource &source, const WiiuFst &fst,
 int wiiuStreamFile(const WiiuClusterSource &source, const WiiuFst &fst,
                    const WiiuFileEntry &entry, const WiiuEnv &env,
                    const std::function<bool(const uint8_t *, size_t)> &sink) {
-    if (entry.size == 0) return 0;
     return streamFileRange(source, fst, entry, 0, entry.size, &env, sink);
 }
 
@@ -632,6 +630,22 @@ bool wiiuXmlTag(const std::string &xml, const char *tag, std::string &out) {
     return true;
 }
 
+bool wiiuParseHexExact(const char *data, size_t len, uint64_t &out) {
+    if (len == 0 || len > 16) return false;
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = data[i];
+        unsigned digit;
+        if (c >= '0' && c <= '9') digit = (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') digit = (unsigned)(c - 'A' + 10);
+        else return false;
+        v = (v << 4) | digit;
+    }
+    out = v;
+    return true;
+}
+
 bool wiiuParseHexU64(const std::string &text, uint64_t &out) {
     size_t begin = 0;
     size_t end = text.size();
@@ -644,17 +658,7 @@ bool wiiuParseHexU64(const std::string &text, uint64_t &out) {
         end--;
     }
     if (begin == end || end - begin > 16) return false;
-    uint64_t v = 0;
-    for (size_t i = begin; i < end; i++) {
-        char c = text[i];
-        v <<= 4;
-        if (c >= '0' && c <= '9') v |= (uint64_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') v |= (uint64_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') v |= (uint64_t)(c - 'A' + 10);
-        else return false;
-    }
-    out = v;
-    return true;
+    return wiiuParseHexExact(text.data() + begin, end - begin, out);
 }
 
 uint64_t wiiuFstDataBytes(const WiiuFst &fst, uint32_t *fileCountOut) {
