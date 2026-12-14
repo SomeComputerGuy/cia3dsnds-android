@@ -334,7 +334,15 @@ fun wiiuArchiveTitle(entryNames: List<String>): WiiuArchiveTitle {
     }
     if (prefixes.size > 1) return WiiuArchiveTitle.MultiTitle
     if (tmds.size > 1) return WiiuArchiveTitle.DuplicateTmd
-    return WiiuArchiveTitle.Title(tmds.single().substringBeforeLast('/', ""))
+    val titlePrefix = tmds.single().substringBeforeLast('/', "")
+    val installed = wiiuInstalledArchiveTitle(entryNames)
+    if (installed == WiiuArchiveTitle.MultiTitle) return WiiuArchiveTitle.MultiTitle
+    if (installed is WiiuArchiveTitle.Installed &&
+        !installed.prefix.equals(titlePrefix, ignoreCase = true)
+    ) {
+        return WiiuArchiveTitle.MultiTitle
+    }
+    return WiiuArchiveTitle.Title(titlePrefix)
 }
 
 private fun wiiuInstalledArchiveTitle(entryNames: List<String>): WiiuArchiveTitle {
