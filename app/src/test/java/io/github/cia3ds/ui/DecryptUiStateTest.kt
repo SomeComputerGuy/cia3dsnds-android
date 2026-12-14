@@ -21,6 +21,35 @@ import org.junit.Test
 class DecryptUiStateTest {
 
     @Test
+    fun wiiuOutputNameComesFromTheInputFolderName() {
+        assertEquals(
+            "Super Smash Bros for Wii U [Game] [0005000010144F00]",
+            wiiuOutputBaseNameOf(
+                "Super Smash Bros for Wii U [Game] [0005000010144F00]",
+                "ignored.wud",
+            ),
+        )
+        assertEquals(
+            "installed folder",
+            wiiuOutputBaseNameOf("  installed folder  ", null),
+        )
+    }
+
+    @Test
+    fun wiiuOutputNameComesFromTheInputFileNameWithoutItsExtension() {
+        assertEquals(
+            "Legend of Zelda, The - The Wind Waker HD (USA)",
+            wiiuOutputBaseNameOf(
+                null,
+                "Legend of Zelda, The - The Wind Waker HD (USA).wux",
+            ),
+        )
+        assertEquals("my.game", wiiuOutputBaseNameOf(null, "my.game.wud"))
+        assertEquals("decrypted", wiiuOutputBaseNameOf(null, null))
+        assertEquals("decrypted", wiiuOutputBaseNameOf(" ", ".wux"))
+    }
+
+    @Test
     fun droppedArchiveSessionIsReplacedOnNextUse() {
         val state = DecryptUiState(Application())
         val first = state.archiveSessionOrCreate()

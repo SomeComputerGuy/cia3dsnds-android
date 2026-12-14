@@ -194,6 +194,13 @@ enum class InputMode { None, SingleFile, Archive, MultiPick, WiiuFolder }
 
 enum class WiiuProbeFailure { Engine, Corrupt, NotDisc }
 
+internal fun wiiuOutputBaseNameOf(folderName: String?, fileName: String?): String {
+    val folder = folderName?.trim()?.ifBlank { null }
+    if (folder != null) return folder
+    val stem = fileName?.substringBeforeLast('.')?.trim()?.ifBlank { null }
+    return stem ?: "decrypted"
+}
+
 internal fun wiiuProbeFailureFor(info: WiiuInfo): WiiuProbeFailure? = when {
     !info.isWiiu -> WiiuProbeFailure.NotDisc
     info.state == WiiuProbeState.Corrupt -> WiiuProbeFailure.Corrupt
@@ -682,21 +689,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         return if (charged == 0L && fallbackSize < 0L) -1L else charged
     }
 
-    fun wiiuOutputBaseName(): String {
-        val info = wiiuInfo
-        val fromTitle = info?.titles?.firstOrNull()
-            ?.let { it.name.ifBlank { it.shortName } }
-            ?.trim()
-            ?.filterNot { it == '/' || it == '\\' || it.isISOControl() }
-            ?.trim()
-            .orEmpty()
-        if (fromTitle.isNotBlank()) return fromTitle
-        val product = info?.productCode?.trim().orEmpty()
-        if (product.isNotBlank()) return product
-        return singleFileName?.substringBeforeLast('.')
-            ?: wiiuFolderName?.trim()?.ifBlank { null }
-            ?: "decrypted"
-    }
+    fun wiiuOutputBaseName(): String = wiiuOutputBaseNameOf(
+        if (inputMode == InputMode.WiiuFolder) wiiuFolderName else null,
+        singleFileName,
+    )
 
     private fun GamePreview.toCiaProfile(): CiaProfile = CiaProfile(
         kind = kind,
