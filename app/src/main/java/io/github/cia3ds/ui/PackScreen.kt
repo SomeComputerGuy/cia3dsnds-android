@@ -406,7 +406,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         listOf(baseSlot, updateSlot).plus(dlcSlots).firstOrNull { it.id == id }
 
     private fun refusalErrorSlot(slot: PackSlotState): PackSlotState {
-        if (bundle != null) return baseSlot
+        if (bundle != null || wuaBundle != null) return baseSlot
         if (slot === baseSlot || slot === updateSlot || slot in dlcSlots) {
             return slot
         }
