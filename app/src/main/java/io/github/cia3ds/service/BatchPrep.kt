@@ -499,20 +499,30 @@ suspend fun buildBatchItemsForDirect(
         currentCoroutineContext().ensureActive()
         val baseName = entry.name.substringBeforeLast('.')
             .takeIf { it.isNotBlank() } ?: decryptedStem
-        if (entry.wiiuKind != null) {
+        if (entry.wiiuKind != null || entry.isWiiuDisc) {
+            val isFolder = entry.wiiuKind != null
+            val op = if (isFolder) WiiuOp.Wua else wiiuOp
             val reservedName = reserveBatchOutputName(
-                baseName = entry.name.takeIf { it.isNotBlank() } ?: decryptedStem,
+                baseName = if (isFolder) {
+                    entry.name.takeIf { it.isNotBlank() } ?: decryptedStem
+                } else {
+                    baseName
+                },
                 verdictIsNds = false,
                 format = format,
                 ndsFormat = ndsFormat,
                 template = template,
                 usedOutNames = usedOutNames,
                 existingOutNames = existingOutNames,
-                wiiuOp = WiiuOp.Wua,
+                wiiuOp = op,
             )
             out.add(
                 BatchItem(
-                    source = BatchSource.Folder(entry.uri, entry.wiiuKind),
+                    source = if (isFolder) {
+                        BatchSource.Folder(entry.uri, entry.wiiuKind)
+                    } else {
+                        BatchSource.Direct(entry.uri)
+                    },
                     output = null,
                     outputName = reservedName,
                     outputDirUri = outDir.uri,
@@ -520,33 +530,7 @@ suspend fun buildBatchItemsForDirect(
                     inputSizeBytes = entry.size,
                     verdict = entry.verdict,
                     isCia = false,
-                    inputName = entry.name,
-                ),
-            )
-            continue
-        }
-        if (entry.isWiiuDisc) {
-            val reservedName = reserveBatchOutputName(
-                baseName = baseName,
-                verdictIsNds = false,
-                format = format,
-                ndsFormat = ndsFormat,
-                template = template,
-                usedOutNames = usedOutNames,
-                existingOutNames = existingOutNames,
-                wiiuOp = wiiuOp,
-            )
-            out.add(
-                BatchItem(
-                    source = BatchSource.Direct(entry.uri),
-                    output = null,
-                    outputName = reservedName,
-                    outputDirUri = outDir.uri,
-                    displayName = entry.name,
-                    inputSizeBytes = entry.size,
-                    verdict = entry.verdict,
-                    isCia = false,
-                    wiiuOp = wiiuOp,
+                    wiiuOp = if (isFolder) null else op,
                     inputName = entry.name,
                 ),
             )
