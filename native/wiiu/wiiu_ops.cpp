@@ -469,6 +469,7 @@ void wuaWrite(const void *data, size_t length, void *ctxPtr) {
 int processWua(int inFd, int outFd,
                const std::vector<WiiuCandidate> &candidates,
                const WiiuKey &commonKey, const WiiuEnv &env) {
+    if (env.log) env.log->emit("wiiu: reading disc and matching keys");
     WiiuPreparedBundle bundle;
     int rc = wiiuPrepareDisc(inFd, candidates, commonKey, env, bundle);
     if (rc != 0) return rc;
@@ -525,6 +526,8 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
     const uint64_t rawArrayStart = 0x20 + indexBytes;
     const uint64_t arrayStart =
         (rawArrayStart + sectorSize - 1) / sectorSize * sectorSize;
+    if (env.log) env.log->emitf("wiiu: compressing disc image to WUX (%llu bytes)",
+                                 (unsigned long long)imageSize);
 
     uint8_t header[0x20] = {};
     storeU32Le(header + 0, 0x30585557u);
@@ -612,6 +615,7 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
         }
     }
 
+    if (env.log) env.log->emit("wiiu: writing sector index");
     env.post(imageSize > 0 ? imageSize - 1 : imageSize, imageSize, "Finishing");
     {
         std::vector<uint8_t> buf(8192 * 4);
@@ -650,6 +654,8 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
     if (det == WiiuDetect::Corrupt) return kWiiuCorrupt;
 
     const uint64_t imageSize = image.imageSize();
+    if (env.log) env.log->emitf("wiiu: expanding disc image to WUD (%llu bytes)",
+                                 (unsigned long long)imageSize);
     std::vector<uint8_t> buf(1024 * 1024);
     CopyOutcome ioOut;
     CopyOptions opts = wiiuEnvCopyOptions(env);
@@ -808,6 +814,9 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
                       (unsigned long long)title.folderId,
                       title.folderVersion);
         std::string folder(folderBuf);
+        if (env.log) env.log->emitf("wiiu: writing title %s (%llu files)",
+                                     folder.c_str(),
+                                     (unsigned long long)title.files.size());
         if (!writer.MakeDir(folder.c_str(), true)) return kWiiuIo;
         std::unordered_set<std::string> madeDirs;
         madeDirs.insert(folder);
@@ -844,6 +853,7 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
         }
     }
 
+    if (env.log) env.log->emit("wiiu: finishing archive");
     postProgress("Finishing");
     writer.Finalize();
     if (ctx.error) {
