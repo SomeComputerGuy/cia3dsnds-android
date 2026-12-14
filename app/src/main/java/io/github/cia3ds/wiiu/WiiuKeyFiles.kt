@@ -75,6 +75,7 @@ suspend fun readKeyFiles(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             throw VaultImportException(VaultImportError.Corrupt)
         }
         return gunzipped.use {
@@ -84,6 +85,7 @@ suspend fun readKeyFiles(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
                 throw VaultImportException(VaultImportError.Corrupt)
             }
             val isPackage = headRead == head.size &&
@@ -98,10 +100,12 @@ suspend fun readKeyFiles(
                     val bytes = try {
                         pushed.readBytesCapped(WiiuVaultParser.MAX_JSON_BYTES)
                     } catch (e: StreamTooLargeException) {
+                        currentCoroutineContext().ensureActive()
                         return@use KeyFilesRead.TooLarge
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
                         throw VaultImportException(VaultImportError.Corrupt)
                     }
                     try {
@@ -123,10 +127,12 @@ suspend fun readKeyFiles(
                     val bytes = try {
                         pushed.readBytesCapped(WiiuVaultParser.MAX_TICKET_BYTES)
                     } catch (e: StreamTooLargeException) {
+                        currentCoroutineContext().ensureActive()
                         return@use KeyFilesRead.TooLarge
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
                         throw VaultImportException(VaultImportError.Corrupt)
                     }
                     merge(WiiuVaultParser.parseTicket(bytes, unwrapTitleKey), source)
@@ -135,10 +141,12 @@ suspend fun readKeyFiles(
                     val bytes = try {
                         pushed.readBytesCapped(MAX_KEY_FILE_BYTES)
                     } catch (e: StreamTooLargeException) {
+                        currentCoroutineContext().ensureActive()
                         return@use KeyFilesRead.TextTooLarge
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
                         throw VaultImportException(VaultImportError.Corrupt)
                     }
                     val failure = textKeys(bytes, source)
@@ -156,6 +164,7 @@ suspend fun readKeyFiles(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             return KeyFilesRead.ReadFailed
         } ?: return KeyFilesRead.ReadFailed
         val failure = withStreamCloseOnCancel(raw) {
@@ -166,6 +175,7 @@ suspend fun readKeyFiles(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
                     return@use KeyFilesRead.ReadFailed
                 }
                 try {
@@ -180,6 +190,7 @@ suspend fun readKeyFiles(
                             val bytes = try {
                                 peek.readBytesCapped(WiiuVaultParser.MAX_JSON_BYTES)
                             } catch (e: StreamTooLargeException) {
+                                currentCoroutineContext().ensureActive()
                                 return@use KeyFilesRead.TooLarge
                             }
                             try {
@@ -201,6 +212,7 @@ suspend fun readKeyFiles(
                             val bytes = try {
                                 peek.readBytesCapped(WiiuVaultParser.MAX_TICKET_BYTES)
                             } catch (e: StreamTooLargeException) {
+                                currentCoroutineContext().ensureActive()
                                 return@use KeyFilesRead.TooLarge
                             }
                             merge(WiiuVaultParser.parseTicket(bytes, unwrapTitleKey), name)
@@ -209,6 +221,7 @@ suspend fun readKeyFiles(
                             val bytes = try {
                                 peek.readBytesCapped(MAX_KEY_FILE_BYTES)
                             } catch (e: StreamTooLargeException) {
+                                currentCoroutineContext().ensureActive()
                                 return@use KeyFilesRead.TextTooLarge
                             }
                             val failure = textKeys(bytes, name)
@@ -216,6 +229,7 @@ suspend fun readKeyFiles(
                         }
                     }
                 } catch (e: VaultImportException) {
+                    currentCoroutineContext().ensureActive()
                     return@use when (e.error) {
                         VaultImportError.TooLarge -> KeyFilesRead.TooLarge
                         VaultImportError.Corrupt -> KeyFilesRead.Corrupt
@@ -223,6 +237,7 @@ suspend fun readKeyFiles(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
                     return@use KeyFilesRead.ReadFailed
                 }
                 null
