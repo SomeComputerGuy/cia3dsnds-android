@@ -247,8 +247,6 @@ class WiiuFolderTest {
             "root" to listOf(safDir("sub", "id-sub"), safFile("game.3ds", "id-game")),
         )
         val scan = scanBatchFolderListings("root") { unreadableSubdir[it] }
-        val entries = scan as WiiuBatchFolderScan.Entries
-        assertEquals(listOf("id-game"), entries.files.map { it.id })
-        assertEquals(emptyList<BatchFolderTitleChild>(), entries.titles)
+        assertEquals(WiiuBatchFolderScan.Failed, scan)
     }
 }
