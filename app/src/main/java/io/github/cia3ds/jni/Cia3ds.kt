@@ -173,6 +173,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
         candidateTitleIds: LongArray,
         progress: NativeProgressCallback?,
         log: NativeLogCallback?,
+        inputLabel: String,
+        outputName: String,
     ): Int
 
     private external fun nativeWiiuUnwrapTicketKey(
@@ -193,6 +195,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
         candidateTitleIds: LongArray,
         progress: NativeProgressCallback?,
         log: NativeLogCallback?,
+        inputLabel: String,
+        outputName: String,
     ): Int
 
     private external fun nativeWiiuBundleToWua(
@@ -202,6 +206,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
         candidateTitleIds: LongArray,
         progress: NativeProgressCallback?,
         log: NativeLogCallback?,
+        inputLabel: String,
+        outputName: String,
     ): Int
 
     private external fun nativeWiiuListWua(
@@ -214,6 +220,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
         root: String,
         progress: NativeProgressCallback?,
         log: NativeLogCallback?,
+        inputLabel: String,
+        outputName: String,
     ): Int
 
     private external fun nativeCancel()
@@ -772,6 +780,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
         op: WiiuOp,
         candidates: List<ByteArray>,
         titleIds: LongArray,
+        inputLabel: String = "",
+        outputName: String = "",
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         runNative(
             input = input,
@@ -789,6 +799,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         titleIds,
                         pcb,
                         lcb,
+                        inputLabel,
+                        outputName,
                     )
                 }
             },
@@ -845,6 +857,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
         titles: List<WiiuFolderTitle>,
         candidates: List<ByteArray>,
         titleIds: LongArray,
+        inputLabel: String = "",
+        outputName: String = "",
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         runNativeJob(
             output = output,
@@ -861,6 +875,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         titleIds,
                         pcb,
                         lcb,
+                        inputLabel,
+                        outputName,
                     )
                 }
             },
@@ -894,6 +910,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
         sources: List<WiiuBundleSource>,
         candidates: List<ByteArray>,
         titleIds: LongArray,
+        inputLabel: String = "",
+        outputName: String = "",
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         runNativeJob(
             output = output,
@@ -910,6 +928,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         titleIds,
                         pcb,
                         lcb,
+                        inputLabel,
+                        outputName,
                     )
                 }
             },
@@ -921,6 +941,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
         input: Uri,
         output: Uri,
         root: String,
+        inputLabel: String = "",
+        outputName: String = "",
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         runNative(
             input = input,
@@ -929,7 +951,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
             progressEmit = progressEmit,
             logEmit = logEmit,
             nativeCall = { inFd, outFd, pcb, lcb ->
-                nativeWiiuUnpackWua(inFd, outFd, root, pcb, lcb)
+                nativeWiiuUnpackWua(inFd, outFd, root, pcb, lcb, inputLabel, outputName)
             },
         ) { rc -> wiiuResultFor(rc) }
     }

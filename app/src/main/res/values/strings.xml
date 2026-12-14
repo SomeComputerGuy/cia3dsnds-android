@@ -369,7 +369,15 @@
     <string name="wiiu_folder_help_corrupt">• If the folder data is corrupt, no key will match.</string>
     <string name="wiiu_disc_corrupt">This disc image is corrupt.</string>
     <string name="wiiu_folder_corrupt">This folder is corrupt.</string>
+    <string name="settings_decryption_title">Decryption settings</string>
     <string name="wiiu_section_title">WiiU Decryption Settings</string>
+    <string name="wiiu_log_input">Input: %1$s — %2$s</string>
+    <string name="wiiu_log_kind_nus">NUS folder, encrypted</string>
+    <string name="wiiu_log_kind_installed">installed folder</string>
+    <string name="wiiu_log_kind_wud">.wud</string>
+    <string name="wiiu_log_kind_wux">.wux</string>
+    <string name="wiiu_log_kind_wua">.wua</string>
+    <string name="wiiu_keys_label">Keys</string>
     <string name="wiiu_keys_help_disc">• A disc key is needed to read a disc.</string>
     <string name="wiiu_keys_help_title">• A title key comes from the disc\'s ticket, or from stored keys by title ID.</string>
     <string name="wiiu_title_keys_title">WiiU Title Keys</string>
@@ -440,6 +448,9 @@
     </plurals>
     <string name="wiiu_delete">Delete</string>
     <string name="wiiu_no_label">No label</string>
+    <string name="wiiu_match_disc">Disc key</string>
+    <string name="wiiu_match_title">Title key</string>
+    <string name="wiiu_not_matched">Not matched yet</string>
     <string name="wiiu_keys_search">Search label, title ID or product code</string>
     <string name="wiiu_keys_menu">Key actions</string>
     <string name="wiiu_keys_shown">Shown: %1$d/%2$d · Selected: %3$d</string>

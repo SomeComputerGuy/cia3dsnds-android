@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -99,8 +100,27 @@ struct WiiuPreparedTitle {
     uint64_t folderId = 0;
     uint32_t folderVersion = 0;
     uint64_t dataBytes = 0;
+    std::string keySource;
+    uint32_t checkedContents = 0;
     std::vector<std::string> dirs;
     std::vector<WiiuPreparedFile> files;
+};
+
+struct WiiuJobLog {
+    const Log *log = nullptr;
+    std::string inputLine;
+    std::string outputName;
+    std::chrono::steady_clock::time_point started;
+    int lastDecile = 0;
+    uint64_t totalFiles = 0;
+    bool begun = false;
+
+    WiiuJobLog(const Log *logIn, std::string input, std::string output);
+    void begin();
+    void titles(const std::vector<WiiuPreparedTitle> &titles);
+    void progress(uint64_t doneBytes, uint64_t totalBytes, uint64_t doneFiles);
+    void finishing();
+    void done(uint64_t sizeBytes);
 };
 
 int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
