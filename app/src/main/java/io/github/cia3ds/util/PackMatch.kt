@@ -63,12 +63,17 @@ enum class PartSlot {
     Dlc,
 }
 
-fun classifyPartSlot(titleId: String): PartSlot? = when (tidHigh(titleId)) {
-    "00040000" -> PartSlot.Base
-    "0004000e" -> PartSlot.Update
-    "0004008c" -> PartSlot.Dlc
+private fun classifySlotByHigh(
+    titleId: String, baseHigh: String, updateHigh: String, dlcHigh: String,
+): PartSlot? = when (tidHigh(titleId)) {
+    baseHigh -> PartSlot.Base
+    updateHigh -> PartSlot.Update
+    dlcHigh -> PartSlot.Dlc
     else -> null
 }
+
+fun classifyPartSlot(titleId: String): PartSlot? =
+    classifySlotByHigh(titleId, "00040000", "0004000e", "0004008c")
 
 fun isValidTitleId(tid: String): Boolean =
     tid.length == 16 && tid.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
@@ -223,12 +228,8 @@ fun chooseOriginSlot(hasBase: Boolean, hasUpdate: Boolean): PartSlot = when {
     else -> PartSlot.Dlc
 }
 
-fun classifyWiiuPartSlot(titleId: String): PartSlot? = when (tidHigh(titleId)) {
-    "00050000" -> PartSlot.Base
-    "0005000e" -> PartSlot.Update
-    "0005000c" -> PartSlot.Dlc
-    else -> null
-}
+fun classifyWiiuPartSlot(titleId: String): PartSlot? =
+    classifySlotByHigh(titleId, "00050000", "0005000e", "0005000c")
 
 fun wiiuTitleKind(titleId: String): TitleKind = when (tidHigh(titleId)) {
     "00050000" -> TitleKind.Game
@@ -248,49 +249,43 @@ fun matchWiiuParts(
     }
     val reference = baseTitleId ?: updateTitleId ?: dlcTitleId!!
 
-    if (baseTitleId != null) {
-        if (!isValidTitleId(baseTitleId)) {
-            return refused(RefusalKind.BaseMissingId)
+    fun checkPart(
+        titleId: String?,
+        expectedHigh: String,
+        wrongKind: RefusalKind,
+        missingKind: RefusalKind,
+        mismatchKind: RefusalKind?,
+    ): MatchOutcome? {
+        if (titleId == null) return null
+        if (!isValidTitleId(titleId)) {
+            return refused(missingKind)
         }
-        if (tidHigh(baseTitleId) != "00050000") {
+        if (tidHigh(titleId) != expectedHigh) {
             return refused(
-                RefusalKind.WiiuBaseNotGame, baseTitleId,
-                partKind = wiiuTitleKind(baseTitleId),
+                wrongKind, titleId,
+                partKind = wiiuTitleKind(titleId),
             )
         }
+        if (mismatchKind != null &&
+            tidLow32(titleId) != tidLow32(reference)
+        ) {
+            return refused(mismatchKind, titleId, reference)
+        }
+        return null
     }
-    if (updateTitleId != null) {
-        if (!isValidTitleId(updateTitleId)) {
-            return refused(RefusalKind.PartMissingId)
-        }
-        if (tidHigh(updateTitleId) != "0005000e") {
-            return refused(
-                RefusalKind.WiiuUpdateWrongKind, updateTitleId,
-                partKind = wiiuTitleKind(updateTitleId),
-            )
-        }
-        if (tidLow32(updateTitleId) != tidLow32(reference)) {
-            return refused(
-                RefusalKind.UpdateMismatch, updateTitleId, reference,
-            )
-        }
-    }
-    if (dlcTitleId != null) {
-        if (!isValidTitleId(dlcTitleId)) {
-            return refused(RefusalKind.PartMissingId)
-        }
-        if (tidHigh(dlcTitleId) != "0005000c") {
-            return refused(
-                RefusalKind.WiiuDlcWrongKind, dlcTitleId,
-                partKind = wiiuTitleKind(dlcTitleId),
-            )
-        }
-        if (tidLow32(dlcTitleId) != tidLow32(reference)) {
-            return refused(
-                RefusalKind.DlcMismatch, dlcTitleId, reference,
-            )
-        }
-    }
+
+    checkPart(
+        baseTitleId, "00050000", RefusalKind.WiiuBaseNotGame,
+        RefusalKind.BaseMissingId, null,
+    )?.let { return it }
+    checkPart(
+        updateTitleId, "0005000e", RefusalKind.WiiuUpdateWrongKind,
+        RefusalKind.PartMissingId, RefusalKind.UpdateMismatch,
+    )?.let { return it }
+    checkPart(
+        dlcTitleId, "0005000c", RefusalKind.WiiuDlcWrongKind,
+        RefusalKind.PartMissingId, RefusalKind.DlcMismatch,
+    )?.let { return it }
     if (baseTitleId == null) return MatchOutcome.Empty
     return MatchOutcome.Ok("wua")
 }

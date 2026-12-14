@@ -144,10 +144,8 @@ import io.github.cia3ds.util.ARCHIVE_TMP_DIR_NAME
 import io.github.cia3ds.util.WiiuArchiveTitle
 import io.github.cia3ds.util.derivedPlatformIsWiiu
 import io.github.cia3ds.util.wiiuArchiveRelPath
-import io.github.cia3ds.util.WiiuArchiveStageFailure
 import io.github.cia3ds.util.stageWiiuArchiveTitle
 import io.github.cia3ds.util.wiiuArchiveProbeRel
-import io.github.cia3ds.util.wiiuArchiveStageFailure
 import io.github.cia3ds.util.wiiuTmdContentIds
 import io.github.cia3ds.util.wiiuWuaIdentityMismatch
 import io.github.cia3ds.util.wiiuArchiveTitle
@@ -160,8 +158,7 @@ import io.github.cia3ds.util.readWiiuArchiveRootBytes
 import io.github.cia3ds.util.WiiuZipFolderAccess
 import io.github.cia3ds.util.wiiuZipOffsetsFor
 import io.github.cia3ds.util.wiiuSpaceDestBytes
-import io.github.cia3ds.util.WiiuPickStaging
-import io.github.cia3ds.util.wiiuPickStaging
+import io.github.cia3ds.util.wiiuStageFits
 import io.github.cia3ds.wiiu.WiiuKeyStore
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.scanArchive
@@ -250,9 +247,6 @@ data class WuaPickState(
 ) {
     var selectedCount by mutableStateOf(selected.values.count { it })
         private set
-
-    val allSelected: Boolean get() = titles.isNotEmpty() &&
-        selectedCount == titles.size
 
     fun setSelected(index: Int, checked: Boolean) {
         val was = selected[index] == true
@@ -363,13 +357,15 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     val preStartBusy: Boolean
         get() = checkingSpace || pendingStart != null
 
+    private fun presentPlatformIsWiiu(): Boolean? = derivedPlatformIsWiiu(
+        baseSlot.part?.let { it.wiiuKind != null },
+        updateSlot.part?.let { it.wiiuKind != null },
+        dlcSlots.firstOrNull { it.part != null }?.part
+            ?.let { it.wiiuKind != null },
+    )
+
     private fun refreshPlatformFromParts() {
-        val isWiiu = derivedPlatformIsWiiu(
-            baseSlot.part?.let { it.wiiuKind != null },
-            updateSlot.part?.let { it.wiiuKind != null },
-            dlcSlots.firstOrNull { it.part != null }?.part
-                ?.let { it.wiiuKind != null },
-        )
+        val isWiiu = presentPlatformIsWiiu()
         platform = when {
             isWiiu != null -> if (isWiiu) {
                 PackPlatform.WiiU
@@ -506,6 +502,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         super.onCleared()
     }
 
+    private fun deleteStagedFile(file: File?) {
+        file?.let {
+            runCatching { it.delete() }
+            LivePackPickTemps.unregister(it)
+        }
+    }
+
     private fun closePartSession(part: PackPartInfo, joinJob: Job? = null) {
         val sessions = listOfNotNull(
             (part.source as? BatchSource.ArchiveEntry)?.session,
@@ -567,6 +570,13 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         slot.error = null
     }
 
+    private fun resetAllPartSlots(exceptJob: Job? = null) {
+        resetSlot(baseSlot, exceptJob)
+        resetSlot(updateSlot, exceptJob)
+        dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
+        dlcSlots.clear()
+    }
+
     private fun cancelOrphanedSlotJobs(exceptJob: Job? = null) {
         val listedIds = mutableSetOf(baseSlot.id, updateSlot.id)
         dlcSlots.forEach { listedIds += it.id }
@@ -623,17 +633,17 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         packLaunched = false
     }
 
-    fun clearWuaBundle() {
-        clearBundle()
-    }
-
-    fun setWuaSelected(index: Int, checked: Boolean) {
-        wuaBundle?.setSelected(index, checked)
+    private fun selectionChanged() {
         dropPendingStart()
         dropPendingLowSpace()
         bumpSelectionGeneration()
         clearTerminalMirror()
         packLaunched = false
+    }
+
+    fun setWuaSelected(index: Int, checked: Boolean) {
+        wuaBundle?.setSelected(index, checked)
+        selectionChanged()
     }
 
     fun clearBundle() {
@@ -642,11 +652,24 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
 
     fun setEntrySelected(index: Int, checked: Boolean) {
         bundle?.let { it.selected[index] = checked }
-        dropPendingStart()
-        dropPendingLowSpace()
-        bumpSelectionGeneration()
-        clearTerminalMirror()
-        packLaunched = false
+        selectionChanged()
+    }
+
+    private fun closeDroppedOutcome(outcome: PickOutcome?) {
+        (outcome as? PickOutcome.Part)?.let {
+            closePartSession(it.info)
+        }
+        (outcome as? PickOutcome.WuaBundle)
+            ?.bundle?.stagedFile?.let { staged ->
+                cleanupScope.launch {
+                    withContext(
+                        NonCancellable + Dispatchers.IO,
+                    ) {
+                        runCatching { staged.delete() }
+                        LivePackPickTemps.unregister(staged)
+                    }
+                }
+            }
     }
 
     fun resolvePicks(
@@ -672,40 +695,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                                 .also { capturedOutcome = it }
                         }
                     } catch (t: CancellationException) {
-                        (capturedOutcome as? PickOutcome.Part)?.let {
-                            closePartSession(it.info)
-                        }
-                        (capturedOutcome as? PickOutcome.WuaBundle)
-                            ?.bundle?.stagedFile?.let { staged ->
-                                cleanupScope.launch {
-                                    withContext(
-                                        NonCancellable + Dispatchers.IO,
-                                    ) {
-                                        runCatching { staged.delete() }
-                                        LivePackPickTemps.unregister(staged)
-                                    }
-                                }
-                            }
+                        closeDroppedOutcome(capturedOutcome)
                         throw t
                     } catch (t: Throwable) {
                         Log.e(TAG, "pack pick resolution failed", t)
                         null
                     }
                     if (slotJobs[slotId] !== coroutineContext[Job]) {
-                        (outcome as? PickOutcome.Part)?.let {
-                            closePartSession(it.info)
-                        }
-                        (outcome as? PickOutcome.WuaBundle)
-                            ?.bundle?.stagedFile?.let { staged ->
-                                cleanupScope.launch {
-                                    withContext(
-                                        NonCancellable + Dispatchers.IO,
-                                    ) {
-                                        runCatching { staged.delete() }
-                                        LivePackPickTemps.unregister(staged)
-                                    }
-                                }
-                            }
+                        closeDroppedOutcome(outcome)
                         return@launch
                     }
                     when (outcome) {
@@ -752,12 +749,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         exceptJob: Job? = null,
     ) {
         val partIsWiiu = info.wiiuKind != null
-        val presentIsWiiu = derivedPlatformIsWiiu(
-            baseSlot.part?.let { it.wiiuKind != null },
-            updateSlot.part?.let { it.wiiuKind != null },
-            dlcSlots.firstOrNull { it.part != null }?.part
-                ?.let { it.wiiuKind != null },
-        ) ?: (platform == PackPlatform.WiiU)
+        val presentIsWiiu = presentPlatformIsWiiu() ?: (platform == PackPlatform.WiiU)
         val platformClash = presentIsWiiu != partIsWiiu &&
             (baseSlot.part != null || updateSlot.part != null ||
                 dlcSlots.any { it.part != null } ||
@@ -786,10 +778,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         when (target) {
             PartSlot.Base -> {
                 if (baseSlot.part != null || bundle != null) {
-                    resetSlot(baseSlot, exceptJob)
-                    resetSlot(updateSlot, exceptJob)
-                    dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
-                    dlcSlots.clear()
+                    resetAllPartSlots(exceptJob)
                     cancelOrphanedSlotJobs(exceptJob)
                 }
                 bundle = null
@@ -858,10 +847,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         dropPendingStart()
         dropPendingLowSpace()
         bumpSelectionGeneration()
-        resetSlot(baseSlot, exceptJob)
-        resetSlot(updateSlot, exceptJob)
-        dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
-        dlcSlots.clear()
+        resetAllPartSlots(exceptJob)
         dropWuaBundle()
         platform = PackPlatform.ThreeDs
         cancelOrphanedSlotJobs(exceptJob)
@@ -888,10 +874,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         if (selfSlotId != null && exceptJob != null) {
             slotJobs[selfSlotId] = exceptJob
         }
-        resetSlot(baseSlot, exceptJob)
-        resetSlot(updateSlot, exceptJob)
-        dlcSlots.toList().forEach { resetSlot(it, exceptJob) }
-        dlcSlots.clear()
+        resetAllPartSlots(exceptJob)
         bundle = null
         platform = PackPlatform.WiiU
         dropWuaBundle()
@@ -947,19 +930,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 null
             } else {
                 try {
-                    resolveWiiuArchiveIo(uri, name, size, session, scan)
+                    resolveWiiuArchiveIo(uri, name, session, scan)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
                     session.close()
-                    return refused(
-                        if (isNoSpaceError(t)) {
-                            R.string.pack_error_stage_no_space
-                        } else {
-                            R.string.pack_wiiu_refuse_corrupt
-                        },
-                        name,
-                    )
+                    return wiiuThrowableRefusal(t, name)
                 }
             }
             if (wiiuArchive != null) return wiiuArchive
@@ -1145,6 +1121,60 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             },
         )
 
+    private fun refusedStagedPick(
+        stage: PickStage.Ready,
+        resId: Int,
+        vararg args: Any,
+    ): PickOutcome.Refused {
+        deleteStagedFile(stage.stagedFile)
+        return refused(resId, *args)
+    }
+
+    private fun wiiuThrowableRefusal(
+        failure: Throwable,
+        name: String,
+    ): PickOutcome.Refused = refused(
+        if (isNoSpaceError(failure)) {
+            R.string.pack_error_stage_no_space
+        } else {
+            R.string.pack_wiiu_refuse_corrupt
+        },
+        name,
+    )
+
+    private fun wiiuArchiveStageRefusal(
+        reason: ArchiveRefusal,
+        name: String,
+    ): PickOutcome.Refused = if (reason == ArchiveRefusal.NotEnoughSpace) {
+        refused(R.string.pack_error_stage_no_space, name)
+    } else {
+        refused(R.string.pack_wiiu_refuse_corrupt)
+    }
+
+    private fun wiiuNotReadyRefusal(
+        info: io.github.cia3ds.jni.WiiuInfo,
+        ticket: ByteArray?,
+        ticketRefusalEligible: Boolean,
+    ): PickOutcome.Refused? {
+        if (info.state == WiiuProbeState.Ready && info.titles.isNotEmpty()) {
+            return null
+        }
+        if (ticketRefusalEligible &&
+            info.state == WiiuProbeState.NoTitleKey &&
+            (ticket == null || ticket.isEmpty())
+        ) {
+            val tid = info.titles.firstOrNull()?.titleId
+            if (!tid.isNullOrBlank()) return wiiuTicketRefusal(tid)
+        }
+        return refused(
+            if (info.state == WiiuProbeState.NoTitleKey) {
+                R.string.pack_wiiu_refuse_no_title_key
+            } else {
+                R.string.pack_wiiu_refuse_corrupt
+            },
+        )
+    }
+
     private fun wiiuPartInfo(
         source: BatchSource,
         displayName: String,
@@ -1204,7 +1234,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         val free = runCatchingCancellable {
             StatFs(appContext.cacheDir.path).availableBytes
         }.getOrNull()
-        if (wiiuPickStaging(true, size, free) == WiiuPickStaging.NoSpace) {
+        if (!wiiuStageFits(size, free)) {
             return PickStage.RefusedStage(
                 refused(R.string.pack_error_stage_no_space, name),
             )
@@ -1217,18 +1247,15 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         try {
             val copied = stageUriToTemp(appContext, uri, staged)
             if (copied < 0L) {
-                runCatching { staged.delete() }
-                LivePackPickTemps.unregister(staged)
+                deleteStagedFile(staged)
                 return PickStage.RefusedStage(refused(fallbackRefusalRes))
             }
             return PickStage.Ready(Uri.fromFile(staged), staged, copied)
         } catch (e: CancellationException) {
-            runCatching { staged.delete() }
-            LivePackPickTemps.unregister(staged)
+            deleteStagedFile(staged)
             throw e
         } catch (t: Throwable) {
-            runCatching { staged.delete() }
-            LivePackPickTemps.unregister(staged)
+            deleteStagedFile(staged)
             return PickStage.RefusedStage(
                 if (isNoSpaceError(t)) {
                     refused(R.string.pack_error_stage_no_space, name)
@@ -1249,24 +1276,14 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         )
         if (stage is PickStage.RefusedStage) return stage.outcome
         stage as PickStage.Ready
-        fun refusedStaged(resId: Int, vararg args: Any): PickOutcome.Refused {
-            stage.stagedFile?.let {
-                runCatching { it.delete() }
-                LivePackPickTemps.unregister(it)
-            }
-            return refused(resId, *args)
-        }
         val titles = try {
             Cia3ds.get(appContext).wiiuListWua(stage.uri)
         } catch (t: Throwable) {
-            stage.stagedFile?.let {
-                runCatching { it.delete() }
-                LivePackPickTemps.unregister(it)
-            }
+            deleteStagedFile(stage.stagedFile)
             throw t
-        } ?: return refusedStaged(R.string.pack_wiiu_refuse_corrupt)
+        } ?: return refusedStagedPick(stage, R.string.pack_wiiu_refuse_corrupt)
         if (titles.isEmpty()) {
-            return refusedStaged(R.string.pack_wiiu_refuse_not_wua)
+            return refusedStagedPick(stage, R.string.pack_wiiu_refuse_not_wua)
         }
         if (titles.any { title ->
             wiiuWuaIdentityMismatch(
@@ -1276,7 +1293,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 appVersion = title.appVersion.takeIf { it >= 0 },
             )
         }) {
-            return refusedStaged(R.string.pack_wiiu_refuse_corrupt)
+            return refusedStagedPick(stage, R.string.pack_wiiu_refuse_corrupt)
         }
         if (titles.size > 1) {
             val selected = mutableStateMapOf<Int, Boolean>()
@@ -1321,13 +1338,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         )
         if (stage is PickStage.RefusedStage) return stage.outcome
         stage as PickStage.Ready
-        fun refusedStaged(resId: Int): PickOutcome.Refused {
-            stage.stagedFile?.let {
-                runCatching { it.delete() }
-                LivePackPickTemps.unregister(it)
-            }
-            return refused(resId)
-        }
         val info = try {
             val engine = Cia3ds.get(appContext)
             val candidates = WiiuKeyStore.get(appContext).candidates()
@@ -1338,13 +1348,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             ) {
                 is WiiuProbe.Parsed -> probe.info
                 is WiiuProbe.Failed ->
-                    return refusedStaged(R.string.pack_wiiu_refuse_corrupt)
+                    return refusedStagedPick(
+                        stage, R.string.pack_wiiu_refuse_corrupt,
+                    )
             }
         } catch (t: Throwable) {
-            stage.stagedFile?.let {
-                runCatching { it.delete() }
-                LivePackPickTemps.unregister(it)
-            }
+            deleteStagedFile(stage.stagedFile)
             throw t
         }
         return when {
@@ -1382,12 +1391,12 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 )
             }
             info.state == WiiuProbeState.Ready ->
-                refusedStaged(R.string.pack_wiiu_refuse_multi_gm)
+                refusedStagedPick(stage, R.string.pack_wiiu_refuse_multi_gm)
             info.state == WiiuProbeState.NoDiscKey ->
-                refusedStaged(R.string.pack_wiiu_refuse_no_disc_key)
+                refusedStagedPick(stage, R.string.pack_wiiu_refuse_no_disc_key)
             info.state == WiiuProbeState.NoTitleKey ->
-                refusedStaged(R.string.pack_wiiu_refuse_no_title_key)
-            else -> refusedStaged(R.string.pack_wiiu_refuse_corrupt)
+                refusedStagedPick(stage, R.string.pack_wiiu_refuse_no_title_key)
+            else -> refusedStagedPick(stage, R.string.pack_wiiu_refuse_corrupt)
         }
     }
 
@@ -1459,23 +1468,9 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
             is WiiuProbe.Failed ->
                 return refused(R.string.wiiu_folder_probe_failed)
         }
-        if (info.state != WiiuProbeState.Ready || info.titles.isEmpty()) {
-            if (info.state == WiiuProbeState.NoTitleKey &&
-                title.kind == WiiuFolderKind.Nus) {
-                val ticket = title.title.ticket
-                if (ticket == null || ticket.isEmpty()) {
-                    val tid = info.titles.firstOrNull()?.titleId
-                    if (!tid.isNullOrBlank()) return wiiuTicketRefusal(tid)
-                }
-            }
-            return refused(
-                if (info.state == WiiuProbeState.NoTitleKey) {
-                    R.string.pack_wiiu_refuse_no_title_key
-                } else {
-                    R.string.pack_wiiu_refuse_corrupt
-                },
-            )
-        }
+        wiiuNotReadyRefusal(
+            info, title.title.ticket, title.kind == WiiuFolderKind.Nus,
+        )?.let { return it }
         val probed = info.titles.first()
         val displayName = io.github.cia3ds.util.wiiuTreeDisplayName(
             appContext, treeUri,
@@ -1524,7 +1519,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     private suspend fun resolveWiiuArchiveIo(
         uri: Uri,
         name: String,
-        @Suppress("UNUSED_PARAMETER") size: Long,
         session: StagedArchiveSession,
         scan: ArchiveScan,
     ): PickOutcome? {
@@ -1589,14 +1583,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                     appContext, uri, name, session, entries, prefix, dir,
                 ) { rel -> include(rel) && rel !in storedRels }
                 if (staged is ArchiveExtract.Refused) {
-                    return if (wiiuArchiveStageFailure(
-                        staged.reason,
-                    ) == WiiuArchiveStageFailure.NoSpace
-                    ) {
-                        refused(R.string.pack_error_stage_no_space, name)
-                    } else {
-                        refused(R.string.pack_wiiu_refuse_corrupt)
-                    }
+                    return wiiuArchiveStageRefusal(staged.reason, name)
                 }
                 return null
             }
@@ -1631,14 +1618,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     is ArchiveExtract.Refused -> {
-                        return if (wiiuArchiveStageFailure(
-                            head.reason,
-                        ) == WiiuArchiveStageFailure.NoSpace
-                        ) {
-                            refused(R.string.pack_error_stage_no_space, name)
-                        } else {
-                            refused(R.string.pack_wiiu_refuse_corrupt)
-                        }
+                        return wiiuArchiveStageRefusal(head.reason, name)
                     }
                 }
             }
@@ -1709,21 +1689,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 info = probedInfo
                     ?: return refused(R.string.pack_wiiu_refuse_corrupt)
             }
-            if (info.state != WiiuProbeState.Ready || info.titles.isEmpty()) {
-                if (info.state == WiiuProbeState.NoTitleKey &&
-                    (probedTicket == null || probedTicket!!.isEmpty())
-                ) {
-                    val tid = info.titles.firstOrNull()?.titleId
-                    if (!tid.isNullOrBlank()) return wiiuTicketRefusal(tid)
-                }
-                return refused(
-                    if (info.state == WiiuProbeState.NoTitleKey) {
-                        R.string.pack_wiiu_refuse_no_title_key
-                    } else {
-                        R.string.pack_wiiu_refuse_corrupt
-                    },
-                )
-            }
+            wiiuNotReadyRefusal(info, probedTicket, true)?.let { return it }
             val probed = info.titles.first()
             val staged = under.sumOf { it.size.coerceAtLeast(0L) }
             val dataBytes = if (info.dataBytes > 0) {
@@ -1763,14 +1729,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            return refused(
-                if (isNoSpaceError(t)) {
-                    R.string.pack_error_stage_no_space
-                } else {
-                    R.string.pack_wiiu_refuse_corrupt
-                },
-                name,
-            )
+            return wiiuThrowableRefusal(t, name)
         } finally {
             stagedDir?.let {
                 runCatching { it.deleteRecursively() }
@@ -1871,14 +1830,7 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            return refused(
-                if (isNoSpaceError(t)) {
-                    R.string.pack_error_stage_no_space
-                } else {
-                    R.string.pack_wiiu_refuse_corrupt
-                },
-                name,
-            )
+            return wiiuThrowableRefusal(t, name)
         } finally {
             if (!handedOff) session.close()
         }
@@ -2823,6 +2775,75 @@ private fun PackCollectVerdict(state: PackUiState) {
 }
 
 @Composable
+private fun <T> PackBundlePickList(
+    labelRes: Int,
+    displayName: String,
+    subtitle: String,
+    loading: Boolean,
+    errorSlot: PackSlotState,
+    selectedCount: Int,
+    showAllSelectedHint: Boolean,
+    enabled: Boolean,
+    onClear: () -> Unit,
+    items: List<T>,
+    note: (@Composable () -> Unit)? = null,
+    row: @Composable (item: T, index: Int) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        item {
+            Text(
+                stringResource(labelRes),
+                style = MaterialTheme.typography.labelLarge,
+            )
+        }
+        item {
+            PreviewCard(
+                title = displayName,
+                subtitle = subtitle,
+                icon = null,
+                scanning = loading,
+                reserveIconSlot = false,
+                clear = ClearAction(
+                    onClick = onClear,
+                    enabled = enabled,
+                ),
+            )
+        }
+        if (errorSlot.error != null) {
+            item { PackSlotError(errorSlot) }
+        }
+        if (!loading && note != null) {
+            item { note() }
+        }
+        if (!loading) {
+            itemsIndexed(items) { index, item ->
+                row(item, index)
+            }
+        }
+        if (!loading && selectedCount == 0) {
+            item {
+                Text(
+                    stringResource(R.string.pack_select_none_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        } else if (!loading && showAllSelectedHint) {
+            item {
+                Text(
+                    stringResource(R.string.pack_uncheck_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun PackControlsContent(
     state: PackUiState,
     scrollState: ScrollState,
@@ -2833,136 +2854,74 @@ private fun PackControlsContent(
     var showAcceptedFormatsHelp by remember { mutableStateOf(false) }
     val wuaBundle = state.wuaBundle
     if (wuaBundle != null) {
-        val loadingWua = state.baseSlot.loading
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            item {
-                Text(
-                    stringResource(R.string.pack_wiiu_unpack_label),
-                    style = MaterialTheme.typography.labelLarge,
-                )
-            }
-            item {
-                PreviewCard(
-                    title = wuaBundle.displayName,
-                    subtitle = listOf(
-                        pluralStringResource(
-                            R.plurals.pack_wiiu_titles_count,
-                            wuaBundle.titles.size,
-                            wuaBundle.titles.size,
-                        ),
-                        wuaBundle.sizeBytes.takeIf { it >= 0 }?.let { formatBytes(it) },
-                    ).filterNotNull().joinToString("  ·  "),
-                    icon = null,
-                    scanning = loadingWua,
-                    reserveIconSlot = false,
-                    clear = ClearAction(
-                        onClick = { state.clearWuaBundle() },
-                        enabled = !inputSwitchDisabled,
-                    ),
-                )
-            }
-            if (state.baseSlot.error != null) {
-                item { PackSlotError(state.baseSlot) }
-            }
-            if (!loadingWua) {
-                itemsIndexed(wuaBundle.titles) { index, title ->
-                    WuaTitleRow(
-                        title = title,
-                        checked = wuaBundle.selected[index] == true,
-                        enabled = !inputSwitchDisabled,
-                        onCheckedChange = { state.setWuaSelected(index, it) },
-                    )
-                }
-            }
-            if (!loadingWua && wuaBundle.selectedCount == 0) {
-                item {
-                    Text(
-                        stringResource(R.string.pack_select_none_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            }
+        PackBundlePickList(
+            labelRes = R.string.pack_wiiu_unpack_label,
+            displayName = wuaBundle.displayName,
+            subtitle = listOf(
+                pluralStringResource(
+                    R.plurals.pack_wiiu_titles_count,
+                    wuaBundle.titles.size,
+                    wuaBundle.titles.size,
+                ),
+                wuaBundle.sizeBytes.takeIf { it >= 0 }?.let { formatBytes(it) },
+            ).filterNotNull().joinToString("  ·  "),
+            loading = state.baseSlot.loading,
+            errorSlot = state.baseSlot,
+            selectedCount = wuaBundle.selectedCount,
+            showAllSelectedHint = false,
+            enabled = !inputSwitchDisabled,
+            onClear = { state.clearBundle() },
+            items = wuaBundle.titles,
+        ) { title, index ->
+            WuaTitleRow(
+                title = title,
+                checked = wuaBundle.selected[index] == true,
+                enabled = !inputSwitchDisabled,
+                onCheckedChange = { state.setWuaSelected(index, it) },
+            )
         }
         return
     }
     val bundle = state.bundle
     if (bundle != null) {
-        val loadingBundle = state.baseSlot.loading
         val mainIndex = azaharMainIndex(bundle.entries)
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            item {
-                Text(
-                    stringResource(R.string.pack_bundle_label),
-                    style = MaterialTheme.typography.labelLarge,
-                )
-            }
-            item {
-                PreviewCard(
-                    title = bundle.displayName,
-                    subtitle = listOf(
-                        pluralStringResource(
-                            R.plurals.pack_bundle_entries_count,
-                            bundle.entries.size,
-                            bundle.entries.size,
-                        ),
-                        bundle.sizeBytes.takeIf { it >= 0 }?.let { formatBytes(it) },
-                    ).filterNotNull().joinToString("  ·  "),
-                    icon = null,
-                    scanning = loadingBundle,
-                    reserveIconSlot = false,
-                    clear = ClearAction(
-                        onClick = { state.clearBundle() },
-                        enabled = !inputSwitchDisabled,
-                    ),
-                )
-            }
-            if (state.baseSlot.error != null) {
-                item { PackSlotError(state.baseSlot) }
-            }
-            if (!loadingBundle && bundle.hasMoreThan50) {
-                item {
+        PackBundlePickList(
+            labelRes = R.string.pack_bundle_label,
+            displayName = bundle.displayName,
+            subtitle = listOf(
+                pluralStringResource(
+                    R.plurals.pack_bundle_entries_count,
+                    bundle.entries.size,
+                    bundle.entries.size,
+                ),
+                bundle.sizeBytes.takeIf { it >= 0 }?.let { formatBytes(it) },
+            ).filterNotNull().joinToString("  ·  "),
+            loading = state.baseSlot.loading,
+            errorSlot = state.baseSlot,
+            selectedCount = bundle.selectedCount,
+            showAllSelectedHint = bundle.allSelected,
+            enabled = !inputSwitchDisabled,
+            onClear = { state.clearBundle() },
+            items = bundle.entries,
+            note = if (bundle.hasMoreThan50) {
+                {
                     Text(
                         stringResource(R.string.pack_more_than_50_note),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-            }
-            if (!loadingBundle) {
-                itemsIndexed(bundle.entries) { index, entry ->
-                    PackEntryRow(
-                        entry = entry,
-                        checked = bundle.selected[index] == true,
-                        isMain = mainIndex == index,
-                        enabled = !inputSwitchDisabled,
-                        onCheckedChange = { state.setEntrySelected(index, it) },
-                    )
-                }
-            }
-            if (!loadingBundle && bundle.selectedCount == 0) {
-                item {
-                    Text(
-                        stringResource(R.string.pack_select_none_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            } else if (!loadingBundle && bundle.allSelected) {
-                item {
-                    Text(
-                        stringResource(R.string.pack_uncheck_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
+            } else {
+                null
+            },
+        ) { entry, index ->
+            PackEntryRow(
+                entry = entry,
+                checked = bundle.selected[index] == true,
+                isMain = mainIndex == index,
+                enabled = !inputSwitchDisabled,
+                onCheckedChange = { state.setEntrySelected(index, it) },
+            )
         }
         return
     }
@@ -3182,11 +3141,13 @@ internal fun packEntrySubtitleParts(entry: BundleEntry): List<String> = buildLis
 }
 
 @Composable
-private fun WuaTitleRow(
-    title: WuaTitleInfo,
+private fun PackPickRow(
     checked: Boolean,
     enabled: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    subtitle: String,
+    badge: (@Composable () -> Unit)? = null,
+    heading: @Composable () -> Unit,
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -3198,29 +3159,49 @@ private fun WuaTitleRow(
             enabled = enabled,
         )
         Column(modifier = Modifier.weight(1f)) {
-            val heading = title.name.ifBlank { title.shortName }
-                .ifBlank { title.root }
-            Text(
-                text = heading,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            val subtitle = buildList {
-                add(wiiuTitleKind(title.titleId).display)
-                if (title.version != 0) add("v${title.version}")
-                add(upperTitleId(title.titleId))
-                if (title.dataBytes >= 0) add(formatBytes(title.dataBytes))
-            }.joinToString("  ·  ")
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            heading()
+            if (subtitle.isNotEmpty()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            badge?.invoke()
         }
+    }
+}
+
+@Composable
+private fun WuaTitleRow(
+    title: WuaTitleInfo,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val heading = title.name.ifBlank { title.shortName }
+        .ifBlank { title.root }
+    val subtitle = buildList {
+        add(wiiuTitleKind(title.titleId).display)
+        if (title.version != 0) add("v${title.version}")
+        add(upperTitleId(title.titleId))
+        if (title.dataBytes >= 0) add(formatBytes(title.dataBytes))
+    }.joinToString("  ·  ")
+    PackPickRow(
+        checked = checked,
+        enabled = enabled,
+        onCheckedChange = onCheckedChange,
+        subtitle = subtitle,
+    ) {
+        Text(
+            text = heading,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -3232,51 +3213,40 @@ private fun PackEntryRow(
     enabled: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Checkbox(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            enabled = enabled,
-        )
-        Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.Top) {
-                val dot = entry.name.lastIndexOf('.')
-                val hasExt = dot > 0 && dot > entry.name.lastIndexOf('/')
-                Text(
-                    text = if (hasExt) entry.name.substring(0, dot) else entry.name,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (hasExt) {
-                    Text(
-                        text = entry.name.substring(dot),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
-                }
-            }
-            val subtitle = packEntrySubtitleParts(entry).joinToString("  ·  ")
-            if (subtitle.isNotEmpty()) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (isMain) {
+    PackPickRow(
+        checked = checked,
+        enabled = enabled,
+        onCheckedChange = onCheckedChange,
+        subtitle = packEntrySubtitleParts(entry).joinToString("  ·  "),
+        badge = if (isMain) {
+            {
                 Text(
                     text = stringResource(R.string.pack_main_badge),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        } else {
+            null
+        },
+    ) {
+        Row(verticalAlignment = Alignment.Top) {
+            val dot = entry.name.lastIndexOf('.')
+            val hasExt = dot > 0 && dot > entry.name.lastIndexOf('/')
+            Text(
+                text = if (hasExt) entry.name.substring(0, dot) else entry.name,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (hasExt) {
+                Text(
+                    text = entry.name.substring(dot),
+                    style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                 )
@@ -3298,9 +3268,13 @@ private fun refusalMessage(refusal: Refusal): String {
             stringResource(R.string.pack_refuse_base_demo, tid)
         RefusalKind.BaseIsSystem ->
             stringResource(R.string.pack_refuse_base_system, tid)
-        RefusalKind.BaseNotGame ->
+        RefusalKind.BaseNotGame, RefusalKind.WiiuBaseNotGame ->
             stringResource(
-                R.string.pack_refuse_base_not_game,
+                if (refusal.kind == RefusalKind.WiiuBaseNotGame) {
+                    R.string.pack_refuse_wiiu_base_not_game
+                } else {
+                    R.string.pack_refuse_base_not_game
+                },
                 refusal.partKind.display,
                 tid,
             )
@@ -3308,17 +3282,25 @@ private fun refusalMessage(refusal: Refusal): String {
             stringResource(R.string.pack_refuse_update_not_cia)
         RefusalKind.DlcNotCia ->
             stringResource(R.string.pack_refuse_dlc_not_cia)
-        RefusalKind.UpdateWrongKind ->
+        RefusalKind.UpdateWrongKind, RefusalKind.WiiuUpdateWrongKind ->
             stringResource(
-                R.string.pack_refuse_update_kind,
+                if (refusal.kind == RefusalKind.WiiuUpdateWrongKind) {
+                    R.string.pack_refuse_wiiu_update_kind
+                } else {
+                    R.string.pack_refuse_update_kind
+                },
                 refusal.partKind.display,
                 tid,
             )
         RefusalKind.UpdateMismatch ->
             stringResource(R.string.pack_refuse_update_mismatch, tid, other)
-        RefusalKind.DlcWrongKind ->
+        RefusalKind.DlcWrongKind, RefusalKind.WiiuDlcWrongKind ->
             stringResource(
-                R.string.pack_refuse_dlc_kind,
+                if (refusal.kind == RefusalKind.WiiuDlcWrongKind) {
+                    R.string.pack_refuse_wiiu_dlc_kind
+                } else {
+                    R.string.pack_refuse_dlc_kind
+                },
                 refusal.partKind.display,
                 tid,
             )
@@ -3330,24 +3312,6 @@ private fun refusalMessage(refusal: Refusal): String {
             stringResource(R.string.pack_refuse_too_many)
         RefusalKind.BaseEncryptedNcch ->
             stringResource(R.string.pack_refuse_encrypted_cxi)
-        RefusalKind.WiiuBaseNotGame ->
-            stringResource(
-                R.string.pack_refuse_wiiu_base_not_game,
-                refusal.partKind.display,
-                tid,
-            )
-        RefusalKind.WiiuUpdateWrongKind ->
-            stringResource(
-                R.string.pack_refuse_wiiu_update_kind,
-                refusal.partKind.display,
-                tid,
-            )
-        RefusalKind.WiiuDlcWrongKind ->
-            stringResource(
-                R.string.pack_refuse_wiiu_dlc_kind,
-                refusal.partKind.display,
-                tid,
-            )
         RefusalKind.WiiuSecondDlc ->
             stringResource(R.string.pack_wiiu_refuse_second_dlc, tid)
     }
