@@ -453,13 +453,20 @@ bool wiiuParseTmd(const uint8_t *data, size_t len, WiiuTmd &out) {
     return true;
 }
 
-void wiiuUnwrapTitleKey(const WiiuTicket &ticket, const WiiuKey &commonKey,
-                        WiiuKey &titleKeyOut) {
+void wiiuUnwrapTitleKeyBytes(uint64_t titleId, const uint8_t encrypted[16],
+                             const WiiuKey &commonKey,
+                             WiiuKey &titleKeyOut) {
     uint8_t iv[16] = {};
     for (int i = 0; i < 8; i++) {
-        iv[i] = (uint8_t)(ticket.titleId >> (56 - 8 * i));
+        iv[i] = (uint8_t)(titleId >> (56 - 8 * i));
     }
-    aesCbcDecrypt(ticket.encryptedTitleKey, titleKeyOut.data(), 16, commonKey, iv);
+    aesCbcDecrypt(encrypted, titleKeyOut.data(), 16, commonKey, iv);
+}
+
+void wiiuUnwrapTitleKey(const WiiuTicket &ticket, const WiiuKey &commonKey,
+                        WiiuKey &titleKeyOut) {
+    wiiuUnwrapTitleKeyBytes(ticket.titleId, ticket.encryptedTitleKey,
+                            commonKey, titleKeyOut);
 }
 
 WiiuClusterSource wiiuDiscClusterSource(WudImage &image,
