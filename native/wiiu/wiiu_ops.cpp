@@ -714,6 +714,7 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
             env.post(shown, imageSize, "WUD");
         }
     }
+    if (env.log) env.log->emit("wiiu: finishing disc image");
     env.post(imageSize > 0 ? imageSize - 1 : imageSize, imageSize, "Finishing");
     if (!copy_flush_fd(outFd, ioOut)) return kWiiuIo;
     env.post(imageSize, imageSize, "Done");
