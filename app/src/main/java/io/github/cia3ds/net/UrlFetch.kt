@@ -210,25 +210,46 @@ private fun parseUrlSafe(uri: URI): URI {
     ) {
         throw UrlFetchException(UrlFetchErrorKind.InvalidUrl)
     }
-    if (uri.host.isNullOrEmpty()) {
+    if (hostOrAuthority(uri).isNullOrEmpty()) {
         throw UrlFetchException(UrlFetchErrorKind.InvalidUrl)
     }
     return uri
 }
 
+private fun hostOrAuthority(uri: URI): String? {
+    if (!uri.host.isNullOrEmpty()) {
+        return uri.host
+    }
+    val authority = uri.authority ?: return null
+    val hostPort = authority.substringAfterLast('@')
+    val hostEnd = if (hostPort.startsWith("[")) {
+        hostPort.indexOf(']').takeIf { it >= 0 }?.plus(1) ?: hostPort.length
+    } else {
+        hostPort.indexOf(':').takeIf { it >= 0 } ?: hostPort.length
+    }
+    return hostPort.substring(0, hostEnd).ifEmpty { null }
+}
+
 private fun sameOrigin(a: URI, b: URI): Boolean =
     a.scheme.equals(b.scheme, ignoreCase = true) &&
-        a.host.equals(b.host, ignoreCase = true) &&
+        hostOrAuthority(a).equals(hostOrAuthority(b), ignoreCase = true) &&
         effectivePort(a) == effectivePort(b)
 
-private fun effectivePort(uri: URI): Int =
+private fun effectivePort(uri: URI): Int {
     if (uri.port >= 0) {
-        uri.port
-    } else if (uri.scheme.equals("http", ignoreCase = true)) {
+        return uri.port
+    }
+    val hostPort = uri.authority?.substringAfterLast('@')
+    val host = hostOrAuthority(uri)
+    if (hostPort != null && host != null && hostPort.startsWith(host)) {
+        hostPort.substring(host.length).removePrefix(":").toIntOrNull()?.let { return it }
+    }
+    return if (uri.scheme.equals("http", ignoreCase = true)) {
         80
     } else {
         443
     }
+}
 
 private fun isOnline(context: Context): Boolean {
     val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE)
