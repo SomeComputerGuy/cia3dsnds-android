@@ -121,10 +121,10 @@
 
     <string name="about_title">About</string>
     <string name="about_version">Version %1$s</string>
-    <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds/.cci, Nintendo DS/DSi .nds/.dsi/.srl and WiiU .wud/.wux files, picked singly or from an archive, and creator of .bcci/.bcxi bundles and unpacker of .bcci/.bcxi/.bcia bundles.</string>
+    <string name="about_blurb">Decrypts your own 3DS, DS/DSi and WiiU dumps on your device, for use in emulators. It can also bundle a game with its updates and DLC, or unpack a bundle.</string>
     <string name="about_attribution">Built on ctrtool and makerom by 3DSGuy/Project_CTR (MIT). seeddb.bin generated with SEEDconv by d0k3. Original Windows tool by matiffeder; redux by xxmichibxx.</string>
     <string name="about_license_title">License</string>
-    <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0 and the vendored libblz code is GPL-3.0-or-later. Upstream cia3ds-android\'s original code remains under the MIT License. This fork\'s additions (the NDS/DSi code, the archive reading code, the Bundle code and any other code new in this fork) are under GPL-3.0. The full texts are shown below.</string>
+    <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0 and the vendored libblz code is GPL-3.0-or-later. Upstream cia3ds-android\'s original code remains under the MIT License. This fork\'s additions (the NDS/DSi code, the WiiU code, the archive reading code, the Bundle code and any other code new in this fork) are under GPL-3.0. The full texts are shown below.</string>
     <string name="about_license_show">Show license details</string>
     <string name="about_license_hide">Hide license details</string>
     <string name="about_license_gpl">GNU General Public License v3 (GPL-3.0) — this app, ndstool; libblz is GPL-3.0-or-later</string>
@@ -146,7 +146,7 @@
     <string name="about_license_mbedtls">mbedTLS 2.x — Apache License 2.0</string>
     <string name="about_engine_label">Engine</string>
     <string name="about_contributors_title">Contributors</string>
-    <string name="about_contributors">• Hinoaaaaaf212 (https://github.com/Hinoaaaaaf212): cia3ds-android\n• SomeComputerGuy (https://github.com/SomeComputerGuy): NDS/DSi support, archive reading and bundles\n\nSource: https://github.com/SomeComputerGuy/cia3dsnds-android</string>
+    <string name="about_contributors">• Hinoaaaaaf212 (https://github.com/Hinoaaaaaf212): cia3ds-android\n• SomeComputerGuy (https://github.com/SomeComputerGuy): NDS/DSi support, WiiU support, archive reading and bundles\n\nSource: https://github.com/SomeComputerGuy/cia3dsnds-android</string>
     <string name="about_license_third_party_title">Third-party components</string>
     <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0-or-later\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• libarchive: BSD-2-Clause (a few parts public domain, CC0 or BSD-3, see the license text)\n• liblzma (xz): 0BSD\n• zstd: BSD-3-Clause\n• bzip2: bzip2 licence\n• file-icon-vectors: MIT\n• microtar (rxi): MIT\n• ZArchive (Exzap): MIT No Attribution\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
 
