@@ -35,8 +35,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -68,6 +66,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -2926,9 +2925,6 @@ fun DecryptScreen(
                         TileGroupList(
                             entries = tileEntries,
                             key = { it.index },
-                            viewportHeight = tileGroupHeight(
-                                tileEntries.size, windowHeight * 0.6f,
-                            ),
                         ) { entry ->
                             ArchiveEntryTileCard(entry, pickedArchiveName, archiveKind)
                         }
@@ -2950,9 +2946,6 @@ fun DecryptScreen(
                     TileGroupList(
                         entries = threeDsEntries,
                         key = { it.uri },
-                        viewportHeight = tileGroupHeight(
-                            threeDsEntries.size, windowHeight * 0.6f,
-                        ),
                     ) { entry ->
                         MultiPickGameTile(state, entry, tileClearEnabled)
                     }
@@ -2979,9 +2972,6 @@ fun DecryptScreen(
                     TileGroupList(
                         entries = ndsEntries,
                         key = { it.uri },
-                        viewportHeight = tileGroupHeight(
-                            ndsEntries.size, windowHeight * 0.6f,
-                        ),
                     ) { entry ->
                         val entryClear = ClearAction(
                             onClick = { state.removeMultiPickEntry(entry) },
@@ -3006,9 +2996,6 @@ fun DecryptScreen(
                     TileGroupList(
                         entries = unknownEntries,
                         key = { it.uri },
-                        viewportHeight = tileGroupHeight(
-                            unknownEntries.size, windowHeight * 0.6f,
-                        ),
                     ) { entry ->
                         PreviewCard(
                             title = entry.name,
@@ -3026,9 +3013,6 @@ fun DecryptScreen(
                     TileGroupList(
                         entries = wiiuEntries,
                         key = { it.uri },
-                        viewportHeight = tileGroupHeight(
-                            wiiuEntries.size, windowHeight * 0.6f, wiiuTiles = true,
-                        ),
                     ) { entry ->
                         val entryClear = ClearAction(
                             onClick = { state.removeMultiPickEntry(entry) },
@@ -3090,9 +3074,6 @@ fun DecryptScreen(
                     TileGroupList(
                         entries = multiPickSkipped,
                         key = { it.uri },
-                        viewportHeight = tileGroupHeight(
-                            multiPickSkipped.size, windowHeight * 0.6f,
-                        ),
                     ) { skipped ->
                         PreviewCard(
                             title = skipped.name,
@@ -4079,26 +4060,18 @@ private fun PlaceholderGameIcon(threeDs: Boolean, modifier: Modifier = Modifier)
 private fun <T> TileGroupList(
     entries: List<T>,
     key: (T) -> Any,
-    viewportHeight: Dp,
     itemContent: @Composable (T) -> Unit,
 ) {
-    LazyColumn(
-        modifier = Modifier.fillMaxWidth().height(viewportHeight),
+    Column(
+        modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        items(entries.size, key = { key(entries[it]) }) { index ->
-            itemContent(entries[index])
+        entries.forEach { entry ->
+            key(key(entry)) {
+                itemContent(entry)
+            }
         }
     }
-}
-
-@Composable
-private fun tileGroupHeight(count: Int, cap: Dp, wiiuTiles: Boolean = false): Dp {
-    if (count <= 0) return 0.dp
-    val textHeight = (if (wiiuTiles) 120.dp else 72.dp) * LocalDensity.current.fontScale
-    val perTile = 16.dp + maxOf(textHeight, 48.dp)
-    val estimated = perTile * count + 4.dp * (count - 1)
-    return if (estimated.value < cap.value) estimated else cap
 }
 
 @Composable
