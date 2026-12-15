@@ -3070,6 +3070,22 @@ fun DecryptScreen(
                         }
                     }
                 }
+                if (wiiuEntries.isNotEmpty()) {
+                    WiiuFormatRow(
+                        stackedLabel = stringResource(R.string.format_label_wiiu),
+                        inlineLabel = stringResource(R.string.format_label_wiiu_inline),
+                        showHelp = showWiiuFormatHelp,
+                        onShowHelpChange = { showWiiuFormatHelp = it },
+                        op = wiiuFormat,
+                        otherOp = null,
+                        needsDiscKey = false,
+                        onOpChange = {
+                            wiiuFormat = it
+                            state.wiiuKeyFeedback = null
+                        },
+                        enabled = !inputSwitchDisabled,
+                    )
+                }
                 if (multiPickSkipped.isNotEmpty()) {
                     TileGroupList(
                         entries = multiPickSkipped,
