@@ -336,6 +336,7 @@
     <string name="format_label_wiiu">WiiU Output Format</string>
     <string name="format_label_wiiu_inline">WiiU Output:</string>
     <string name="format_desc_wua">.wua: decrypted disc contents in a compressed archive for Cemu. Needs the disc key.</string>
+    <string name="format_desc_wua_folder">.wua: decrypted disc contents in a compressed archive for Cemu.</string>
     <string name="format_desc_wux">.wux: the encrypted disc image compressed by storing each distinct sector once. No keys needed.</string>
     <string name="format_desc_wud">.wud: the raw disc image, decompressed from the .wux. No keys needed.</string>
     <string name="unsupported_file">Unsupported file</string>

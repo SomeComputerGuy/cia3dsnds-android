@@ -3171,6 +3171,7 @@ fun DecryptScreen(
                         } else {
                             WiiuOp.Wux
                         },
+                        needsDiscKey = inputMode != InputMode.WiiuFolder,
                         onOpChange = {
                             wiiuFormat = it
                             state.wiiuKeyFeedback = null
@@ -4917,6 +4918,7 @@ private fun WiiuFormatRow(
     onShowHelpChange: (Boolean) -> Unit,
     op: WiiuOp,
     otherOp: WiiuOp?,
+    needsDiscKey: Boolean,
     onOpChange: (WiiuOp) -> Unit,
     enabled: Boolean,
 ) {
@@ -4924,7 +4926,13 @@ private fun WiiuFormatRow(
         inlineLabel = inlineLabel,
         stackedLabel = stackedLabel,
         help = listOfNotNull(
-            stringResource(R.string.format_desc_wua),
+            stringResource(
+                if (needsDiscKey) {
+                    R.string.format_desc_wua
+                } else {
+                    R.string.format_desc_wua_folder
+                },
+            ),
             otherOp?.let { other ->
                 stringResource(
                     if (other == WiiuOp.Wux) {
