@@ -175,6 +175,8 @@ import io.github.cia3ds.util.spaceChargeBytes
 import io.github.cia3ds.util.wiiuChargedDestBytes
 import io.github.cia3ds.util.wiiuSpaceDestBytes
 import io.github.cia3ds.util.WiiuFolderKind
+import io.github.cia3ds.util.WiiuFolderPrep
+import io.github.cia3ds.util.buildWiiuFolderTitlePrep
 import io.github.cia3ds.util.WiiuFolderProbePrep
 import io.github.cia3ds.util.WiiuBatchFolderScan
 import io.github.cia3ds.util.prepareWiiuFolderForProbe
@@ -297,6 +299,8 @@ private data class BatchSpaceCandidate(
     val size: Long,
     val verdict: NdsVerdict,
     val uri: Uri?,
+    val wiiuKind: WiiuFolderKind? = null,
+    val isWiiuDisc: Boolean = false,
 )
 
 data class MultiPickSkippedInfo(
@@ -1763,9 +1767,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 BatchSpaceCandidate(it.name, it.size, it.verdict, null)
             }
             InputMode.MultiPick -> multiPickEntries
-                .filter { !it.isWiiuEntry }
                 .map {
-                    BatchSpaceCandidate(it.name, it.size, it.verdict, it.uri)
+                    BatchSpaceCandidate(
+                        it.name, it.size, it.verdict, it.uri,
+                        wiiuKind = it.wiiuKind, isWiiuDisc = it.isWiiuDisc,
+                    )
                 }
             else -> emptyList()
         }
@@ -1776,9 +1782,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val capturedNdsFormat = ndsFormat
         val capturedWiiuOp = wiiuFormat
         viewModelScope.launch {
-            val check = withContext(Dispatchers.IO) {
+            val (check, wiiuUnknown) = withContext(Dispatchers.IO) {
                 var peakCacheBytes = 0L
                 var peakDestBytes = 0L
+                var wiiuUnknown = false
+                val wiiuCandidates =
+                    if (spaceCandidates.any { it.wiiuKind != null || it.isWiiuDisc }) {
+                        WiiuKeyStore.get(appContext).candidates()
+                    } else {
+                        null
+                    }
                 for (cand in spaceCandidates) {
                     val candProfile = cand.uri?.let { multiPickPreviews[it] }
                         ?.toCiaProfile()
@@ -1787,6 +1800,58 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             capturedFormat, capturedNdsFormat, candProfile,
                         )
                     ) {
+                        continue
+                    }
+                    if (cand.wiiuKind != null || cand.isWiiuDisc) {
+                        val folderKind = cand.wiiuKind
+                        val destBytes = if (folderKind != null) {
+                            val prep = cand.uri?.let { uri ->
+                                buildWiiuFolderTitlePrep(
+                                    appContext, uri, folderKind,
+                                )
+                            }
+                            if (prep is WiiuFolderPrep.Title) {
+                                val charged = wiiuChargedDestBytes(
+                                    wiiuSpaceDestBytes(
+                                        WiiuOp.Wua, prep.sizeBytes, 0L,
+                                        fileCount = prep.fileCount,
+                                    ),
+                                    cand.size,
+                                )
+                                if (charged == 0L && prep.sizeBytes < 0L) {
+                                    -1L
+                                } else {
+                                    charged
+                                }
+                            } else {
+                                -1L
+                            }
+                        } else {
+                            val uri = cand.uri
+                            val info = if (uri == null || wiiuCandidates == null) {
+                                null
+                            } else {
+                                (Cia3ds.get(appContext).wiiuProbe(
+                                    uri, wiiuCandidates.keys,
+                                    wiiuCandidates.titleIds,
+                                ) as? WiiuProbe.Parsed)?.info
+                            }
+                            val estimate = info?.let {
+                                wiiuSpaceDestBytes(
+                                    capturedWiiuOp, it.dataBytes, it.imageSize,
+                                    it.titles.sumOf { title ->
+                                        title.fileCount.coerceAtLeast(0)
+                                    },
+                                )
+                            } ?: 0L
+                            val charged = wiiuChargedDestBytes(estimate, cand.size)
+                            if (charged == 0L && cand.size < 0L) -1L else charged
+                        }
+                        if (destBytes < 0L) {
+                            wiiuUnknown = true
+                        } else {
+                            peakDestBytes = maxOf(peakDestBytes, destBytes)
+                        }
                         continue
                     }
                     val (entryIsNds, entryIsTwlCia) = spaceFlagsForVerdict(
@@ -1811,13 +1876,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     peakDestBytes = maxOf(peakDestBytes, entryDestBytes)
                 }
                 resolveSpaceVolumes(appContext, treeUri)
-                    .checkFreeSpace(peakCacheBytes, peakDestBytes)
+                    .checkFreeSpace(peakCacheBytes, peakDestBytes) to wiiuUnknown
             }
             if (inputGeneration != pickGeneration) return@launch
-            if (check is SpaceCheckResult.Low) {
-                Log.e(TAG, lowSpaceLogLine(totalBytes, check.needed, check.available))
+            if (check is SpaceCheckResult.Low || wiiuUnknown) {
+                val low = check as? SpaceCheckResult.Low
+                Log.e(
+                    TAG,
+                    lowSpaceLogLine(totalBytes, low?.needed ?: -1L, low?.available ?: 0L),
+                )
                 pendingLowSpace = PendingSpaceWarning.Batch(
-                    treeUri, check.available, check.needed,
+                    treeUri, low?.available ?: 0L, low?.needed ?: -1L,
                     capturedFormat, capturedNdsFormat, capturedWiiuOp,
                 )
             } else {

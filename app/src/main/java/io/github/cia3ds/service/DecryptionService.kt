@@ -38,6 +38,7 @@ import io.github.cia3ds.jni.WiiuFileFolderAccess
 import io.github.cia3ds.jni.WiiuFolderAccess
 import io.github.cia3ds.jni.WiiuFolderTitle
 import io.github.cia3ds.jni.WiiuOp
+import io.github.cia3ds.jni.WiiuProbe
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.ui.MainActivity
@@ -663,12 +664,6 @@ class DecryptionService : Service() {
                         val folderSource = item.source as? BatchSource.Folder
                         val wiiuOp = item.wiiuOp
                         if (folderSource != null || wiiuOp != null) {
-                            if (folderSource == null) {
-                                val destBytes = wiiuChargedDestBytes(
-                                    item.wiiuOutputBytes, item.inputSizeBytes,
-                                )
-                                wiiuSpaceGate(destBytes)?.let { return it }
-                            }
                             return try {
                                 val flow = if (folderSource != null) {
                                     val kind = folderSource.kind
@@ -720,6 +715,32 @@ class DecryptionService : Service() {
                                 } else {
                                     val candidates = WiiuKeyStore
                                         .get(this@DecryptionService).candidates()
+                                    val probeInfo = (
+                                        engine.wiiuProbe(
+                                            inputUri, candidates.keys,
+                                            candidates.titleIds,
+                                        ) as? WiiuProbe.Parsed
+                                        )?.info
+                                    val probedBytes = probeInfo?.let { info ->
+                                        wiiuSpaceDestBytes(
+                                            wiiuOp!!, info.dataBytes, info.imageSize,
+                                            info.titles.sumOf {
+                                                it.fileCount.coerceAtLeast(0)
+                                            },
+                                        )
+                                    } ?: 0L
+                                    val chargedDestBytes = wiiuChargedDestBytes(
+                                        maxOf(item.wiiuOutputBytes, probedBytes),
+                                        item.inputSizeBytes,
+                                    )
+                                    val destBytes = if (chargedDestBytes == 0L &&
+                                        item.inputSizeBytes < 0L
+                                    ) {
+                                        -1L
+                                    } else {
+                                        chargedDestBytes
+                                    }
+                                    wiiuSpaceGate(destBytes)?.let { return it }
                                     engine.wiiuProcessAsFlow(
                                         input = inputUri,
                                         output = outputUri,
