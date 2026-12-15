@@ -8,12 +8,17 @@ that adds Nintendo DS/DSi support. It uses its own package ID
 [<img src="https://img.shields.io/github/v/release/SomeComputerGuy/cia3dsnds-android?style=for-the-badge&label=Latest%20APK" alt="Latest release" height="32">](https://github.com/SomeComputerGuy/cia3dsnds-android/releases/latest)
 [<img src="https://img.shields.io/github/downloads/SomeComputerGuy/cia3dsnds-android/total?style=for-the-badge&label=Downloads" alt="Total downloads" height="32">](https://github.com/SomeComputerGuy/cia3dsnds-android/releases)
 
-Decrypts your own Nintendo 3DS and DS/DSi dumps on Android, for use in emulators.
+Decrypts your own Nintendo 3DS, DS/DSi and WiiU dumps on Android, for use in emulators.
 
 - **3DS** (`.cia`, `.3ds`, `.cci`): saved as a decrypted `.cia`, `.cci` or `.3ds` for
   [Azahar][azahar] and other 3DS emulators.
 - **DS/DSi** (`.nds`, `.dsi`, `.srl`, DSiWare `.cia`): saved as a decrypted `.nds` or
   `.dsi`, optionally trimmed, for melonDS, DeSmuME, NooDS, flashcarts and TWiLight Menu++.
+- **WiiU** (`.wud`, `.wux`, title folders — encrypted NUS or decrypted installed): saved
+  as a `.wua` for Cemu, or convert between `.wux` and `.wud`. In Bundle, put a WiiU base
+  game plus its update and DLC into one `.wua`, or unpack a `.wua`. Disc and title keys
+  are added by you in *Settings > WiiU Decryption Settings* (paste, file or URL); the app
+  ships no keys and downloads no game content.
 - **Archives**: pick a `.zip`, `.7z`, `.rar`, `.tar` (plain or compressed) or a single
   compressed file (`.gz`, `.bz2`, `.xz`, `.zst`, `.lzma`) and the games inside are
   converted.
@@ -63,8 +68,8 @@ The first build compiles the vendored native libraries and takes a few minutes p
 
 ## Legal
 
-Not affiliated with or endorsed by Nintendo. Nintendo 3DS, Nintendo DS and Nintendo DSi
-are trademarks of Nintendo.
+Not affiliated with or endorsed by Nintendo. Nintendo 3DS, Nintendo DS, Nintendo DSi and
+Wii U are trademarks of Nintendo.
 
 For dumps you made yourself from games you own. The app and this repository do not
 include, download or link to any games, BIOS or firmware. Requests for games, ROMs or
