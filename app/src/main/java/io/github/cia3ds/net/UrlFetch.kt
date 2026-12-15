@@ -197,7 +197,7 @@ private suspend fun openUrlStream(
 
 private fun parseUrl(url: String): URI {
     val uri = try {
-        URI(url.trim())
+        URI(url.trim().replace(" ", "%20"))
     } catch (e: URISyntaxException) {
         throw UrlFetchException(UrlFetchErrorKind.InvalidUrl)
     }

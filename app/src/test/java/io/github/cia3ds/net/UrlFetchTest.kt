@@ -233,6 +233,26 @@ class UrlFetchTest {
     }
 
     @Test
+    fun urlWithSpacesConnects() = runBlocking {
+        val opened = mutableListOf<URI>()
+        val only = FakeConnection(
+            URL("http://nas.test/wiiu%20keys.txt"),
+            code = 200,
+            body = "ok\n".toByteArray(Charsets.UTF_8),
+        )
+        val result = fetchUrlStream(
+            "http://nas.test/wiiu keys.txt",
+            UrlAuth.None,
+            openConnection = { uri ->
+                opened += uri
+                only
+            },
+        )
+        assertArrayEquals("ok\n".toByteArray(Charsets.UTF_8), result.bodyBytes())
+        assertEquals("/wiiu keys.txt", opened.single().path)
+    }
+
+    @Test
     fun hostlessHttpsUrlIsInvalid() = runBlocking {
         val result = fetchUrlStream(
             "https:///keys.txt",
