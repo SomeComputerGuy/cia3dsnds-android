@@ -369,7 +369,7 @@ class DecryptionService : Service() {
                     }
                     var currentPercent = 0
                     var currentStatus = ""
-                    var lastNotifiedPercent = 0
+                    var lastNotifiedOverall = 0
                     var currentMetadata = DecryptMetadata()
                     fun publish() {
                         if (!thisJob.isActive) return
@@ -492,8 +492,10 @@ class DecryptionService : Service() {
                                     currentPercent = upd.percent
                                     if (upd.message.isNotEmpty()) currentStatus = upd.message
                                     if (changed) publish()
-                                    if (items.size == 1 && upd.percent != lastNotifiedPercent) {
-                                        lastNotifiedPercent = upd.percent
+                                    val overallPercent =
+                                        (index * 100 + upd.percent.coerceIn(0, 100)) / items.size
+                                    if (overallPercent != lastNotifiedOverall) {
+                                        lastNotifiedOverall = overallPercent
                                         updateNotification(items.size, index, failed, upd.percent)
                                     }
                                 }
@@ -2747,7 +2749,7 @@ class DecryptionService : Service() {
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(text)
-            .setProgress(if (single) 100 else total, if (single) percent.coerceIn(0, 100) else done, false)
+            .setProgress(if (single) 100 else total * 100, if (single) percent.coerceIn(0, 100) else done * 100 + percent.coerceIn(0, 100), false)
             .setOngoing(true)
             .setContentIntent(pi)
             .addAction(
