@@ -597,17 +597,17 @@ private fun TopBarOverflowMenu(onSettings: () -> Unit, onAbout: () -> Unit, onSa
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             DropdownMenuItem(
-                text = { Text(stringResource(R.string.nav_settings)) },
-                onClick = {
-                    expanded = false
-                    onSettings()
-                },
-            )
-            DropdownMenuItem(
                 text = { Text(stringResource(R.string.log_menu)) },
                 onClick = {
                     expanded = false
                     logExpanded = true
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.nav_settings)) },
+                onClick = {
+                    expanded = false
+                    onSettings()
                 },
             )
             DropdownMenuItem(
@@ -775,13 +775,13 @@ internal fun MainTabTopBar(
                             )
                         },
                     )
+                    LogMenu(onSaveLog = onSaveLog)
                     IconButton(onClick = onSettings) {
                         Icon(
                             imageVector = Icons.Filled.Settings,
                             contentDescription = stringResource(R.string.nav_settings),
                         )
                     }
-                    LogMenu(onSaveLog = onSaveLog)
                     IconButton(onClick = onAbout) {
                         Icon(
                             imageVector = Icons.Filled.Info,
