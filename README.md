@@ -51,8 +51,8 @@ after you confirm (the log is kept).
 Tap the *Bundle* tab at the top (on narrow phones, the *Decrypt | Bundle* switch) to
 put a 3DS game, its update and its DLC into one `.bcci` file, or to unpack one.
 
-Some 3DS games need a seed: the app has a built-in seed list and looks up a missing one
-online. Android does not let apps write to the root of Downloads; pick or create a subfolder.
+Some 3DS games need a seed: the app uses its built-in seed list. Android does not let
+apps write to the root of Downloads; pick or create a subfolder.
 
 ## Build
 
