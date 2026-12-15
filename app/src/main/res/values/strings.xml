@@ -174,8 +174,8 @@
     <string name="notif_channel_id">decrypt</string>
     <string name="notif_channel_name">Decryption progress</string>
     <string name="notif_title">Decrypting</string>
-    <string name="notif_text">%1$d / %2$d files · %3$d%%</string>
-    <string name="notif_text_with_failures">%1$d / %2$d files · %3$d%% - %4$d failed</string>
+    <string name="notif_batch_title">Decrypting file %1$d of %2$d • %3$d%%</string>
+    <string name="notif_batch_failed">%1$d failed</string>
     <string name="notif_text_percent">%1$d%%</string>
     <string name="notif_done_title">Decryption finished</string>
     <string name="notif_done_text">%1$d ok / %2$d skipped / %3$d failed</string>
@@ -383,7 +383,7 @@
     <string name="wiiu_keys_help_intro">Keys must be added to decrypt WiiU games.</string>
     <string name="wiiu_manage_keys">Manage Keys</string>
     <string name="wiiu_manage_keys_count">Manage Keys (%1$d)</string>
-    <string name="wiiu_paste_keys">Paste keys manually</string>
+    <string name="wiiu_paste_keys">Paste keys</string>
     <string name="wiiu_import_key_file">Import file</string>
     <string name="wiiu_import_url">Import URL</string>
     <string name="wiiu_paste_label">Keys, one per line</string>

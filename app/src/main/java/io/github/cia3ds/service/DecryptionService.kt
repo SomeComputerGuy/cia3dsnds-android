@@ -2742,14 +2742,16 @@ class DecryptionService : Service() {
         val single = total == 1
         val itemPercent = percent.coerceIn(0, 100)
         val overallPercent = if (single) itemPercent else (done * 100 + itemPercent) / total.coerceAtLeast(1)
+        val current = (done + 1).coerceIn(1, total.coerceAtLeast(1))
+        val shownTitle = if (single) title else getString(R.string.notif_batch_title, current, total, overallPercent)
         val text = when {
             single -> getString(R.string.notif_text_percent, itemPercent)
-            failed > 0 -> getString(R.string.notif_text_with_failures, done, total, overallPercent, failed)
-            else -> getString(R.string.notif_text, done, total, overallPercent)
+            failed > 0 -> getString(R.string.notif_batch_failed, failed)
+            else -> ""
         }
         return NotificationCompat.Builder(this, getString(R.string.notif_channel_id))
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(title)
+            .setContentTitle(shownTitle)
             .setContentText(text)
             .setProgress(if (single) 100 else total * 100, if (single) itemPercent else done * 100 + itemPercent, false)
             .setOngoing(true)
