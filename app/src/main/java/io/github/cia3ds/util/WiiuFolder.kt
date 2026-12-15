@@ -494,7 +494,10 @@ internal fun scanBatchFolderListings(
         val dir = stack.removeLast()
         if (!visited.add(dir.id)) continue
         val children = listing(dir.id)
-        if (children == null) return WiiuBatchFolderScan.Failed
+        if (children == null) {
+            if (isRoot) return WiiuBatchFolderScan.Failed
+            continue
+        }
         val rootNow = isRoot
         isRoot = false
         val shape = wiiuFolderShape(
