@@ -234,7 +234,10 @@ class WiiuFolderTest {
 
     @Test
     fun batchScanEmptyAndUnreadableFolders() {
-        val empty = mapOf("root" to listOf(safFile("readme.txt"), safDir("sub", "id-sub")))
+        val empty = mapOf(
+            "root" to listOf(safFile("readme.txt"), safDir("sub", "id-sub")),
+            "id-sub" to emptyList(),
+        )
         assertEquals(
             WiiuBatchFolderScan.Empty,
             scanBatchFolderListings("root") { empty[it] },
@@ -247,8 +250,6 @@ class WiiuFolderTest {
             "root" to listOf(safDir("sub", "id-sub"), safFile("game.3ds", "id-game")),
         )
         val scan = scanBatchFolderListings("root") { unreadableSubdir[it] }
-        val entries = scan as WiiuBatchFolderScan.Entries
-        assertEquals(listOf("id-game"), entries.files.map { it.id })
-        assertEquals(emptyList<BatchFolderTitleChild>(), entries.titles)
+        assertEquals(WiiuBatchFolderScan.Failed, scan)
     }
 }
