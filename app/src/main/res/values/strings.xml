@@ -381,11 +381,8 @@
     <string name="wiiu_keys_help_title">• A title key comes from the disc\'s ticket, or from stored keys by title ID.</string>
     <string name="wiiu_title_keys_title">WiiU Title Keys</string>
     <string name="wiiu_keys_help_intro">Keys must be added to decrypt WiiU games.</string>
-    <plurals name="wiiu_keys_stored_count">
-        <item quantity="one">%1$d key stored</item>
-        <item quantity="other">%1$d keys stored</item>
-    </plurals>
-    <string name="wiiu_manage_keys">Manage keys</string>
+    <string name="wiiu_manage_keys">Manage Keys</string>
+    <string name="wiiu_manage_keys_count">Manage Keys (%1$d)</string>
     <string name="wiiu_paste_keys">Paste keys manually</string>
     <string name="wiiu_import_key_file">Import file</string>
     <string name="wiiu_import_url">Import URL</string>

@@ -37,11 +37,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.prefs.DEFAULT_OUTPUT_TEMPLATE
@@ -218,7 +218,11 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                         onClick = onManageKeys,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Text(stringResource(R.string.wiiu_manage_keys))
+                        Text(
+                            keyCount?.let {
+                                stringResource(R.string.wiiu_manage_keys_count, it)
+                            } ?: stringResource(R.string.wiiu_manage_keys)
+                        )
                     }
                     if (loadError) {
                         Text(
@@ -228,54 +232,54 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                             textAlign = TextAlign.Center,
                             modifier = Modifier.weight(1f),
                         )
-                    } else keyCount?.let { count ->
-                        Text(
-                            pluralStringResource(R.plurals.wiiu_keys_stored_count, count, count),
-                            style = MaterialTheme.typography.bodySmall,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.weight(1f),
-                        )
-                    } ?: Spacer(Modifier.weight(1f))
-                    KeysHelpButton()
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    CompositionLocalProvider(
+                        LocalMinimumInteractiveComponentSize provides 36.dp,
+                    ) {
+                        KeysHelpButton()
+                    }
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     OutlinedButton(
                         onClick = { keyFileLauncher.launch(arrayOf("*/*")) },
                         enabled = !busy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                         modifier = Modifier.heightIn(min = 40.dp),
                     ) {
                         Text(
                             stringResource(R.string.wiiu_import_key_file),
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.sp),
                         )
                     }
                     OutlinedButton(
                         onClick = { showUrl = true },
                         enabled = !busy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                         modifier = Modifier.heightIn(min = 40.dp),
                     ) {
                         Text(
                             stringResource(R.string.wiiu_import_url),
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.sp),
                         )
                     }
                     OutlinedButton(
                         onClick = { showPaste = true },
                         enabled = !busy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                         modifier = Modifier.heightIn(min = 40.dp),
                     ) {
                         Text(
                             stringResource(R.string.wiiu_paste_keys),
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.sp),
                         )
                     }
+                    Spacer(Modifier.weight(1f))
                     CompositionLocalProvider(
                         LocalMinimumInteractiveComponentSize provides 36.dp,
                     ) {
