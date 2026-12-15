@@ -731,9 +731,13 @@ void WiiuJobLog::titles(const std::vector<WiiuPreparedTitle> &titles) {
                    (unsigned long long)title.files.size(),
                    wiiuFormatBytes(title.dataBytes).c_str());
         if (title.keySource == "common") {
-            log->emit("Key: from ticket");
+            log->emit(title.fromDisc
+                          ? "Key: disc key from stored keys, title key from the disc's ticket"
+                          : "Key: from ticket");
         } else if (title.keySource == "titlekey") {
-            log->emit("Key: from stored keys");
+            log->emit(title.fromDisc
+                          ? "Key: disc key from stored keys, title key from stored keys"
+                          : "Key: from stored keys");
         } else {
             log->emit("Key: not needed");
         }
@@ -832,6 +836,7 @@ int wiiuPrepareDisc(int inFd,
         title.folderVersion =
             gm.hasTmd ? gm.tmd.version : gm.ticket.version;
         title.keySource = gm.keySource;
+        title.fromDisc = true;
         title.dataBytes = wiiuFstDataBytes(gm.fst, nullptr);
         WiiuClusterSource source =
             wiiuDiscClusterSource(disc.image, gm.fst);

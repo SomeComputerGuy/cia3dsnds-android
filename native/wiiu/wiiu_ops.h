@@ -101,6 +101,7 @@ struct WiiuPreparedTitle {
     uint32_t folderVersion = 0;
     uint64_t dataBytes = 0;
     std::string keySource;
+    bool fromDisc = false;
     uint32_t checkedContents = 0;
     std::vector<std::string> dirs;
     std::vector<WiiuPreparedFile> files;
