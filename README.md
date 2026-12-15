@@ -19,6 +19,8 @@ Decrypts your own Nintendo 3DS and DS/DSi dumps on Android, for use in emulators
   converted.
 - **Batches**: pick several files, or an archive with several games, and they are all
   converted into a folder you choose.
+- **Bundle**: put a 3DS game, its update and its DLC into one `.bcci` file, or unpack
+  one.
 
 Runs on phones, tablets, Android TV and Android handhelds (D-pad works).
 
@@ -26,15 +28,23 @@ Runs on phones, tablets, Android TV and Android handhelds (D-pad works).
 
 | Start | 3DS game |
 | :---: | :---: |
-| ![Decrypt screen, nothing picked](docs/screenshots/idle-v1.1.0.png) | ![3DS game with .cia/.cci/.3ds output choices](docs/screenshots/3ds-v1.1.0.png) |
+| ![Decrypt screen, nothing picked](docs/screenshots/idle-v1.2.0.png) | ![3DS game with .cia/.cci/.3ds output choices](docs/screenshots/3ds-v1.2.0.png) |
 | **DS/DSi game** | **Done** |
-| ![DS/DSi game with .nds/.dsi choices and the Trim checkbox](docs/screenshots/nds-v1.1.0.png) | ![Finished decrypt](docs/screenshots/done-v1.1.0.png) |
+| ![DS/DSi game with .nds/.dsi choices and the Trim checkbox](docs/screenshots/nds-v1.2.0.png) | ![Finished decrypt](docs/screenshots/done-v1.2.0.png) |
+| **Bundle** | |
+| ![Bundle tab with a 3DS game picked](docs/screenshots/bundle-v1.2.0.png) | |
 
 ## Usage
 
 1. Tap *Choose a file* and pick a game, several games, or an archive.
 2. Pick the output format.
 3. Tap the bar at the bottom and choose where to save. Tap it again to stop a running job.
+
+Once a file is picked, *Add files* adds more and the trash button clears the list
+after you confirm (the log is kept).
+
+Tap the *Bundle* tab at the top (on narrow phones, the *Decrypt | Bundle* switch) to
+put a 3DS game, its update and its DLC into one `.bcci` file, or to unpack one.
 
 Some 3DS games need a seed: the app has a built-in seed list and looks up a missing one
 online. Android does not let apps write to the root of Downloads; pick or create a subfolder.
@@ -64,7 +74,7 @@ download links will be closed without a reply.
 
 GPL-3.0, see [COPYING](COPYING). Code from upstream cia3ds-android stays under the MIT
 License ([LICENSE](LICENSE)). Built on `ctrtool` and `makerom` from
-[3DSGuy/Project_CTR][ctr], `ndstool`, libarchive, xz, zstd and bzip2; attributions in
+[3DSGuy/Project_CTR][ctr], `ndstool`, libarchive, xz, zstd, bzip2 and microtar; attributions in
 [NOTICE](NOTICE). Inspired by [Batch CIA 3DS Decryptor Redux][inspiration].
 
 [inspiration]: https://github.com/xxmichibxx/Batch-CIA-3DS-Decryptor-Redux
