@@ -18,7 +18,11 @@
     <string name="settings_appearance_dark">Dark</string>
     <string name="settings_output_naming_title">Output filename</string>
     <string name="settings_output_naming_template_label">Template</string>
-    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-trim/dsi/dsi-trim for NDS/DSi; wua/wux/wud for WiiU). The extension is added automatically. This template applies to decryption only — bundles are named after the base game, and unpacked files keep their names from the bundle.</string>
+    <string name="settings_output_naming_help">• {name} is the input filename, without its extension.</string>
+    <string name="settings_output_naming_help_format">• {format} is the output format: cia, cci or 3ds for 3DS; nds, nds-trim, dsi or dsi-trim for NDS/DSi; wua, wux or wud for WiiU.</string>
+    <string name="settings_output_naming_help_extension">• The extension is added automatically.</string>
+    <string name="settings_output_naming_help_decryption_only">• This template is for decryption only. Bundles are named after the base game, and unpacked files keep their names from the bundle.</string>
+    <string name="settings_output_naming_help_description">Output filename help</string>
     <string name="settings_output_naming_example">Example: %1$s</string>
     <string name="settings_output_naming_reset">Reset to default</string>
 
@@ -366,19 +370,25 @@
     <string name="wiiu_folder_help_corrupt">• If the folder data is corrupt, no key will match.</string>
     <string name="wiiu_disc_corrupt">This disc image is corrupt.</string>
     <string name="wiiu_folder_corrupt">This folder is corrupt.</string>
-    <string name="settings_decryption_title">Decryption settings</string>
-    <string name="wiiu_section_title">WiiU</string>
-    <string name="wiiu_keys_label">Keys</string>
+    <string name="wiiu_section_title">WiiU Decryption Settings</string>
+    <string name="wiiu_log_input">Input: %1$s — %2$s</string>
+    <string name="wiiu_log_kind_nus">NUS folder, encrypted</string>
+    <string name="wiiu_log_kind_installed">installed folder</string>
+    <string name="wiiu_log_kind_wud">.wud</string>
+    <string name="wiiu_log_kind_wux">.wux</string>
+    <string name="wiiu_log_kind_wua">.wua</string>
     <string name="wiiu_keys_help_disc">• A disc key is needed to read a disc.</string>
-    <string name="wiiu_keys_help_title">• A title key comes from the disc\'s ticket, or from stored keys matched by title ID.</string>
+    <string name="wiiu_keys_help_title">• A title key comes from the disc\'s ticket, or from stored keys by title ID.</string>
+    <string name="wiiu_title_keys_title">WiiU Title Keys</string>
+    <string name="wiiu_keys_help_intro">Keys must be added to decrypt WiiU games.</string>
     <plurals name="wiiu_keys_stored_count">
         <item quantity="one">%1$d key stored</item>
         <item quantity="other">%1$d keys stored</item>
     </plurals>
     <string name="wiiu_manage_keys">Manage keys</string>
-    <string name="wiiu_paste_keys">Paste keys</string>
-    <string name="wiiu_import_key_file">Import key file</string>
-    <string name="wiiu_import_url">Import from URL</string>
+    <string name="wiiu_paste_keys">Paste keys manually</string>
+    <string name="wiiu_import_key_file">Import file</string>
+    <string name="wiiu_import_url">Import URL</string>
     <string name="wiiu_paste_label">Keys, one per line</string>
     <string name="wiiu_add">Add</string>
     <string name="wiiu_action_cancel">Cancel</string>
@@ -437,10 +447,8 @@
     </plurals>
     <string name="wiiu_delete">Delete</string>
     <string name="wiiu_no_label">No label</string>
-    <string name="wiiu_match_disc">Disc key</string>
-    <string name="wiiu_match_title">Title key</string>
-    <string name="wiiu_not_matched">Not matched yet</string>
-    <string name="wiiu_keys_search">Search label, title ID, product code or name</string>
+    <string name="wiiu_keys_search">Search label, title ID or product code</string>
+    <string name="wiiu_keys_menu">Key actions</string>
     <string name="wiiu_keys_shown">Shown: %1$d/%2$d · Selected: %3$d</string>
     <string name="wiiu_keys_no_match">No keys match your search.</string>
     <string name="wiiu_keys_loading">Loading keys…</string>
@@ -448,7 +456,11 @@
     <string name="wiiu_keys_empty_hint">Add keys in Settings.</string>
     <string name="wiiu_keys_unreadable">Stored keys could not be read.</string>
     <string name="wiiu_keys_help_description">Keys help</string>
-    <string name="wiiu_import_url_help_description">Import-from-URL help</string>
+    <string name="wiiu_import_url_help_description">Import URL help</string>
+    <string name="wiiu_import_types_help_description">Accepted file types help</string>
+    <string name="wiiu_import_menu">Import keys</string>
+    <string name="wiiu_import_file_help">Import file accepts a text file of keys, a .gz file, or an archive (zip, 7z, rar, tar, tar.gz, bz2, xz, zst) containing key text files, a JSON keys file, or ticket (.tik) files.</string>
+    <string name="wiiu_import_url_help_types">Import URL accepts an http:// or https:// address pointing to any of those.</string>
     <string name="wiiu_download_invalid_url">Not a valid URL.</string>
     <string name="wiiu_download_redirect_no_location">Redirect without a location.</string>
     <string name="wiiu_download_too_many_redirects">Too many redirects.</string>

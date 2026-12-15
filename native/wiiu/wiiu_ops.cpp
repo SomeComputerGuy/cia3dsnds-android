@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <memory>
@@ -59,6 +60,45 @@ struct ProgressThrottle {
     }
 };
 
+std::string wiiuFormatBytes(uint64_t bytes) {
+    char buf[48];
+    if (bytes < 1024) {
+        std::snprintf(buf, sizeof(buf), "%llu B", (unsigned long long)bytes);
+    } else if (bytes < 1024ull * 1024) {
+        std::snprintf(buf, sizeof(buf), "%.1f KB", bytes / 1024.0);
+    } else if (bytes < 1024ull * 1024 * 1024) {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", bytes / 1048576.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.1f GB", bytes / 1073741824.0);
+    }
+    return buf;
+}
+
+std::string wiiuFormatElapsed(double seconds) {
+    uint64_t s = (uint64_t)(seconds + 0.5);
+    char buf[48];
+    if (s >= 3600) {
+        std::snprintf(buf, sizeof(buf), "%lluh %02llum",
+                      (unsigned long long)(s / 3600),
+                      (unsigned long long)((s % 3600) / 60));
+    } else if (s >= 60) {
+        std::snprintf(buf, sizeof(buf), "%llum %02llus",
+                      (unsigned long long)(s / 60),
+                      (unsigned long long)(s % 60));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%llus", (unsigned long long)s);
+    }
+    return buf;
+}
+
+uint64_t wiiuOutputSize(int outFd, uint64_t fallback) {
+    struct stat st {};
+    if (fstat(outFd, &st) == 0 && st.st_size >= 0) {
+        return (uint64_t)st.st_size;
+    }
+    return fallback;
+}
+
 struct GmVolume {
     int partitionIndex = -1;
     std::string partitionName;
@@ -66,6 +106,7 @@ struct GmVolume {
     WiiuTicket ticket;
     WiiuTmd tmd;
     bool hasTmd = false;
+    std::string keySource;
     WiiuFst fst;
 };
 
@@ -223,12 +264,27 @@ int matchGmTitle(OpenDisc &disc, const GmVolume &gm,
     for (size_t i = 0; i < candidates.size(); i++) {
         if (!candidateMatchesGm(candidates[i], gm)) continue;
         if (env.isCancelled()) return kWiiuCancelled;
-        if (!wiiuFstMagicMatches(first, candidates[i].key)) continue;
-        out.keyIndex = (int)i;
-        out.source = "titlekey";
-        out.titleKey = candidates[i].key;
-        out.hasTitleKey = true;
-        return 0;
+        if (wiiuFstMagicMatches(first, candidates[i].key)) {
+            out.keyIndex = (int)i;
+            out.source = "titlekey";
+            out.titleKey = candidates[i].key;
+            out.hasTitleKey = true;
+            return 0;
+        }
+        WiiuKey unwrapped{};
+        uint64_t unwrapTid = gm.ticket.titleId != 0 ? gm.ticket.titleId
+                                                    : candidates[i].titleId;
+        wiiuUnwrapTitleKeyBytes(unwrapTid, candidates[i].key.data(),
+                                commonKey, unwrapped);
+        bool ok = wiiuFstMagicMatches(first, unwrapped);
+        if (ok) {
+            out.keyIndex = (int)i;
+            out.source = "titlekey";
+            out.titleKey = unwrapped;
+            out.hasTitleKey = true;
+        }
+        wiiuZeroize(unwrapped);
+        if (ok) return 0;
     }
     if (env.isCancelled()) return kWiiuCancelled;
     {
@@ -428,7 +484,6 @@ void wuaWrite(const void *data, size_t length, void *ctxPtr) {
 int processWua(int inFd, int outFd,
                const std::vector<WiiuCandidate> &candidates,
                const WiiuKey &commonKey, const WiiuEnv &env) {
-    if (env.log) env.log->emit("wiiu: reading disc and matching keys");
     WiiuPreparedBundle bundle;
     int rc = wiiuPrepareDisc(inFd, candidates, commonKey, env, bundle);
     if (rc != 0) return rc;
@@ -492,8 +547,7 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
     const uint64_t rawArrayStart = 0x20 + indexBytes;
     const uint64_t arrayStart =
         (rawArrayStart + sectorSize - 1) / sectorSize * sectorSize;
-    if (env.log) env.log->emitf("wiiu: compressing disc image to WUX (%llu bytes)",
-                                 (unsigned long long)imageSize);
+    if (env.jobLog) env.jobLog->begin();
 
     uint8_t header[0x20] = {};
     storeU32Le(header + 0, 0x30585557u);
@@ -572,9 +626,13 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
 
         throttle.post(env, std::min<uint64_t>((i + 1) * sectorSize, imageSize),
                       imageSize, "WUX");
+        if (env.jobLog) {
+            env.jobLog->progress(
+                std::min<uint64_t>((i + 1) * sectorSize, imageSize), imageSize, 0);
+        }
     }
 
-    if (env.log) env.log->emit("wiiu: writing sector index");
+    if (env.jobLog) env.jobLog->finishing();
     env.post(imageSize > 0 ? imageSize - 1 : imageSize, imageSize, "Finishing");
     {
         std::vector<uint8_t> buf(8192 * 4);
@@ -595,8 +653,7 @@ int processWudToWux(int inFd, int outFd, const WiiuEnv &env) {
     }
     if (!copy_flush_fd(outFd, ioOut)) return kWiiuIo;
     env.post(imageSize, imageSize, "Done");
-    if (env.log) env.log->emitf("wiiu: WUX written (%llu unique sectors of %llu)",
-         (unsigned long long)appended, (unsigned long long)count);
+    if (env.jobLog) env.jobLog->done(wiiuOutputSize(outFd, appended * sectorSize));
     return 0;
 }
 
@@ -613,8 +670,7 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
     if (det == WiiuDetect::Corrupt) return kWiiuCorrupt;
 
     const uint64_t imageSize = image.imageSize();
-    if (env.log) env.log->emitf("wiiu: expanding disc image to WUD (%llu bytes)",
-                                 (unsigned long long)imageSize);
+    if (env.jobLog) env.jobLog->begin();
     std::vector<uint8_t> buf(1024 * 1024);
     CopyOutcome ioOut;
     CopyOptions opts = wiiuEnvCopyOptions(env);
@@ -641,15 +697,103 @@ int processWuxToWud(int inFd, int outFd, const WiiuEnv &env) {
             outWindowLen -= kCacheWindow;
         }
         throttle.post(env, written, imageSize, "WUD");
+        if (env.jobLog) env.jobLog->progress(written, imageSize, 0);
     }
-    if (env.log) env.log->emit("wiiu: finishing disc image");
+    if (env.jobLog) env.jobLog->finishing();
     env.post(imageSize > 0 ? imageSize - 1 : imageSize, imageSize, "Finishing");
     if (!copy_flush_fd(outFd, ioOut)) return kWiiuIo;
     env.post(imageSize, imageSize, "Done");
-    if (env.log) env.log->emitf("wiiu: WUD written (%llu bytes)", (unsigned long long)imageSize);
+    if (env.jobLog) env.jobLog->done(wiiuOutputSize(outFd, imageSize));
     return 0;
 }
 
+}
+
+WiiuJobLog::WiiuJobLog(const Log *logIn, std::string input, std::string output)
+    : log(logIn),
+      inputLine(std::move(input)),
+      outputName(std::move(output)),
+      started(std::chrono::steady_clock::now()) {}
+
+void WiiuJobLog::begin() {
+    if (!log || begun) return;
+    begun = true;
+    if (!inputLine.empty()) log->emit(inputLine);
+}
+
+void WiiuJobLog::titles(const std::vector<WiiuPreparedTitle> &titles) {
+    if (!log) return;
+    totalFiles = 0;
+    for (const auto &title : titles) {
+        totalFiles += title.files.size();
+        std::string size = title.dataBytes == UINT64_MAX
+                               ? "unknown size"
+                               : wiiuFormatBytes(title.dataBytes);
+        log->emitf("Title %016llx v%u, %llu files, %s",
+                   (unsigned long long)title.folderId, title.folderVersion,
+                   (unsigned long long)title.files.size(), size.c_str());
+        if (title.keySource == "common") {
+            log->emit(title.fromDisc
+                          ? "Key: disc key from stored keys, title key from the disc's ticket"
+                          : "Key: from ticket");
+        } else if (title.keySource == "titlekey") {
+            log->emit(title.fromDisc
+                          ? "Key: disc key from stored keys, title key from stored keys"
+                          : "Key: from stored keys");
+        } else {
+            log->emit("Key: not needed");
+        }
+        if (title.checkedContents > 0) {
+            log->emitf("Checking title folders… ok (%u contents, hashes ok)",
+                       title.checkedContents);
+        }
+    }
+}
+
+void WiiuJobLog::progress(uint64_t doneBytes, uint64_t totalBytes,
+                          uint64_t doneFiles) {
+    if (!log || totalBytes == 0) return;
+    uint64_t pct = doneBytes * 100 / totalBytes;
+    if (pct > 100) pct = 100;
+    int decile = (int)(pct / 10);
+    if (decile <= lastDecile || decile >= 10) return;
+    lastDecile = decile;
+    double elapsed = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - started).count();
+    std::string speed;
+    if (elapsed >= 0.5) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), ", %.1f MB/s",
+                      doneBytes / 1048576.0 / elapsed);
+        speed = buf;
+    }
+    if (totalFiles > 0) {
+        log->emitf("Writing files: %d%% (%llu/%llu, %s)%s", decile * 10,
+                   (unsigned long long)doneFiles,
+                   (unsigned long long)totalFiles,
+                   wiiuFormatBytes(doneBytes).c_str(), speed.c_str());
+    } else {
+        log->emitf("Writing: %d%% (%s)%s", decile * 10,
+                   wiiuFormatBytes(doneBytes).c_str(), speed.c_str());
+    }
+}
+
+void WiiuJobLog::finishing() {
+    if (log) log->emit("Finishing: closing output");
+}
+
+void WiiuJobLog::done(uint64_t sizeBytes) {
+    if (!log) return;
+    double elapsed = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - started).count();
+    std::string size = wiiuFormatBytes(sizeBytes);
+    std::string time = wiiuFormatElapsed(elapsed);
+    if (outputName.empty()) {
+        log->emitf("Done: %s, %s", size.c_str(), time.c_str());
+    } else {
+        log->emitf("Done: %s, %s, %s", outputName.c_str(), size.c_str(),
+                   time.c_str());
+    }
 }
 
 int wiiuPrepareDisc(int inFd,
@@ -681,6 +825,7 @@ int wiiuPrepareDisc(int inFd,
         GmKeyMatch match;
         int mrc = matchGmTitle(disc, gm, candidates, commonKey, env, match);
         if (mrc != 0) return mrc;
+        gm.keySource = match.source;
         int lrc = loadMatchedGm(disc, gm, match.titleKey);
         if (lrc != 0) return lrc;
     }
@@ -692,6 +837,8 @@ int wiiuPrepareDisc(int inFd,
         title.folderId = gm.hasTmd ? gm.tmd.titleId : gm.ticket.titleId;
         title.folderVersion =
             gm.hasTmd ? gm.tmd.version : gm.ticket.version;
+        title.keySource = gm.keySource;
+        title.fromDisc = true;
         title.dataBytes = wiiuFstDataBytes(gm.fst, nullptr);
         WiiuClusterSource source =
             wiiuDiscClusterSource(disc.image, gm.fst);
@@ -734,6 +881,11 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
     }
     if (totalUnknown) totalData = UINT64_MAX;
 
+    if (env.jobLog) {
+        env.jobLog->begin();
+        env.jobLog->titles(titles);
+    }
+
     {
         std::unordered_set<std::string> roots;
         for (const auto &t : titles) {
@@ -752,6 +904,7 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
     ZArchiveWriter writer(wuaNewFile, wuaWrite, &ctx);
 
     uint64_t doneBytes = 0;
+    uint64_t doneFiles = 0;
     ProgressThrottle throttle;
     auto postProgress = [&](const std::string &msg) {
         throttle.post(env, doneBytes, totalData, msg);
@@ -760,9 +913,6 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
     for (auto &title : titles) {
         if (env.isCancelled()) return kWiiuCancelled;
         std::string folder = wuaTitleRoot(title);
-        if (env.log) env.log->emitf("wiiu: writing title %s (%llu files)",
-                                     folder.c_str(),
-                                     (unsigned long long)title.files.size());
         if (!writer.MakeDir(folder.c_str(), true)) return kWiiuIo;
         std::unordered_set<std::string> madeDirs;
         madeDirs.insert(folder);
@@ -789,6 +939,9 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
                     writer.AppendData(data, len);
                     if (ctx.error) return false;
                     doneBytes += len;
+                    if (env.jobLog) {
+                        env.jobLog->progress(doneBytes, totalData, doneFiles);
+                    }
                     postProgress(archivePath);
                     return true;
                 });
@@ -796,10 +949,11 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
                 return kWiiuCancelled;
             }
             if (src != 0) return src;
+            doneFiles++;
         }
     }
 
-    if (env.log) env.log->emit("wiiu: finishing archive");
+    if (env.jobLog) env.jobLog->finishing();
     postProgress("Finishing");
     writer.Finalize();
     wuaFlushPending(&ctx);
@@ -812,8 +966,7 @@ int wiiuWriteWua(int outFd, std::vector<WiiuPreparedTitle> &titles,
     }
     uint64_t writtenBytes = totalUnknown ? doneBytes : totalData;
     env.post(writtenBytes, writtenBytes, "Done");
-    if (env.log) env.log->emitf("wiiu: WUA archive written (%llu bytes)",
-         (unsigned long long)writtenBytes);
+    if (env.jobLog) env.jobLog->done(wiiuOutputSize(outFd, writtenBytes));
     return 0;
 }
 

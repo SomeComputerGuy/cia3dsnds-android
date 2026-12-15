@@ -47,6 +47,11 @@ import io.github.cia3ds.util.ARCHIVE_TMP_DIR_NAME
 import io.github.cia3ds.util.ArchiveExtract
 import io.github.cia3ds.util.ArchiveKind
 import io.github.cia3ds.util.LogStream
+import io.github.cia3ds.util.WiiuInputKind
+import io.github.cia3ds.util.wiiuInputLine
+import io.github.cia3ds.util.wiiuInputLineMulti
+import io.github.cia3ds.util.wiiuOutputName
+import io.github.cia3ds.util.wiiuInputKindForName
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.SpaceVolumes
@@ -153,9 +158,6 @@ class DecryptionService : Service() {
     private val _state = MutableStateFlow<BatchState>(BatchState.Idle)
     val state: StateFlow<BatchState> = _state.asStateFlow()
 
-    private val _batchLog = MutableStateFlow<BatchLog?>(null)
-    val batchLog: StateFlow<BatchLog?> = _batchLog.asStateFlow()
-
     private val _packState = MutableStateFlow<PackState>(PackState.Idle)
     val packState: StateFlow<PackState> = _packState.asStateFlow()
 
@@ -242,12 +244,11 @@ class DecryptionService : Service() {
         var batchLogToken: Any? = null
         fun appendJobLog(line: String) = appendJobLogToken(batchLogToken, line)
         fun settleDone(
-            batchLog: BatchLog,
             results: List<BatchResult>,
             writeLogFile: Boolean = true,
             notify: Boolean = true,
         ) {
-            val summary = batchLog.finish(
+            val summary = AppLog.finishSummary(
                 results,
                 { ok, skipped, failed ->
                     getString(R.string.batch_done_summary, ok, skipped, failed)
@@ -260,7 +261,6 @@ class DecryptionService : Service() {
                 summary.forEach { appendJobLog(it) }
                 stopJobLog(batchLogToken)
             }
-            _batchLog.value = batchLog
             _state.value = BatchState.Done(results, format, ndsFormat, isBatch)
             stopForegroundIfOwner()
             if (notify) postDoneNotification(results)
@@ -278,10 +278,9 @@ class DecryptionService : Service() {
                 val failedResults = items.map {
                     BatchResult(it.displayName, DecryptResult.Failure(msg))
                 }
-                val batchLog = BatchLog(SessionInfo.header())
                 try {
                     settleDone(
-                        batchLog, failedResults,
+                        failedResults,
                         writeLogFile = false, notify = false,
                     )
                 } catch (s: Throwable) {
@@ -339,13 +338,12 @@ class DecryptionService : Service() {
                 val failure = DecryptResult.Failure(t.message ?: getString(R.string.error_engine_load_failed))
                 val failedResults = items.map { BatchResult(it.displayName, failure) }
                 val header = SessionInfo.header()
-                val batchLog = BatchLog(header)
                 val errLine = "ERR: failed to load native engine: ${t.message}"
-                batchLog.append(errLine)
+                AppLog.append(errLine)
                 startJobLog(header, batchLogToken)
                 items.forEach { deleteOutput(it, logToken = batchLogToken) }
                 appendJobLog(errLine)
-                settleDone(batchLog, failedResults)
+                settleDone(failedResults)
                 stagedSession?.close()
                 return@launch
             }
@@ -356,8 +354,6 @@ class DecryptionService : Service() {
             val partOutputNames = mutableMapOf<Int, String>()
             var failed = 0
             val header = SessionInfo.header()
-            val batchLog = BatchLog(header)
-            _batchLog.value = batchLog
             startJobLog(header, batchLogToken)
             appendJobLog("== batch start: ${items.size} item(s) ==")
             var spaceVolumes: SpaceVolumes? = null
@@ -367,9 +363,9 @@ class DecryptionService : Service() {
                     ensureActive()
                     appendJobLog("")
                     appendJobLog("== ${index + 1}/${items.size} ${item.displayName} ==")
-                    batchLog.beginItem(index, items.size, item.displayName)
+                    AppLog.beginItem(index, items.size, item.displayName)
                     fun addLog(line: String) {
-                        batchLog.append(line)
+                        AppLog.append(line)
                     }
                     var currentPercent = 0
                     var currentStatus = ""
@@ -711,6 +707,18 @@ class DecryptionService : Service() {
                                         titles = listOf(titlePrep.title),
                                         candidates = candidates.keys,
                                         titleIds = candidates.titleIds,
+                                        inputLabel = wiiuInputLine(
+                                            this@DecryptionService,
+                                            item.displayName,
+                                            if (kind == WiiuFolderKind.Nus) {
+                                                WiiuInputKind.NusFolder
+                                            } else {
+                                                WiiuInputKind.InstalledFolder
+                                            },
+                                        ),
+                                        outputName = wiiuOutputName(
+                                            this@DecryptionService, outputUri, item.outputName,
+                                        ),
                                     )
                                 } else {
                                     val candidates = WiiuKeyStore
@@ -747,6 +755,20 @@ class DecryptionService : Service() {
                                         op = wiiuOp!!,
                                         candidates = candidates.keys,
                                         titleIds = candidates.titleIds,
+                                        inputLabel = wiiuInputLine(
+                                            this@DecryptionService,
+                                            item.displayName,
+                                            when (wiiuOp) {
+                                                WiiuOp.Wux -> WiiuInputKind.Wud
+                                                WiiuOp.Wud -> WiiuInputKind.Wux
+                                                WiiuOp.Wua -> wiiuInputKindForName(
+                                                    item.displayName,
+                                                )
+                                            },
+                                        ),
+                                        outputName = wiiuOutputName(
+                                            this@DecryptionService, outputUri, item.outputName,
+                                        ),
                                     )
                                 }
                                 collectEngineUpdates(flow, null, null)
@@ -912,18 +934,18 @@ class DecryptionService : Service() {
                     ensureActive()
                 }
                 ensureActive()
-                settleDone(batchLog, results.toList())
+                settleDone(results.toList())
             } catch (e: CancellationException) {
                 unfinishedItems(items, results.size).forEachIndexed { off, it ->
                     deleteOutput(it, createdOutputUris[results.size + off], batchLogToken)
                 }
-                batchLog.closeSections()
+                AppLog.closeSections()
                 if (cancelReason == CancelReason.ForegroundTimeLimit) {
                     val limitLine = getString(R.string.error_fg_limit)
-                    batchLog.append(limitLine)
+                    AppLog.append(limitLine)
                     appendJobLog(limitLine)
                 }
-                batchLog.append("== batch cancelled ==")
+                AppLog.append("== batch cancelled ==")
                 appendJobLog("== batch cancelled ==")
                 stopJobLog(batchLogToken)
                 _state.value = BatchState.Cancelled(
@@ -940,12 +962,12 @@ class DecryptionService : Service() {
                 }
                 val finalResults = results.toList() +
                     cutOff.map { BatchResult(it.displayName, failure) }
-                batchLog.closeSections()
+                AppLog.closeSections()
                 val errLine =
                     "ERR: batch stopped unexpectedly: ${t.message ?: getString(R.string.error_unexpected)}"
-                batchLog.append(errLine)
+                AppLog.append(errLine)
                 appendJobLog(errLine)
-                settleDone(batchLog, finalResults)
+                settleDone(finalResults)
             } finally {
                 stagedSession?.close()
                 if (batchJob === thisJob) {
@@ -1005,14 +1027,12 @@ class DecryptionService : Service() {
             val msg = getString(R.string.error_service_start_failed)
             val failure = DecryptResult.Failure(msg)
             val header = SessionInfo.header()
-            val batchLog = BatchLog(header, isPackJob = true)
-            batchLog.finish(
+            AppLog.finishSummary(
                 listOf(BatchResult(request.displayName, failure)),
                 packSummaryLine(request, request.displayName),
                 alreadyDecryptedWord = ::alreadyDecryptedWord,
                 cancelledWord = ::cancelledWord,
             )
-            _batchLog.value = batchLog
             _packState.value = PackState.Done(failure, request.mode, request.displayName)
             stopSelfIfOwner()
         }
@@ -1171,9 +1191,8 @@ class DecryptionService : Service() {
             android.util.Log.e(TAG, "Cia3ds.get failed", t)
             val failure = DecryptResult.Failure(t.message ?: getString(R.string.error_engine_load_failed))
             val header = SessionInfo.header()
-            val batchLog = BatchLog(header, isPackJob = true)
-            batchLog.append("ERR: failed to load native engine: ${t.message}")
-            val summary = batchLog.finish(
+            AppLog.append("ERR: failed to load native engine: ${t.message}")
+            val summary = AppLog.finishSummary(
                 listOf(BatchResult(request.displayName, failure)),
                 packSummaryLine(request, request.displayName),
                 alreadyDecryptedWord = ::alreadyDecryptedWord,
@@ -1186,7 +1205,6 @@ class DecryptionService : Service() {
                 request.output?.let { deleteDocument(it, logToken) }
             }
             stopJobLog(logToken)
-            _batchLog.value = batchLog
             _packState.value = PackState.Done(
                 failure, request.mode, request.displayName,
             )
@@ -1207,8 +1225,6 @@ class DecryptionService : Service() {
         }
 
         val header = SessionInfo.header()
-        val batchLog = BatchLog(header, isPackJob = true)
-        _batchLog.value = batchLog
         startJobLog(header, logToken)
         val startLine = if (request.mode == PackJobMode.Pack) {
             "== bundle start: ${request.displayName} =="
@@ -1216,10 +1232,10 @@ class DecryptionService : Service() {
             "== unpack start: ${request.displayName} =="
         }
         appendJobLog(startLine)
-        batchLog.beginItem(0, 1, request.displayName)
+        AppLog.beginItem(0, 1, request.displayName)
 
         fun addLog(line: String) {
-            batchLog.append(line)
+            AppLog.append(line)
         }
 
         suspend fun collectFlow(
@@ -1309,13 +1325,13 @@ class DecryptionService : Service() {
             } else {
                 currentUnpackUri?.let { deleteDocument(it, logToken) }
             }
-            batchLog.closeSections()
+            AppLog.closeSections()
             if (request.mode == PackJobMode.Unpack) {
                 logKeptFiles()
             }
             if (cancelReason == CancelReason.ForegroundTimeLimit) {
                 val limitLine = getString(R.string.error_fg_limit)
-                batchLog.append(limitLine)
+                AppLog.append(limitLine)
                 appendJobLog(limitLine)
             }
             val line = if (request.mode == PackJobMode.Pack) {
@@ -1323,7 +1339,7 @@ class DecryptionService : Service() {
             } else {
                 "== unpack cancelled =="
             }
-            batchLog.append(line)
+            AppLog.append(line)
             appendJobLog(line)
             temps.forEach { deleteTempChecked(it) }
             stopJobLog(logToken)
@@ -1347,10 +1363,10 @@ class DecryptionService : Service() {
             } else {
                 currentUnpackUri?.let { deleteDocument(it, logToken) }
                 currentUnpackUri = null
-                batchLog.closeSections()
+                AppLog.closeSections()
                 logKeptFiles()
             }
-            val summary = batchLog.finish(
+            val summary = AppLog.finishSummary(
                 listOf(BatchResult(request.displayName, result)),
                 packSummaryLine(request, request.displayName),
                 alreadyDecryptedWord = ::alreadyDecryptedWord,
@@ -1381,7 +1397,7 @@ class DecryptionService : Service() {
                 return
             }
             settled = true
-            val summary = batchLog.finish(
+            val summary = AppLog.finishSummary(
                 listOf(BatchResult(request.displayName, DecryptResult.Success)),
                 packSummaryLine(request, outputLabel),
                 alreadyDecryptedWord = ::alreadyDecryptedWord,
@@ -1624,12 +1640,34 @@ class DecryptionService : Service() {
                         settleFailure(failure)
                         return
                     }
+                    val bundleInputLabel = wiiuInputLineMulti(
+                        this@DecryptionService,
+                        request.wiiuParts.map { part ->
+                            part.displayName to when (part.kind) {
+                                WiiuPackSourceKind.Disc ->
+                                    wiiuInputKindForName(part.displayName)
+                                WiiuPackSourceKind.Wua -> WiiuInputKind.Wua
+                                WiiuPackSourceKind.Folder,
+                                WiiuPackSourceKind.ArchivedFolder ->
+                                    if (part.folderKind == WiiuFolderKind.Installed) {
+                                        WiiuInputKind.InstalledFolder
+                                    } else {
+                                        WiiuInputKind.NusFolder
+                                    }
+                            }
+                        },
+                    )
+                    val bundleOutputName = wiiuOutputName(
+                        this@DecryptionService, output, request.displayName,
+                    )
                     val (result, _) = collectFlow(
                         engine.wiiuBundleToWuaAsFlow(
                             output = output,
                             sources = sources,
                             candidates = candidates.keys,
                             titleIds = candidates.titleIds,
+                            inputLabel = bundleInputLabel,
+                            outputName = bundleOutputName,
                         ),
                     ) { pct, _ ->
                         publishPack(
@@ -1709,6 +1747,9 @@ class DecryptionService : Service() {
                     ) / totalWeight).coerceIn(0L, 100L).toInt()
                     return pct.coerceAtLeast(lastPercent.coerceAtLeast(0))
                 }
+                val bundleInputName = DocumentFile.fromSingleUri(
+                    this@DecryptionService, bundleUri,
+                )?.name ?: request.displayName
                 for (titleReq in request.wiiuUnpackTitles) {
                     currentCoroutineContext().ensureActive()
                     val fileName = resolveBatchOutputName(
@@ -1738,6 +1779,12 @@ class DecryptionService : Service() {
                             input = bundleUri,
                             output = outFile.uri,
                             root = titleReq.root,
+                            inputLabel = wiiuInputLine(
+                                this@DecryptionService,
+                                bundleInputName,
+                                WiiuInputKind.Wua,
+                            ),
+                            outputName = actualName,
                         ),
                     ) { pct, _ ->
                         publishPack(
@@ -2541,8 +2588,8 @@ class DecryptionService : Service() {
             val failure = DecryptResult.Failure(t.message ?: getString(R.string.error_unexpected))
             if (!settled) {
                 val errLine = "ERR: bundle job stopped unexpectedly: ${t.message ?: getString(R.string.error_unexpected)}"
-                batchLog.closeSections()
-                batchLog.append(errLine)
+                AppLog.closeSections()
+                AppLog.append(errLine)
                 appendJobLog(errLine)
                 settleFailure(failure)
             }

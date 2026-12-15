@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
@@ -73,7 +72,7 @@ import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.PreviewSniffResult
 import io.github.cia3ds.jni.TitleKind
-import io.github.cia3ds.service.BatchLog
+import io.github.cia3ds.service.AppLog
 import io.github.cia3ds.service.BatchSource
 import io.github.cia3ds.service.BatchStart
 import io.github.cia3ds.service.BatchState
@@ -108,7 +107,6 @@ import io.github.cia3ds.util.MatchPart
 import io.github.cia3ds.util.PartSlot
 import io.github.cia3ds.util.Refusal
 import io.github.cia3ds.util.RefusalKind
-import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.buildBundleMetadata
 import io.github.cia3ds.util.bundleEntryName
@@ -135,7 +133,6 @@ import io.github.cia3ds.util.WiiuFolderKind
 import io.github.cia3ds.util.WiiuFolderPrep
 import io.github.cia3ds.util.classifyWiiuPartSlot
 import io.github.cia3ds.util.isWiiuImageName
-import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.matchParts
 import io.github.cia3ds.util.matchWiiuParts
 import io.github.cia3ds.util.prepareWiiuFolder
@@ -341,12 +338,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
     var lastPackMode by mutableStateOf<PackJobMode?>(null)
     var lastUnpackedCount by mutableStateOf(0)
 
-    val packLogLines = mutableStateListOf<String>().apply { addAll(SessionInfo.header()) }
-    var mirroredPackLog: BatchLog? = null
-    var packLogSeen = 0
-    val packListState = LazyListState()
-    val packLogFollowing = mutableStateOf(true)
-
     val packControlsScrollState = ScrollState(0)
     var loggedRefusalText: String? = null
 
@@ -427,31 +418,8 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
         packStatus = ""
     }
 
-    private fun resetPackLog() {
-        packLogLines.clear()
-        packLogLines.addAll(SessionInfo.header())
-        mirroredPackLog = null
-        packLogSeen = 0
-        packLogFollowing.value = true
-    }
-
-    fun catchUpPackLog(log: BatchLog) {
-        val sizeBefore = packLogLines.size
-        if (mirroredPackLog !== log) {
-            mirroredPackLog = log
-            packLogLines.clear()
-            packLogSeen = 0
-            clearTerminalMirror()
-        }
-        val read = log.readFrom(packLogSeen)
-        if (read.lines.isNotEmpty()) packLogLines.addAll(read.lines)
-        packLogSeen = read.cursor
-        if (packLogLines.size < sizeBefore) packLogFollowing.value = true
-    }
-
     fun appendPackLogLine(line: String) {
-        packLogLines += line
-        LogStream.appendUiLine(appContext, line)
+        AppLog.uiLine(appContext, line)
     }
 
     fun logRefusalOnce(refusalText: String?) {
@@ -2373,7 +2341,6 @@ class PackUiState(application: Application) : AndroidViewModel(application) {
                 lastPackResult = null
                 packCancelReason = null
                 lastUnpackedCount = 0
-                resetPackLog()
             }
             BatchStart.Busy, BatchStart.StartFailed -> {
                 onStartRefused(
@@ -2585,7 +2552,7 @@ fun PackScreen(
                             launchFolderPick = ::launchFolderPick,
                         )
                     }
-                    PackLogPanel(state, Modifier.fillMaxWidth().weight(1f))
+                    PackLogPanel(Modifier.fillMaxWidth().weight(1f))
                 }
             } else {
                 Row(
@@ -2606,7 +2573,7 @@ fun PackScreen(
                             launchFolderPick = ::launchFolderPick,
                         )
                     }
-                    PackLogPanel(state, Modifier.weight(1.4f).fillMaxHeight())
+                    PackLogPanel(Modifier.weight(1.4f).fillMaxHeight())
                 }
             }
             PackActionBar(
@@ -3318,11 +3285,12 @@ private fun refusalMessage(refusal: Refusal): String {
 }
 
 @Composable
-private fun PackLogPanel(state: PackUiState, modifier: Modifier = Modifier) {
+private fun PackLogPanel(modifier: Modifier = Modifier) {
+    val lines = AppLog.lines.collectAsState().value
     LogPanel(
-        lines = state.packLogLines,
-        listState = state.packListState,
-        following = state.packLogFollowing,
+        lines = lines,
+        listState = AppLog.listState,
+        following = AppLog.following,
         modifier = modifier,
     )
 }
@@ -3492,30 +3460,15 @@ private fun PackActionBar(
     ProgressPill(pill)
 }
 
-internal fun mayCatchUpPackLog(
-    ps: PackState?,
-    jobLog: BatchLog?,
-    mirroredPackLog: BatchLog?,
-    ownsPackJob: Boolean,
-): Boolean {
-    if (jobLog == null || !jobLog.isPackJob) return false
-    return ps is PackState.Running ||
-        jobLog === mirroredPackLog || ownsPackJob
-}
 @Composable
 private fun PackMirror(service: DecryptionService?, state: PackUiState) {
     val ps = service?.packState?.collectAsState()?.value
     val bs = service?.state?.collectAsState()?.value
-    val jobLog = service?.batchLog?.collectAsState()?.value
-    val logVersion = jobLog?.version?.collectAsState()?.value ?: 0
     LaunchedEffect(bs) {
         state.decryptRunning = bs is BatchState.Running
     }
-    LaunchedEffect(ps, jobLog, logVersion) {
+    LaunchedEffect(ps) {
         state.serviceMirrorSettled = ps != null
-        if (mayCatchUpPackLog(ps, jobLog, state.mirroredPackLog, state.packLaunched)) {
-            state.catchUpPackLog(jobLog!!)
-        }
         when (ps) {
             is PackState.Running -> {
                 state.packLaunched = true

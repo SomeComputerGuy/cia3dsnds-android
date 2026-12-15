@@ -36,7 +36,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -69,7 +68,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -123,13 +121,11 @@ import io.github.cia3ds.jni.WiiuOp
 import io.github.cia3ds.jni.WiiuProbe
 import io.github.cia3ds.jni.WiiuProbeState
 import io.github.cia3ds.wiiu.KeyCandidates
-import io.github.cia3ds.wiiu.KeyMatch
-import io.github.cia3ds.wiiu.KeyRole
 import io.github.cia3ds.wiiu.WiiuKeyStore
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
+import io.github.cia3ds.service.AppLog
 import io.github.cia3ds.service.BatchItem
-import io.github.cia3ds.service.BatchLog
 import io.github.cia3ds.service.BatchResult
 import io.github.cia3ds.service.BatchStart
 import io.github.cia3ds.service.BatchSource
@@ -142,9 +138,7 @@ import io.github.cia3ds.service.PackState
 import io.github.cia3ds.service.buildBatchItemsForDirect
 import io.github.cia3ds.service.buildBatchItemsForArchive
 import io.github.cia3ds.service.deleteBatchOutputs
-import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.PickFileKind
-import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.ArchiveEntryInfo
 import io.github.cia3ds.util.ArchiveEntryTile
@@ -355,6 +349,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     private var additionalAcceptJob: Job? = null
     private var acceptJob: Job? = null
     val multiPickPreviews = mutableStateMapOf<Uri, GamePreview?>()
+    val multiPickWiiuInfos = mutableStateMapOf<Uri, WiiuInfo>()
+    val multiPickWiiuIcons = mutableStateMapOf<Uri, Bitmap?>()
     val multiPickPreviewLoading = mutableStateMapOf<Uri, Boolean>()
     val multiPickPreviewFailed = mutableStateMapOf<Uri, Boolean>()
     private val multiPickPreviewSemaphore = Semaphore(3)
@@ -373,6 +369,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var wiiuFolderSize by mutableStateOf(0L)
     var wiiuFolderError by mutableStateOf<String?>(null)
     private var wiiuRevisionJob: Job? = null
+    private var wiiuWatchGeneration = -1
     private var wiiuProbeJob: Job? = null
     private var wiiuProbePending = false
     private var wiiuSettledCallback: ((WiiuInfo?) -> Unit)? = null
@@ -415,16 +412,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     var pendingStart by mutableStateOf<PendingStart?>(null)
     var singleFileError by mutableStateOf<String?>(null)
-    val logLines = mutableStateListOf<String>().apply { addAll(SessionInfo.header()) }
-    var mirroredLogSize = 0
-    var mirroredSingleLog: BatchLog? = null
-    var singleLogSeen = 0
     var singleOutcomeLoggedFor: Any? = null
-    val batchLogLines = mutableStateListOf<String>()
-    var mirroredBatchLog: BatchLog? = null
-    var batchLogSeen = 0
-    val logListState = LazyListState()
-    val logFollowing = mutableStateOf(true)
     val controlsScrollState = ScrollState(0)
     var showThreeDsFormatHelp by mutableStateOf(false)
     var showNdsFormatHelp by mutableStateOf(false)
@@ -432,75 +420,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var showAcceptedFormatsHelp by mutableStateOf(false)
     var showClearFilesDialog by mutableStateOf(false)
 
-    fun resetLog() {
-        logLines.clear()
-        logLines.addAll(SessionInfo.header())
-        mirroredLogSize = 0
-        mirroredSingleLog = null
-        singleLogSeen = 0
-        singleOutcomeLoggedFor = null
-        logFollowing.value = true
-    }
-
     fun clearBatchMirror() {
-        batchLogLines.clear()
-        mirroredBatchLog = null
-        batchLogSeen = 0
         finishedBatchResults = null
         batchCancelled = false
         cancelReason = null
     }
 
-    fun replaceLogBody(lines: List<String>) {
-        val headerSize = logLines.size - mirroredLogSize
-        val shrank = headerSize + lines.size < logLines.size
-        while (logLines.size > headerSize) logLines.removeAt(logLines.lastIndex)
-        logLines.addAll(lines)
-        mirroredLogSize = lines.size
-        if (shrank) logFollowing.value = true
-    }
-
-    fun catchUpBatchLog(log: BatchLog) {
-        val sizeBefore = batchLogLines.size
-        if (mirroredBatchLog !== log) {
-            mirroredBatchLog = log
-            batchLogLines.clear()
-            batchLogSeen = 0
-            finishedBatchResults = null
-            batchCancelled = false
-        }
-        val read = log.readFrom(batchLogSeen)
-        if (read.lines.isNotEmpty()) batchLogLines.addAll(read.lines)
-        batchLogSeen = read.cursor
-        if (batchLogLines.size < sizeBefore) logFollowing.value = true
-    }
-
-    fun catchUpSingleLog(log: BatchLog) {
-        if (mirroredSingleLog !== log) {
-            mirroredSingleLog = log
-            singleLogSeen = 0
-        }
-        val read = log.bodyFrom(0, singleLogSeen)
-        if (!read.found) return
-        if (read.lines.isNotEmpty()) {
-            logLines.addAll(read.lines)
-            mirroredLogSize += read.lines.size
-        }
-        singleLogSeen = read.offset
-    }
-
     fun appendLogLine(line: String, scrollToEnd: Boolean = false) {
-        val inBatchView = (batchJob || runningBatch?.isBatch == true) &&
-            batchLogLines.isNotEmpty()
-        if (inBatchView) {
-            batchLogLines += line
-        } else {
-            logLines += line
-            mirroredLogSize += 1
-        }
-        LogStream.appendUiLine(appContext, line)
+        AppLog.uiLine(appContext, line)
         if (scrollToEnd) {
-            logFollowing.value = true
+            AppLog.following.value = true
         }
     }
 
@@ -521,17 +450,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     fun clearAllFiles() {
         if (!canClearFiles) return
-        val batchView = (batchJob || runningBatch?.isBatch == true) &&
-            batchLogLines.isNotEmpty()
-        val keptLines = if (batchView) batchLogLines.toList() else logLines.toList()
-        val headerSize = (logLines.size - mirroredLogSize).coerceIn(0, keptLines.size)
-        val keptFollowing = logFollowing.value
         resetForNewInput()
         inputMode = InputMode.None
-        logLines.clear()
-        logLines.addAll(keptLines)
-        mirroredLogSize = keptLines.size - headerSize
-        logFollowing.value = keptFollowing
     }
 
     fun resetRuntime() {
@@ -548,7 +468,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         percent = 0
         lastResult = null
         metadata = DecryptMetadata()
-        resetLog()
     }
 
     fun resetForNewInput(keepIncomingGrant: Boolean = false) {
@@ -615,6 +534,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         additionalAccepting = false
         singleAccepting = false
         multiPickPreviews.clear()
+        multiPickWiiuInfos.clear()
+        multiPickWiiuIcons.clear()
         multiPickPreviewLoading.clear()
         multiPickPreviewFailed.clear()
         gamePreview = null
@@ -721,7 +642,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     }
 
     fun showAlreadyDecryptedSkip() {
-        resetLog()
         appendLogLine(appContext.getString(R.string.error_already_decrypted))
         isRunning = false
         lastResult = DecryptResult.AlreadyDecrypted
@@ -845,7 +765,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 percent = 0
                 lastResult = null
                 metadata = DecryptMetadata()
-                resetLog()
                 requestedFormat = format
             }
             BatchStart.Busy, BatchStart.StartFailed -> {
@@ -969,7 +888,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     private fun wiiuEntriesPickLists(
         scan: WiiuBatchFolderScan.Entries,
         treeUri: Uri,
-        authority: String?,
     ): Pair<List<Triple<Uri, String, Long>>, List<MultiPickEntryInfo>> =
         scan.files.map { child ->
             Triple(
@@ -979,8 +897,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             )
         } to scan.titles.map { title ->
             MultiPickEntryInfo(
-                uri = DocumentsContract.buildTreeDocumentUri(
-                    authority, title.child.id,
+                uri = DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri, title.child.id,
                 ),
                 name = title.child.name,
                 size = -1L,
@@ -1015,7 +933,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     resetForNewInput()
                     inputMode = InputMode.MultiPick
                     val (triples, titleEntries) = wiiuEntriesPickLists(
-                        scan, treeUri, authority,
+                        scan, treeUri,
                     )
                     startMultiPickScan(
                         preGathered = triples,
@@ -1274,15 +1192,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             try {
                 val prepared = withContext(Dispatchers.IO) {
                     runCatchingCancellable {
-                        val authority = treeUri.authority
-                            ?: return@runCatchingCancellable null
-                        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
                         val name = wiiuTreeDisplayName(appContext, treeUri)
-                        Triple(
-                            authority,
-                            rootId,
-                            scanWiiuBatchFolder(appContext, treeUri) to name,
-                        )
+                        scanWiiuBatchFolder(appContext, treeUri) to name
                     }.getOrNull()
                 }
                 if (inputGeneration != acceptGeneration) return@launch
@@ -1293,16 +1204,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     )
                     return@launch
                 }
-                val (authority, rootId, scanAndName) = prepared
-                val (scan, folderName) = scanAndName
+                val (scan, folderName) = prepared
                 val triples = mutableListOf<Triple<Uri, String, Long>>()
                 val titleEntries = mutableListOf<MultiPickEntryInfo>()
                 when (scan) {
                     is WiiuBatchFolderScan.RootTitle -> {
                         titleEntries += MultiPickEntryInfo(
-                            uri = DocumentsContract.buildTreeDocumentUri(
-                                authority, rootId,
-                            ),
+                            uri = treeUri,
                             name = folderName,
                             size = -1L,
                             wiiuKind = scan.kind,
@@ -1310,7 +1218,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     }
                     is WiiuBatchFolderScan.Entries -> {
                         val (entryTriples, entryTitles) = wiiuEntriesPickLists(
-                            scan, treeUri, authority,
+                            scan, treeUri,
                         )
                         triples += entryTriples
                         titleEntries += entryTitles
@@ -1528,7 +1436,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     wiiuIcon = icon
                     if (info.ready) wiiuKeyFeedback = null
                     if (inputGeneration != generation) return null
-                    recordWiiuMatches(store, candidates, info)
                     info
                 }
             }
@@ -1578,48 +1485,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun recordWiiuMatches(
-        store: WiiuKeyStore,
-        candidates: KeyCandidates,
-        info: WiiuInfo,
-    ) {
-        val product = info.productCode.ifBlank { null }
-        val firstTitleName = info.titles.firstOrNull()
-            ?.let { it.name.ifBlank { it.shortName } }
-            ?.ifBlank { null }
-        val matches = buildList {
-            if (info.discKeyIndex >= 0) {
-                candidates.dbKeyAt(info.discKeyIndex)?.let { dbKey ->
-                    add(KeyMatch(dbKey, KeyRole.Disc, product, firstTitleName))
-                }
-            }
-            info.titles.forEach { title ->
-                if (title.keyIndex >= 0 && title.keySource == WiiuKeySource.TitleKey) {
-                    candidates.dbKeyAt(title.keyIndex)?.let { dbKey ->
-                        add(
-                            KeyMatch(
-                                dbKey,
-                                KeyRole.Title,
-                                product,
-                                title.name.ifBlank { title.shortName }.ifBlank { null },
-                            ),
-                        )
-                    }
-                }
-            }
-        }
-        try {
-            store.recordMatches(matches)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "ERR: recording WiiU probe matches failed", e)
-        }
-    }
-
     private fun ensureWiiuRevisionWatch() {
-        if (wiiuRevisionJob?.isActive == true) return
+        if (wiiuRevisionJob?.isActive == true &&
+            wiiuWatchGeneration == inputGeneration
+        ) return
+        wiiuRevisionJob?.cancel()
         val watchGeneration = inputGeneration
+        wiiuWatchGeneration = watchGeneration
         val store = WiiuKeyStore.get(appContext)
         wiiuRevisionJob = viewModelScope.launch {
             var first = true
@@ -1647,6 +1519,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 }
                 if (inputGeneration != watchGeneration) return@collect
                 if (hash != null && hash == probedCandidatesHash) return@collect
+                if (inputMode == InputMode.MultiPick) {
+                    probedCandidatesHash = hash
+                    reloadMultiPickWiiuPreviews()
+                    return@collect
+                }
                 startWiiuProbe()
             }
         }
@@ -2035,6 +1912,42 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         multiPickScanJob = scanJob
     }
 
+    private suspend fun probeWiiuEntry(entry: MultiPickEntryInfo): Pair<WiiuInfo, Bitmap?>? {
+        val store = WiiuKeyStore.get(appContext)
+        val candidates = store.candidates()
+        val info = if (entry.wiiuKind != null) {
+            when (val prep = withContext(Dispatchers.IO) {
+                prepareWiiuFolderForProbe(appContext, entry.uri)
+            }) {
+                is WiiuFolderProbePrep.Nus -> when (
+                    val probe = Cia3ds.get(appContext).wiiuProbeFolder(
+                        prep.title, candidates.keys, candidates.titleIds,
+                    )
+                ) {
+                    is WiiuProbe.Parsed ->
+                        probe.info.takeIf { wiiuProbeFailureFor(it) == null }
+                    else -> null
+                }
+                is WiiuFolderProbePrep.Installed -> prep.info
+                else -> null
+            }
+        } else {
+            when (
+                val probe = Cia3ds.get(appContext).wiiuProbe(
+                    entry.uri, candidates.keys, candidates.titleIds,
+                )
+            ) {
+                is WiiuProbe.Parsed ->
+                    probe.info.takeIf { wiiuProbeFailureFor(it) == null }
+                else -> null
+            }
+        } ?: return null
+        val icon = info.iconBytes?.let { bytes ->
+            withContext(Dispatchers.IO) { decodeWiiuIcon(bytes) }
+        }
+        return info to icon
+    }
+
     fun loadMultiPickPreviews() {
         if (inputMode != InputMode.MultiPick) return
         val loadGeneration = inputGeneration
@@ -2099,6 +2012,71 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             }
             multiPickPreviewJobs[entry.uri] = previewJob
         }
+        val wiiuPending = multiPickEntries.filter { entry ->
+            entry.isWiiuEntry &&
+                entry.uri !in multiPickWiiuInfos &&
+                entry.uri !in multiPickPreviewFailed &&
+                multiPickPreviewLoading[entry.uri] != true
+        }
+        if (wiiuPending.isNotEmpty()) {
+            ensureWiiuRevisionWatch()
+        }
+        wiiuPending.forEach { entry ->
+            multiPickPreviewLoading[entry.uri] = true
+            var previewJob: Job? = null
+            previewJob = viewModelScope.launch {
+                try {
+                    val result = multiPickPreviewSemaphore.withPermit {
+                        withContext(Dispatchers.IO) {
+                            runCatchingCancellable { probeWiiuEntry(entry) }
+                        }
+                    }
+                    val probed = result.getOrNull()
+                    val current = inputGeneration == loadGeneration &&
+                        multiPickPreviewJobs[entry.uri] === previewJob &&
+                        entry.uri !in multiPickWiiuInfos
+                    if (current) {
+                        if (probed != null) {
+                            multiPickWiiuInfos[entry.uri] = probed.first
+                            multiPickWiiuIcons[entry.uri] = probed.second
+                        } else {
+                            multiPickPreviewFailed[entry.uri] = true
+                        }
+                    }
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    Log.e(TAG, "multi-pick WiiU probe failed", t)
+                    if (inputGeneration == loadGeneration &&
+                        multiPickPreviewJobs[entry.uri] === previewJob &&
+                        entry.uri !in multiPickWiiuInfos
+                    ) {
+                        multiPickPreviewFailed[entry.uri] = true
+                    }
+                } finally {
+                    if (inputGeneration == loadGeneration &&
+                        multiPickPreviewJobs[entry.uri] === previewJob
+                    ) {
+                        multiPickPreviewLoading.remove(entry.uri)
+                    }
+                    if (multiPickPreviewJobs[entry.uri] === previewJob) {
+                        multiPickPreviewJobs.remove(entry.uri)
+                    }
+                }
+            }
+            multiPickPreviewJobs[entry.uri] = previewJob
+        }
+    }
+
+    private fun reloadMultiPickWiiuPreviews() {
+        multiPickEntries.filter { it.isWiiuEntry }.forEach { entry ->
+            multiPickWiiuInfos.remove(entry.uri)
+            multiPickWiiuIcons.remove(entry.uri)
+            multiPickPreviewFailed.remove(entry.uri)
+            multiPickPreviewLoading.remove(entry.uri)
+            multiPickPreviewJobs.remove(entry.uri)?.cancel()
+        }
+        loadMultiPickPreviews()
     }
 
     fun retryFailedMultiPickPreviews() {
@@ -2114,6 +2092,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         multiPickEntries = multiPickEntries.filterIndexed { i, _ -> i != index }
         if (multiPickEntries.none { it.uri == entry.uri }) {
             multiPickPreviews.remove(entry.uri)
+            multiPickWiiuInfos.remove(entry.uri)
+            multiPickWiiuIcons.remove(entry.uri)
             multiPickPreviewLoading.remove(entry.uri)
             multiPickPreviewFailed.remove(entry.uri)
             multiPickPreviewJobs.remove(entry.uri)?.cancel()
@@ -2405,7 +2385,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 requestedFormat = format
                 batchJob = true
                 clearBatchMirror()
-                logFollowing.value = true
+                AppLog.following.value = true
             }
             BatchStart.Busy -> {
                 deleteOutputsAsync(items)
@@ -3047,34 +3027,47 @@ fun DecryptScreen(
                         entries = wiiuEntries,
                         key = { it.uri },
                         viewportHeight = tileGroupHeight(
-                            wiiuEntries.size, windowHeight * 0.6f,
+                            wiiuEntries.size, windowHeight * 0.6f, wiiuTiles = true,
                         ),
                     ) { entry ->
                         val entryClear = ClearAction(
                             onClick = { state.removeMultiPickEntry(entry) },
                             enabled = tileClearEnabled,
                         )
-                        PreviewCard(
-                            title = entry.name,
-                            subtitle = stringResource(
-                                when (entry.wiiuKind) {
-                                    WiiuFolderKind.Nus ->
-                                        R.string.wiiu_folder_kind_nus
-                                    WiiuFolderKind.Installed ->
-                                        R.string.wiiu_folder_kind_installed
-                                    null -> R.string.wiiu_disc_image
-                                }
-                            ),
-                            icon = null,
-                            reserveIconSlot = false,
-                            subtitleMaxLines = if (entry.wiiuKind != null) 2 else 1,
-                            formatIconRes = if (entry.wiiuKind != null) {
-                                null
-                            } else {
-                                R.drawable.ic_wiiu_disc
-                            },
-                            clear = entryClear,
-                        )
+                        val entryWiiuInfo = state.multiPickWiiuInfos[entry.uri]
+                        if (entryWiiuInfo != null) {
+                            WiiuPreviewCard(
+                                info = entryWiiuInfo,
+                                failure = null,
+                                showUnsupportedMark = false,
+                                icon = state.multiPickWiiuIcons[entry.uri],
+                                fileName = entry.name,
+                                clear = entryClear,
+                                selectedOp = wiiuFormat,
+                            )
+                        } else {
+                            PreviewCard(
+                                title = entry.name,
+                                subtitle = stringResource(
+                                    when (entry.wiiuKind) {
+                                        WiiuFolderKind.Nus ->
+                                            R.string.wiiu_folder_kind_nus
+                                        WiiuFolderKind.Installed ->
+                                            R.string.wiiu_folder_kind_installed
+                                        null -> R.string.wiiu_disc_image
+                                    }
+                                ),
+                                icon = null,
+                                reserveIconSlot = false,
+                                subtitleMaxLines = if (entry.wiiuKind != null) 2 else 1,
+                                formatIconRes = if (entry.wiiuKind != null) {
+                                    null
+                                } else {
+                                    R.drawable.ic_wiiu_disc
+                                },
+                                clear = entryClear,
+                            )
+                        }
                     }
                 }
                 if (multiPickSkipped.isNotEmpty()) {
@@ -3330,7 +3323,6 @@ fun DecryptScreen(
                         .heightIn(max = windowHeight * 0.6f),
                 )
                 JobLogPanel(
-                    state,
                     Modifier
                         .fillMaxWidth()
                         .weight(1f),
@@ -3349,7 +3341,6 @@ fun DecryptScreen(
                         .fillMaxHeight(),
                 )
                 JobLogPanel(
-                    state,
                     Modifier
                         .weight(1.4f)
                         .fillMaxHeight(),
@@ -3547,9 +3538,7 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
             state.packStatus = running.status
         }
     }
-    val jobLog = service?.batchLog?.collectAsState()?.value
-    val logVersion = jobLog?.version?.collectAsState()?.value ?: 0
-    LaunchedEffect(bs, jobLog, logVersion) {
+    LaunchedEffect(bs) {
         state.jobRunning = bs is BatchState.Running
         state.runningBatch = bs as? BatchState.Running
         state.isRunning = bs is BatchState.Running && !bs.isBatch
@@ -3562,20 +3551,6 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
             BatchState.Idle -> false
         }
         if (bs is BatchState.Running && isBatchJob) state.batchJob = true
-        if (jobLog != null && !jobLog.isPackJob) {
-            val ownLog = when {
-                bs is BatchState.Running -> true
-                isBatchJob -> jobLog === state.mirroredBatchLog || state.batchJob
-                else -> jobLog === state.mirroredSingleLog || state.singleJob
-            }
-            if (ownLog) {
-                if (isBatchJob) {
-                    state.catchUpBatchLog(jobLog)
-                } else {
-                    state.catchUpSingleLog(jobLog)
-                }
-            }
-        }
         when (bs) {
             is BatchState.Running -> {
                 if (isBatchJob) return@LaunchedEffect
@@ -3603,14 +3578,6 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 state.metadata = r.metadata
                 val outcomeKey: Any = bs
                 if (state.singleOutcomeLoggedFor !== outcomeKey) {
-                    if (jobLog != null && jobLog === state.mirroredSingleLog) {
-                        val body = jobLog.bodyFrom(0, 0)
-                        if (body.found) {
-                            state.replaceLogBody(body.lines)
-                            state.mirroredSingleLog = jobLog
-                            state.singleLogSeen = body.offset
-                        }
-                    }
                     val outcomeLine = when (val result = r.result) {
                         is DecryptResult.Success ->
                             if (r.metadata.alreadyDecrypted) {
@@ -3668,14 +3635,12 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
 }
 
 @Composable
-private fun JobLogPanel(state: DecryptUiState, modifier: Modifier = Modifier) {
-    val batchJobView = state.batchJob || state.runningBatch?.isBatch == true
-    val lines = if (batchJobView) state.batchLogLines.ifEmpty { state.logLines }
-        else state.logLines
+private fun JobLogPanel(modifier: Modifier = Modifier) {
+    val lines = AppLog.lines.collectAsState().value
     LogPanel(
         lines = lines,
-        listState = state.logListState,
-        following = state.logFollowing,
+        listState = AppLog.listState,
+        following = AppLog.following,
         modifier = modifier,
     )
 }
@@ -4112,9 +4077,9 @@ private fun <T> TileGroupList(
 }
 
 @Composable
-private fun tileGroupHeight(count: Int, cap: Dp): Dp {
+private fun tileGroupHeight(count: Int, cap: Dp, wiiuTiles: Boolean = false): Dp {
     if (count <= 0) return 0.dp
-    val textHeight = 72.dp * LocalDensity.current.fontScale
+    val textHeight = (if (wiiuTiles) 88.dp else 72.dp) * LocalDensity.current.fontScale
     val perTile = 16.dp + maxOf(textHeight, 48.dp)
     val estimated = perTile * count + 4.dp * (count - 1)
     return if (estimated.value < cap.value) estimated else cap
@@ -4406,6 +4371,17 @@ private fun WiiuPreviewCard(
         },
         clear = clear,
         extra = {
+            if (fileName.isNotBlank() && fileName != "?" && fileName != heading &&
+                fileName != info?.productCode
+            ) {
+                Text(
+                    text = fileName,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (factLine.isNotEmpty()) {
                 Text(
                     text = factLine,

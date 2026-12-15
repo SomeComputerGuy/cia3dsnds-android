@@ -269,10 +269,24 @@ int openNusVolume(const WiiuNusTitle &title,
         if (env.isCancelled()) return kWiiuCancelled;
         int trc = tryKey(candidates[i].key, mode);
         if (trc == kWiiuIo || trc == kWiiuCorrupt) return trc;
+        WiiuKey effectiveKey = candidates[i].key;
+        if (trc == kWiiuNoTitleKey) {
+            WiiuKey unwrapped{};
+            wiiuUnwrapTitleKeyBytes(candidates[i].titleId,
+                                    candidates[i].key.data(), commonKey,
+                                    unwrapped);
+            trc = tryKey(unwrapped, mode);
+            if (trc == kWiiuIo || trc == kWiiuCorrupt) {
+                wiiuZeroize(unwrapped);
+                return trc;
+            }
+            if (trc == 0) effectiveKey = unwrapped;
+            wiiuZeroize(unwrapped);
+        }
         if (trc == 0) {
             vol.keySource = "titlekey";
             vol.keyIndex = (int)i;
-            titleKey = candidates[i].key;
+            titleKey = effectiveKey;
             haveKey = true;
         }
     }
@@ -742,6 +756,8 @@ int prepareFolderTitles(const std::vector<WiiuFolderTitle> &titles,
             WiiuPreparedTitle preparedTitle;
             preparedTitle.folderId = vol->tmd.titleId;
             preparedTitle.folderVersion = vol->tmd.version;
+            preparedTitle.keySource = vol->keySource;
+            preparedTitle.checkedContents = vol->tmd.contentCount;
             preparedTitle.dataBytes = wiiuFstDataBytes(vol->fst, nullptr);
             int erc = wiiuResolveAppXmlIdentity(
                 vol->source, vol->fst, env, preparedTitle.folderId,
@@ -827,7 +843,6 @@ int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
                      const std::vector<WiiuCandidate> &candidates,
                      const WiiuKey &commonKey, const WiiuEnv &env) {
     if (titles.empty()) return kWiiuNotWiiu;
-    if (env.log) env.log->emit("wiiu: checking title folders");
     WiiuPreparedBundle bundle;
     int rc = prepareFolderTitles(titles, candidates, commonKey, env, bundle);
     if (rc != 0) return rc;
@@ -844,17 +859,14 @@ int wiiuBundleToWua(int outFd,
         if (env.isCancelled()) return kWiiuCancelled;
         int rc = 0;
         if (const auto *disc = std::get_if<WiiuDiscTitle>(&source)) {
-            if (env.log) env.log->emit("wiiu: reading disc and matching keys");
             rc = wiiuPrepareDisc(disc->fd, candidates, commonKey, env,
                                  bundle);
         } else if (const auto *folder =
                        std::get_if<WiiuFolderTitle>(&source)) {
-            if (env.log) env.log->emit("wiiu: checking title folders");
             rc = prepareFolderTitles({*folder}, candidates, commonKey, env,
                                      bundle);
         } else {
             const auto &wua = std::get<WiiuWuaTitle>(source);
-            if (env.log) env.log->emit("wiiu: reading WUA title");
             rc = wiiuPrepareWuaTitle(wua.fd, "", env, bundle);
         }
         if (rc != 0) return rc;
