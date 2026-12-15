@@ -2740,16 +2740,18 @@ class DecryptionService : Service() {
             PendingIntent.FLAG_IMMUTABLE,
         )
         val single = total == 1
+        val itemPercent = percent.coerceIn(0, 100)
+        val overallPercent = if (single) itemPercent else (done * 100 + itemPercent) / total.coerceAtLeast(1)
         val text = when {
-            single -> getString(R.string.notif_text_percent, percent.coerceIn(0, 100))
-            failed > 0 -> getString(R.string.notif_text_with_failures, done, total, failed)
-            else -> getString(R.string.notif_text, done, total)
+            single -> getString(R.string.notif_text_percent, itemPercent)
+            failed > 0 -> getString(R.string.notif_text_with_failures, done, total, overallPercent, failed)
+            else -> getString(R.string.notif_text, done, total, overallPercent)
         }
         return NotificationCompat.Builder(this, getString(R.string.notif_channel_id))
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(text)
-            .setProgress(if (single) 100 else total * 100, if (single) percent.coerceIn(0, 100) else done * 100 + percent.coerceIn(0, 100), false)
+            .setProgress(if (single) 100 else total * 100, if (single) itemPercent else done * 100 + itemPercent, false)
             .setOngoing(true)
             .setContentIntent(pi)
             .addAction(

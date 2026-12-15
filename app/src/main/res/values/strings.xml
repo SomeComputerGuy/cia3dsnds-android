@@ -174,8 +174,8 @@
     <string name="notif_channel_id">decrypt</string>
     <string name="notif_channel_name">Decryption progress</string>
     <string name="notif_title">Decrypting</string>
-    <string name="notif_text">%1$d / %2$d files</string>
-    <string name="notif_text_with_failures">%1$d / %2$d files - %3$d failed</string>
+    <string name="notif_text">%1$d / %2$d files · %3$d%%</string>
+    <string name="notif_text_with_failures">%1$d / %2$d files · %3$d%% - %4$d failed</string>
     <string name="notif_text_percent">%1$d%%</string>
     <string name="notif_done_title">Decryption finished</string>
     <string name="notif_done_text">%1$d ok / %2$d skipped / %3$d failed</string>
