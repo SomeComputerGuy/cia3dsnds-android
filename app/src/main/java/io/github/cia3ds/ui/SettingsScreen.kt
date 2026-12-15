@@ -153,10 +153,6 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    HelpButton(
-                        contentDescription = stringResource(R.string.settings_output_naming_help_description),
-                        onClick = { showNamingHelp = true },
-                    )
                     OutlinedTextField(
                         value = template,
                         onValueChange = {
@@ -167,6 +163,14 @@ fun SettingsScreen(onManageKeys: () -> Unit, keyStoreState: KeyStoreUiState) {
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                     )
+                    CompositionLocalProvider(
+                        LocalMinimumInteractiveComponentSize provides 36.dp,
+                    ) {
+                        HelpButton(
+                            contentDescription = stringResource(R.string.settings_output_naming_help_description),
+                            onClick = { showNamingHelp = true },
+                        )
+                    }
                 }
                 val example = applyTemplate(
                     template,
