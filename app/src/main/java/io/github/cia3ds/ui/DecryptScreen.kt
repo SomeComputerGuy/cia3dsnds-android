@@ -4079,7 +4079,7 @@ private fun <T> TileGroupList(
 @Composable
 private fun tileGroupHeight(count: Int, cap: Dp, wiiuTiles: Boolean = false): Dp {
     if (count <= 0) return 0.dp
-    val textHeight = (if (wiiuTiles) 88.dp else 72.dp) * LocalDensity.current.fontScale
+    val textHeight = (if (wiiuTiles) 120.dp else 72.dp) * LocalDensity.current.fontScale
     val perTile = 16.dp + maxOf(textHeight, 48.dp)
     val estimated = perTile * count + 4.dp * (count - 1)
     return if (estimated.value < cap.value) estimated else cap
