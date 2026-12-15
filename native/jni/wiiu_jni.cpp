@@ -198,6 +198,7 @@ bool consumeCallbackException(JNIEnv *env, bool &failed) {
     if (!env->ExceptionCheck()) return false;
     failed = true;
     jobject exc = env->ExceptionOccurred();
+    env->ExceptionClear();
     if (exc) {
         for (const char *name : {"kotlinx/coroutines/CancellationException",
                                  "java/util/concurrent/CancellationException"}) {
