@@ -80,6 +80,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
@@ -3521,6 +3522,7 @@ fun DecryptScreen(
 @Composable
 private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
     val ctx = LocalContext.current
+    val res = LocalResources.current
     val bs = service?.state?.collectAsState()?.value
     val ps = service?.packState?.collectAsState()?.value
     LaunchedEffect(ps) {
@@ -3580,7 +3582,7 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                             if (r.metadata.alreadyDecrypted) {
                                 null
                             } else {
-                                ctx.getString(
+                                res.getString(
                                     if (bs.requestedNdsFormat.trimmed && !r.metadata.trimFallback &&
                                         r.metadata.ndsFamily != null
                                     ) {
@@ -3592,9 +3594,9 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                             }
                         is DecryptResult.AlreadyDecrypted -> null
                         is DecryptResult.Cancelled ->
-                            ctx.getString(R.string.single_cancelled)
+                            res.getString(R.string.single_cancelled)
                         is DecryptResult.Failure ->
-                            "ERR: " + ctx.getString(R.string.error_generic, result.message)
+                            "ERR: " + res.getString(R.string.error_generic, result.message)
                     }
                     if (outcomeLine != null) {
                         state.appendLogLine(outcomeLine)
@@ -3619,7 +3621,7 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 val outcomeKey: Any = bs
                 if (state.singleOutcomeLoggedFor !== outcomeKey) {
                     if (!timeLimit) {
-                        state.appendLogLine(ctx.getString(R.string.log_cancelled_by_user))
+                        state.appendLogLine(res.getString(R.string.log_cancelled_by_user))
                     }
                     state.singleOutcomeLoggedFor = outcomeKey
                 }

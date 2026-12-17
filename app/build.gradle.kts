@@ -1,6 +1,5 @@
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
 
@@ -41,8 +40,12 @@ val syncLicenseAssets = tasks.register<SyncLicenseAssets>("syncLicenseAssets") {
 
 android {
     namespace = "io.github.cia3ds"
-    compileSdk = 36
-    ndkVersion = "28.2.13676358"
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
+    ndkVersion = "30.0.16248370"
 
     defaultConfig {
         applicationId = "io.github.somecomputerguy.cia3dsnds"
@@ -116,10 +119,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
@@ -156,4 +155,10 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
 }

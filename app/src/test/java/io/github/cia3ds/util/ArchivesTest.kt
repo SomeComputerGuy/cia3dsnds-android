@@ -414,7 +414,7 @@ class ArchivesTest {
             zip.write(deflatedData)
             zip.closeEntry()
         }
-        val file = createTempFile("wiiu-zip-offsets", ".zip")
+        val file = File.createTempFile("wiiu-zip-offsets", ".zip")
         try {
             file.writeBytes(out.toByteArray())
             val offsets = zipStoredDataOffsets(file)

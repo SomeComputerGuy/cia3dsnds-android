@@ -39,6 +39,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -432,6 +433,7 @@ private enum class UrlAuthChoice { None, Basic, Bearer }
 @Composable
 internal fun PasteKeysDialog(keyStoreState: KeyStoreUiState, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
+    val res = LocalResources.current
     val busy by keyStoreState.busy.collectAsState()
     var pasteText by remember { mutableStateOf("") }
     AlertDialog(
@@ -460,7 +462,7 @@ internal fun PasteKeysDialog(keyStoreState: KeyStoreUiState, onDismiss: () -> Un
                     onDismiss()
                     keyStoreState.addKeysFromText(
                         text,
-                        ctx.getString(R.string.wiiu_source_pasted),
+                        res.getString(R.string.wiiu_source_pasted),
                     )
                 },
             ) {
@@ -483,6 +485,7 @@ internal fun PasteKeysDialog(keyStoreState: KeyStoreUiState, onDismiss: () -> Un
 @Composable
 internal fun ImportUrlDialog(keyStoreState: KeyStoreUiState, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
+    val res = LocalResources.current
     val downloading by keyStoreState.downloading.collectAsState()
     val urlError by keyStoreState.urlError.collectAsState()
     val downloadSucceeded by keyStoreState.downloadSucceeded.collectAsState()
@@ -552,7 +555,7 @@ internal fun ImportUrlDialog(keyStoreState: KeyStoreUiState, onDismiss: () -> Un
                         .fillMaxWidth()
                         .semantics {
                             contentDescription =
-                                ctx.getString(R.string.wiiu_url_label)
+                                res.getString(R.string.wiiu_url_label)
                         },
                 )
                 Row(
@@ -654,7 +657,7 @@ internal fun ImportUrlDialog(keyStoreState: KeyStoreUiState, onDismiss: () -> Un
                         !trimmed.startsWith("https://", ignoreCase = true)
                     ) {
                         keyStoreState.setUrlError(
-                            ctx.getString(R.string.wiiu_http_or_https_only),
+                            res.getString(R.string.wiiu_http_or_https_only),
                         )
                         return@TextButton
                     }

@@ -58,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -523,6 +524,7 @@ private fun LogDropdownMenu(
     onSaveLog: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    val res = LocalResources.current
     val scope = rememberCoroutineScope()
     var logFile by remember { mutableStateOf<java.io.File?>(null) }
     LaunchedEffect(expanded) {
@@ -564,7 +566,7 @@ private fun LogDropdownMenu(
                                         }
                                         val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
                                         if (start > 0) {
-                                            ctx.getString(R.string.log_copy_truncated) + "\n" + tail
+                                            res.getString(R.string.log_copy_truncated) + "\n" + tail
                                         } else {
                                             tail
                                         }
@@ -577,7 +579,7 @@ private fun LogDropdownMenu(
                     val copied = text != null && clipboard != null && runCatching {
                         clipboard.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
                     }.isSuccess
-                    if (!copied) Toast.makeText(ctx, ctx.getString(R.string.log_copy_failed), Toast.LENGTH_LONG).show()
+                    if (!copied) Toast.makeText(ctx, res.getString(R.string.log_copy_failed), Toast.LENGTH_LONG).show()
                 }
             },
         )
@@ -658,6 +660,7 @@ internal fun MainTabTopBar(
     onAbout: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    val res = LocalResources.current
     val scope = rememberCoroutineScope()
     val saveLogLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
@@ -694,7 +697,7 @@ internal fun MainTabTopBar(
                 }.isSuccess
                 if (!savedOk) {
                     runCatching { DocumentFile.fromSingleUri(ctx, uri)?.delete() }
-                    withContext(Dispatchers.Main) { Toast.makeText(ctx, ctx.getString(R.string.log_save_failed), Toast.LENGTH_LONG).show() }
+                    withContext(Dispatchers.Main) { Toast.makeText(ctx, res.getString(R.string.log_save_failed), Toast.LENGTH_LONG).show() }
                 }
             }
         }
