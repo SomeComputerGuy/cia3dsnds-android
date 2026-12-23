@@ -1,4 +1,4 @@
-name: apple-silicon
+name: mac
 
 permissions:
   contents: read
@@ -13,10 +13,10 @@ jobs:
   build:
     uses: ./.github/workflows/desktop.yml
     with:
-      apple-silicon: true
+      mac: true
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -26,23 +26,24 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Get the package
+      - name: Get the packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: desktop-macos-arm64
-          path: package
+          pattern: desktop-macos-*
+          path: packages
 
-      - name: Add it to the release
+      - name: Add them to the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           name=$(sed -n 's/.*versionName = "\(.*\)"/\1/p' app/build.gradle.kts)
-          file=$(ls package/out/*.dmg)
-          target=$(basename "$file")
-          target=${target/v$name/$GITHUB_REF_NAME}
-          mv "$file" "$target"
           for _ in $(seq 60); do
             if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then break; fi
             sleep 30
           done
-          gh release upload "$GITHUB_REF_NAME" "$target" --clobber
+          for file in packages/*/out/*.dmg; do
+            target=$(basename "$file")
+            target=${target/v$name/$GITHUB_REF_NAME}
+            mv "$file" "$target"
+            gh release upload "$GITHUB_REF_NAME" "$target" --clobber
+          done

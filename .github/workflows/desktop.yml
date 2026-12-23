@@ -11,12 +11,12 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
-      apple-silicon:
+      mac:
         type: boolean
         default: false
 
 concurrency:
-  group: desktop-${{ github.ref }}-${{ inputs.apple-silicon || false }}
+  group: desktop-${{ github.ref }}-${{ inputs.mac || false }}
   cancel-in-progress: true
 
 jobs:
@@ -25,12 +25,12 @@ jobs:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON(inputs.apple-silicon && '[
-            {"name": "macos-arm64", "runner": "macos-15", "format": "Dmg"}
+          ${{ fromJSON(inputs.mac && '[
+            {"name": "macos-arm64", "runner": "macos-15", "format": "Dmg"},
+            {"name": "macos-x64", "runner": "macos-15-intel", "format": "Dmg"}
           ]' || '[
             {"name": "linux-x64", "runner": "ubuntu-22.04", "format": "Deb"},
             {"name": "linux-arm64", "runner": "ubuntu-22.04-arm", "format": "Deb"},
-            {"name": "macos-x64", "runner": "macos-15-intel", "format": "Dmg"},
             {"name": "windows-x64", "runner": "windows-2025", "format": "Msi"}
           ]') }}
     runs-on: ${{ matrix.runner }}
