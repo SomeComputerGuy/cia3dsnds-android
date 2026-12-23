@@ -51,7 +51,7 @@ android {
         applicationId = "io.github.somecomputerguy.cia3dsnds"
         minSdk = 24
         targetSdk = 37
-        versionCode = 55
+        versionCode = 56
         versionName = "1.4.0"
 
         ndk {
