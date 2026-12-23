@@ -214,7 +214,7 @@ abstract class ExtractJdkClasses @Inject constructor(private val exec: ExecOpera
     fun extract() {
         val home = File(javaHome.get())
         val target = classesDir.get().asFile
-        val tool = home.resolve("bin").listFiles()!!.first { it.nameWithoutExtension == "jimage" }
+        val tool = home.resolve("bin").listFiles()!!.first { it.name == "jimage" || it.name == "jimage.exe" }
         exec.exec {
             commandLine(tool.path, "extract", "--dir", target.path, home.resolve("lib/modules").path)
         }
