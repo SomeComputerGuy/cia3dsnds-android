@@ -139,7 +139,7 @@ internal fun ndsBannerOffset(headerPrefix: ByteArray): Int? {
 internal enum class PickFdKind { Local, Proxy }
 
 internal fun classifyPickFd(pfd: ParcelFileDescriptor): PickFdKind {
-    val file = File("/proc/self/fd/${pfd.fd}")
+    val file = File(fdPath(pfd))
     if (!file.isFile) return PickFdKind.Local
     val target = runCatching { file.canonicalPath }.getOrNull() ?: return PickFdKind.Local
     return if (target.contains("appfuse")) PickFdKind.Proxy else PickFdKind.Local
@@ -534,7 +534,7 @@ internal suspend fun wiiuZipEntryOffsets(
             val opened = ctx.contentResolver.openFileDescriptor(uri, "r")
                 ?: return@withContext null
             pfd = opened
-            val file = File("/proc/self/fd/${opened.fd}")
+            val file = File(fdPath(opened))
             zipStoredDataOffsets(file, fallbackBase)?.takeIf {
                 zipStoredEntriesCrcMatch(file, it)
             }

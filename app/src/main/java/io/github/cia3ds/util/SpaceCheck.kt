@@ -216,7 +216,7 @@ fun resolveSpaceVolumes(ctx: Context, destPfd: ParcelFileDescriptor): SpaceVolum
 }
 
 private fun volumeFromFd(pfd: ParcelFileDescriptor): SpaceVolume? {
-    val path = "/proc/self/fd/${pfd.fd}"
+    val path = fdPath(pfd)
     val avail = runCatching { StatFs(path).availableBytes }.getOrNull() ?: return null
     return SpaceVolume(avail, fsidOf(path))
 }
@@ -232,7 +232,7 @@ suspend fun inputNeedsStaging(ctx: Context, uri: Uri): Boolean {
         val dupPfd = runCatching { pfd.dup() }.getOrNull() ?: return true
         try {
             val probe = runCatching {
-                Os.open("/proc/self/fd/${dupPfd.fd}", OsConstants.O_RDONLY, 0)
+                Os.open(fdPath(dupPfd), OsConstants.O_RDONLY, 0)
             }.getOrNull() ?: return true
             runCatching { Os.close(probe) }
         } finally {

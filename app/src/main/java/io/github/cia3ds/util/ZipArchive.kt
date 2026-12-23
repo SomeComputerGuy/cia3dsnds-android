@@ -329,7 +329,7 @@ private fun openSeekableZipBlocking(ctx: Context, uri: Uri): SeekableZip? {
     val pfd = runCatching { ctx.contentResolver.openFileDescriptor(uri, "r") }.getOrNull() ?: return null
     var zip: ZipFile? = null
     try {
-        val file = File("/proc/self/fd/${pfd.fd}")
+        val file = File(fdPath(pfd))
         if (!file.isFile) {
             runCatching { pfd.close() }
             return null
