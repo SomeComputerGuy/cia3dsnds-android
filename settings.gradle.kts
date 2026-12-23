@@ -21,4 +21,8 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "cia3dsnds"
-include(":app")
+if (providers.gradleProperty("desktopOnly").isPresent) {
+    include(":desktop")
+} else {
+    include(":app", ":desktop")
+}
