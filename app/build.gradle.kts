@@ -50,7 +50,7 @@ android {
     defaultConfig {
         applicationId = "io.github.somecomputerguy.cia3dsnds"
         minSdk = 24
-        targetSdk = 35
+        targetSdk = 37
         versionCode = 54
         versionName = "1.4.0"
 
