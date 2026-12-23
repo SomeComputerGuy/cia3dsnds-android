@@ -205,9 +205,3 @@ compose.desktop {
         }
     }
 }
-
-tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask>().configureEach {
-    if (targetFormat == TargetFormat.Deb) {
-        freeArgs.addAll("--linux-package-deps", "libegl1, libgl1")
-    }
-}
