@@ -41,7 +41,7 @@ jobs:
             if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then break; fi
             sleep 30
           done
-          for file in packages/*/out/*.dmg; do
+          find packages -name '*.dmg' | while read -r file; do
             target=$(basename "$file")
             target=${target/v$name/$GITHUB_REF_NAME}
             mv "$file" "$target"
