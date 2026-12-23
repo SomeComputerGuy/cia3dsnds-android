@@ -29,6 +29,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import io.github.cia3ds.R
@@ -40,6 +41,7 @@ import io.github.cia3ds.ui.QueuedIncomingState
 import io.github.cia3ds.ui.rememberThemePrefState
 import io.github.cia3ds.util.SessionInfo
 import io.github.vinceglb.filekit.FileKit
+import java.awt.GraphicsEnvironment
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.channels.FileLock
@@ -52,6 +54,11 @@ private fun claimInstance(): Boolean {
     val channel = RandomAccessFile(DesktopDirs.data.resolve("instance.lock"), "rw").channel
     instanceLock = channel.tryLock()
     return instanceLock != null
+}
+
+private fun initialWindowSize(): DpSize {
+    val screen = GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
+    return DpSize(minOf(1100, screen.width).dp, minOf(760, screen.height).dp)
 }
 
 fun main(args: Array<String>) {
@@ -78,7 +85,10 @@ fun main(args: Array<String>) {
             onCloseRequest = {
                 if (DecryptionService.hasActiveJob()) confirmExit = true else quit()
             },
-            state = rememberWindowState(size = DpSize(1100.dp, 760.dp)),
+            state = rememberWindowState(
+                position = WindowPosition(Alignment.Center),
+                size = initialWindowSize(),
+            ),
             title = stringResource(R.string.app_name),
             icon = painterResource(R.drawable.app_logo),
             onKeyEvent = {

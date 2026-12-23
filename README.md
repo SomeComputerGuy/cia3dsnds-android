@@ -8,7 +8,8 @@ that adds Nintendo DS/DSi support. It uses its own package ID
 [<img src="https://img.shields.io/github/v/release/SomeComputerGuy/cia3dsnds-android?style=for-the-badge&label=Latest%20APK" alt="Latest release" height="32">](https://github.com/SomeComputerGuy/cia3dsnds-android/releases/latest)
 [<img src="https://img.shields.io/github/downloads/SomeComputerGuy/cia3dsnds-android/total?style=for-the-badge&label=Downloads" alt="Total downloads" height="32">](https://github.com/SomeComputerGuy/cia3dsnds-android/releases)
 
-Decrypts your own Nintendo 3DS, DS/DSi and WiiU dumps on Android, for use in emulators.
+Decrypts your own Nintendo 3DS, DS/DSi and WiiU dumps on Android, Windows, macOS and
+Linux, for use in emulators.
 
 - **3DS** (`.cia`, `.3ds`, `.cci`): saved as a decrypted `.cia`, `.cci` or `.3ds` for
   [Azahar][azahar] and other 3DS emulators.
@@ -27,7 +28,21 @@ Decrypts your own Nintendo 3DS, DS/DSi and WiiU dumps on Android, for use in emu
 - **Bundle**: put a 3DS game, its update and its DLC into one `.bcci` file, or unpack
   one.
 
-Runs on phones, tablets, Android TV and Android handhelds (D-pad works).
+Runs on phones, tablets, Android TV and Android handhelds (D-pad works), and on Windows,
+macOS and Linux PCs.
+
+## Install on a PC
+
+Download the file for your system from the [latest release][latest]:
+
+| System | File |
+| --- | --- |
+| Windows (x64) | `windows-x64.msi`, or `.zip` to run without installing |
+| macOS 12 or later | `macos-arm64.dmg` (Apple silicon) or `macos-x64.dmg` (Intel) |
+| Linux (x64, arm64) | `.deb`, or `.tar.xz` to run without installing |
+
+The PC builds are not signed. On Windows choose *More info > Run anyway*. On macOS open
+the app once, then allow it in *System Settings > Privacy & Security > Open Anyway*.
 
 ## Screenshots
 
@@ -56,7 +71,7 @@ apps write to the root of Downloads; pick or create a subfolder.
 
 ## Build
 
-Android Studio with NDK `28.2.13676358` and CMake `4.1.2`, and JDK 17:
+Android Studio with NDK `30.0.16248370` and CMake `4.1.2`, and JDK 25:
 
 ```sh
 git clone -b release https://github.com/SomeComputerGuy/cia3dsnds-android.git
@@ -65,6 +80,16 @@ cd cia3dsnds-android
 ```
 
 The first build compiles the vendored native libraries and takes a few minutes per ABI.
+
+For the PC app, build the native engine with CMake and Ninja (clang on Linux and macOS,
+MSYS2 UCRT64 on Windows), then run it:
+
+```sh
+cmake -S native -B desktop/build/native -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build desktop/build/native --target cia3ds
+./gradlew -PdesktopOnly :desktop:run
+```
 
 ## Legal
 
@@ -85,3 +110,4 @@ License ([LICENSE](LICENSE)). Built on `ctrtool` and `makerom` from
 [inspiration]: https://github.com/xxmichibxx/Batch-CIA-3DS-Decryptor-Redux
 [ctr]: https://github.com/3DSGuy/Project_CTR
 [azahar]: https://github.com/azahar-emu/azahar
+[latest]: https://github.com/SomeComputerGuy/cia3dsnds-android/releases/latest

@@ -815,7 +815,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun acceptPickedUris(
         uris: List<Uri>,
         unsupportedErrorRes: Int,
-        fromViewDelivery: Boolean = false,
         grantRelease: (() -> Unit)? = null,
     ) {
         if (uris.isEmpty()) return
@@ -853,10 +852,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     incomingGrantRelease = grantRelease
                     incomingGrantUri = uri
                     grantTransferred = true
-                    if (!fromViewDelivery) {
-                        previewLoading = true
-                        startSingleSniff()
-                    }
+                    previewLoading = true
+                    startSingleSniff()
                 }
                 PickFileKind.Unsupported -> {
                     val looksArchive = withContext(Dispatchers.IO) {
@@ -3477,7 +3474,6 @@ fun DecryptScreen(
                 incomingUriState.value = null
                 state.acceptPickedUris(
                     listOf(uri), R.string.single_pick_rejected_other,
-                    fromViewDelivery = true,
                     grantRelease = incoming.releaseGrant,
                 )
                 return@LaunchedEffect
@@ -3513,7 +3509,6 @@ fun DecryptScreen(
         }
         state.acceptPickedUris(
             listOf(uri), R.string.single_pick_rejected_other,
-            fromViewDelivery = true,
             grantRelease = incoming.releaseGrant,
         )
     }

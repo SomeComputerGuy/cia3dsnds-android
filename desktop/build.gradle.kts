@@ -1,3 +1,4 @@
+import javax.inject.Inject
 import javax.xml.parsers.DocumentBuilderFactory
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 
@@ -143,10 +144,33 @@ tasks.processResources {
     }
 }
 
+val fullIcons = configurations.create("fullIcons") {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+
+val usedIcons = tasks.register<Jar>("usedIcons") {
+    archiveBaseName.set("used-icons")
+    val imported = fileTree(rootProject.file("app/src/main/java")) { include("**/*.kt") }
+    inputs.files(imported)
+    val icon = Regex("^import androidx\\.compose\\.material\\.icons\\.([a-z.]+\\.[A-Z]\\w*)$", RegexOption.MULTILINE)
+    val names = provider {
+        imported.files.flatMap { icon.findAll(it.readText()).map { match -> match.groupValues[1] } }
+            .map { "androidx/compose/material/icons/${it.replace('.', '/')}Kt.class" }
+            .toSet()
+    }
+    from(provider { fullIcons.map { zipTree(it) } })
+    include { it.isDirectory || it.path in names.get() }
+    includeEmptyDirs = false
+}
+
 dependencies {
     implementation(compose.desktop.currentOs)
     implementation(libs.compose.material3)
-    implementation(libs.compose.icons)
+    implementation(libs.compose.icons.core)
+    compileOnly(libs.compose.icons)
+    add("fullIcons", "org.jetbrains.compose.material:material-icons-extended-desktop:${libs.versions.composeIcons.get()}")
+    runtimeOnly(files(usedIcons))
     implementation(libs.compose.resources)
     implementation(libs.androidx.lifecycle.viewmodel)
     implementation(libs.kotlinx.coroutines.swing)
@@ -176,11 +200,51 @@ afterEvaluate {
     }
 }
 
+abstract class ExtractJdkClasses @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
+    @get:Input
+    abstract val javaHome: Property<String>
+
+    @get:OutputDirectory
+    abstract val classesDir: DirectoryProperty
+
+    @get:OutputFile
+    abstract val rules: RegularFileProperty
+
+    @TaskAction
+    fun extract() {
+        val home = File(javaHome.get())
+        val target = classesDir.get().asFile
+        val tool = home.resolve("bin").listFiles()!!.first { it.nameWithoutExtension == "jimage" }
+        exec.exec {
+            commandLine(tool.path, "extract", "--dir", target.path, home.resolve("lib/modules").path)
+        }
+        rules.get().asFile.writeText(
+            target.listFiles()!!.filter { it.isDirectory }.sorted().joinToString("\n") {
+                "-libraryjars '${it.invariantSeparatorsPath}'(!module-info.class)"
+            },
+        )
+    }
+}
+
+val extractJdkClasses = tasks.register<ExtractJdkClasses>("extractJdkClasses") {
+    javaHome.set(providers.systemProperty("java.home"))
+    classesDir.set(layout.buildDirectory.dir("jdkClasses"))
+    rules.set(layout.buildDirectory.file("jdkClasses.pro"))
+}
+
+tasks.matching { it.name == "proguardReleaseJars" }.configureEach { dependsOn(extractJdkClasses) }
+
 compose.desktop {
     application {
         mainClass = "io.github.cia3ds.desktop.MainKt"
         jvmArgs += "--enable-native-access=ALL-UNNAMED"
         jvmArgs += "-Djava.library.path=\$APPDIR/resources"
+
+        buildTypes.release.proguard {
+            version.set("7.10.0")
+            optimize.set(false)
+            configurationFiles.from(project.file("proguard-rules.pro"), layout.buildDirectory.file("jdkClasses.pro"))
+        }
 
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
@@ -201,7 +265,11 @@ compose.desktop {
                 iconFile.set(project.file("icons/icon.icns"))
                 bundleID = "io.github.somecomputerguy.cia3dsnds"
             }
-            modules("java.management", "jdk.management", "java.net.http", "jdk.security.auth", "jdk.unsupported")
+            modules("java.management", "jdk.management", "jdk.security.auth", "jdk.unsupported")
         }
     }
+}
+
+tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJLinkTask>().configureEach {
+    freeArgs.addAll("--compress", "zip-9")
 }

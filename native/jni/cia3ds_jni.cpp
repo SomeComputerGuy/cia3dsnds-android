@@ -565,7 +565,11 @@ jint decrypt_cia_impl(
         sink.emit("Most common reasons:");
         sink.emit("  - The device is out of free storage.");
         sink.emit("  - The app's cache directory is unwritable.");
+#ifdef __ANDROID__
         sink.emit("Free up space (or clear the app's cache from Android settings) and try again.");
+#else
+        sink.emit("Free up space and try again.");
+#endif
     };
 
     auto emit_not_identified = [&]() {

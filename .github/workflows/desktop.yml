@@ -81,13 +81,13 @@ jobs:
 
       - name: Package
         shell: bash
-        run: ./gradlew -PdesktopOnly :desktop:createDistributable :desktop:package${{ matrix.format }} --no-daemon
+        run: ./gradlew -PdesktopOnly :desktop:createReleaseDistributable :desktop:packageRelease${{ matrix.format }} --no-daemon
 
       - name: Start the packaged app
         shell: bash
         run: |
           mkdir -p smoke
-          app=$PWD/desktop/build/compose/binaries/main/app
+          app=$PWD/desktop/build/compose/binaries/main-release/app
           case "$RUNNER_OS" in
             Linux)
               Xvfb :9 -screen 0 1280x900x24 &
@@ -115,11 +115,11 @@ jobs:
           mkdir -p out
           version=$(sed -n 's/.*versionName = "\(.*\)"/\1/p' app/build.gradle.kts)
           base="cia3dsnds-v$version-${{ matrix.name }}"
-          app=desktop/build/compose/binaries/main
+          app=desktop/build/compose/binaries/main-release
           case "${{ matrix.format }}" in
-            Deb) cp $app/deb/*.deb "out/$base.deb"; tar -C $app/app -czf "out/$base.tar.gz" . ;;
+            Deb) cp $app/deb/*.deb "out/$base.deb"; tar -C $app/app -cJf "out/$base.tar.xz" . ;;
             Dmg) cp $app/dmg/*.dmg "out/$base.dmg" ;;
-            Msi) cp $app/msi/*.msi "out/$base.msi"; (cd $app/app && 7z a -bd "../../../../../../out/$base.zip" .) ;;
+            Msi) cp $app/msi/*.msi "out/$base.msi"; (cd $app/app && 7z a -bd -mx=9 "../../../../../../out/$base.zip" .) ;;
           esac
           ls -la out
 
