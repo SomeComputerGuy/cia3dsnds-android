@@ -11,6 +11,10 @@ on:
   workflow_dispatch:
   workflow_call:
 
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     strategy:
@@ -41,7 +45,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build zlib1g-dev fakeroot xvfb imagemagick libegl1 libgl1
+          sudo apt-get install -y ninja-build clang lld zlib1g-dev fakeroot xvfb imagemagick libegl1 libgl1
 
       - name: Install macOS build tools
         if: runner.os == 'macOS'
@@ -61,7 +65,7 @@ jobs:
       - name: Build native engine
         if: runner.os != 'Windows'
         run: |
-          cmake -S native -B desktop/build/native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+          cmake -S native -B desktop/build/native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
           cmake --build desktop/build/native --target cia3ds
 
       - name: Build native engine (Windows)
