@@ -223,8 +223,10 @@ bool SameFile(const char *a, const char *b)
 		return false;
 #ifdef _WIN32
 	struct _stat64 sta, stb;
+	char fulla[4096], fullb[4096];
 	if( _stat64(a, &sta) != 0 || _stat64(b, &stb) != 0)
 		return false;
+	return _fullpath(fulla, a, sizeof(fulla)) != NULL && _fullpath(fullb, b, sizeof(fullb)) != NULL && _stricmp(fulla, fullb) == 0;
 #else
 	struct stat sta, stb;
 	if( stat(a, &sta) != 0 || stat(b, &stb) != 0)

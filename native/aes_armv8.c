@@ -6,15 +6,23 @@
 #ifdef __aarch64__
 
 #include <arm_neon.h>
+#if defined(__linux__)
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
+#endif
 
 static int g_have_aes = -1;
 
 int cia3ds_aes_arm_available(void) {
     if (g_have_aes < 0) {
+#if defined(__linux__)
         unsigned long hw = getauxval(AT_HWCAP);
         g_have_aes = (hw & HWCAP_AES) ? 1 : 0;
+#elif defined(__APPLE__)
+        g_have_aes = 1;
+#else
+        g_have_aes = 0;
+#endif
     }
     return g_have_aes;
 }

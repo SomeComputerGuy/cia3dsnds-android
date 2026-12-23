@@ -7,8 +7,28 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-if(NOT ANDROID)
-    message(FATAL_ERROR "This CMakeLists is only intended for Android NDK builds.")
+set(DESKTOP_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/desktop)
+if(ANDROID)
+    set(ZLIB_TARGET z)
+else()
+    set(ZLIB_USE_STATIC_LIBS ON)
+    find_package(ZLIB REQUIRED)
+    set(ZLIB_TARGET ZLIB::ZLIB)
+    include_directories(BEFORE SYSTEM ${DESKTOP_ROOT}/include)
+    file(TO_CMAKE_PATH "$ENV{JAVA_HOME}" JAVA_HOME_DIR)
+    include_directories(${JAVA_HOME_DIR}/include)
+    if(WIN32)
+        include_directories(${JAVA_HOME_DIR}/include/win32)
+        include_directories(BEFORE ${DESKTOP_ROOT}/windows)
+        add_compile_options("SHELL:-include ${DESKTOP_ROOT}/windows/win_compat.h")
+        add_compile_definitions(__USE_MINGW_ANSI_STDIO=1)
+        add_compile_definitions(LIBARCHIVE_STATIC=1 LZMA_API_STATIC=1)
+    elseif(APPLE)
+        include_directories(${JAVA_HOME_DIR}/include/darwin)
+        add_compile_options("SHELL:-include ${DESKTOP_ROOT}/apple_compat.h")
+    else()
+        include_directories(${JAVA_HOME_DIR}/include/linux)
+    endif()
 endif()
 
 # Silence warnings in vendored third-party code so build logs stay readable.
@@ -298,14 +318,23 @@ add_library(libarchive_static STATIC
     ${LIBARCHIVE_ROOT}/archive_virtual.c
 )
 target_include_directories(libarchive_static PUBLIC ${LIBARCHIVE_ROOT})
-target_compile_definitions(libarchive_static PRIVATE
-    PLATFORM_CONFIG_H="archive_config.h"
-)
+if(WIN32)
+    target_sources(libarchive_static PRIVATE ${LIBARCHIVE_ROOT}/archive_windows.c)
+endif()
+if(WIN32 OR APPLE)
+    target_compile_definitions(libarchive_static PRIVATE
+        PLATFORM_CONFIG_H="${DESKTOP_ROOT}/archive_config_desktop.h"
+    )
+else()
+    target_compile_definitions(libarchive_static PRIVATE
+        PLATFORM_CONFIG_H="archive_config.h"
+    )
+endif()
 target_link_libraries(libarchive_static PUBLIC
     lzma_static
     zstd_static
     bzip2_static
-    z
+    ${ZLIB_TARGET}
 )
 
 #-----------------------------------------------------------------------------
@@ -343,11 +372,33 @@ target_link_libraries(cia3ds PRIVATE
     zarchive_static
     libarchive_static
     cia3ds_hw_aes_static
-    log
-    android
 )
 
+if(ANDROID)
+    target_link_libraries(cia3ds PRIVATE log android)
+else()
+    target_sources(cia3ds PRIVATE
+        ${DESKTOP_ROOT}/desktop_jni.cpp
+        ${DESKTOP_ROOT}/fd_path.c
+    )
+    if(WIN32)
+        target_sources(cia3ds PRIVATE
+            ${DESKTOP_ROOT}/windows/win_compat.c
+            ${DESKTOP_ROOT}/windows/ctrtool_entry.cpp
+        )
+        set_target_properties(cia3ds PROPERTIES PREFIX "")
+        target_compile_options(cia3ds PRIVATE "SHELL:-include ${DESKTOP_ROOT}/windows/posix_names.h")
+        target_link_options(cia3ds PRIVATE -static)
+    elseif(NOT APPLE)
+        target_link_options(cia3ds PRIVATE -static-libgcc -static-libstdc++)
+    endif()
+endif()
+
 # Strip release builds.
-set_target_properties(cia3ds PROPERTIES
-    LINK_FLAGS_RELEASE "-Wl,--gc-sections -Wl,--strip-all"
-)
+if(APPLE)
+    target_link_options(cia3ds PRIVATE $<$<CONFIG:Release>:-Wl,-dead_strip,-x>)
+else()
+    set_target_properties(cia3ds PROPERTIES
+        LINK_FLAGS_RELEASE "-Wl,--gc-sections -Wl,--strip-all"
+    )
+endif()

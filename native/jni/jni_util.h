@@ -17,6 +17,9 @@
 
 #include "io_util.h"
 #include "log.h"
+#ifndef __ANDROID__
+#include "../desktop/fd_path.h"
+#endif
 
 inline std::string utf8_sanitised(const std::string &text,
                                   bool keep_newlines = false) {
@@ -289,8 +292,16 @@ inline std::string try_fd_path(int inFd, int &out_dup_fd) {
     out_dup_fd = -1;
     if (!fd_is_seekable_regular(inFd)) return "";
     int dup_fd = dup(inFd);
+#ifdef __ANDROID__
     char buf[64];
     snprintf(buf, sizeof(buf), "/proc/self/fd/%d", dup_fd);
+#else
+    char buf[16384];
+    if (!cia3ds_fd_path(dup_fd, buf, sizeof(buf))) {
+        close(dup_fd);
+        return "";
+    }
+#endif
     int probe = open(buf, O_RDONLY);
     if (probe < 0) {
         close(dup_fd);
