@@ -10,9 +10,13 @@ on:
     branches: [nds-support, release]
   workflow_dispatch:
   workflow_call:
+    inputs:
+      apple-silicon:
+        type: boolean
+        default: false
 
 concurrency:
-  group: desktop-${{ github.ref }}
+  group: desktop-${{ github.ref }}-${{ inputs.apple-silicon || false }}
   cancel-in-progress: true
 
 jobs:
@@ -20,12 +24,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: linux-x64, runner: ubuntu-22.04, format: Deb }
-          - { name: linux-arm64, runner: ubuntu-22.04-arm, format: Deb }
-          - { name: macos-arm64, runner: macos-15, format: Dmg }
-          - { name: macos-x64, runner: macos-15-intel, format: Dmg }
-          - { name: windows-x64, runner: windows-2025, format: Msi }
+        include: >-
+          ${{ fromJSON(inputs.apple-silicon && '[
+            {"name": "macos-arm64", "runner": "macos-15", "format": "Dmg"}
+          ]' || '[
+            {"name": "linux-x64", "runner": "ubuntu-22.04", "format": "Deb"},
+            {"name": "linux-arm64", "runner": "ubuntu-22.04-arm", "format": "Deb"},
+            {"name": "macos-x64", "runner": "macos-15-intel", "format": "Dmg"},
+            {"name": "windows-x64", "runner": "windows-2025", "format": "Msi"}
+          ]') }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
