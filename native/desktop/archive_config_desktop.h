@@ -11,13 +11,6 @@
 #undef HAVE_SYS_VFS_H
 #undef HAVE_READDIR_R
 
-#ifdef __linux__
-#include <features.h>
-#if !__GLIBC_PREREQ(2, 36)
-#undef HAVE_ARC4RANDOM_BUF
-#endif
-#endif
-
 #ifdef _WIN32
 #undef HAVE_CHOWN
 #undef HAVE_CHROOT

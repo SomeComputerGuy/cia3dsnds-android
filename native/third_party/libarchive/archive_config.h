@@ -182,4 +182,11 @@ uint64_t cia3ds_archive_memlimit_bytes(void);
 #define SIZEOF_WCHAR_T 4
 #define STDC_HEADERS 1
 #define STRERROR_R_CHAR_P 1
+
+#include <stdlib.h>
+#ifdef __GLIBC__
+#if !__GLIBC_PREREQ(2, 36)
+#undef HAVE_ARC4RANDOM_BUF
+#endif
+#endif
 #endif /* CIA3DS_ARCHIVE_CONFIG_H */
