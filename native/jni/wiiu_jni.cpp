@@ -129,7 +129,7 @@ jobject makeWiiuResult(JNIEnv *env, const std::string &text,
         env->DeleteLocalRef(obj);
         return nullptr;
     }
-    jstring jtext = env->NewStringUTF(text.c_str());
+    jstring jtext = new_string_or_empty(env, text.c_str(), true);
     if (!jtext) {
         clearJniException(env);
         env->DeleteLocalRef(obj);
