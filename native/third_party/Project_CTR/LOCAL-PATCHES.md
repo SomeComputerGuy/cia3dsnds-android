@@ -101,3 +101,9 @@ makerom and libtoolchain use Mbed TLS 4.3.0 from
 `cia.c`, `cardinfo.c`, `utils.c`, `ctrtool/src/`, `libnintendo-n3ds`, and
 `crypto/detail/` in libtoolchain. libtoolchain's DES, PRBG and RSA key
 generator sources are not built.
+
+## Cancel inside the copy loops
+
+`writeStreamToStream` (ctrtool) and the content loops in makerom's `cia.c`
+and `ncsd.c` ask `cia3ds_cancelled()` before each chunk, so a cancel does not
+wait for a whole content to be written.
