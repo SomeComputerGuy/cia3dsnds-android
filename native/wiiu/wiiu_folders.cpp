@@ -422,6 +422,7 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
         const uint64_t stored = vol.sourceImpl->discSize(idx);
         if (vol.sourceImpl->ioFailed()) return kWiiuIo;
         if (stored == 0) return corrupt("missing .app file");
+        if (stored < c.size) return corrupt("truncated .app file");
         const bool useSha1 = (c.type & 0x2000) != 0;
         if ((c.type & 0x0002) != 0) {
             if (!nus.openH3) return corrupt("missing .h3 file");
