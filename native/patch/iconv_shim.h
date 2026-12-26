@@ -2,8 +2,13 @@
 #ifndef CIA3DS_ICONV_SHIM_H
 #define CIA3DS_ICONV_SHIM_H
 
-#include <iconv.h>
 #include <stddef.h>
+
+#ifdef __ANDROID__
+#include <iconv.h>
+#else
+typedef void *iconv_t;
+#endif
 
 #ifdef __cplusplus
 extern "C" {
