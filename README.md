@@ -17,7 +17,8 @@ Linux, for use in emulators.
   `.dsi`, optionally trimmed, for melonDS, DeSmuME, NooDS, flashcarts and TWiLight Menu++.
 - **WiiU** (`.wud`, `.wux`, title folders — encrypted NUS or decrypted installed): saved
   as a `.wua` for Cemu, or convert between `.wux` and `.wud`. In Bundle, put a WiiU base
-  game plus its update and DLC into one `.wua`, or unpack a `.wua`. Disc and title keys
+  game plus its update and DLC into one `.wua`, or unpack a `.wua`. Wii games from the
+  WiiU eShop are saved as `.ciso` for Dolphin. Disc and title keys
   are added by you in *Settings > WiiU Decryption Settings* (paste, file or URL); the app
   ships no keys and downloads no game content.
 - **Archives**: pick a `.zip`, `.7z`, `.rar`, `.tar` (plain or compressed) or a single
