@@ -439,9 +439,8 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
                 emit("ERR: secure-area decryption failed (IO error)");
                 return 22;
             }
-            if ((info.unitcode & 2) &&
-                !pwrite_full(fd, hdr + 0x200, 0x3E00, 0x200)) {
-                emit("ERR: restoring the DSi header extension failed");
+            if (!pwrite_full(fd, hdr + 0x200, 0x3E00, 0x200)) {
+                emit("ERR: restoring the extended header failed");
                 return 22;
             }
             if (progress) progress(20);

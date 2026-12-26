@@ -769,6 +769,10 @@ jint decrypt_cia_impl(
                 sink.emit("Cancelled by user.");
                 return 13;
             }
+            if (carve_copy.error != 0 && carve_copy.phase == CopyPhase::Write) {
+                emit_copy_error(sink, "extracting partitions to the work folder", carve_copy, false);
+                return 2;
+            }
             sink.emit("ERR: could not carve NCCH partitions from this NCSD (.3ds/.cci) file.");
             sink.emit("Most common reasons:");
             sink.emit("  - The file is corrupt or truncated (incomplete dump).");
