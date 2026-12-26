@@ -1,9 +1,9 @@
 #include <ntd/n3ds/es/Signature.h>
-#include <fmt/core.h>
+#include <fmt/format.h>
 
 #include <brd/es/es_cert.h>
 #include <tc/ByteData.h>
-#include <tc/crypto/Sha256Generator.h>
+#include <tc/crypto/Sha2256Generator.h>
 
 #include <tc/cli.h>
 

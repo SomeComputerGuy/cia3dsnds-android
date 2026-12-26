@@ -162,7 +162,7 @@ void ctrtool::FirmProcess::generateSectionStreams()
 
 void ctrtool::FirmProcess::verifyHashes()
 {
-	tc::crypto::Sha256Generator hash_calc;
+	tc::crypto::Sha2256Generator hash_calc;
 	std::array<byte_t, hash_calc.kHashSize> hash;
 	tc::ByteData cache = tc::ByteData(0x10000);
 
@@ -218,16 +218,16 @@ void ctrtool::FirmProcess::verifySignature()
 	// validate header signature
 	if (mKeyBag.rsa_key.find(key_id) != mKeyBag.rsa_key.end())
 	{
-		std::array<byte_t, tc::crypto::Sha256Generator::kHashSize> hash;
+		std::array<byte_t, tc::crypto::Sha2256Generator::kHashSize> hash;
 		tc::crypto::RsaKey pubkey = mKeyBag.rsa_key[key_id];
 
 		// generate hash
 		size_t offset = 0;
 		size_t size = sizeof(mHeader) - sizeof(mHeader.signature);
-		tc::crypto::GenerateSha256Hash(hash.data(), ((byte_t*)&mHeader) + offset, size);
+		tc::crypto::GenerateSha2256Hash(hash.data(), ((byte_t*)&mHeader) + offset, size);
 
 		// validate signature
-		valid_signature = tc::crypto::VerifyRsa2048Pkcs1Sha256(mHeader.signature.data(), hash.data(), pubkey) ? ValidState::Good : ValidState::Fail;
+		valid_signature = tc::crypto::VerifyRsa2048Pkcs1Sha2256(mHeader.signature.data(), hash.data(), pubkey) ? ValidState::Good : ValidState::Fail;
 	}
 	else
 	{

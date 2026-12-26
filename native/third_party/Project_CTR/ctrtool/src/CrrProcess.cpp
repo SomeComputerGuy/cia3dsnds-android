@@ -111,16 +111,16 @@ void ctrtool::CrrProcess::verifyData()
 	// validate certificate signature
 	if (mKeyBag.rsa_key.find(mKeyBag.RSAKEY_CRR) != mKeyBag.rsa_key.end())
 	{
-		std::array<byte_t, tc::crypto::Sha256Generator::kHashSize> hash;
+		std::array<byte_t, tc::crypto::Sha2256Generator::kHashSize> hash;
 		tc::crypto::RsaKey pubkey = mKeyBag.rsa_key[mKeyBag.RSAKEY_CRR];
 
 		// generate hash
 		size_t offset = sizeof(mHeader) - sizeof(mHeader.body_certificate);
 		size_t size = sizeof(mHeader.body_certificate) - sizeof(mHeader.body_certificate.signature);
-		tc::crypto::GenerateSha256Hash(hash.data(), mCrrData.data() + offset, size);
+		tc::crypto::GenerateSha2256Hash(hash.data(), mCrrData.data() + offset, size);
 
 		// validate signature
-		mValidCertificateSignature = tc::crypto::VerifyRsa2048Pkcs1Sha256(mHeader.body_certificate.signature.data(), hash.data(), pubkey) ? ValidState::Good : ValidState::Fail;
+		mValidCertificateSignature = tc::crypto::VerifyRsa2048Pkcs1Sha2256(mHeader.body_certificate.signature.data(), hash.data(), pubkey) ? ValidState::Good : ValidState::Fail;
 	}
 	else
 	{
@@ -130,15 +130,15 @@ void ctrtool::CrrProcess::verifyData()
 
 	// validate body signature
 	{
-		std::array<byte_t, tc::crypto::Sha256Generator::kHashSize> hash;
+		std::array<byte_t, tc::crypto::Sha2256Generator::kHashSize> hash;
 		tc::crypto::RsaKey pubkey = tc::crypto::RsaPublicKey(mHeader.body_certificate.crr_body_public_key.data(), mHeader.body_certificate.crr_body_public_key.size());
 
 		// generate hash
 		size_t offset = sizeof(mHeader) + sizeof(mBodyHeader.signature);
 		size_t size = (mBodyHeader.hash_offset.unwrap() + (mBodyHeader.num_hash.unwrap() * 0x20)) - offset;
-		tc::crypto::GenerateSha256Hash(hash.data(), mCrrData.data() + offset, size);
+		tc::crypto::GenerateSha2256Hash(hash.data(), mCrrData.data() + offset, size);
 
-		mValidBodySignature = tc::crypto::VerifyRsa2048Pkcs1Sha256(mBodyHeader.signature.data(), hash.data(), pubkey) ? ValidState::Good : ValidState::Fail;
+		mValidBodySignature = tc::crypto::VerifyRsa2048Pkcs1Sha2256(mBodyHeader.signature.data(), hash.data(), pubkey) ? ValidState::Good : ValidState::Fail;
 	}
 
 	// validate unique id

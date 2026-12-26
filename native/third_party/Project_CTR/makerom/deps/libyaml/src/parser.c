@@ -64,6 +64,8 @@
  * Public API declarations.
  */
 
+int MAX_NESTING_LEVEL = 1000;
+
 YAML_DECLARE(int)
 yaml_parser_parse(yaml_parser_t *parser, yaml_event_t *event);
 
@@ -154,13 +156,30 @@ yaml_parser_process_empty_scalar(yaml_parser_t *parser,
 
 static int
 yaml_parser_process_directives(yaml_parser_t *parser,
-        yaml_titleVersion_directive_t **titleVersion_directive_ref,
+        yaml_version_directive_t **version_directive_ref,
         yaml_tag_directive_t **tag_directives_start_ref,
         yaml_tag_directive_t **tag_directives_end_ref);
 
 static int
 yaml_parser_append_tag_directive(yaml_parser_t *parser,
         yaml_tag_directive_t value, int allow_duplicates, yaml_mark_t mark);
+
+/*
+ * Recursion limit controls.
+ */
+
+YAML_DECLARE(int)
+yaml_get_max_nest_level(void)
+{
+    return MAX_NESTING_LEVEL;
+}
+
+
+YAML_DECLARE(void)
+yaml_set_max_nest_level(int max)
+{
+    MAX_NESTING_LEVEL = max;
+}
 
 /*
  * Get the next event.
@@ -216,7 +235,6 @@ yaml_parser_set_parser_error_context(yaml_parser_t *parser,
 
     return 0;
 }
-
 
 /*
  * State dispatcher.
@@ -343,7 +361,7 @@ yaml_parser_parse_document_start(yaml_parser_t *parser, yaml_event_t *event,
         int implicit)
 {
     yaml_token_t *token;
-    yaml_titleVersion_directive_t *titleVersion_directive = NULL;
+    yaml_version_directive_t *version_directive = NULL;
     struct {
         yaml_tag_directive_t *start;
         yaml_tag_directive_t *end;
@@ -365,7 +383,7 @@ yaml_parser_parse_document_start(yaml_parser_t *parser, yaml_event_t *event,
 
     /* Parse an implicit document. */
 
-    if (implicit && token->type != YAML_titleVersion_DIRECTIVE_TOKEN &&
+    if (implicit && token->type != YAML_VERSION_DIRECTIVE_TOKEN &&
             token->type != YAML_TAG_DIRECTIVE_TOKEN &&
             token->type != YAML_DOCUMENT_START_TOKEN &&
             token->type != YAML_STREAM_END_TOKEN)
@@ -386,7 +404,7 @@ yaml_parser_parse_document_start(yaml_parser_t *parser, yaml_event_t *event,
     {
         yaml_mark_t start_mark, end_mark;
         start_mark = token->start_mark;
-        if (!yaml_parser_process_directives(parser, &titleVersion_directive,
+        if (!yaml_parser_process_directives(parser, &version_directive,
                     &tag_directives.start, &tag_directives.end))
             return 0;
         token = PEEK_TOKEN(parser);
@@ -400,11 +418,11 @@ yaml_parser_parse_document_start(yaml_parser_t *parser, yaml_event_t *event,
             goto error;
         parser->state = YAML_PARSE_DOCUMENT_CONTENT_STATE;
         end_mark = token->end_mark;
-        DOCUMENT_START_EVENT_INIT(*event, titleVersion_directive,
+        DOCUMENT_START_EVENT_INIT(*event, version_directive,
                 tag_directives.start, tag_directives.end, 0,
                 start_mark, end_mark);
         SKIP_TOKEN(parser);
-        titleVersion_directive = NULL;
+        version_directive = NULL;
         tag_directives.start = tag_directives.end = NULL;
         return 1;
     }
@@ -420,7 +438,7 @@ yaml_parser_parse_document_start(yaml_parser_t *parser, yaml_event_t *event,
     }
 
 error:
-    yaml_free(titleVersion_directive);
+    yaml_free(version_directive);
     while (tag_directives.start != tag_directives.end) {
         yaml_free(tag_directives.end[-1].handle);
         yaml_free(tag_directives.end[-1].prefix);
@@ -444,7 +462,7 @@ yaml_parser_parse_document_content(yaml_parser_t *parser, yaml_event_t *event)
     token = PEEK_TOKEN(parser);
     if (!token) return 0;
 
-    if (token->type == YAML_titleVersion_DIRECTIVE_TOKEN ||
+    if (token->type == YAML_VERSION_DIRECTIVE_TOKEN ||
             token->type == YAML_TAG_DIRECTIVE_TOKEN ||
             token->type == YAML_DOCUMENT_START_TOKEN ||
             token->type == YAML_DOCUMENT_END_TOKEN ||
@@ -605,7 +623,7 @@ yaml_parser_parse_node(yaml_parser_t *parser, yaml_event_t *event,
                     if (strcmp((char *)tag_directive->handle, (char *)tag_handle) == 0) {
                         size_t prefix_len = strlen((char *)tag_directive->prefix);
                         size_t suffix_len = strlen((char *)tag_suffix);
-                        tag = yaml_malloc(prefix_len+suffix_len+1);
+                        tag = YAML_MALLOC(prefix_len+suffix_len+1);
                         if (!tag) {
                             parser->error = YAML_MEMORY_ERROR;
                             goto error;
@@ -685,7 +703,7 @@ yaml_parser_parse_node(yaml_parser_t *parser, yaml_event_t *event,
                 return 1;
             }
             else if (anchor || tag) {
-                yaml_char_t *value = yaml_malloc(1);
+                yaml_char_t *value = YAML_MALLOC(1);
                 if (!value) {
                     parser->error = YAML_MEMORY_ERROR;
                     goto error;
@@ -759,9 +777,8 @@ yaml_parser_parse_block_sequence_entry(yaml_parser_t *parser,
 
     else if (token->type == YAML_BLOCK_END_TOKEN)
     {
-        yaml_mark_t dummy_mark;     /* Used to eliminate a compiler warning. */
         parser->state = POP(parser, parser->states);
-        dummy_mark = POP(parser, parser->marks);
+        (void)POP(parser, parser->marks);
         SEQUENCE_END_EVENT_INIT(*event, token->start_mark, token->end_mark);
         SKIP_TOKEN(parser);
         return 1;
@@ -869,9 +886,8 @@ yaml_parser_parse_block_mapping_key(yaml_parser_t *parser,
 
     else if (token->type == YAML_BLOCK_END_TOKEN)
     {
-        yaml_mark_t dummy_mark;     /* Used to eliminate a compiler warning. */
         parser->state = POP(parser, parser->states);
-        dummy_mark = POP(parser, parser->marks);
+        (void)POP(parser, parser->marks);
         MAPPING_END_EVENT_INIT(*event, token->start_mark, token->end_mark);
         SKIP_TOKEN(parser);
         return 1;
@@ -952,7 +968,6 @@ yaml_parser_parse_flow_sequence_entry(yaml_parser_t *parser,
         yaml_event_t *event, int first)
 {
     yaml_token_t *token;
-    yaml_mark_t dummy_mark;     /* Used to eliminate a compiler warning. */
 
     if (first) {
         token = PEEK_TOKEN(parser);
@@ -997,7 +1012,7 @@ yaml_parser_parse_flow_sequence_entry(yaml_parser_t *parser,
     }
 
     parser->state = POP(parser, parser->states);
-    dummy_mark = POP(parser, parser->marks);
+    (void)POP(parser, parser->marks);
     SEQUENCE_END_EVENT_INIT(*event, token->start_mark, token->end_mark);
     SKIP_TOKEN(parser);
     return 1;
@@ -1024,6 +1039,11 @@ yaml_parser_parse_flow_sequence_entry_mapping_key(yaml_parser_t *parser,
                     YAML_PARSE_FLOW_SEQUENCE_ENTRY_MAPPING_VALUE_STATE))
             return 0;
         return yaml_parser_parse_node(parser, event, 0, 0);
+    }
+    else if (token->type == YAML_FLOW_SEQUENCE_END_TOKEN) {
+        yaml_mark_t mark = token->start_mark;
+        parser->state = YAML_PARSE_FLOW_SEQUENCE_ENTRY_MAPPING_VALUE_STATE;
+        return yaml_parser_process_empty_scalar(parser, event, mark);
     }
     else {
         yaml_mark_t mark = token->end_mark;
@@ -1104,7 +1124,6 @@ yaml_parser_parse_flow_mapping_key(yaml_parser_t *parser,
         yaml_event_t *event, int first)
 {
     yaml_token_t *token;
-    yaml_mark_t dummy_mark;     /* Used to eliminate a compiler warning. */
 
     if (first) {
         token = PEEK_TOKEN(parser);
@@ -1158,7 +1177,7 @@ yaml_parser_parse_flow_mapping_key(yaml_parser_t *parser,
     }
 
     parser->state = POP(parser, parser->states);
-    dummy_mark = POP(parser, parser->marks);
+    (void)POP(parser, parser->marks);
     MAPPING_END_EVENT_INIT(*event, token->start_mark, token->end_mark);
     SKIP_TOKEN(parser);
     return 1;
@@ -1212,7 +1231,7 @@ yaml_parser_process_empty_scalar(yaml_parser_t *parser, yaml_event_t *event,
 {
     yaml_char_t *value;
 
-    value = yaml_malloc(1);
+    value = YAML_MALLOC(1);
     if (!value) {
         parser->error = YAML_MEMORY_ERROR;
         return 0;
@@ -1231,7 +1250,7 @@ yaml_parser_process_empty_scalar(yaml_parser_t *parser, yaml_event_t *event,
 
 static int
 yaml_parser_process_directives(yaml_parser_t *parser,
-        yaml_titleVersion_directive_t **titleVersion_directive_ref,
+        yaml_version_directive_t **version_directive_ref,
         yaml_tag_directive_t **tag_directives_start_ref,
         yaml_tag_directive_t **tag_directives_end_ref)
 {
@@ -1241,7 +1260,7 @@ yaml_parser_process_directives(yaml_parser_t *parser,
         {NULL, NULL}
     };
     yaml_tag_directive_t *default_tag_directive;
-    yaml_titleVersion_directive_t *titleVersion_directive = NULL;
+    yaml_version_directive_t *version_directive = NULL;
     struct {
         yaml_tag_directive_t *start;
         yaml_tag_directive_t *end;
@@ -1249,34 +1268,37 @@ yaml_parser_process_directives(yaml_parser_t *parser,
     } tag_directives = { NULL, NULL, NULL };
     yaml_token_t *token;
 
-    if (!STACK_INIT(parser, tag_directives, INITIAL_STACK_SIZE))
+    if (!STACK_INIT(parser, tag_directives, yaml_tag_directive_t*))
         goto error;
 
     token = PEEK_TOKEN(parser);
     if (!token) goto error;
 
-    while (token->type == YAML_titleVersion_DIRECTIVE_TOKEN ||
+    while (token->type == YAML_VERSION_DIRECTIVE_TOKEN ||
             token->type == YAML_TAG_DIRECTIVE_TOKEN)
     {
-        if (token->type == YAML_titleVersion_DIRECTIVE_TOKEN) {
-            if (titleVersion_directive) {
+        if (token->type == YAML_VERSION_DIRECTIVE_TOKEN) {
+            if (version_directive) {
                 yaml_parser_set_parser_error(parser,
                         "found duplicate %YAML directive", token->start_mark);
                 goto error;
             }
-            if (token->data.titleVersion_directive.major != 1
-                    || token->data.titleVersion_directive.minor != 1) {
+            if (token->data.version_directive.major != 1
+                    || (
+                        token->data.version_directive.minor != 1
+                        && token->data.version_directive.minor != 2
+                    )) {
                 yaml_parser_set_parser_error(parser,
                         "found incompatible YAML document", token->start_mark);
                 goto error;
             }
-            titleVersion_directive = yaml_malloc(sizeof(yaml_titleVersion_directive_t));
-            if (!titleVersion_directive) {
+            version_directive = YAML_MALLOC_STATIC(yaml_version_directive_t);
+            if (!version_directive) {
                 parser->error = YAML_MEMORY_ERROR;
                 goto error;
             }
-            titleVersion_directive->major = token->data.titleVersion_directive.major;
-            titleVersion_directive->minor = token->data.titleVersion_directive.minor;
+            version_directive->major = token->data.version_directive.major;
+            version_directive->minor = token->data.version_directive.minor;
         }
 
         else if (token->type == YAML_TAG_DIRECTIVE_TOKEN) {
@@ -1295,7 +1317,7 @@ yaml_parser_process_directives(yaml_parser_t *parser,
         token = PEEK_TOKEN(parser);
         if (!token) goto error;
     }
-    
+
     for (default_tag_directive = default_tag_directives;
             default_tag_directive->handle; default_tag_directive++) {
         if (!yaml_parser_append_tag_directive(parser, *default_tag_directive, 1,
@@ -1303,8 +1325,8 @@ yaml_parser_process_directives(yaml_parser_t *parser,
             goto error;
     }
 
-    if (titleVersion_directive_ref) {
-        *titleVersion_directive_ref = titleVersion_directive;
+    if (version_directive_ref) {
+        *version_directive_ref = version_directive;
     }
     if (tag_directives_start_ref) {
         if (STACK_EMPTY(parser, tag_directives)) {
@@ -1320,10 +1342,12 @@ yaml_parser_process_directives(yaml_parser_t *parser,
         STACK_DEL(parser, tag_directives);
     }
 
+    if (!version_directive_ref)
+        yaml_free(version_directive);
     return 1;
 
 error:
-    yaml_free(titleVersion_directive);
+    yaml_free(version_directive);
     while (!STACK_EMPTY(parser, tag_directives)) {
         yaml_tag_directive_t tag_directive = POP(parser, tag_directives);
         yaml_free(tag_directive.handle);

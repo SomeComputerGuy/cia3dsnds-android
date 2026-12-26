@@ -1,5 +1,5 @@
 #include <tc/crypto/detail/AesImpl.h>
-#include <mbedtls/aes.h>
+#include <mbedtls/private/aes.h>
 
 struct tc::crypto::detail::AesImpl::ImplCtx
 {

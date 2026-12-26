@@ -39,7 +39,6 @@ add_compile_options(
     -Wno-unused-variable
     -Wno-unused-function
     -Wno-sign-compare
-    -Wno-implicit-function-declaration
     -Wno-incompatible-pointer-types
     -Wno-int-conversion
     -Wno-pointer-sign
@@ -58,29 +57,42 @@ add_compile_options(
 )
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 
-add_compile_definitions(CIA3DS_HW_AES=1)
 add_compile_definitions(_FILE_OFFSET_BITS=64)
-
-add_library(cia3ds_hw_aes_static STATIC ${CMAKE_CURRENT_SOURCE_DIR}/aes_armv8.c)
-target_include_directories(cia3ds_hw_aes_static PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-
-if(NOT ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-    target_compile_options(cia3ds_hw_aes_static PRIVATE -march=armv8-a+crypto)
-endif()
 
 set(CTR_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Project_CTR)
 set(CTRTOOL_ROOT ${CTR_ROOT}/ctrtool)
 set(MAKEROM_ROOT ${CTR_ROOT}/makerom)
 
-#-----------------------------------------------------------------------------
-# Vendored mbedTLS 2.x (the 3DSGuy fork shipped under ctrtool/deps/libmbedtls).
-#-----------------------------------------------------------------------------
-set(MBEDTLS_ROOT ${CTRTOOL_ROOT}/deps/libmbedtls)
-file(GLOB MBEDTLS_SOURCES "${MBEDTLS_ROOT}/src/*.c")
+set(MBEDTLS_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls)
+file(GLOB MBEDTLS_SOURCES
+    "${MBEDTLS_ROOT}/core/*.c"
+    "${MBEDTLS_ROOT}/drivers/builtin/src/*.c"
+    "${MBEDTLS_ROOT}/extras/*.c"
+    "${MBEDTLS_ROOT}/platform/*.c"
+    "${MBEDTLS_ROOT}/utilities/*.c"
+)
 add_library(mbedtls_static STATIC ${MBEDTLS_SOURCES})
-target_include_directories(mbedtls_static PUBLIC ${MBEDTLS_ROOT}/include)
-target_include_directories(mbedtls_static PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(mbedtls_static PUBLIC cia3ds_hw_aes_static)
+target_include_directories(mbedtls_static PUBLIC
+    ${MBEDTLS_ROOT}/include
+    ${MBEDTLS_ROOT}/drivers/builtin/include
+)
+target_include_directories(mbedtls_static PRIVATE
+    ${MBEDTLS_ROOT}/core
+    ${MBEDTLS_ROOT}/dispatch
+    ${MBEDTLS_ROOT}/drivers/builtin/src
+    ${MBEDTLS_ROOT}/drivers/pqcp/include
+    ${MBEDTLS_ROOT}/drivers/pqcp/src
+    ${MBEDTLS_ROOT}/extras
+    ${MBEDTLS_ROOT}/platform
+    ${MBEDTLS_ROOT}/utilities
+)
+target_compile_definitions(mbedtls_static INTERFACE MBEDTLS_ALLOW_PRIVATE_ACCESS)
+target_compile_definitions(mbedtls_static PUBLIC
+    TF_PSA_CRYPTO_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/mbedtls_config.h"
+)
+if(WIN32)
+    target_link_libraries(mbedtls_static PUBLIC bcrypt)
+endif()
 
 #-----------------------------------------------------------------------------
 # libfmt (header + 2 .cc).
@@ -97,11 +109,16 @@ target_include_directories(fmt_static PUBLIC ${FMT_ROOT}/include)
 #-----------------------------------------------------------------------------
 set(TC_ROOT ${CTRTOOL_ROOT}/deps/libtoolchain)
 file(GLOB_RECURSE TC_SOURCES "${TC_ROOT}/src/*.cpp")
+list(REMOVE_ITEM TC_SOURCES
+    "${TC_ROOT}/src/crypto/detail/DesImpl.cpp"
+    "${TC_ROOT}/src/crypto/detail/TdesImpl.cpp"
+    "${TC_ROOT}/src/crypto/detail/PrbgImpl.cpp"
+    "${TC_ROOT}/src/crypto/detail/RsaKeyGeneratorImpl.cpp"
+)
 add_library(toolchain_static STATIC ${TC_SOURCES})
 target_include_directories(toolchain_static PUBLIC
     ${TC_ROOT}/include
     ${FMT_ROOT}/include
-    ${MBEDTLS_ROOT}/include
 )
 target_link_libraries(toolchain_static PUBLIC fmt_static mbedtls_static)
 
@@ -163,8 +180,13 @@ set(YAML_ROOT ${MAKEROM_ROOT}/deps/libyaml)
 file(GLOB YAML_SOURCES "${YAML_ROOT}/src/*.c")
 add_library(yaml_static STATIC ${YAML_SOURCES})
 target_include_directories(yaml_static PUBLIC ${YAML_ROOT}/include)
+target_include_directories(yaml_static PRIVATE ${YAML_ROOT}/include/libyaml)
 target_compile_definitions(yaml_static PRIVATE
     HAVE_CONFIG_H=0
+    YAML_VERSION_MAJOR=0
+    YAML_VERSION_MINOR=2
+    YAML_VERSION_PATCH=7
+    YAML_VERSION_STRING="0.2.7"
 )
 
 file(GLOB MAKEROM_SOURCES "${MAKEROM_ROOT}/src/*.c")
@@ -175,7 +197,6 @@ add_library(makerom_static STATIC
 )
 target_include_directories(makerom_static PUBLIC
     ${MAKEROM_ROOT}/src
-    ${MBEDTLS_ROOT}/include
     ${BLZ_ROOT}/include
     ${YAML_ROOT}/include
 )
@@ -376,7 +397,6 @@ target_link_libraries(cia3ds PRIVATE
     zstd_static
     zarchive_static
     libarchive_static
-    cia3ds_hw_aes_static
 )
 
 if(ANDROID)

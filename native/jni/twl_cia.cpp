@@ -7,7 +7,7 @@
 #include <cstring>
 #include <dirent.h>
 
-#include <mbedtls/sha256.h>
+#include <mbedtls/private/sha256.h>
 
 #include "argv.h"
 #include "stdout_capture.h"
@@ -21,17 +21,17 @@ bool sha256_file_hex(const std::string &path, std::string &out_hex) {
     if (!f) return false;
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
-    bool ok = mbedtls_sha256_starts_ret(&ctx, 0) == 0;
+    bool ok = mbedtls_sha256_starts(&ctx, 0) == 0;
     uint8_t buf[65536];
     while (ok) {
         size_t n = fread(buf, 1, sizeof(buf), f);
-        if (n > 0 && mbedtls_sha256_update_ret(&ctx, buf, n) != 0) ok = false;
+        if (n > 0 && mbedtls_sha256_update(&ctx, buf, n) != 0) ok = false;
         if (n < sizeof(buf)) break;
     }
     if (ferror(f)) ok = false;
     fclose(f);
     uint8_t digest[32];
-    if (ok && mbedtls_sha256_finish_ret(&ctx, digest) != 0) ok = false;
+    if (ok && mbedtls_sha256_finish(&ctx, digest) != 0) ok = false;
     mbedtls_sha256_free(&ctx);
     if (!ok) return false;
     char hex[65];

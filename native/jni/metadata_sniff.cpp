@@ -6,7 +6,7 @@
 #include "io_util.h"
 #include "ncsd_header.h"
 
-#include <mbedtls/aes.h>
+#include <mbedtls/private/aes.h>
 
 #include "KeyBag.h"
 

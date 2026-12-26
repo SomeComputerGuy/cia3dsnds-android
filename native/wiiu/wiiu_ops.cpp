@@ -13,7 +13,7 @@
 #include <memory>
 #include <utility>
 
-#include <mbedtls/sha256.h>
+#include <mbedtls/private/sha256.h>
 #include <zarchive/zarchivewriter.h>
 
 #include "../jni/copy_file.h"

@@ -23,7 +23,7 @@
 
 extern "C" {
 #include "ncch_flags.h"
-#include "aes_armv8.h"
+#include <mbedtls/private/aes.h>
 int makerom_main(int argc, char *argv[]);
 }
 
@@ -549,7 +549,7 @@ jint decrypt_cia_impl(
     sink.emitf("== cia3ds: decrypt %s (wantCci=%d) ==",
                orig_name.c_str(), (int)wantCci);
     sink.emitf("aes-backend: %s",
-               cia3ds_aes_arm_available() ? "ARMv8 crypto" : "software");
+               mbedtls_aes_get_implementation() == MBEDTLS_AES_IMP_SOFTWARE ? "software" : "hardware");
 
     auto cancelled = [&]() -> bool {
         return g_cancel.load(std::memory_order_relaxed);

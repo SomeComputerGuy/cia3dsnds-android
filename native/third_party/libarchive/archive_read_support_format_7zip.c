@@ -68,6 +68,9 @@
 #define SFX_MAX_OFFSET	(SFX_MAX_ADDR - SFX_MIN_ADDR)
 #define SFX_MAX_SEEK	0x800000
 
+/* Maximum PPMd model size (576 MiB). */
+#define MAX_DECODER_SIZE	(576 * 1024 * 1024)
+
 /*
  * PE format
  */
@@ -263,7 +266,7 @@ struct _7zip {
 	int			 header_is_being_read;
 	int			 header_is_encoded;
 	int64_t			 header_bytes_remaining;
-	unsigned long		 header_crc32;
+	uint32_t		 header_crc32;
 	/* Header offset to check that reading points of the file contents
 	 * will not exceed the header. */
 	int64_t			 header_offset;
@@ -282,7 +285,7 @@ struct _7zip {
 	int64_t			 entry_bytes_remaining;
 
 	/* Running CRC32 of the decompressed data */
-	unsigned long		 entry_crc32;
+	uint32_t		 entry_crc32;
 
 	/* Flags to mark progress of decompression. */
 	char			 end_of_entry;
@@ -1160,7 +1163,7 @@ archive_read_format_7zip_read_data(struct archive_read *a,
 	/* Update checksum */
 	if ((zip->entry->flg & CRC32_IS_SET) && bytes)
 		zip->entry_crc32 = __archive_crc32(zip->entry_crc32, *buff,
-		    (unsigned)bytes);
+		    bytes);
 
 	/* If we hit the end, swallow any end-of-data marker. */
 	if (zip->end_of_entry) {
@@ -1169,10 +1172,9 @@ archive_read_format_7zip_read_data(struct archive_read *a,
 			zip->si.ss.digests[zip->entry->ssIndex] !=
 		    zip->entry_crc32) {
 			archive_set_error(&a->archive, ARCHIVE_ERRNO_MISC,
-			    "7-Zip bad CRC: 0x%lx should be 0x%lx",
+			    "7-Zip bad CRC: 0x%x should be 0x%x",
 			    zip->entry_crc32,
-			    (unsigned long)zip->si.ss.digests[
-			    		zip->entry->ssIndex]);
+			    zip->si.ss.digests[zip->entry->ssIndex]);
 			ret = ARCHIVE_WARN;
 		}
 	}
@@ -1421,13 +1423,6 @@ init_decompression(struct archive_read *a, struct _7zip *zip,
 
 	case _7Z_LZMA: case _7Z_LZMA2:
 #ifdef HAVE_LZMA_H
-#if LZMA_VERSION_MAJOR >= 5
-/* Effectively disable the limiter. */
-#define LZMA_MEMLIMIT   UINT64_MAX
-#else
-/* NOTE: This needs to check memory size which running system has. */
-#define LZMA_MEMLIMIT   (1U << 30)
-#endif
 	{
 		lzma_options_delta delta_opt;
 		lzma_filter filters[LZMA_FILTERS_MAX], *ff;
@@ -2339,6 +2334,7 @@ free_PackInfo(struct _7z_pack_info *pi)
 static int
 read_PackInfo(struct archive_read *a, struct _7z_pack_info *pi)
 {
+	struct _7zip *zip = a->format->data;
 	const unsigned char *p;
 	size_t i;
 
@@ -2367,6 +2363,14 @@ read_PackInfo(struct archive_read *a, struct _7z_pack_info *pi)
 		/* PackSizes[num] are not present. */
 		return (0);
 	if (*p != kSize)
+		return (-1);
+	/*
+	 * Each pack stream size is encoded by at least one byte in the
+	 * remaining header, so reject a count larger than the bytes left
+	 * in the header before allocating.
+	 */
+	if (zip->header_bytes_remaining < 0 ||
+	    pi->numPackStreams > (uint64_t)zip->header_bytes_remaining)
 		return (-1);
 	pi->sizes = calloc(pi->numPackStreams, sizeof(int64_t));
 	pi->positions = calloc(pi->numPackStreams, sizeof(int64_t));
@@ -2711,6 +2715,7 @@ static int
 read_SubStreamsInfo(struct archive_read *a, struct _7z_substream_info *ss,
     struct _7z_folder *f, size_t numFolders)
 {
+	struct _7zip *zip = a->format->data;
 	const unsigned char *p;
 	int64_t *usizes;
 	size_t numDigests;
@@ -2743,6 +2748,14 @@ read_SubStreamsInfo(struct archive_read *a, struct _7z_substream_info *ss,
 		unpack_streams = numFolders;
 
 	if (unpack_streams > UMAX_ENTRY)
+		return (-1);
+	/*
+	 * Each unpack stream beyond the first one of a folder needs its
+	 * size stored in the remaining header bytes.
+	 */
+	if (unpack_streams > numFolders &&
+	    unpack_streams - numFolders >
+	    (uint64_t)zip->header_bytes_remaining)
 		return (-1);
 
 	if (type != kSize) {
@@ -3442,7 +3455,7 @@ header_bytes(struct archive_read *a, size_t rbytes)
 	}
 
 	/* Update checksum */
-	zip->header_crc32 = __archive_crc32(zip->header_crc32, p, (unsigned)rbytes);
+	zip->header_crc32 = __archive_crc32(zip->header_crc32, p, rbytes);
 	return (p);
 }
 
@@ -3481,8 +3494,7 @@ slurp_central_directory(struct archive_read *a, struct _7zip *zip,
 	}
 
 	/* CRC check. */
-	if (__archive_crc32(0, p + 12, 20)
-	    != archive_le32dec(p + 8)) {
+	if (__archive_crc32(0, p + 12, 20) != archive_le32dec(p + 8)) {
 #ifndef DONT_FAIL_ON_CRC_ERROR
 		archive_set_error(&a->archive, -1, "Header CRC error");
 		return (ARCHIVE_FATAL);

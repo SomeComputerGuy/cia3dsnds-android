@@ -101,14 +101,14 @@ void ctrtool::IvfcProcess::verifyLevels()
 	size_t blk_sz;
 	int64_t hash_base_offset;
 	size_t hash_sz;
-	tc::crypto::Sha256Generator hashgen;
-	std::array<byte_t, tc::crypto::Sha256Generator::kHashSize> calc_hash;
+	tc::crypto::Sha2256Generator hashgen;
+	std::array<byte_t, tc::crypto::Sha2256Generator::kHashSize> calc_hash;
 	for (size_t i = 0; i < mActualLevelOffsets.size(); i++)
 	{
 		blk_sz = size_t(1) << size_t(mHeader.level[i].block_size_log2.unwrap());
 		blk_num = (mHeader.level[i].size.unwrap() / blk_sz) + ((mHeader.level[i].size.unwrap() % blk_sz) ? 1 : 0);
 		hash_base_offset = (i == 0) ? mMasterHashOffset : mActualLevelOffsets[i-1];
-		hash_sz = blk_num * tc::crypto::Sha256Generator::kHashSize;
+		hash_sz = blk_num * tc::crypto::Sha2256Generator::kHashSize;
 
 		tc::ByteData test_hash = tc::ByteData(hash_sz);
 		mInputStream->seek(hash_base_offset, tc::io::SeekOrigin::Begin);
@@ -123,7 +123,7 @@ void ctrtool::IvfcProcess::verifyLevels()
 			hashgen.initialize();
 			hashgen.update(block.data(), block.size());
 			hashgen.getHash(calc_hash.data());
-			if (memcmp(calc_hash.data(), test_hash.data() + j*tc::crypto::Sha256Generator::kHashSize, tc::crypto::Sha256Generator::kHashSize) != 0)
+			if (memcmp(calc_hash.data(), test_hash.data() + j*tc::crypto::Sha2256Generator::kHashSize, tc::crypto::Sha2256Generator::kHashSize) != 0)
 			{
 				if (mVerbose)
 				{
@@ -151,7 +151,7 @@ void ctrtool::IvfcProcess::printHeader()
 	fmt::print("\n");
 	fmt::print("IVFC:\n");
 	fmt::print("Header:                 {}\n", "IVFC");
-	fmt::print("Id:                     {:08x}\n", mHeader.head.type_id.unwrap());
+	fmt::print("Id:                     {:08x}\n", (uint32_t)mHeader.head.type_id.unwrap());
 	fmt::print("Master hash size:       0x{:08x}\n", mHeader.master_hash_size.unwrap());
 	fmt::print("Header size:            0x{:08x}\n", mHeader.header_size.unwrap());
 

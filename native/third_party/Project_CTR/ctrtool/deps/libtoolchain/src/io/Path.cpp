@@ -3,7 +3,7 @@
 #include <tc/string.h>
 #include <tc/Exception.h>
 
-#include <fmt/core.h>
+#include <fmt/format.h>
 #include <sstream>
 #include <iostream>
 #include <regex>

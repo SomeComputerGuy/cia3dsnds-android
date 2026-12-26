@@ -516,8 +516,8 @@ void ctrtool::CiaProcess::verifyContent()
 	std::shared_ptr<tc::io::IStream> content_stream;
 	tc::ByteData cache = tc::ByteData(0x10000);
 	size_t cache_read_len;
-	tc::crypto::Sha256Generator sha256_calc;
-	std::array<byte_t, tc::crypto::Sha256Generator::kHashSize> sha256_hash;
+	tc::crypto::Sha2256Generator sha256_calc;
+	std::array<byte_t, tc::crypto::Sha2256Generator::kHashSize> sha256_hash;
 
 	if (mContentInfo.size() > 0)
 	{

@@ -7,7 +7,7 @@
 #include <errno.h>
 #include <string.h>
 
-#include "mbedtls/aes.h"
+#include "mbedtls/private/aes.h"
 #include "mbedtls/md.h"
 
 #define MODCRYPT_FLAG_OFFSET 0x1Cu
@@ -243,8 +243,10 @@ static int binary_digest_matches(int fd, const uint8_t *header,
     const mbedtls_md_info_t *md_info =
         mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
     if (md_info == NULL ||
-        mbedtls_md_setup(&stored, md_info, 1) != 0 ||
-        mbedtls_md_setup(&decrypted, md_info, 1) != 0 ||
+        mbedtls_md_setup(&stored, md_info, 0) != 0 ||
+        mbedtls_md_hmac_setup(&stored, md_info) != 0 ||
+        mbedtls_md_setup(&decrypted, md_info, 0) != 0 ||
+        mbedtls_md_hmac_setup(&decrypted, md_info) != 0 ||
         mbedtls_md_hmac_starts(&stored, kHmacSha1Key,
                                 sizeof(kHmacSha1Key)) != 0 ||
         mbedtls_md_hmac_starts(&decrypted, kHmacSha1Key,

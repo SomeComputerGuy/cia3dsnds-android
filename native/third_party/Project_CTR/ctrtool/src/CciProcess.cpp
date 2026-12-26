@@ -7,7 +7,7 @@
 #include <ntd/n3ds/CciFsSnapshotGenerator.h>
 #include <ntd/n3ds/CtrKeyGenerator.h>
 
-#include <mbedtls/ccm.h>
+#include <mbedtls/private/ccm.h>
 
 ctrtool::CciProcess::CciProcess() :
 	mModuleLabel("ctrtool::CciProcess"),
@@ -256,15 +256,15 @@ void ctrtool::CciProcess::importHeader()
 
 void ctrtool::CciProcess::verifyHeader()
 {
-	std::array<byte_t, tc::crypto::Sha256Generator::kHashSize> ncsd_header_hash;
+	std::array<byte_t, tc::crypto::Sha2256Generator::kHashSize> ncsd_header_hash;
 	
-	tc::crypto::GenerateSha256Hash(ncsd_header_hash.data(), (byte_t*)(&mHeader.ncsd_header), sizeof(mHeader.ncsd_header));
+	tc::crypto::GenerateSha2256Hash(ncsd_header_hash.data(), (byte_t*)(&mHeader.ncsd_header), sizeof(mHeader.ncsd_header));
 
 	if (mKeyBag.rsa_key.find(mKeyBag.RSAKEY_CFA_CCI) != mKeyBag.rsa_key.end())
 	{
 		tc::crypto::RsaKey pubkey = mKeyBag.rsa_key[mKeyBag.RSAKEY_CFA_CCI];
 
-		mValidSignature = tc::crypto::VerifyRsa2048Pkcs1Sha256(mHeader.signature.data(), ncsd_header_hash.data(), pubkey) ? ValidState::Good : ValidState::Fail;
+		mValidSignature = tc::crypto::VerifyRsa2048Pkcs1Sha2256(mHeader.signature.data(), ncsd_header_hash.data(), pubkey) ? ValidState::Good : ValidState::Fail;
 	}
 	else
 	{

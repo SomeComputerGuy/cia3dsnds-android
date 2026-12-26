@@ -1,5 +1,8 @@
 #include <tc/crypto/detail/RsaImpl.h>
-#include <mbedtls/rsa.h>
+#include <mbedtls/private/rsa.h>
+extern "C" {
+#include <mbedtls/psa_util.h>
+}
 
 struct tc::crypto::detail::RsaImpl::ImplCtx
 {
@@ -10,7 +13,7 @@ tc::crypto::detail::RsaImpl::RsaImpl() :
 	mState(State::None),
 	mImplCtx(new ImplCtx())
 {
-	mbedtls_rsa_init(&(mImplCtx->mContext), MBEDTLS_RSA_PKCS_V15, 0);
+	mbedtls_rsa_init(&(mImplCtx->mContext));
 }
 
 tc::crypto::detail::RsaImpl::~RsaImpl()
@@ -37,9 +40,15 @@ void tc::crypto::detail::RsaImpl::initialize(size_t key_bit_size, const byte_t* 
 	if (d_size > 0 && d_size != (key_bit_size/8)) { throw tc::ArgumentNullException("RsaImpl::initialize()", "d_size was non-zero but not expected size."); }
 	if (e_size > 0 && e_size != 3 && e_size != 4) { throw tc::ArgumentNullException("RsaImpl::initialize()", "e_size was non-zero but not expected size."); }
 
-	mImplCtx->mContext.len = key_bit_size / 8;
+	mbedtls_rsa_context& ctx = mImplCtx->mContext;
+	ctx.len = key_bit_size / 8;
 
-	int ret = mbedtls_rsa_import_raw(&(mImplCtx->mContext), n, n_size, p, p_size, q, q_size, d, d_size, e, e_size);
+	int ret = 0;
+	if (ret == 0 && n_size > 0) { ret = mbedtls_mpi_read_binary(&ctx.N, n, n_size); }
+	if (ret == 0 && p_size > 0) { ret = mbedtls_mpi_read_binary(&ctx.P, p, p_size); }
+	if (ret == 0 && q_size > 0) { ret = mbedtls_mpi_read_binary(&ctx.Q, q, q_size); }
+	if (ret == 0 && d_size > 0) { ret = mbedtls_mpi_read_binary(&ctx.D, d, d_size); }
+	if (ret == 0 && e_size > 0) { ret = mbedtls_mpi_read_binary(&ctx.E, e, e_size); }
 
 	// TODO: Confirm these error codes
 	if (ret != 0)
@@ -101,7 +110,9 @@ void tc::crypto::detail::RsaImpl::privateTransform(byte_t* dst, const byte_t* sr
 	if (dst == nullptr) { throw tc::ArgumentNullException("RsaImpl::privateTransform()", "dst was null."); }
 	if (src == nullptr) { throw tc::ArgumentNullException("RsaImpl::privateTransform()", "src was null."); }
 
-	int ret = mbedtls_rsa_private(&(mImplCtx->mContext), nullptr, nullptr, src, dst);
+	if (psa_crypto_init() != PSA_SUCCESS) { throw tc::crypto::CryptoException("RsaImpl::privateTransform()", "The random generator failed to initialise."); }
+
+	int ret = mbedtls_rsa_private(&(mImplCtx->mContext), mbedtls_psa_get_random, MBEDTLS_PSA_RANDOM_STATE, src, dst);
 
 	switch (ret)
 	{

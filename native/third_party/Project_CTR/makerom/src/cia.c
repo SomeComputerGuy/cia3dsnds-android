@@ -13,7 +13,7 @@
 #include "titleid.h"
 #include "certs.h"
 
-#include <mbedtls/sha256.h>
+#include <mbedtls/private/sha256.h>
 
 const int CIA_ALIGN_SIZE = 0x40;
 const int CIA_CONTENT_ALIGN = 0x10;
@@ -877,13 +877,13 @@ static int HashContentFile(const char *path, u64 size, const u8 *header, u8 hash
 	}
 	mbedtls_sha256_context ctx;
 	mbedtls_sha256_init(&ctx);
-	int result = mbedtls_sha256_starts_ret(&ctx, 0);
+	int result = mbedtls_sha256_starts(&ctx, 0);
 	u64 remaining = size;
 	/* cia3ds: when a rewritten header is supplied, hash it in place
 	 * of the on-disk header and stream the rest of the file past it,
 	 * so the TMD hash matches the bytes WriteCiaToFile emits. */
 	if(result == 0 && header != NULL){
-		result = mbedtls_sha256_update_ret(&ctx, header, sizeof(ncch_hdr));
+		result = mbedtls_sha256_update(&ctx, header, sizeof(ncch_hdr));
 		if(result == 0){
 			if(fseek_64(fp, sizeof(ncch_hdr)) != 0)
 				result = FAILED_TO_IMPORT_FILE;
@@ -896,11 +896,11 @@ static int HashContentFile(const char *path, u64 size, const u8 *header, u8 hash
 			result = FAILED_TO_IMPORT_FILE;
 			break;
 		}
-		result = mbedtls_sha256_update_ret(&ctx, buffer, chunk);
+		result = mbedtls_sha256_update(&ctx, buffer, chunk);
 		remaining -= chunk;
 	}
 	if(result == 0)
-		result = mbedtls_sha256_finish_ret(&ctx, hash);
+		result = mbedtls_sha256_finish(&ctx, hash);
 	mbedtls_sha256_free(&ctx);
 	free(buffer);
 	fclose(fp);

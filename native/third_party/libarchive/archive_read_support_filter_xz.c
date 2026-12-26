@@ -64,13 +64,8 @@ struct xz {
 	int64_t		 member_out;
 };
 
-#if LZMA_VERSION_MAJOR >= 5
-/* cia3ds: use the app memory limit instead of effectively no limit. */
+/* cia3ds: use the app memory limit. */
 #define LZMA_MEMLIMIT	(cia3ds_archive_memlimit_bytes())
-#else
-/* NOTE: This needs to check memory size which running system has. */
-#define LZMA_MEMLIMIT	(1U << 30)
-#endif
 
 /* Combined lzip/lzma/xz filter */
 static ssize_t	xz_filter_read(struct archive_read_filter *, const void **);

@@ -1,11 +1,12 @@
 #include "lib.h"
 #include "crypto.h"
 
-#include <mbedtls/aes.h>
-#include <mbedtls/rsa.h>
+#include <mbedtls/private/aes.h>
+#include <mbedtls/private/rsa.h>
 #include <mbedtls/md.h>
-#include <mbedtls/sha1.h>
-#include <mbedtls/sha256.h>
+#include <mbedtls/psa_util.h>
+#include <mbedtls/private/sha1.h>
+#include <mbedtls/private/sha256.h>
 
 static const u8 RSA_PUB_EXP[0x3] = {0x01,0x00,0x01};
 static const int HASH_MAX_LEN = 0x20;
@@ -70,7 +71,7 @@ bool RsaKeyInit(mbedtls_rsa_context* ctx, const u8 *modulus, const u8 *private_e
 	if(!ctx)
 		return false;
 	
-	mbedtls_rsa_init( ctx, MBEDTLS_RSA_PKCS_V15, 0 );
+	mbedtls_rsa_init( ctx );
 	
 	u16 n_size = 0;
 	u16 d_size = 0;
@@ -78,13 +79,11 @@ bool RsaKeyInit(mbedtls_rsa_context* ctx, const u8 *modulus, const u8 *private_e
 	
 	switch(rsa_type){
 		case RSA_2048:
-			ctx->len = 0x100;
 			n_size = 0x100;
 			d_size = 0x100;
 			e_size = 3;
 			break;
 		case RSA_4096:
-			ctx->len = 0x200;
 			n_size = 0x200;
 			d_size = 0x200;
 			e_size = 3;
@@ -92,14 +91,12 @@ bool RsaKeyInit(mbedtls_rsa_context* ctx, const u8 *modulus, const u8 *private_e
 		default: return false;
 	}
 
-	int ret = mbedtls_rsa_import_raw(ctx, \
-		                       modulus ? modulus : NULL, modulus ? n_size : 0, \
-							   NULL, 0, \
-							   NULL, 0, \
-							   private_exp ? private_exp : NULL, private_exp ? d_size : 0, \
-							   public_exp ? public_exp : NULL, public_exp ? e_size : 0);
-	
-	if (ret != 0)
+	ctx->len = n_size;
+	if (modulus && mbedtls_mpi_read_binary(&ctx->N, modulus, n_size) != 0)
+		goto clean;
+	if (private_exp && mbedtls_mpi_read_binary(&ctx->D, private_exp, d_size) != 0)
+		goto clean;
+	if (public_exp && mbedtls_mpi_read_binary(&ctx->E, public_exp, e_size) != 0)
 		goto clean;
 
 	return true;
@@ -197,11 +194,16 @@ int RsaSignVerify(void *data, u64 len, u8 *sign, u8 *mod, u8 *priv_exp, u32 sig_
 
 	if(rsa_mode == CTR_RSA_VERIFY)
 	{
-		rsa_result = mbedtls_rsa_rsassa_pkcs1_v15_verify(&ctx, NULL, NULL, MBEDTLS_RSA_PUBLIC, getMdWrappedHashType(sig_type), GetSigHashLen(sig_type), hash, sign);
+		rsa_result = mbedtls_rsa_rsassa_pkcs1_v15_verify(&ctx, getMdWrappedHashType(sig_type), GetSigHashLen(sig_type), hash, sign);
 	}
 	else // CTR_RSA_SIGN
 	{
-		rsa_result = mbedtls_rsa_rsassa_pkcs1_v15_sign(&ctx, NULL, NULL, MBEDTLS_RSA_PRIVATE, getMdWrappedHashType(sig_type), GetSigHashLen(sig_type), hash, sign);
+		if(psa_crypto_init() != PSA_SUCCESS)
+		{
+			mbedtls_rsa_free(&ctx);
+			return -1;
+		}
+		rsa_result = mbedtls_rsa_rsassa_pkcs1_v15_sign(&ctx, mbedtls_psa_get_random, MBEDTLS_PSA_RANDOM_STATE, getMdWrappedHashType(sig_type), GetSigHashLen(sig_type), hash, sign);
 	}
 		
 	

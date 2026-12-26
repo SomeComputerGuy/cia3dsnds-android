@@ -4,9 +4,9 @@ RAR4, RAR5, tar and the compressed-single-file forms). The app
 registers only the formats and filters it uses, explicitly, in
 native/jni/archive_core.cpp.
 
-Source: https://github.com/libarchive/libarchive release 3.8.11
-(2026-10-30); release archive libarchive-3.8.11.tar.xz sha256
-a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2.
+Source: https://github.com/libarchive/libarchive release 3.8.12
+(2026-12-22); release archive libarchive-3.8.12.tar.xz sha256
+eee4c0cd98fd69ca77fa1d8aaca8fc5ecbb93551f3f577ab4fa81cee86faa950.
 License: BSD-2-Clause overall (see COPYING; the per-file statements
 control). Exceptions in this tree: the BLAKE2 files
 (`archive_blake2.h`, `archive_blake2_impl.h`, `archive_blake2s_ref.c`,

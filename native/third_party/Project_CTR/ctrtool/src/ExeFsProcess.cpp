@@ -105,7 +105,7 @@ void ctrtool::ExeFsProcess::importHeader()
 
 void ctrtool::ExeFsProcess::verifyFs()
 {
-	tc::crypto::Sha256Generator hash_calc;
+	tc::crypto::Sha2256Generator hash_calc;
 	std::array<byte_t, hash_calc.kHashSize> hash;
 	tc::ByteData cache = tc::ByteData(0x10000);
 
@@ -210,8 +210,8 @@ void ctrtool::ExeFsProcess::extractFs()
 			in_stream->read(compdata.data(), compdata.size());
 
 			// get code hash, only decompress if hash is valid
-			std::array<byte_t, tc::crypto::Sha256Generator::kHashSize> hash;
-			tc::crypto::GenerateSha256Hash(hash.data(), compdata.data(), compdata.size());
+			std::array<byte_t, tc::crypto::Sha2256Generator::kHashSize> hash;
+			tc::crypto::GenerateSha2256Hash(hash.data(), compdata.data(), compdata.size());
 			const byte_t* test_hash = nullptr;
 			for (size_t i = 0; i < ntd::n3ds::ExeFsHeader::kFileNum; i++)
 			{

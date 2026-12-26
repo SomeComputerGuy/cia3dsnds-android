@@ -1,6 +1,6 @@
 #include "lib.h"
 
-#include <mbedtls/ccm.h>
+#include <mbedtls/private/ccm.h>
 #include "aes_keygen.h"
 
 #include "ncch_read.h"

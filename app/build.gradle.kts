@@ -13,11 +13,11 @@ val licenseAssets = listOf(
     rootProject.file("LICENSE") to "LICENSE",
     rootProject.file("native/third_party/Project_CTR/makerom/LICENSE") to "Project_CTR-LICENSE",
     rootProject.file("native/third_party/Project_CTR/makerom/deps/libyaml/LICENSE") to "libyaml-LICENSE",
-    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libfmt/LICENSE.rst") to "libfmt-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libfmt/LICENSE") to "libfmt-LICENSE",
     rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libtoolchain/LICENSE") to "libtoolchain-LICENSE",
     rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libnintendo-n3ds/LICENSE") to "libnintendo-n3ds-LICENSE",
     rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libbroadon-es/LICENSE") to "libbroadon-es-LICENSE",
-    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libmbedtls/apache-2.0.txt") to "mbedTLS-APACHE-2.0",
+    rootProject.file("native/third_party/mbedtls/LICENSE") to "mbedTLS-APACHE-2.0",
     rootProject.file("native/third_party/libarchive/COPYING") to "LICENSE-libarchive",
     rootProject.file("native/third_party/liblzma/COPYING.0BSD") to "LICENSE-xz",
     rootProject.file("native/third_party/zstd/LICENSE") to "LICENSE-zstd",
@@ -73,7 +73,7 @@ android {
     externalNativeBuild {
         cmake {
             path = file("../native/CMakeLists.txt")
-            version = "4.1.2"
+            version = "4.4.5"
         }
     }
 

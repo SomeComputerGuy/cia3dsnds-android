@@ -1,10 +1,10 @@
 /**
- * @file yaml_api.h
+ * @file yaml.h
  * @brief Public interface for libyaml.
  * 
  * Include the header file with the code:
  * @code
- * #include <yaml_api.h>
+ * #include <yaml.h>
  * @endcode
  */
 
@@ -26,37 +26,48 @@ extern "C" {
 
 /** The public API declaration. */
 
-
+#if defined(__MINGW32__)
 #   define  YAML_DECLARE(type)  type
+#elif defined(_WIN32)
+#   if defined(YAML_DECLARE_STATIC)
+#       define  YAML_DECLARE(type)  type
+#   elif defined(YAML_DECLARE_EXPORT)
+#       define  YAML_DECLARE(type)  __declspec(dllexport) type
+#   else
+#       define  YAML_DECLARE(type)  __declspec(dllimport) type
+#   endif
+#else
+#   define  YAML_DECLARE(type)  type
+#endif
 
 /** @} */
 
 /**
- * @defgroup titleVersion titleVersion Information
+ * @defgroup version Version Information
  * @{
  */
 
 /**
- * Get the library titleVersion as a string.
+ * Get the library version as a string.
  *
  * @returns The function returns the pointer to a static string of the form
- * @c "X.Y.Z", where @c X is the major titleVersion number, @c Y is a minor titleVersion
- * number, and @c Z is the patch titleVersion number.
+ * @c "X.Y.Z", where @c X is the major version number, @c Y is a minor version
+ * number, and @c Z is the patch version number.
  */
 
 YAML_DECLARE(const char *)
-yaml_get_titleVersion_string(void);
+yaml_get_version_string(void);
 
 /**
- * Get the library titleVersion numbers.
+ * Get the library version numbers.
  *
- * @param[out]      major   Major titleVersion number.
- * @param[out]      minor   Minor titleVersion number.
- * @param[out]      patch   Patch titleVersion number.
+ * @param[out]      major   Major version number.
+ * @param[out]      minor   Minor version number.
+ * @param[out]      patch   Patch version number.
  */
 
 YAML_DECLARE(void)
-yaml_get_titleVersion(int *major, int *minor, int *patch);
+yaml_get_version(int *major, int *minor, int *patch);
 
 /** @} */
 
@@ -68,13 +79,13 @@ yaml_get_titleVersion(int *major, int *minor, int *patch);
 /** The character type (UTF-8 octet). */
 typedef unsigned char yaml_char_t;
 
-/** The titleVersion directive data. */
-typedef struct yaml_titleVersion_directive_s {
-    /** The major titleVersion number. */
+/** The version directive data. */
+typedef struct yaml_version_directive_s {
+    /** The major version number. */
     int major;
-    /** The minor titleVersion number. */
+    /** The minor version number. */
     int minor;
-} yaml_titleVersion_directive_t;
+} yaml_version_directive_t;
 
 /** The tag directive data. */
 typedef struct yaml_tag_directive_s {
@@ -210,8 +221,8 @@ typedef enum yaml_token_type_e {
     /** A STREAM-END token. */
     YAML_STREAM_END_TOKEN,
 
-    /** A titleVersion-DIRECTIVE token. */
-    YAML_titleVersion_DIRECTIVE_TOKEN,
+    /** A VERSION-DIRECTIVE token. */
+    YAML_VERSION_DIRECTIVE_TOKEN,
     /** A TAG-DIRECTIVE token. */
     YAML_TAG_DIRECTIVE_TOKEN,
     /** A DOCUMENT-START token. */
@@ -221,7 +232,7 @@ typedef enum yaml_token_type_e {
 
     /** A BLOCK-SEQUENCE-START token. */
     YAML_BLOCK_SEQUENCE_START_TOKEN,
-    /** A BLOCK-SEQUENCE-END token. */
+    /** A BLOCK-MAPPING-START token. */
     YAML_BLOCK_MAPPING_START_TOKEN,
     /** A BLOCK-END token. */
     YAML_BLOCK_END_TOKEN,
@@ -299,13 +310,13 @@ typedef struct yaml_token_s {
             yaml_scalar_style_t style;
         } scalar;
 
-        /** The titleVersion directive (for @c YAML_titleVersion_DIRECTIVE_TOKEN). */
+        /** The version directive (for @c YAML_VERSION_DIRECTIVE_TOKEN). */
         struct {
-            /** The major titleVersion number. */
+            /** The major version number. */
             int major;
-            /** The minor titleVersion number. */
+            /** The minor version number. */
             int minor;
-        } titleVersion_directive;
+        } version_directive;
 
         /** The tag directive (for @c YAML_TAG_DIRECTIVE_TOKEN). */
         struct {
@@ -343,32 +354,32 @@ yaml_token_delete(yaml_token_t *token);
 /** Event types. */
 typedef enum yaml_event_type_e {
     /** An empty event. */
-    YAML_NO_EVENT, // 0
+    YAML_NO_EVENT,
 
-    /** A STREAM-START event. */ 
-    YAML_STREAM_START_EVENT, // 1
+    /** A STREAM-START event. */
+    YAML_STREAM_START_EVENT,
     /** A STREAM-END event. */
-    YAML_STREAM_END_EVENT, // 2
+    YAML_STREAM_END_EVENT,
 
     /** A DOCUMENT-START event. */
-    YAML_DOCUMENT_START_EVENT, // 3
+    YAML_DOCUMENT_START_EVENT,
     /** A DOCUMENT-END event. */
-    YAML_DOCUMENT_END_EVENT, // 4
+    YAML_DOCUMENT_END_EVENT,
 
     /** An ALIAS event. */
-    YAML_ALIAS_EVENT, // 5
+    YAML_ALIAS_EVENT,
     /** A SCALAR event. */
-    YAML_SCALAR_EVENT, // 6
+    YAML_SCALAR_EVENT,
 
     /** A SEQUENCE-START event. */
-    YAML_SEQUENCE_START_EVENT, // 7
+    YAML_SEQUENCE_START_EVENT,
     /** A SEQUENCE-END event. */
-    YAML_SEQUENCE_END_EVENT, // 8
+    YAML_SEQUENCE_END_EVENT,
 
     /** A MAPPING-START event. */
-    YAML_MAPPING_START_EVENT, // 9
+    YAML_MAPPING_START_EVENT,
     /** A MAPPING-END event. */
-    YAML_MAPPING_END_EVENT // 10
+    YAML_MAPPING_END_EVENT
 } yaml_event_type_t;
 
 /** The event structure. */
@@ -380,16 +391,16 @@ typedef struct yaml_event_s {
     /** The event data. */
     union {
         
-        /** The stream parameters (for @c YAML_STREAM_START_EVENT). */ // 1
+        /** The stream parameters (for @c YAML_STREAM_START_EVENT). */
         struct {
             /** The document encoding. */
             yaml_encoding_t encoding;
         } stream_start;
 
-        /** The document parameters (for @c YAML_DOCUMENT_START_EVENT). */ // 3
+        /** The document parameters (for @c YAML_DOCUMENT_START_EVENT). */
         struct {
-            /** The titleVersion directive. */
-            yaml_titleVersion_directive_t *titleVersion_directive;
+            /** The version directive. */
+            yaml_version_directive_t *version_directive;
 
             /** The list of tag directives. */
             struct {
@@ -403,19 +414,19 @@ typedef struct yaml_event_s {
             int implicit;
         } document_start;
 
-        /** The document end parameters (for @c YAML_DOCUMENT_END_EVENT). */ // 4
+        /** The document end parameters (for @c YAML_DOCUMENT_END_EVENT). */
         struct {
             /** Is the document end indicator implicit? */
             int implicit;
         } document_end;
 
-        /** The alias parameters (for @c YAML_ALIAS_EVENT). */ // 5
+        /** The alias parameters (for @c YAML_ALIAS_EVENT). */
         struct {
             /** The anchor. */
             yaml_char_t *anchor;
         } alias;
 
-        /** The scalar parameters (for @c YAML_SCALAR_EVENT). */ // 6
+        /** The scalar parameters (for @c YAML_SCALAR_EVENT). */
         struct {
             /** The anchor. */
             yaml_char_t *anchor;
@@ -433,7 +444,7 @@ typedef struct yaml_event_s {
             yaml_scalar_style_t style;
         } scalar;
 
-        /** The sequence parameters (for @c YAML_SEQUENCE_START_EVENT). */ // 7
+        /** The sequence parameters (for @c YAML_SEQUENCE_START_EVENT). */
         struct {
             /** The anchor. */
             yaml_char_t *anchor;
@@ -445,7 +456,7 @@ typedef struct yaml_event_s {
             yaml_sequence_style_t style;
         } sequence_start;
 
-        /** The mapping parameters (for @c YAML_MAPPING_START_EVENT). */ // 9
+        /** The mapping parameters (for @c YAML_MAPPING_START_EVENT). */
         struct {
             /** The anchor. */
             yaml_char_t *anchor;
@@ -497,7 +508,7 @@ yaml_stream_end_event_initialize(yaml_event_t *event);
  * ignored by the emitter.
  *
  * @param[out]      event                   An empty event object.
- * @param[in]       titleVersion_directive       The %YAML directive value or
+ * @param[in]       version_directive       The %YAML directive value or
  *                                          @c NULL.
  * @param[in]       tag_directives_start    The beginning of the %TAG
  *                                          directives list.
@@ -511,7 +522,7 @@ yaml_stream_end_event_initialize(yaml_event_t *event);
 
 YAML_DECLARE(int)
 yaml_document_start_event_initialize(yaml_event_t *event,
-        yaml_titleVersion_directive_t *titleVersion_directive,
+        yaml_version_directive_t *version_directive,
         yaml_tag_directive_t *tag_directives_start,
         yaml_tag_directive_t *tag_directives_end,
         int implicit);
@@ -541,7 +552,7 @@ yaml_document_end_event_initialize(yaml_event_t *event, int implicit);
  */
 
 YAML_DECLARE(int)
-yaml_alias_event_initialize(yaml_event_t *event, yaml_char_t *anchor);
+yaml_alias_event_initialize(yaml_event_t *event, const yaml_char_t *anchor);
 
 /**
  * Create a SCALAR event.
@@ -567,8 +578,8 @@ yaml_alias_event_initialize(yaml_event_t *event, yaml_char_t *anchor);
 
 YAML_DECLARE(int)
 yaml_scalar_event_initialize(yaml_event_t *event,
-        yaml_char_t *anchor, yaml_char_t *tag,
-        yaml_char_t *value, int length,
+        const yaml_char_t *anchor, const yaml_char_t *tag,
+        const yaml_char_t *value, int length,
         int plain_implicit, int quoted_implicit,
         yaml_scalar_style_t style);
 
@@ -590,7 +601,7 @@ yaml_scalar_event_initialize(yaml_event_t *event,
 
 YAML_DECLARE(int)
 yaml_sequence_start_event_initialize(yaml_event_t *event,
-        yaml_char_t *anchor, yaml_char_t *tag, int implicit,
+        const yaml_char_t *anchor, const yaml_char_t *tag, int implicit,
         yaml_sequence_style_t style);
 
 /**
@@ -622,7 +633,7 @@ yaml_sequence_end_event_initialize(yaml_event_t *event);
 
 YAML_DECLARE(int)
 yaml_mapping_start_event_initialize(yaml_event_t *event,
-        yaml_char_t *anchor, yaml_char_t *tag, int implicit,
+        const yaml_char_t *anchor, const yaml_char_t *tag, int implicit,
         yaml_mapping_style_t style);
 
 /**
@@ -654,7 +665,7 @@ yaml_event_delete(yaml_event_t *event);
 
 /** The tag @c !!null with the only possible value: @c null. */
 #define YAML_NULL_TAG       "tag:yaml.org,2002:null"
-/** The tag @c !!bool with the values: @c true and @c falce. */
+/** The tag @c !!bool with the values: @c true and @c false. */
 #define YAML_BOOL_TAG       "tag:yaml.org,2002:bool"
 /** The tag @c !!str for string values. */
 #define YAML_STR_TAG        "tag:yaml.org,2002:str"
@@ -778,8 +789,8 @@ typedef struct yaml_document_s {
         yaml_node_t *top;
     } nodes;
 
-    /** The titleVersion directive. */
-    yaml_titleVersion_directive_t *titleVersion_directive;
+    /** The version directive. */
+    yaml_version_directive_t *version_directive;
 
     /** The list of tag directives. */
     struct {
@@ -805,7 +816,7 @@ typedef struct yaml_document_s {
  * Create a YAML document.
  *
  * @param[out]      document                An empty document object.
- * @param[in]       titleVersion_directive       The %YAML directive value or
+ * @param[in]       version_directive       The %YAML directive value or
  *                                          @c NULL.
  * @param[in]       tag_directives_start    The beginning of the %TAG
  *                                          directives list.
@@ -821,7 +832,7 @@ typedef struct yaml_document_s {
 
 YAML_DECLARE(int)
 yaml_document_initialize(yaml_document_t *document,
-        yaml_titleVersion_directive_t *titleVersion_directive,
+        yaml_version_directive_t *version_directive,
         yaml_tag_directive_t *tag_directives_start,
         yaml_tag_directive_t *tag_directives_end,
         int start_implicit, int end_implicit);
@@ -885,7 +896,7 @@ yaml_document_get_root_node(yaml_document_t *document);
 
 YAML_DECLARE(int)
 yaml_document_add_scalar(yaml_document_t *document,
-        yaml_char_t *tag, yaml_char_t *value, int length,
+        const yaml_char_t *tag, const yaml_char_t *value, int length,
         yaml_scalar_style_t style);
 
 /**
@@ -902,7 +913,7 @@ yaml_document_add_scalar(yaml_document_t *document,
 
 YAML_DECLARE(int)
 yaml_document_add_sequence(yaml_document_t *document,
-        yaml_char_t *tag, yaml_sequence_style_t style);
+        const yaml_char_t *tag, yaml_sequence_style_t style);
 
 /**
  * Create a MAPPING node and attach it to the document.
@@ -918,7 +929,7 @@ yaml_document_add_sequence(yaml_document_t *document,
 
 YAML_DECLARE(int)
 yaml_document_add_mapping(yaml_document_t *document,
-        yaml_char_t *tag, yaml_mapping_style_t style);
+        const yaml_char_t *tag, yaml_mapping_style_t style);
 
 /**
  * Add an item to a SEQUENCE node.
@@ -926,7 +937,7 @@ yaml_document_add_mapping(yaml_document_t *document,
  * @param[in,out]   document    A document object.
  * @param[in]       sequence    The sequence node id.
  * @param[in]       item        The item node id.
-*
+ *
  * @returns @c 1 if the function succeeded, @c 0 on error.
  */
 
@@ -941,7 +952,7 @@ yaml_document_append_sequence_item(yaml_document_t *document,
  * @param[in]       mapping     The mapping node id.
  * @param[in]       key         The key node id.
  * @param[in]       value       The value node id.
-*
+ *
  * @returns @c 1 if the function succeeded, @c 0 on error.
  */
 
@@ -1009,6 +1020,7 @@ typedef enum yaml_parser_state_e {
     YAML_PARSE_DOCUMENT_CONTENT_STATE,
     /** Expect DOCUMENT-END. */
     YAML_PARSE_DOCUMENT_END_STATE,
+
     /** Expect a block node. */
     YAML_PARSE_BLOCK_NODE_STATE,
     /** Expect a block node or indentless sequence. */
@@ -1019,6 +1031,7 @@ typedef enum yaml_parser_state_e {
     YAML_PARSE_BLOCK_SEQUENCE_FIRST_ENTRY_STATE,
     /** Expect an entry of a block sequence. */
     YAML_PARSE_BLOCK_SEQUENCE_ENTRY_STATE,
+
     /** Expect an entry of an indentless sequence. */
     YAML_PARSE_INDENTLESS_SEQUENCE_ENTRY_STATE,
     /** Expect the first key of a block mapping. */
@@ -1029,6 +1042,7 @@ typedef enum yaml_parser_state_e {
     YAML_PARSE_BLOCK_MAPPING_VALUE_STATE,
     /** Expect the first entry of a flow sequence. */
     YAML_PARSE_FLOW_SEQUENCE_FIRST_ENTRY_STATE,
+
     /** Expect an entry of a flow sequence. */
     YAML_PARSE_FLOW_SEQUENCE_ENTRY_STATE,
     /** Expect a key of an ordered mapping. */
@@ -1040,6 +1054,7 @@ typedef enum yaml_parser_state_e {
     /** Expect the first key of a flow mapping. */
     YAML_PARSE_FLOW_MAPPING_FIRST_KEY_STATE,
     /** Expect a key of a flow mapping. */
+
     YAML_PARSE_FLOW_MAPPING_KEY_STATE,
     /** Expect a value of a flow mapping. */
     YAML_PARSE_FLOW_MAPPING_VALUE_STATE,
@@ -1080,7 +1095,7 @@ typedef struct yaml_parser_s {
     yaml_error_type_t error;
     /** Error description. */
     const char *problem;
-    /** The byte about which the problem occured. */
+    /** The byte about which the problem occurred. */
     size_t problem_offset;
     /** The problematic value (@c -1 is none). */
     int problem_value;
@@ -1194,7 +1209,7 @@ typedef struct yaml_parser_s {
     /** The number of tokens fetched from the queue. */
     size_t tokens_parsed;
 
-    /* Does the tokens queue contain a token ready for dequeueing. */
+    /** Does the tokens queue contain a token ready for dequeueing. */
     int token_available;
 
     /** The indentation levels stack. */
@@ -1320,7 +1335,7 @@ yaml_parser_delete(yaml_parser_t *parser);
  * Set a string input.
  *
  * Note that the @a input pointer must be valid while the @a parser object
- * exists.  The application is responsible for destroing @a input after
+ * exists.  The application is responsible for destroying @a input after
  * destroying the @a parser.
  *
  * @param[in,out]   parser  A parser object.
@@ -1435,11 +1450,45 @@ yaml_parser_parse(yaml_parser_t *parser, yaml_event_t *event);
  * @param[in,out]   parser      A parser object.
  * @param[out]      document    An empty document object.
  *
- * @return @c 1 if the function succeeded, @c 0 on error.
+ * @returns @c 1 if the function succeeded, @c 0 on error.
  */
 
 YAML_DECLARE(int)
 yaml_parser_load(yaml_parser_t *parser, yaml_document_t *document);
+
+/**
+ * Macro declaring availability of the get/set_max_nest_level API.
+ */
+
+#define LIBYAML_FEATURE_NEST_DEPTH_CONTROL
+
+/**
+ * Get the maximum depth of nesting.
+ *
+ * Default: 1000
+ *
+ * Each nesting level increases the stack and the number of previous
+ * starting events that the parser has to check.
+ *
+ * @returns The maximum number of allowed nested events.
+ */
+
+YAML_DECLARE(int)
+yaml_get_max_nest_level(void);
+
+/** @} */
+
+/**
+ * Set the maximum depth of nesting.
+ *
+ * Each nesting level increases the stack and the number of previous
+ * starting events that the parser has to check.
+ *
+ * @param[in]       max         The maximum number of allowed nested events
+ */
+
+YAML_DECLARE(void)
+yaml_set_max_nest_level(int max);
 
 /** @} */
 
@@ -1478,6 +1527,7 @@ typedef enum yaml_emitter_state_e {
     YAML_EMIT_DOCUMENT_CONTENT_STATE,
     /** Expect DOCUMENT-END. */
     YAML_EMIT_DOCUMENT_END_STATE,
+
     /** Expect the first item of a flow sequence. */
     YAML_EMIT_FLOW_SEQUENCE_FIRST_ITEM_STATE,
     /** Expect an item of a flow sequence. */
@@ -1488,6 +1538,7 @@ typedef enum yaml_emitter_state_e {
     YAML_EMIT_FLOW_MAPPING_KEY_STATE,
     /** Expect a value for a simple key of a flow mapping. */
     YAML_EMIT_FLOW_MAPPING_SIMPLE_VALUE_STATE,
+
     /** Expect a value of a flow mapping. */
     YAML_EMIT_FLOW_MAPPING_VALUE_STATE,
     /** Expect the first item of a block sequence. */
@@ -1498,6 +1549,7 @@ typedef enum yaml_emitter_state_e {
     YAML_EMIT_BLOCK_MAPPING_FIRST_KEY_STATE,
     /** Expect the key of a block mapping. */
     YAML_EMIT_BLOCK_MAPPING_KEY_STATE,
+
     /** Expect a value for a simple key of a block mapping. */
     YAML_EMIT_BLOCK_MAPPING_SIMPLE_VALUE_STATE,
     /** Expect a value of a block mapping. */
@@ -1505,6 +1557,18 @@ typedef enum yaml_emitter_state_e {
     /** Expect nothing. */
     YAML_EMIT_END_STATE
 } yaml_emitter_state_t;
+
+
+/* This is needed for C++ */
+
+typedef struct yaml_anchors_s {
+    /** The number of references. */
+    int references;
+    /** The anchor id. */
+    int anchor;
+    /** If the node has been emitted? */
+    int serialized;
+} yaml_anchors_t;
 
 /**
  * The emitter structure.
@@ -1537,7 +1601,7 @@ typedef struct yaml_emitter_s {
     /** Write handler. */
     yaml_write_handler_t *write_handler;
 
-    /** A pointer for passing to the white handler. */
+    /** A pointer for passing to the write handler. */
     void *write_handler_data;
 
     /** Standard (string or file) output data. */
@@ -1704,7 +1768,7 @@ typedef struct yaml_emitter_s {
         size_t length;
         /** Does the scalar contain line breaks? */
         int multiline;
-        /** Can the scalar be expessed in the flow plain style? */
+        /** Can the scalar be expressed in the flow plain style? */
         int flow_plain_allowed;
         /** Can the scalar be expressed in the block plain style? */
         int block_plain_allowed;
@@ -1731,14 +1795,7 @@ typedef struct yaml_emitter_s {
     int closed;
 
     /** The information associated with the document nodes. */
-    struct {
-        /** The number of references. */
-        int references;
-        /** The anchor id. */
-        int anchor;
-        /** If the node has been emitted? */
-        int serialized;
-    } *anchors;
+    yaml_anchors_t *anchors;
 
     /** The last assigned anchor id. */
     int last_anchor_id;
@@ -1842,7 +1899,7 @@ YAML_DECLARE(void)
 yaml_emitter_set_canonical(yaml_emitter_t *emitter, int canonical);
 
 /**
- * Set the intendation increment.
+ * Set the indentation increment.
  *
  * @param[in,out]   emitter     An emitter object.
  * @param[in]       indent      The indentation increment (1 < . < 10).
@@ -1927,10 +1984,10 @@ yaml_emitter_close(yaml_emitter_t *emitter);
 /**
  * Emit a YAML document.
  *
- * The documen object may be generated using the yaml_parser_load() function
+ * The document object may be generated using the yaml_parser_load() function
  * or the yaml_document_initialize() function.  The emitter takes the
- * responsibility for the document object and destoys its content after
- * it is emitted. The document object is destroyedeven if the function fails.
+ * responsibility for the document object and destroys its content after
+ * it is emitted. The document object is destroyed even if the function fails.
  *
  * @param[in,out]   emitter     An emitter object.
  * @param[in,out]   document    A document object.

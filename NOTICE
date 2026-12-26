@@ -14,11 +14,10 @@ This product includes software developed by:
   GNU GPL v3 or later
   Copyright (C) 2011 CUE (see the header in libblz/src/blz.c; the full
   license text is COPYING)
-- mbedTLS 2.x (3DSGuy fork, vendored under
-  native/third_party/Project_CTR/ctrtool/deps/libmbedtls and
-  native/third_party/Project_CTR/makerom/deps/libmbedtls),
-  Apache License 2.0
-- libarchive 3.8.11 (https://github.com/libarchive/libarchive), BSD-2-Clause
+- Mbed TLS 4.3.0 (https://github.com/Mbed-TLS/mbedtls), Apache License 2.0
+  (its cryptography part, vendored under native/third_party/mbedtls/,
+  unmodified)
+- libarchive 3.8.12 (https://github.com/libarchive/libarchive), BSD-2-Clause
   (a few parts public domain, CC0 or BSD-3, see the license text;
   vendored under native/third_party/libarchive/; the full text ships
   in the app as LICENSE-libarchive)
@@ -62,7 +61,7 @@ has been replaced in this port by an open-source NCCH-flags patcher
 
 The DSi modcrypt AES-CTR transform in this port was written for
 cia3ds-android from the GBATEK documentation
-(https://problemkaputt.de/gbatek.htm), using the bundled mbedTLS AES
+(https://problemkaputt.de/gbatek.htm), using the bundled Mbed TLS AES
 implementation above. The SHA1-HMAC key and construction used for
 modcrypt state detection are taken from devkitPro ndstool
 (source/ndscreate.cpp, GPL-3.0), the same project as the vendored

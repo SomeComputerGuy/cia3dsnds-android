@@ -237,12 +237,12 @@ void ctrtool::NcchProcess::determineRegionEncryption()
 	bool crypto_is_stripped = false;
 	if (mRegionInfo[NcchRegion_ExHeader].size >= sizeof(ntd::n3ds::ExtendedHeader) && mHeader.header.flags.other_flag.test(ntd::n3ds::NcchCommonHeader::OtherFlag_NoEncryption) == false)
 	{
-		std::array<byte_t, tc::crypto::Sha256Generator::kHashSize> exheader_hash;
+		std::array<byte_t, tc::crypto::Sha2256Generator::kHashSize> exheader_hash;
 		tc::ByteData exheader_data = tc::ByteData(sizeof(ntd::n3ds::ExtendedHeader));
 		mRegionInfo[NcchRegion_ExHeader].raw_stream->seek(0, tc::io::SeekOrigin::Begin);
 		mRegionInfo[NcchRegion_ExHeader].raw_stream->read(exheader_data.data(), exheader_data.size());
 	
-		tc::crypto::GenerateSha256Hash(exheader_hash.data(), exheader_data.data(), exheader_data.size());
+		tc::crypto::GenerateSha2256Hash(exheader_hash.data(), exheader_data.data(), exheader_data.size());
 		crypto_is_stripped = memcmp(exheader_hash.data(), mHeader.header.exhdr_hash.data(), exheader_hash.size()) == 0;
 	}
 	if (crypto_is_stripped)
@@ -348,8 +348,8 @@ void ctrtool::NcchProcess::determineRegionEncryption()
 			// load key_y
 			if (mHeader.header.flags.other_flag.test(ntd::n3ds::NcchCommonHeader::OtherFlag_SeededAesKeyY))
 			{
-				tc::crypto::Sha256Generator hashgen;
-				std::array<byte_t, tc::crypto::Sha256Generator::kHashSize> hash;
+				tc::crypto::Sha2256Generator hashgen;
+				std::array<byte_t, tc::crypto::Sha2256Generator::kHashSize> hash;
 
 				// import seed
 				KeyBag::Aes128Key seed;
@@ -551,7 +551,7 @@ void ctrtool::NcchProcess::determineRegionEncryption()
 
 void ctrtool::NcchProcess::verifyRegions()
 {
-	tc::crypto::Sha256Generator hash_calc;
+	tc::crypto::Sha2256Generator hash_calc;
 	using Sha256Hash = std::array<byte_t, hash_calc.kHashSize>;
 	std::array<Sha256Hash, NcchRegionNum> region_hashes;
 	tc::ByteData cache = tc::ByteData(0x10000);
@@ -597,7 +597,7 @@ void ctrtool::NcchProcess::verifyRegions()
 			{
 				tc::crypto::RsaKey pubkey = rsakey_itr->second;
 
-				mRegionInfo[NcchRegion_Header].valid = tc::crypto::VerifyRsa2048Pkcs1Sha256(mHeader.signature.data(), region_hashes[NcchRegion_Header].data(), pubkey) ? ValidState::Good : ValidState::Fail;
+				mRegionInfo[NcchRegion_Header].valid = tc::crypto::VerifyRsa2048Pkcs1Sha2256(mHeader.signature.data(), region_hashes[NcchRegion_Header].data(), pubkey) ? ValidState::Good : ValidState::Fail;
 			}
 			else
 			{
@@ -622,7 +622,7 @@ void ctrtool::NcchProcess::verifyRegions()
 				tc::crypto::RsaKey pubkey = tc::crypto::RsaPublicKey(accessdesc->ncch_rsa_modulus.data(), accessdesc->ncch_rsa_modulus.size());
 
 				// verify header signature
-				mRegionInfo[NcchRegion_Header].valid = tc::crypto::VerifyRsa2048Pkcs1Sha256(mHeader.signature.data(), region_hashes[NcchRegion_Header].data(), pubkey) ? ValidState::Good : ValidState::Fail;
+				mRegionInfo[NcchRegion_Header].valid = tc::crypto::VerifyRsa2048Pkcs1Sha2256(mHeader.signature.data(), region_hashes[NcchRegion_Header].data(), pubkey) ? ValidState::Good : ValidState::Fail;
 			}
 			else
 			{

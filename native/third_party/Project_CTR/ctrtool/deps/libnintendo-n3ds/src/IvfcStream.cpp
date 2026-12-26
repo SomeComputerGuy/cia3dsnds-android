@@ -1,4 +1,5 @@
 #include <ntd/n3ds/IvfcStream.h>
+#include <tc/NotImplementedException.h>
 #include <tc/io/SubStream.h>
 #include <tc/io/IOUtil.h>
 #include <tc/io/StreamUtil.h>
@@ -130,15 +131,15 @@ ntd::n3ds::IvfcStream::IvfcStream(const std::shared_ptr<tc::io::IStream>& stream
 	}
 
 	// validate hash tree
-	if ((section[DataLevel2].block_num * tc::crypto::Sha256Generator::kHashSize) != section[HashLevel1].size)
+	if ((section[DataLevel2].block_num * tc::crypto::Sha2256Generator::kHashSize) != section[HashLevel1].size)
 	{
 		throw tc::ArgumentOutOfRangeException("ntd::n3ds::IvfcStream", "IVFC level1 hash table had unexpected size.");
 	}
-	if ((section[HashLevel1].block_num * tc::crypto::Sha256Generator::kHashSize) != section[HashLevel0].size)
+	if ((section[HashLevel1].block_num * tc::crypto::Sha2256Generator::kHashSize) != section[HashLevel0].size)
 	{
 		throw tc::ArgumentOutOfRangeException("ntd::n3ds::IvfcStream", "IVFC level0 hash table had unexpected size.");
 	}
-	if ((section[HashLevel0].block_num * tc::crypto::Sha256Generator::kHashSize) != section[MasterHash].size)
+	if ((section[HashLevel0].block_num * tc::crypto::Sha2256Generator::kHashSize) != section[MasterHash].size)
 	{
 		throw tc::ArgumentOutOfRangeException("ntd::n3ds::IvfcStream", "IVFC master hash table had unexpected size.");
 	}

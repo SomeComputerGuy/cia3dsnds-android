@@ -1,6 +1,6 @@
 #include <tc/cli/OptionParser.h>
 
-#include <fmt/core.h>
+#include <fmt/format.h>
 
 const std::string tc::cli::OptionParser::kClassName = "tc::cli::OptionParser";
 

@@ -1,6 +1,6 @@
 #include <ntd/n3ds/CciFsSnapshotGenerator.h>
 #include <tc/io/SubStream.h>
-#include <tc/crypto/Sha256Generator.h>
+#include <tc/crypto/Sha2256Generator.h>
 
 #include <ntd/n3ds/cci.h>
 

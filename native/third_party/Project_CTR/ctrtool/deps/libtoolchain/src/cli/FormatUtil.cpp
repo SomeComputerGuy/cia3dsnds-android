@@ -1,6 +1,6 @@
 #include <tc/cli/FormatUtil.h>
 
-#include <fmt/core.h>
+#include <fmt/format.h>
 
 inline int charToByte(char chr)
 {

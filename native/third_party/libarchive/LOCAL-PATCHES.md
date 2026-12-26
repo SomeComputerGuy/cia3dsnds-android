@@ -1,6 +1,6 @@
 # Local patches to the vendored libarchive tree
 
-This tree is vendored from the libarchive 3.8.11 release archive
+This tree is vendored from the libarchive 3.8.12 release archive
 (see README.md), reduced to the read path. Files nothing in the
 built read path calls are not vendored at all; README.md lists
 exactly what is built. The app builds it in

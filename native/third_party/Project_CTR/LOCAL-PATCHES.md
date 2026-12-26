@@ -92,16 +92,12 @@ against its length.
 `-content` (a path may itself contain colons on the Windows drive-letter
 form that prompted the fix).
 
-## mbedtls: ARMv8 AES dispatch hooks (5936da9)
+## Newer bundled libraries
 
-Both vendored mbedtls copies (`ctrtool/deps/libmbedtls/src/aes.c` and
-`makerom/deps/libmbedtls/src/aes.c`) dispatch to the app's ARMv8
-hardware-AES backend in `native/aes_armv8.c` (outside this tree) on
-arm64. Both copies' `include/mbedtls/aes.h` also gain
-`hw_dec_rk[16*15]` / `hw_dec_rk_valid` fields in `mbedtls_aes_context`
-under `__aarch64__ && CIA3DS_HW_AES` (a struct-layout change): a
-re-vendor that patches only the `.c` files fails to compile on arm64.
-`CIA3DS_HW_AES` must therefore stay a global compile definition
-(`native/CMakeLists.txt`) so every target agrees on the layout. Only
-the ctrtool copy is built; makerom links that same `mbedtls_static`
-(makerom's copy is byte-identical and kept unbuilt).
+The bundled libraries are newer than upstream's: libyaml 0.2.7, libfmt
+12.2.1 and libtoolchain 0.8.0. Both `libmbedtls` copies are gone; ctrtool,
+makerom and libtoolchain use Mbed TLS 4.3.0 from
+`native/third_party/mbedtls`. Ported for this: `makerom/src/crypto.c`,
+`cia.c`, `cardinfo.c`, `utils.c`, `ctrtool/src/`, `libnintendo-n3ds`, and
+`crypto/detail/` in libtoolchain. libtoolchain's DES, PRBG and RSA key
+generator sources are not built.

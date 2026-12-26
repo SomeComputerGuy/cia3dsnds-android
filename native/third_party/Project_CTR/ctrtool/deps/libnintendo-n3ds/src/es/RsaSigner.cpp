@@ -1,7 +1,7 @@
 #include <ntd/n3ds/es/RsaSigner.h>
 
 #include <tc/crypto/RsaPkcs1Sha1Signer.h>
-#include <tc/crypto/RsaPkcs1Sha256Signer.h>
+#include <tc/crypto/RsaPkcs1Sha2256Signer.h>
 
 ntd::n3ds::es::RsaSigner::RsaSigner(brd::es::ESSigType sig_type, const std::string& issuer, const tc::crypto::RsaKey& rsa_key) :
 	mSigType(sig_type),
@@ -45,10 +45,10 @@ bool ntd::n3ds::es::RsaSigner::signHash(const byte_t* hash, byte_t* signature)
 			signSucceed = tc::crypto::SignRsa2048Pkcs1Sha1(signature, hash, mRsaKey);
 			break;
 		case brd::es::ESSigType::RSA4096_SHA256:
-			signSucceed = tc::crypto::SignRsa4096Pkcs1Sha256(signature, hash, mRsaKey);
+			signSucceed = tc::crypto::SignRsa4096Pkcs1Sha2256(signature, hash, mRsaKey);
 			break;
 		case brd::es::ESSigType::RSA2048_SHA256:
-			signSucceed = tc::crypto::SignRsa2048Pkcs1Sha256(signature, hash, mRsaKey);
+			signSucceed = tc::crypto::SignRsa2048Pkcs1Sha2256(signature, hash, mRsaKey);
 			break;
 		default:
 			signSucceed = false;
@@ -70,10 +70,10 @@ bool ntd::n3ds::es::RsaSigner::verifyHash(const byte_t* hash, const byte_t* sign
 			verifySucceed = tc::crypto::VerifyRsa2048Pkcs1Sha1(signature, hash, mRsaKey);
 			break;
 		case brd::es::ESSigType::RSA4096_SHA256:
-			verifySucceed = tc::crypto::VerifyRsa4096Pkcs1Sha256(signature, hash, mRsaKey);
+			verifySucceed = tc::crypto::VerifyRsa4096Pkcs1Sha2256(signature, hash, mRsaKey);
 			break;
 		case brd::es::ESSigType::RSA2048_SHA256:
-			verifySucceed = tc::crypto::VerifyRsa2048Pkcs1Sha256(signature, hash, mRsaKey);
+			verifySucceed = tc::crypto::VerifyRsa2048Pkcs1Sha2256(signature, hash, mRsaKey);
 			break;
 		default:
 			verifySucceed = false;

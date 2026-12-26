@@ -1,9 +1,9 @@
 #include <ntd/n3ds/es/Certificate.h>
-#include <fmt/core.h>
+#include <fmt/format.h>
 
 #include <brd/es/es_cert.h>
 #include <tc/ByteData.h>
-#include <tc/crypto/Sha256Generator.h>
+#include <tc/crypto/Sha2256Generator.h>
 
 #include <tc/cli.h>
 
@@ -176,7 +176,7 @@ ntd::n3ds::es::CertificateDeserialiser::CertificateDeserialiser(const std::share
 	{
 		throw tc::ArgumentOutOfRangeException(mModuleLabel, "CERT had unexpected size after reading.");
 	}
-	tc::crypto::GenerateSha256Hash(calculated_hash.data(), total_cert_data.data() + getCertificateSignableOffset(total_cert_data.data()), ntd::n3ds::es::getCertificateSignableSize(total_cert_data.data()));
+	tc::crypto::GenerateSha2256Hash(calculated_hash.data(), total_cert_data.data() + getCertificateSignableOffset(total_cert_data.data()), ntd::n3ds::es::getCertificateSignableSize(total_cert_data.data()));
 
 
 	// store properties

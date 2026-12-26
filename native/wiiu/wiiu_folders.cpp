@@ -18,8 +18,8 @@
 #include <sys/stat.h>
 #include <unordered_set>
 
-#include <mbedtls/sha1.h>
-#include <mbedtls/sha256.h>
+#include <mbedtls/private/sha1.h>
+#include <mbedtls/private/sha256.h>
 
 namespace {
 
@@ -367,10 +367,10 @@ struct ContentHasher {
     explicit ContentHasher(bool sha1Flag) : useSha1(sha1Flag) {
         if (useSha1) {
             mbedtls_sha1_init(&sha1);
-            mbedtls_sha1_starts_ret(&sha1);
+            mbedtls_sha1_starts(&sha1);
         } else {
             mbedtls_sha256_init(&sha256);
-            mbedtls_sha256_starts_ret(&sha256, 0);
+            mbedtls_sha256_starts(&sha256, 0);
         }
     }
     ~ContentHasher() {
@@ -380,16 +380,16 @@ struct ContentHasher {
     ContentHasher(const ContentHasher &) = delete;
     ContentHasher &operator=(const ContentHasher &) = delete;
     void update(const uint8_t *data, size_t len) {
-        if (useSha1) mbedtls_sha1_update_ret(&sha1, data, len);
-        else mbedtls_sha256_update_ret(&sha256, data, len);
+        if (useSha1) mbedtls_sha1_update(&sha1, data, len);
+        else mbedtls_sha256_update(&sha256, data, len);
     }
     bool matches(const uint8_t *expected) {
         uint8_t digest[32];
         if (useSha1) {
-            mbedtls_sha1_finish_ret(&sha1, digest);
+            mbedtls_sha1_finish(&sha1, digest);
             return std::memcmp(digest, expected, 20) == 0;
         }
-        mbedtls_sha256_finish_ret(&sha256, digest);
+        mbedtls_sha256_finish(&sha256, digest);
         return std::memcmp(digest, expected, 32) == 0;
     }
     bool useSha1;

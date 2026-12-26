@@ -84,15 +84,15 @@ void ctrtool::ExHeaderProcess::importExHeader()
 
 void ctrtool::ExHeaderProcess::verifyExHeader()
 {
-	std::array<byte_t, tc::crypto::Sha256Generator::kHashSize> desc_hash;
+	std::array<byte_t, tc::crypto::Sha2256Generator::kHashSize> desc_hash;
 	
-	tc::crypto::GenerateSha256Hash(desc_hash.data(), (byte_t*)&mDesc.ncch_rsa_modulus, sizeof(mDesc) - sizeof(mDesc.signature));
+	tc::crypto::GenerateSha2256Hash(desc_hash.data(), (byte_t*)&mDesc.ncch_rsa_modulus, sizeof(mDesc) - sizeof(mDesc.signature));
 
 	if (mKeyBag.rsa_key.find(mKeyBag.RSAKEY_ACCESSDESC) != mKeyBag.rsa_key.end())
 	{
 		tc::crypto::RsaKey pubkey = mKeyBag.rsa_key[mKeyBag.RSAKEY_ACCESSDESC];
 
-		mValidSignature = tc::crypto::VerifyRsa2048Pkcs1Sha256(mDesc.signature.data(), desc_hash.data(), pubkey) ? ValidState::Good : ValidState::Fail;
+		mValidSignature = tc::crypto::VerifyRsa2048Pkcs1Sha2256(mDesc.signature.data(), desc_hash.data(), pubkey) ? ValidState::Good : ValidState::Fail;
 	}
 	else
 	{

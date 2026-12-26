@@ -157,7 +157,6 @@ archive_entry_clear(struct archive_entry *entry)
 	archive_entry_xattr_clear(entry);
 	archive_entry_sparse_clear(entry);
 	free(entry->stat);
-	entry->ae_symlink_type = AE_SYMLINK_TYPE_UNDEFINED;
 	memset(entry, 0, sizeof(*entry));
 	return entry;
 }
@@ -258,7 +257,6 @@ archive_entry_new2(struct archive *a)
 	if (entry == NULL)
 		return (NULL);
 	entry->archive = a;
-	entry->ae_symlink_type = AE_SYMLINK_TYPE_UNDEFINED;
 	return (entry);
 }
 
@@ -1047,9 +1045,10 @@ archive_entry_set_hardlink_utf8(struct archive_entry *entry, const char *target)
 	if (target == NULL && (entry->ae_set & AE_SET_SYMLINK))
 		return;
 	archive_mstring_copy_utf8(&entry->ae_linkname, target);
-	if (target != NULL)
+	if (target != NULL) {
 		entry->ae_set |= AE_SET_HARDLINK;
-	else
+		entry->ae_set &= ~AE_SET_SYMLINK;
+	} else
 		entry->ae_set &= ~AE_SET_HARDLINK;
 }
 
@@ -1059,9 +1058,10 @@ archive_entry_copy_hardlink(struct archive_entry *entry, const char *target)
 	if (target == NULL && (entry->ae_set & AE_SET_SYMLINK))
 		return;
 	archive_mstring_copy_mbs(&entry->ae_linkname, target);
-	if (target != NULL)
+	if (target != NULL) {
 		entry->ae_set |= AE_SET_HARDLINK;
-	else
+		entry->ae_set &= ~AE_SET_SYMLINK;
+	} else
 		entry->ae_set &= ~AE_SET_HARDLINK;
 }
 
@@ -1071,9 +1071,10 @@ archive_entry_copy_hardlink_w(struct archive_entry *entry, const wchar_t *target
 	if (target == NULL && (entry->ae_set & AE_SET_SYMLINK))
 		return;
 	archive_mstring_copy_wcs(&entry->ae_linkname, target);
-	if (target != NULL)
+	if (target != NULL) {
 		entry->ae_set |= AE_SET_HARDLINK;
-	else
+		entry->ae_set &= ~AE_SET_SYMLINK;
+	} else
 		entry->ae_set &= ~AE_SET_HARDLINK;
 }
 
@@ -1082,9 +1083,10 @@ archive_entry_update_hardlink_utf8(struct archive_entry *entry, const char *targ
 {
 	if (target == NULL && (entry->ae_set & AE_SET_SYMLINK))
 		return (0);
-	if (target != NULL)
+	if (target != NULL) {
 		entry->ae_set |= AE_SET_HARDLINK;
-	else
+		entry->ae_set &= ~AE_SET_SYMLINK;
+	} else
 		entry->ae_set &= ~AE_SET_HARDLINK;
 	if (archive_mstring_update_utf8(entry->archive,
 	    &entry->ae_linkname, target) == 0)
@@ -1104,9 +1106,10 @@ archive_entry_copy_hardlink_l(struct archive_entry *entry,
 		return (0);
 	r = archive_mstring_copy_mbs_len_l(&entry->ae_linkname,
 	    target, len, sc);
-	if (target != NULL && r == 0)
+	if (target != NULL && r == 0) {
 		entry->ae_set |= AE_SET_HARDLINK;
-	else
+		entry->ae_set &= ~AE_SET_SYMLINK;
+	} else
 		entry->ae_set &= ~AE_SET_HARDLINK;
 	return (r);
 }

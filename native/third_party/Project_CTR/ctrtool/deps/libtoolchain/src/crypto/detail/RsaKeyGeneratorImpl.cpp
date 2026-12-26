@@ -1,7 +1,7 @@
 #include <tc/crypto/detail/RsaKeyGeneratorImpl.h>
-#include <mbedtls/rsa.h>
-#include <mbedtls/ctr_drbg.h>
-#include <mbedtls/entropy.h>
+#include <mbedtls/private/rsa.h>
+#include <mbedtls/private/ctr_drbg.h>
+#include <mbedtls/private/entropy.h>
 
 const std::string tc::crypto::detail::RsaKeyGeneratorImpl::kClassName = "tc::crypto::detail::RsaKeyGeneratorImpl";
 

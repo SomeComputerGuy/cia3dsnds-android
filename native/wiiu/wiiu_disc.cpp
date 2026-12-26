@@ -7,8 +7,8 @@
 #include <cstring>
 #include <memory>
 
-#include <mbedtls/aes.h>
-#include <mbedtls/sha1.h>
+#include <mbedtls/private/aes.h>
+#include <mbedtls/private/sha1.h>
 
 namespace {
 

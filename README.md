@@ -72,7 +72,7 @@ apps write to the root of Downloads; pick or create a subfolder.
 
 ## Build
 
-Android Studio with NDK `30.0.16248370` and CMake `4.1.2`, and JDK 25:
+Android Studio with NDK `30.0.16248370` and CMake `4.4.5`, and JDK 27:
 
 ```sh
 git clone -b release https://github.com/SomeComputerGuy/cia3dsnds-android.git
