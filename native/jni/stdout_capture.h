@@ -18,14 +18,18 @@ public:
     StdoutCapture &operator=(StdoutCapture &&) = delete;
 
     StdoutCapture(const std::string &path) : path_(path), saved_stdout_(-1), saved_stderr_(-1) {
+#ifdef _WIN32
+        if (fileno(stdout) < 0) (void)freopen("NUL", "w", stdout);
+        if (fileno(stderr) < 0) (void)freopen("NUL", "w", stderr);
+#endif
         fflush(stdout);
         fflush(stderr);
-        saved_stdout_ = dup(STDOUT_FILENO);
-        saved_stderr_ = dup(STDERR_FILENO);
+        saved_stdout_ = dup(fileno(stdout));
+        saved_stderr_ = dup(fileno(stderr));
         int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd >= 0) {
-            dup2(fd, STDOUT_FILENO);
-            dup2(fd, STDERR_FILENO);
+            dup2(fd, fileno(stdout));
+            dup2(fd, fileno(stderr));
             close(fd);
         }
     }
@@ -37,12 +41,12 @@ public:
         fflush(stdout);
         fflush(stderr);
         if (saved_stdout_ >= 0) {
-            dup2(saved_stdout_, STDOUT_FILENO);
+            dup2(saved_stdout_, fileno(stdout));
             close(saved_stdout_);
             saved_stdout_ = -1;
         }
         if (saved_stderr_ >= 0) {
-            dup2(saved_stderr_, STDERR_FILENO);
+            dup2(saved_stderr_, fileno(stderr));
             close(saved_stderr_);
             saved_stderr_ = -1;
         }

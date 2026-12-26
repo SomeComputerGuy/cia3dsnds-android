@@ -200,17 +200,12 @@ bool consumeCallbackException(JNIEnv *env, bool &failed) {
     jobject exc = env->ExceptionOccurred();
     env->ExceptionClear();
     if (exc) {
-        for (const char *name : {"kotlinx/coroutines/CancellationException",
-                                 "java/util/concurrent/CancellationException"}) {
-            jclass cls = env->FindClass(name);
-            if (cls) {
-                bool isCancel = env->IsInstanceOf(exc, cls) == JNI_TRUE;
-                env->DeleteLocalRef(cls);
-                if (isCancel) {
-                    g_cancel.store(true, std::memory_order_relaxed);
-                    break;
-                }
+        jclass cls = env->FindClass("java/util/concurrent/CancellationException");
+        if (cls) {
+            if (env->IsInstanceOf(exc, cls) == JNI_TRUE) {
+                g_cancel.store(true, std::memory_order_relaxed);
             }
+            env->DeleteLocalRef(cls);
         }
         env->DeleteLocalRef(exc);
     }

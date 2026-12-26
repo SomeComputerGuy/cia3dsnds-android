@@ -10,6 +10,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+extern "C" int cia3ds_cancelled(void);
+
 #ifndef SYNC_FILE_RANGE_WRITE
 #define SYNC_FILE_RANGE_WRITE 2
 #endif
@@ -93,6 +95,11 @@ void ctrtool::writeStreamToStream(const std::shared_ptr<tc::io::IStream>& in_str
 	int64_t since_drop = 0;
 	for (int64_t remaining_data = in_stream->length(); remaining_data > 0;)
 	{
+		if (cia3ds_cancelled())
+		{
+			throw tc::io::IOException("ctrtool::writeStreamToStream()", "Cancelled.");
+		}
+
 		cache_read_len = in_stream->read(cache.data(), cache.size());
 		if (cache_read_len == 0)
 		{

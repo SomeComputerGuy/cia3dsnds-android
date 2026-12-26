@@ -1044,7 +1044,8 @@ int WriteCiaToFile(cia_settings *ciaset)
 			u64 sinceDrop = 0;
 			while(remaining > 0){
 				size_t chunk = remaining > MB ? MB : (size_t)remaining;
-				if(fread(buffer, 1, chunk, input) != chunk
+				if(cia3ds_cancelled()
+					|| fread(buffer, 1, chunk, input) != chunk
 					|| fwrite(buffer, 1, chunk, ciaset->out) != chunk){
 					fclose(input);
 					free(buffer);

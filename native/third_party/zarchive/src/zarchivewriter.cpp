@@ -21,6 +21,14 @@ ZArchiveWriter::ZArchiveWriter(CB_NewOutputFile cbNewOutputFile, CB_WriteOutputD
 
 ZArchiveWriter::~ZArchiveWriter()
 {
+	std::vector<PathNode*> nodes = std::move(m_rootNode.subnodes);
+	while (!nodes.empty())
+	{
+		PathNode* node = nodes.back();
+		nodes.pop_back();
+		nodes.insert(nodes.end(), node->subnodes.begin(), node->subnodes.end());
+		delete node;
+	}
 	free(m_mainShaCtx);
 }
 

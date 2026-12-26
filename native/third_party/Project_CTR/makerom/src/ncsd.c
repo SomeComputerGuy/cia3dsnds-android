@@ -783,7 +783,8 @@ int WriteCciDataToOutput(cci_settings *set)
 				u64 sinceDrop = 0;
 				while(remaining > 0){
 					size_t chunk = remaining > MB ? MB : (size_t)remaining;
-					if(fread(stream_buffer, 1, chunk, input) != chunk
+					if(cia3ds_cancelled()
+						|| fread(stream_buffer, 1, chunk, input) != chunk
 						|| fwrite(stream_buffer, 1, chunk, set->out) != chunk){
 						fclose(input);
 						free(stream_buffer);

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <sys/stat.h>
@@ -44,6 +45,10 @@ int ctrtool_main(int argc, char *argv[], char *envp[]);
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 std::atomic<bool> g_cancel{false};
+
+extern "C" int cia3ds_cancelled(void) {
+    return g_cancel.load(std::memory_order_relaxed) ? 1 : 0;
+}
 std::mutex g_process_mutex;
 
 namespace {
@@ -123,6 +128,14 @@ bool partition_is_update_cfa(const uint8_t *hdr) {
     if (memcmp(hdr + 0x100, "NCCH", 4) != 0) return false;
     uint8_t content_type = hdr[0x18D] >> 2;
     return content_type == 1 || content_type == 5;
+}
+
+bool report_storage_full(const LogSink &sink, const std::string &dir) {
+    std::error_code ec;
+    auto space = std::filesystem::space(std::filesystem::u8path(dir), ec);
+    if (ec || space.available >= 16 * 1024 * 1024) return false;
+    sink.emit("ERR: the storage is full. Free up space and try again.");
+    return true;
 }
 
 bool carve_ncsd_partitions(const std::string &input_path,
@@ -799,6 +812,7 @@ jint decrypt_cia_impl(
         if (bail_if_cancelled()) return 13;
         sink.emitf("[ctrtool extract exit=%d]", rc);
         if (rc != 0) {
+            if (report_storage_full(sink, contents_dir)) return 2;
             sink.emit("ERR: ctrtool failed while extracting partitions from this file.");
             sink.emit("Most common reasons:");
             sink.emit("  - The file is corrupt or truncated (incomplete download).");
@@ -905,6 +919,7 @@ jint decrypt_cia_impl(
         if (bail_if_cancelled()) return 13;
         sink.emitf("[ctrtool decrypt-regions exit=%d]", rc);
         if (rc != 0) {
+            if (report_storage_full(sink, contents_dir)) return 2;
             sink.emit("ERR: ctrtool failed while decrypting NCCH regions for this partition.");
             emit_region_help();
             return 9;
