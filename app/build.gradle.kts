@@ -51,8 +51,8 @@ android {
         applicationId = "io.github.somecomputerguy.cia3dsnds"
         minSdk = 24
         targetSdk = 37
-        versionCode = 59
-        versionName = "1.6.0"
+        versionCode = 60
+        versionName = "1.6.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
