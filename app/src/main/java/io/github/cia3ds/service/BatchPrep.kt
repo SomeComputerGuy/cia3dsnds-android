@@ -29,6 +29,7 @@ import io.github.cia3ds.util.archiveGroupedBaseName
 import io.github.cia3ds.util.settleArchiveEntryVerdictDetailed
 import io.github.cia3ds.util.WiiuFolderKind
 import io.github.cia3ds.util.takeUtf8Bytes
+import io.github.cia3ds.util.wiiuFolderOp
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -501,7 +502,7 @@ suspend fun buildBatchItemsForDirect(
             .takeIf { it.isNotBlank() } ?: decryptedStem
         if (entry.wiiuKind != null || entry.isWiiuDisc) {
             val isFolder = entry.wiiuKind != null
-            val op = if (isFolder) WiiuOp.Wua else wiiuOp
+            val op = entry.wiiuKind?.let { wiiuFolderOp(ctx, entry.uri, it) } ?: wiiuOp
             val reservedName = reserveBatchOutputName(
                 baseName = if (isFolder) {
                     entry.name.takeIf { it.isNotBlank() } ?: decryptedStem
@@ -530,7 +531,7 @@ suspend fun buildBatchItemsForDirect(
                     inputSizeBytes = entry.size,
                     verdict = entry.verdict,
                     isCia = false,
-                    wiiuOp = if (isFolder) null else op,
+                    wiiuOp = op,
                     inputName = entry.name,
                 ),
             )

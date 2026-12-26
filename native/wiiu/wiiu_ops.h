@@ -10,6 +10,8 @@
 
 #include "wiiu_disc.h"
 
+constexpr int kWiiuOpCiso = 4;
+
 constexpr int kWiiuOk = 0;
 constexpr int kWiiuCancelled = 13;
 constexpr int kWiiuNotWiiu = 30;
@@ -35,6 +37,8 @@ struct WiiuTitleProbe {
     std::string publisher;
     uint64_t dataBytes = 0;
     uint32_t fileCount = 0;
+    bool lockedTicket = false;
+    bool wiiDisc = false;
 };
 
 struct WiiuProbeInfo {

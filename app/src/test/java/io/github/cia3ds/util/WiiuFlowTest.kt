@@ -60,6 +60,22 @@ class WiiuFlowTest {
         assertEquals(65536L, wiiuSpaceDestBytes(WiiuOp.Wux, 1000L, 25_000L))
         assertEquals(98304L, wiiuSpaceDestBytes(WiiuOp.Wux, 1000L, 32769L))
         assertEquals(25_000L, wiiuSpaceDestBytes(WiiuOp.Wud, 1000L, 25_000L))
+        assertEquals(0L, wiiuSpaceDestBytes(WiiuOp.Ciso, 0L, 0L))
+        assertTrue(wiiuSpaceDestBytes(WiiuOp.Ciso, 423_390_210L, 0L) >= 423_390_210L)
+    }
+
+    @Test
+    fun wiiDiscTitlesAreRecognized() {
+        val meta = TreeFileRead.Ok(
+            "<menu><title_id>00050000101BD100</title_id><title_version>0</title_version></menu>"
+                .toByteArray(),
+        )
+        val disc = wiiuInstalledProbeFromReads(null, meta, null, wiiDisc = true)
+        assertTrue((disc as WiiuInstalledProbe.Settled).info.isWiiDisc)
+        val other = wiiuInstalledProbeFromReads(null, meta, null)
+        assertFalse((other as WiiuInstalledProbe.Settled).info.isWiiDisc)
+        val raw = "container=nus\nstate=notitlekey\ntitle.0.titleId=00050000101bd100\ntitle.0.lockedTicket=1"
+        assertTrue(WiiuInfo.fromNative(raw)!!.titles.single().lockedTicket)
     }
 
     @Test

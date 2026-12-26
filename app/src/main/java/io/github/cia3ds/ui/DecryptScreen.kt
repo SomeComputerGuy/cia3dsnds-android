@@ -729,6 +729,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     displayName = wiiuFolderName ?: "folder",
                     inputSizeBytes = inputBytes,
                     verdict = ndsVerdict,
+                    wiiuOp = wiiuOp,
                     wiiuOutputBytes = wiiuOutputBytes,
                 )
             }
@@ -1428,6 +1429,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         withContext(Dispatchers.IO) { decodeWiiuIcon(bytes) }
                     }
                     if (inputGeneration != generation) return null
+                    if (info.isWiiDisc && wiiuInfo?.isWiiDisc != true) {
+                        wiiuFormat = WiiuOp.Ciso
+                    }
                     wiiuInfo = info
                     wiiuProbeFailure = null
                     wiiuIcon = icon
@@ -3152,7 +3156,9 @@ fun DecryptScreen(
                         showHelp = showWiiuFormatHelp,
                         onShowHelpChange = { showWiiuFormatHelp = it },
                         op = wiiuFormat,
-                        otherOp = if (inputMode == InputMode.WiiuFolder) {
+                        otherOp = if (wiiuInfo.isWiiDisc) {
+                            WiiuOp.Ciso
+                        } else if (inputMode == InputMode.WiiuFolder) {
                             null
                         } else if (wiiuInfo.container == WiiuContainer.Wux) {
                             WiiuOp.Wud
@@ -3657,7 +3663,7 @@ private fun JobActionBar(
         if (state.packRunning) R.string.stop_action else R.string.stop_decrypting,
     )
     val tapToStop = stringResource(R.string.tap_to_stop)
-    val wiiuBlocked = state.isWiiuSingle() && state.wiiuFormat == WiiuOp.Wua &&
+    val wiiuBlocked = state.isWiiuSingle() && state.wiiuFormat.needsDecryption &&
         state.wiiuInfo?.ready != true
     val wiiuFailureText = state.wiiuFailureText()
     val pill: ProgressPillState = when {
@@ -4219,6 +4225,7 @@ private fun wiiuBlockReason(info: WiiuInfo): String = when {
             R.string.wiiu_key_status_ready
         },
     )
+    info.titles.any { it.lockedTicket } -> stringResource(R.string.wiiu_locked_ticket)
     info.container == WiiuContainer.Nus -> stringResource(R.string.wiiu_no_title_key)
     info.discKeyIndex < 0 -> stringResource(R.string.wiiu_no_disc_key)
     else -> stringResource(R.string.wiiu_no_title_key)
@@ -4337,7 +4344,7 @@ private fun WiiuPreviewCard(
         }.joinToString("  ·  ")
     }
     val blockReason = info?.let { wiiuBlockReason(it) }
-    val blockReasonIsError = info != null && !info.ready && selectedOp == WiiuOp.Wua
+    val blockReasonIsError = info != null && !info.ready && selectedOp.needsDecryption
     PreviewCard(
         title = heading,
         subtitle = if (info == null) {
@@ -4897,10 +4904,10 @@ private fun WiiuFormatRow(
             ),
             otherOp?.let { other ->
                 stringResource(
-                    if (other == WiiuOp.Wux) {
-                        R.string.format_desc_wux
-                    } else {
-                        R.string.format_desc_wud
+                    when (other) {
+                        WiiuOp.Wux -> R.string.format_desc_wux
+                        WiiuOp.Ciso -> R.string.format_desc_ciso
+                        else -> R.string.format_desc_wud
                     },
                 )
             },
@@ -4912,7 +4919,9 @@ private fun WiiuFormatRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            listOfNotNull(WiiuOp.Wua, otherOp).forEach { option ->
+            val options = listOfNotNull(WiiuOp.Wua, otherOp)
+                .sortedByDescending { it == WiiuOp.Ciso }
+            options.forEach { option ->
                 FilterChip(
                     selected = op == option,
                     onClick = { onOpChange(option) },

@@ -340,7 +340,8 @@
     <string name="format_label_wiiu">WiiU Output Format</string>
     <string name="format_label_wiiu_inline">WiiU Output:</string>
     <string name="format_desc_wua">.wua: decrypted disc contents in a compressed archive for Cemu. Needs the disc key.</string>
-    <string name="format_desc_wua_folder">.wua: decrypted disc contents in a compressed archive for Cemu.</string>
+    <string name="format_desc_wua_folder">.wua: decrypted disc contents in a compressed archive for Cemu. Wii games from the WiiU eShop are saved as .ciso in a batch.</string>
+    <string name="format_desc_ciso">.ciso: the Wii game inside this title, for Dolphin. Cemu does not run Wii games.</string>
     <string name="format_desc_wux">.wux: the encrypted disc image compressed by storing each distinct sector once. No keys needed.</string>
     <string name="format_desc_wud">.wud: the raw disc image, decompressed from the .wux. No keys needed.</string>
     <string name="unsupported_file">Unsupported file</string>
@@ -352,6 +353,7 @@
     <string name="wiiu_no_disc_key">No disc key matches</string>
     <string name="wiiu_no_disc_key_detail">No key in the key database matches disc %1$s</string>
     <string name="wiiu_no_title_key">No title key matches</string>
+    <string name="wiiu_locked_ticket">This ticket is locked to the console that bought the game. Add the title key in Settings.</string>
     <string name="wiiu_no_title_key_detail">No key in the key database matches title %1$s</string>
     <string name="wiiu_help_add_disc_keys">• Add disc keys in Settings &gt; Decryption settings.</string>
     <string name="wiiu_help_add_title_keys">• Add title keys in Settings &gt; Decryption settings.</string>

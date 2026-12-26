@@ -18,6 +18,8 @@ import io.github.cia3ds.util.inputExtensionOf
 import io.github.cia3ds.util.TreeFileRead
 import io.github.cia3ds.util.WIIU_INSTALLED_ICON_CAP
 import io.github.cia3ds.util.WIIU_INSTALLED_META_CAP
+import io.github.cia3ds.util.WII_DISC_FIRST_FILE
+import io.github.cia3ds.util.WII_DISC_KEY_FILE
 import io.github.cia3ds.util.WiiuInstalledProbe
 import io.github.cia3ds.util.readTreeFileCapped
 import io.github.cia3ds.util.wiiuInstalledProbeFromReads
@@ -188,8 +190,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
         candidateTitleIds: LongArray,
     ): WiiuProbeResult?
 
-    private external fun nativeWiiuFoldersToWua(
+    private external fun nativeWiiuProcessFolders(
         outFd: Int,
+        op: Int,
         titles: Array<WiiuFolderTitle>,
         flatKeys: ByteArray,
         candidateTitleIds: LongArray,
@@ -852,8 +855,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
             }
         }
 
-    fun wiiuFoldersToWuaAsFlow(
+    fun wiiuFoldersAsFlow(
         output: Uri,
+        op: WiiuOp,
         titles: List<WiiuFolderTitle>,
         candidates: List<ByteArray>,
         titleIds: LongArray,
@@ -868,8 +872,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
             openInputs = { emptyList() },
             nativeCall = { _, outFd, pcb, lcb ->
                 withFlattenedKeys(candidates) { flat ->
-                    nativeWiiuFoldersToWua(
+                    nativeWiiuProcessFolders(
                         outFd,
+                        op.code,
                         titles.toTypedArray(),
                         flat,
                         titleIds,
@@ -1519,6 +1524,9 @@ enum class WiiuOp(val code: Int, val extension: String) {
     Wua(1, "wua"),
     Wux(2, "wux"),
     Wud(3, "wud"),
+    Ciso(4, "ciso");
+
+    val needsDecryption: Boolean get() = this == Wua || this == Ciso
 }
 
 sealed interface WiiuProbe {
@@ -1587,6 +1595,8 @@ data class WiiuTitle(
     val shortName: String = "",
     val dataBytes: Long = 0,
     val fileCount: Int = 0,
+    val lockedTicket: Boolean = false,
+    val wiiDisc: Boolean = false,
 )
 
 data class WiiuInfo(
@@ -1604,6 +1614,7 @@ data class WiiuInfo(
     val isWiiu: Boolean
         get() = container != WiiuContainer.Unknown
     val ready: Boolean get() = state == WiiuProbeState.Ready
+    val isWiiDisc: Boolean get() = titles.singleOrNull()?.wiiDisc == true
 
     companion object {
         fun fromNative(raw: String?, iconBytes: ByteArray? = null): WiiuInfo? {
@@ -1622,6 +1633,8 @@ data class WiiuInfo(
                     shortName = kv["title.$i.shortName"] ?: "",
                     dataBytes = kv["title.$i.dataBytes"]?.toLongOrNull() ?: 0,
                     fileCount = kv["title.$i.fileCount"]?.toIntOrNull() ?: 0,
+                    lockedTicket = kv["title.$i.lockedTicket"] == "1",
+                    wiiDisc = kv["title.$i.wiiDisc"] == "1",
                 )
                 i++
             }
@@ -1822,6 +1835,13 @@ class WiiuTreeFolderAccess(
         val metaChildren = listSafChildren(appCtx, treeUri, metaDir.id)
             ?: return WiiuInstalledProbe.Failed
 
+        val contentChildren = dirLower("content")
+            ?.let { listSafChildren(appCtx, treeUri, it.id) }
+            .orEmpty()
+
+        fun hasFile(children: List<SafChild>, name: String): Boolean =
+            children.any { !it.isDir && it.name.equals(name, ignoreCase = true) }
+
         fun readListed(
             children: List<SafChild>,
             name: String,
@@ -1837,6 +1857,8 @@ class WiiuTreeFolderAccess(
             readListed(codeChildren, "app.xml", WIIU_INSTALLED_META_CAP),
             readListed(metaChildren, "meta.xml", WIIU_INSTALLED_META_CAP),
             readListed(metaChildren, "iconTex.tga", WIIU_INSTALLED_ICON_CAP),
+            wiiDisc = hasFile(codeChildren, WII_DISC_KEY_FILE) &&
+                hasFile(contentChildren, WII_DISC_FIRST_FILE),
         )
     }
 
@@ -2019,6 +2041,11 @@ class WiiuFileFolderAccess(private val root: java.io.File) : WiiuFolderAccess {
         val metaDir = dirLower("meta") ?: return WiiuInstalledProbe.Failed
         val codeDir = dirLower("code")
 
+        fun hasFile(dir: java.io.File?, name: String): Boolean =
+            dir?.listFiles().orEmpty().any {
+                it.isFile && it.name.equals(name, ignoreCase = true)
+            }
+
         fun readListed(
             dir: java.io.File?,
             name: String,
@@ -2036,6 +2063,8 @@ class WiiuFileFolderAccess(private val root: java.io.File) : WiiuFolderAccess {
             readListed(codeDir, "app.xml", WIIU_INSTALLED_META_CAP),
             readListed(metaDir, "meta.xml", WIIU_INSTALLED_META_CAP),
             readListed(metaDir, "iconTex.tga", WIIU_INSTALLED_ICON_CAP),
+            wiiDisc = hasFile(codeDir, WII_DISC_KEY_FILE) &&
+                hasFile(dirLower("content"), WII_DISC_FIRST_FILE),
         )
     }
 

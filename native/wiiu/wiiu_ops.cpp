@@ -1042,12 +1042,14 @@ std::string wiiuProbeText(const WiiuProbeInfo &info) {
         line(base + ".version", std::to_string(t.version));
         line(base + ".keySource", t.keySource.empty() ? "none" : t.keySource);
         line(base + ".keyIndex", std::to_string(t.keyIndex));
+        line(base + ".lockedTicket", t.lockedTicket ? "1" : "0");
         if (info.state == "ready") {
             line(base + ".name", t.name);
             line(base + ".shortName", t.shortName);
             line(base + ".publisher", t.publisher);
             line(base + ".dataBytes", std::to_string(t.dataBytes));
             line(base + ".fileCount", std::to_string(t.fileCount));
+            line(base + ".wiiDisc", t.wiiDisc ? "1" : "0");
         }
     }
     line("dataBytes", std::to_string(info.dataBytes));

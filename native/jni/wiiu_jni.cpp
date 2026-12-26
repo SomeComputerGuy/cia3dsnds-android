@@ -623,8 +623,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProbeFolder(
     return guardProbe(env, [&] { return wiiu_probe_folder_impl(env, thiz, title, candidateKeys, candidateTitleIds); });
 }
 
-static jint wiiu_folders_to_wua_impl(
-    JNIEnv *env, jobject thiz, jint outFd, jobjectArray titles,
+static jint wiiu_process_folders_impl(
+    JNIEnv *env, jobject thiz, jint outFd, jint op, jobjectArray titles,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
     jobject progressCallback, jobject logCallback,
     jstring inputLabel, jstring outputName) {
@@ -671,8 +671,9 @@ static jint wiiu_folders_to_wua_impl(
         }
     }
     if (ok) {
-        rc = wiiuFoldersToWua((int)outFd, folderTitles, guard.candidates,
-                              wiiuBundledCommonKey(), wenv);
+        rc = wiiuProcessFolders((int)outFd, (int)op, folderTitles,
+                                guard.candidates, wiiuBundledCommonKey(),
+                                wenv);
     } else if (folderReadFailed) {
         rc = kWiiuIo;
     } else if (anyAdapterFailed(adapters)) {
@@ -683,12 +684,12 @@ static jint wiiu_folders_to_wua_impl(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuFoldersToWua(
-    JNIEnv *env, jobject thiz, jint outFd, jobjectArray titles,
+Java_io_github_cia3ds_jni_Cia3ds_nativeWiiuProcessFolders(
+    JNIEnv *env, jobject thiz, jint outFd, jint op, jobjectArray titles,
     jbyteArray candidateKeys, jlongArray candidateTitleIds,
     jobject progressCallback, jobject logCallback,
     jstring inputLabel, jstring outputName) {
-    return guardInt(env, [&] { return wiiu_folders_to_wua_impl(env, thiz, outFd, titles, candidateKeys, candidateTitleIds, progressCallback, logCallback, inputLabel, outputName); });
+    return guardInt(env, [&] { return wiiu_process_folders_impl(env, thiz, outFd, op, titles, candidateKeys, candidateTitleIds, progressCallback, logCallback, inputLabel, outputName); });
 }
 
 static jobject wiiu_list_wua_impl(JNIEnv *env,

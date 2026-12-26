@@ -42,9 +42,10 @@ int wiiuProbeFolder(const WiiuFolderTitle &title,
                     const WiiuKey &commonKey, const WiiuEnv &env,
                     WiiuProbeInfo &out);
 
-int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
-                     const std::vector<WiiuCandidate> &candidates,
-                     const WiiuKey &commonKey, const WiiuEnv &env);
+int wiiuProcessFolders(int outFd, int op,
+                       const std::vector<WiiuFolderTitle> &titles,
+                       const std::vector<WiiuCandidate> &candidates,
+                       const WiiuKey &commonKey, const WiiuEnv &env);
 
 struct WiiuDiscTitle {
     int fd = -1;

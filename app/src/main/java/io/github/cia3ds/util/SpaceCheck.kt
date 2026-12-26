@@ -82,8 +82,10 @@ fun wiiuSpaceDestBytes(
         }
     }
     WiiuOp.Wud -> imageSizeBytes.coerceAtLeast(0L)
+    WiiuOp.Ciso -> if (dataBytes <= 0L) 0L else dataBytes + CISO_ALLOWANCE_BYTES
 }
 
+private const val CISO_ALLOWANCE_BYTES = 8L * 1024L * 1024L
 private const val WUA_BLOCK_BYTES = 64L * 1024L
 private const val WUA_OFFSET_ENTRIES = 16L
 private const val WUA_OFFSET_RECORD_BYTES = 40L

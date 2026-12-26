@@ -2,6 +2,7 @@
 
 #include "wiiu_folders.h"
 
+#include "wiiu_nfs.h"
 #include "wiiu_wua.h"
 
 #include "../jni/copy_file.h"
@@ -227,8 +228,7 @@ int openNusVolume(const WiiuNusTitle &title,
                              vol.ticket)) {
             return kWiiuCorrupt;
         }
-        vol.hasTicket = true;
-        if (vol.ticket.personalized) return kWiiuCorrupt;
+        vol.hasTicket = !vol.ticket.personalized;
     }
 
     const WiiuTmdContent &c0 = *vol.byIndex[0];
@@ -510,6 +510,14 @@ int verifyNusContents(NusVolume &vol, const WiiuNusTitle &nus,
     return 0;
 }
 
+std::string lowerOf(const std::string &s) {
+    std::string out = s;
+    for (char &c : out) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    return out;
+}
+
 int probeNus(const WiiuNusTitle &title,
              const std::vector<WiiuCandidate> &candidates,
              const WiiuKey &commonKey, const WiiuEnv &env,
@@ -524,6 +532,7 @@ int probeNus(const WiiuNusTitle &title,
     WiiuTitleProbe t;
     t.titleId = vol.tmd.titleId;
     t.version = vol.tmd.version;
+    t.lockedTicket = vol.ticket.personalized;
     if (wiiuProbeFatal(out, rc)) return rc;
     if (rc == kWiiuNoTitleKey) {
         t.keySource = "none";
@@ -541,6 +550,11 @@ int probeNus(const WiiuNusTitle &title,
     uint32_t count = 0;
     t.dataBytes = wiiuFstDataBytes(vol.fst, &count);
     t.fileCount = count;
+    t.wiiDisc = std::any_of(
+        vol.fst.entries.begin(), vol.fst.entries.end(),
+        [](const WiiuFileEntry &entry) {
+            return !entry.isDir && lowerOf(entry.path) == kWiiuNfsFirstPath;
+        });
 
     int erc = wiiuFillProbeMeta(vol.source, vol.fst, env, t);
     if (auto br = wiiuProbeBail(out, erc)) return *br;
@@ -550,14 +564,6 @@ int probeNus(const WiiuNusTitle &title,
     out.titles.push_back(std::move(t));
     out.state = "ready";
     return 0;
-}
-
-std::string lowerOf(const std::string &s) {
-    std::string out = s;
-    for (char &c : out) {
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-    }
-    return out;
 }
 
 bool pathComponentsOk(const std::string &path, bool isDir) {
@@ -839,13 +845,15 @@ int wiiuProbeFolder(const WiiuFolderTitle &title,
     return 0;
 }
 
-int wiiuFoldersToWua(int outFd, const std::vector<WiiuFolderTitle> &titles,
-                     const std::vector<WiiuCandidate> &candidates,
-                     const WiiuKey &commonKey, const WiiuEnv &env) {
+int wiiuProcessFolders(int outFd, int op,
+                       const std::vector<WiiuFolderTitle> &titles,
+                       const std::vector<WiiuCandidate> &candidates,
+                       const WiiuKey &commonKey, const WiiuEnv &env) {
     if (titles.empty()) return kWiiuNotWiiu;
     WiiuPreparedBundle bundle;
     int rc = prepareFolderTitles(titles, candidates, commonKey, env, bundle);
     if (rc != 0) return rc;
+    if (op == kWiiuOpCiso) return wiiuWriteCiso(outFd, bundle.titles.front(), env);
     return wiiuWriteWua(outFd, bundle.titles, env);
 }
 

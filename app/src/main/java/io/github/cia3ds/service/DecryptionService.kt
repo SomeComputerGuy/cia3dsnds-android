@@ -688,7 +688,7 @@ class DecryptionService : Service() {
                                         maxOf(
                                             item.wiiuOutputBytes,
                                             wiiuSpaceDestBytes(
-                                                WiiuOp.Wua, titlePrep.sizeBytes, 0L,
+                                                wiiuOp ?: WiiuOp.Wua, titlePrep.sizeBytes, 0L,
                                                 fileCount = titlePrep.fileCount,
                                             ),
                                         ),
@@ -704,8 +704,9 @@ class DecryptionService : Service() {
                                     wiiuSpaceGate(destBytes)?.let { return it }
                                     val candidates = WiiuKeyStore
                                         .get(this@DecryptionService).candidates()
-                                    engine.wiiuFoldersToWuaAsFlow(
+                                    engine.wiiuFoldersAsFlow(
                                         output = outputUri,
+                                        op = wiiuOp ?: WiiuOp.Wua,
                                         titles = listOf(titlePrep.title),
                                         candidates = candidates.keys,
                                         titleIds = candidates.titleIds,
@@ -763,7 +764,7 @@ class DecryptionService : Service() {
                                             when (wiiuOp) {
                                                 WiiuOp.Wux -> WiiuInputKind.Wud
                                                 WiiuOp.Wud -> WiiuInputKind.Wux
-                                                WiiuOp.Wua -> wiiuInputKindForName(
+                                                WiiuOp.Wua, WiiuOp.Ciso -> wiiuInputKindForName(
                                                     item.displayName,
                                                 )
                                             },

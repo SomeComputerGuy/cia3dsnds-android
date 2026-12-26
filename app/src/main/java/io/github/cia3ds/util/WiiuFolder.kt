@@ -4,12 +4,16 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
+import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.WiiuContainer
 import io.github.cia3ds.jni.WiiuFolderTitle
 import io.github.cia3ds.jni.WiiuInfo
+import io.github.cia3ds.jni.WiiuOp
+import io.github.cia3ds.jni.WiiuProbe
 import io.github.cia3ds.jni.WiiuProbeState
 import io.github.cia3ds.jni.WiiuTitle
 import io.github.cia3ds.jni.WiiuTreeFolderAccess
+import io.github.cia3ds.wiiu.WiiuKeyStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -229,6 +233,8 @@ suspend fun buildWiiuFolderTitlePrep(
     return buildWiiuFolderTitleFromListing(appCtx, treeUri, kind, root)
 }
 
+internal const val WII_DISC_KEY_FILE = "htk.bin"
+internal const val WII_DISC_FIRST_FILE = "hif_000000.nfs"
 internal const val WIIU_INSTALLED_META_CAP = 256 * 1024
 internal const val WIIU_INSTALLED_ICON_CAP = 4 * 1024 * 1024
 
@@ -360,6 +366,7 @@ internal fun wiiuInstalledProbeFromReads(
     appXmlRead: TreeFileRead?,
     metaXmlRead: TreeFileRead?,
     iconRead: TreeFileRead?,
+    wiiDisc: Boolean = false,
 ): WiiuInstalledProbe {
     val appXml = when (appXmlRead) {
         null -> null
@@ -400,6 +407,7 @@ internal fun wiiuInstalledProbeFromReads(
                     version = version,
                     name = name,
                     shortName = shortName,
+                    wiiDisc = wiiDisc,
                 ),
             ),
             iconBytes = icon,
@@ -451,6 +459,20 @@ internal suspend fun prepareWiiuFolderForProbe(
         WiiuFolderPrep.Failed -> WiiuFolderProbePrep.Failed
         else -> WiiuFolderProbePrep.Failed
     }
+}
+
+internal suspend fun wiiuFolderOp(
+    ctx: Context,
+    treeUri: Uri,
+    kind: WiiuFolderKind,
+): WiiuOp {
+    val prep = buildWiiuFolderTitlePrep(ctx, treeUri, kind) as? WiiuFolderPrep.Title
+        ?: return WiiuOp.Wua
+    val candidates = WiiuKeyStore.get(ctx).candidates()
+    val probe = Cia3ds.get(ctx)
+        .wiiuProbeFolder(prep.title, candidates.keys, candidates.titleIds)
+    val info = (probe as? WiiuProbe.Parsed)?.info
+    return if (info?.isWiiDisc == true) WiiuOp.Ciso else WiiuOp.Wua
 }
 
 fun wiiuTreeDisplayName(ctx: Context, treeUri: Uri): String {
