@@ -10,8 +10,6 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-extern "C" int cia3ds_cancelled(void);
-
 #ifndef SYNC_FILE_RANGE_WRITE
 #define SYNC_FILE_RANGE_WRITE 2
 #endif
@@ -19,6 +17,8 @@ extern "C" int cia3ds_cancelled(void);
 #define SYNC_FILE_RANGE_WAIT_AFTER 4
 #endif
 #endif
+
+extern "C" int cia3ds_cancelled(void);
 
 namespace ctrtool
 {
