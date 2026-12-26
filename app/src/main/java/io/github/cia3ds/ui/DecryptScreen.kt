@@ -1178,6 +1178,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             else -> {}
         }
         inputMode = InputMode.MultiPick
+        wiiuFormat = WiiuOp.Wua
     }
 
     fun acceptAdditionalFolder(treeUri: Uri) {
