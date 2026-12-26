@@ -208,6 +208,9 @@ target_link_libraries(makerom_static PUBLIC
 target_compile_definitions(makerom_static PRIVATE
     main=makerom_main
 )
+if(ANDROID)
+    target_compile_options(makerom_static PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/patch/iconv_shim.h)
+endif()
 
 set(NDSTOOL_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ndstool)
 add_library(ndstool_static STATIC

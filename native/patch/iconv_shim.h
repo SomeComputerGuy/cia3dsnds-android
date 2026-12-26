@@ -2,13 +2,12 @@
 #ifndef CIA3DS_ICONV_SHIM_H
 #define CIA3DS_ICONV_SHIM_H
 
+#include <iconv.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-typedef void *iconv_t;
 
 iconv_t iconv_open(const char *tocode, const char *fromcode);
 int iconv_close(iconv_t cd);
