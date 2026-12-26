@@ -337,7 +337,21 @@ fun wiiuArchiveTitle(entryNames: List<String>): WiiuArchiveTitle {
     ) {
         return WiiuArchiveTitle.MultiTitle
     }
-    return WiiuArchiveTitle.Title(titlePrefix)
+    return if (wiiuArchiveIsEncrypted(entryNames, titlePrefix)) {
+        WiiuArchiveTitle.Title(titlePrefix)
+    } else {
+        installed
+    }
+}
+
+fun wiiuArchiveIsEncrypted(entryNames: List<String>, prefix: String): Boolean {
+    val names = entryNames.mapNotNull { name ->
+        wiiuArchiveRelPath(name, prefix)?.lowercase(Locale.ROOT)
+    }
+    val hasContents = names.any { '/' !in it && it.endsWith(".app") }
+    val isDecrypted = names.any { it.startsWith("meta/") } &&
+        names.any { it.startsWith("code/") || it.startsWith("content/") }
+    return "title.tmd" in names && (hasContents || !isDecrypted)
 }
 
 private fun wiiuInstalledArchiveTitle(entryNames: List<String>): WiiuArchiveTitle {

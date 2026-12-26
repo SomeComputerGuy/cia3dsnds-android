@@ -62,9 +62,21 @@ class WiiuFolderTest {
     @Test
     fun nusShapeWinsOverInstalledDirs() {
         val children = listOf(
-            file("title.tmd"), dir("code"), dir("content"), dir("meta"),
+            file("title.tmd"), file("00000000.app"),
+            dir("code"), dir("content"), dir("meta"),
         )
         assertEquals(WiiuFolderDetection.Nus, detectWiiuFolder(children))
+    }
+
+    @Test
+    fun decryptedFolderKeepingItsTmdIsInstalled() {
+        val children = listOf(
+            file("title.tmd"), file("title.tik"), file("title.cert"),
+            file("00000000.app.dec"), dir("code"), dir("content"), dir("meta"),
+        )
+        assertEquals(WiiuFolderDetection.Installed, detectWiiuFolder(children))
+        val tmdOnly = listOf(file("title.tmd"), dir("meta"))
+        assertEquals(WiiuFolderDetection.Nus, detectWiiuFolder(tmdOnly))
     }
 
     @Test

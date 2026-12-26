@@ -229,8 +229,17 @@ class PackMatchWiiuTest {
             WiiuArchiveTitle.Title("Title"),
             wiiuArchiveTitle(
                 listOf(
-                    "Title/title.tmd", "Title/code/app.xml",
-                    "Title/meta/meta.xml",
+                    "Title/title.tmd", "Title/00000000.app",
+                    "Title/code/app.xml", "Title/meta/meta.xml",
+                ),
+            ),
+        )
+        assertEquals(
+            WiiuArchiveTitle.Installed("Title"),
+            wiiuArchiveTitle(
+                listOf(
+                    "Title/title.tmd", "Title/00000000.app.dec",
+                    "Title/code/app.xml", "Title/meta/meta.xml",
                 ),
             ),
         )

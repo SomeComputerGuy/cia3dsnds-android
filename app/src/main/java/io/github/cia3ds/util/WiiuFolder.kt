@@ -28,13 +28,16 @@ enum class WiiuFolderDetection { Nus, Installed, SeveralTitles, NotTitle }
 private fun wiiuFolderShape(children: List<WiiuFolderChild>): WiiuFolderDetection? {
     val files = children.filter { !it.isDir }
         .mapTo(HashSet()) { it.name.lowercase(Locale.ROOT) }
-    if ("title.tmd" in files) return WiiuFolderDetection.Nus
     val dirs = children.filter { it.isDir }
         .mapTo(HashSet()) { it.name.lowercase(Locale.ROOT) }
-    if ("meta" in dirs && ("code" in dirs || "content" in dirs)) {
-        return WiiuFolderDetection.Installed
+    val isDecrypted = "meta" in dirs && ("code" in dirs || "content" in dirs)
+    val isEncrypted = "title.tmd" in files
+    return when {
+        isEncrypted && (!isDecrypted || files.any { it.endsWith(".app") }) ->
+            WiiuFolderDetection.Nus
+        isDecrypted -> WiiuFolderDetection.Installed
+        else -> null
     }
-    return null
 }
 
 fun detectWiiuFolder(

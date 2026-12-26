@@ -77,6 +77,7 @@ import io.github.cia3ds.util.scanArchive
 import io.github.cia3ds.util.stageWiiuArchiveTitle
 import io.github.cia3ds.util.WiiuZipFolderAccess
 import io.github.cia3ds.util.readWiiuArchiveRootBytes
+import io.github.cia3ds.util.wiiuArchiveIsEncrypted
 import io.github.cia3ds.util.wiiuArchiveRelPath
 import io.github.cia3ds.util.wiiuZipOffsetsFor
 import java.io.File
@@ -1524,7 +1525,9 @@ class DecryptionService : Service() {
                     }
                     val access: WiiuFolderAccess
                     val plainDirs: () -> Array<String>
-                    val hasTmd: Boolean
+                    val hasTmd = wiiuArchiveIsEncrypted(
+                        entries.map { it.name }, part.archivePrefix,
+                    )
                     val readRoot: suspend (String) -> ByteArray?
                     if (zipOffsets != null) {
                         val zipAccess = WiiuZipFolderAccess(
@@ -1533,10 +1536,6 @@ class DecryptionService : Service() {
                         )
                         access = zipAccess
                         plainDirs = { zipAccess.dirs() }
-                        hasTmd = entries.any { entry ->
-                            wiiuArchiveRelPath(entry.name, part.archivePrefix)
-                                ?.equals("title.tmd", ignoreCase = true) == true
-                        }
                         readRoot = { name ->
                             readWiiuArchiveRootBytes(
                                 this@DecryptionService, archiveUri, archiveName,
@@ -1548,11 +1547,6 @@ class DecryptionService : Service() {
                         val fileAccess = WiiuFileFolderAccess(dir)
                         access = fileAccess
                         plainDirs = { fileAccess.dirs() }
-                        hasTmd = dir.listFiles()?.any {
-                            it.isFile && it.name.lowercase(
-                                java.util.Locale.ROOT,
-                            ) == "title.tmd"
-                        } == true
                         readRoot = { name -> readStagedSmall(dir, name) }
                     }
                     return if (hasTmd) {
